@@ -1,9 +1,6 @@
 use super::*;
 
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(aktor_dedicated)]
 impl<'a, S: 'static, I: Send + 'static, Role> ReadOpaque<S, I, Role> for &'a Handle<S, Role> {
     type Output<Fut: Future>
         = Queued<'a, S, I, <Fut::Output as CallOutput>::Output, Role>
@@ -27,10 +24,7 @@ impl<'a, S: 'static, I: Send + 'static, Role> ReadOpaque<S, I, Role> for &'a Han
     }
 }
 
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(aktor_dedicated)]
 impl<'a, S: 'static, I: Send + 'static, Role> WriteOpaque<S, I, Role> for &'a Handle<S, Role> {
     type Output<Fut: Future>
         = Queued<'a, S, I, <Fut::Output as CallOutput>::Output, Role>
@@ -124,7 +118,7 @@ impl<S: 'static, I, Role> WriteOpaque<S, I, Role> for &mut S {
 }
 
 #[doc(hidden)]
-pub trait ReadOpaque<S: 'static, I, Role = ()>: ReadState<S, Role> {
+pub trait ReadOpaque<S: 'static, I, Role = (), Mode = ()>: ReadState<S, Role, Mode> {
     type Output<Fut: Future>
     where
         Fut::Output: CallOutput;
@@ -143,7 +137,7 @@ pub trait ReadOpaque<S: 'static, I, Role = ()>: ReadState<S, Role> {
 }
 
 #[doc(hidden)]
-pub trait WriteOpaque<S: 'static, I, Role = ()>: WriteState<S, Role> {
+pub trait WriteOpaque<S: 'static, I, Role = (), Mode = ()>: WriteState<S, Role, Mode> {
     type Output<Fut: Future>
     where
         Fut::Output: CallOutput;

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.13
+
+Lifecycle redesign. Main actors start once with `aktor_start` and return your function's result directly, while things that come and go run as runners with `aktor_run` (returning `Result<_, AktorRunnerEnded>`, closed on drop).
+
+Setup uses `AktorNew` with all fields required, calls take the handle or state directly (`op(&app, input)`), `.admit()` is now `.send()`, and closing goes through one path (`close_now()`, `wait_until_closed()`, and `on_close`) stopping runners first and main actors in reverse order.
+
+Added `AktorWork::run` for finite work, `aktor_spawn` / `handle.spawn` for background jobs (`DropAtStop` or `FinishBeforeEnd`), `#[aktor(latest)]` on runners, and `.timeout()` on runner calls.
+
+Browser workers now use a single `AktorWorkerContract` trait with an automatic build ID, `aktor-remote` checks derived `AktorData` layouts in the handshake (rebuild both sides), and test presets run alongside real actors with `testing::drive`. Plus a pile of reliability and performance fixes.
+
 ## 0.0.12
 
 Fix cancel/cleanup.
@@ -16,9 +26,7 @@ Optional browser workers choose failure behavior during setup. Their ordinary ca
 
 Fixed shutdown deadlocks involving queued calls. Lifecycle code can use `admit()` and `receive_settled()` to get a call's outcome before cleanup finishes.
 
-Browser shutdown now returns `Retirement`. Cleanup that finished with an error is confirmed, interrupted cleanup stays unconfirmed. Attach external joins during construction.
-
-`OwnerError::physically_joined()` tells you whether the native thread was joined, including after a panic.
+Browser shutdown now returns `Retirement`. Cleanup that finishes with an error still confirms retirement. Interrupted cleanup leaves retirement unconfirmed. Attach external joins during construction.
 
 Renamed:
 
@@ -29,15 +37,15 @@ Renamed:
 
 ## 0.0.9
 
-BrowserThread shares Wasm memory, pass Send values without encoding them.
+`BrowserThread` shares Wasm memory, so you can pass `Send` values without encoding them.
 
-aktor-remote calls #[aktor(remote)] functions over Unix sockets, TCP and optional UDP.
+`aktor-remote` calls `#[aktor(remote)]` functions over Unix sockets, TCP and optional UDP.
 
-Workers and remote calls use AktorData. For Serde, enable serde and use #[aktor(serde)]. Rebuild both sides, the encoding changed.
+Workers and remote calls use `AktorData`. For Serde, enable `serde` and use `#[aktor(serde)]`. Rebuild both sides to use the new encoding.
 
 Test presets let you override function responses.
 
-ActorArgs is now AktorArgs.
+`ActorArgs` is now `AktorArgs`.
 
 ## 0.0.8
 
@@ -47,11 +55,11 @@ Fixed worker registration in release builds.
 
 Saved reports use `AktorDiagnostic` and include startup rollback. Use `.error` for lifecycle failures and `.diagnostics` for worker setup and cleanup reports.
 
-Group control returns `AktorGroupError`, `run()` returns `AktorRunError`. `ShutdownReport` no longer implements `Error`.
+Group control returns `AktorGroupError`. `run()` returns `AktorRunError`. `AktorShutdownReport` no longer implements `Error`.
 
 ## 0.0.7
 
-Lifecycle errors print short, use {err:#} for full diagnostics. Fixed missing and repeated setup/cleanup diagnostics.
+Lifecycle errors print a short message by default. Use `{err:#}` for full diagnostics. Fixed missing and repeated diagnostics from setup and cleanup.
 
 ## 0.0.6
 

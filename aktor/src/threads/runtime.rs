@@ -10,14 +10,34 @@ let initializing = false;
 let retired = false;
 let destroy;
 
-self.addEventListener('error', event => {
-    if (retired) event.preventDefault();
+function exception(value) {
+    return { message: String(value?.message ?? value), stack: value?.stack };
+}
+
+function finish(outcome, orderly = true) {
+    if (retired) return;
+
+    // Pending Promise callbacks must never enter Wasm after this last call.
+    retired = true;
+
+    try {
+        if (orderly && destroy) destroy();
+        outcome.retired = orderly && (!initializing || !!destroy);
+    } catch (error) {
+        outcome.destruction = exception(error);
+    }
+
+    self.postMessage({ type: 'aktor-thread-finished', outcome });
     self.close();
+}
+
+self.addEventListener('error', event => {
+    event.preventDefault();
+    finish({ error: { ...exception(event.error ?? event.message), filename: event.filename, lineno: event.lineno, colno: event.colno } }, false);
 });
 self.addEventListener('unhandledrejection', event => {
-    if (retired) event.preventDefault();
-    else self.postMessage({ error: String(event.reason) });
-    self.close();
+    event.preventDefault();
+    finish({ error: exception(event.reason) }, false);
 });
 
 self.onmessage = async ({ data }) => {
@@ -27,8 +47,7 @@ self.onmessage = async ({ data }) => {
         if (exports) {
             bindings.__aktor_thread_cancel(job);
         } else if (!initializing) {
-            self.postMessage({ error: 'actor worker cancelled during startup' });
-            self.close();
+            finish({ error: 'actor worker cancelled during startup' });
         }
 
         return;
@@ -37,6 +56,7 @@ self.onmessage = async ({ data }) => {
     job = data.job;
 
     let outcome;
+    let orderly = true;
 
     try {
         bindings = await import(data.program);
@@ -44,6 +64,7 @@ self.onmessage = async ({ data }) => {
         if (stopping) throw new Error('actor worker cancelled during startup');
         initializing = true;
         const instantiate = WebAssembly.instantiate;
+        let threadDestroy;
 
         // wasm-bindgen keeps these exports in its callback closures too.
         WebAssembly.instantiate = async (module, imports) => {
@@ -51,7 +72,7 @@ self.onmessage = async ({ data }) => {
             if (module !== data.module) return instance;
 
             const guarded = { ...instance.exports };
-            destroy = guarded.__wbindgen_thread_destroy;
+            threadDestroy = guarded.__wbindgen_thread_destroy;
 
             for (const [name, value] of Object.entries(guarded)) {
                 if (typeof value !== 'function') continue;
@@ -72,27 +93,19 @@ self.onmessage = async ({ data }) => {
             WebAssembly.instantiate = instantiate;
         }
 
-        if (exports.memory !== data.memory || !destroy) {
+        if (exports.memory !== data.memory || !threadDestroy) {
             throw new Error('actor worker did not import the shared memory');
         }
 
+        destroy = threadDestroy;
         if (stopping) throw new Error('actor worker cancelled during startup');
         await bindings.__aktor_thread_start(job);
         outcome = { done: true };
     } catch (error) {
-        outcome = { error: String(error?.stack || error) };
+        orderly = !(error instanceof WebAssembly.RuntimeError);
+        outcome = { error: exception(error) };
     } finally {
-        try {
-            // Pending Promise callbacks must never enter Wasm after this last call.
-            retired = true;
-            if (destroy) destroy();
-            outcome.retired = true;
-        } catch (error) {
-            outcome = { error: String(error?.stack || error) };
-        }
-
-        self.postMessage(outcome);
-        self.close();
+        finish(outcome, orderly);
     }
 };
 `;
@@ -115,13 +128,20 @@ export function openThread(program, module, memory, job) {
     const thread = { worker, job, retired: false };
     const finished = new Promise((resolve, reject) => {
         worker.onmessage = ({ data }) => {
-            thread.retired = data.retired === true;
-            if (data.done) resolve();
-            else reject(new Error(data.error));
+            if (data?.type !== 'aktor-thread-finished') return;
+
+            const { outcome } = data;
+            thread.retired = outcome.retired === true;
+            thread.destruction = outcome.destruction;
+            if (outcome.done) resolve();
+            else reject(outcome.error);
         };
         worker.onerror = event => {
             event.preventDefault();
-            reject(new Error(event.message || 'shared actor worker failed'));
+            reject({
+                message: event.message, stack: event.error?.stack,
+                filename: event.filename || program, lineno: event.lineno, colno: event.colno
+            });
         };
     });
 
@@ -134,6 +154,8 @@ export function openThread(program, module, memory, job) {
     thread.finished = finished;
     return thread;
 }
+
+export function destructionError(thread) { return thread.destruction; }
 
 export function threadRetired(thread) {
     return thread.retired;
@@ -159,6 +181,9 @@ extern "C" {
         job: u32,
     ) -> Result<Thread, JsValue>;
 
+    #[wasm_bindgen(js_name = destructionError)]
+    pub fn destruction(thread: &Thread) -> JsValue;
+
     #[wasm_bindgen(js_name = threadRetired)]
     pub fn retired(thread: &Thread) -> bool;
 
@@ -178,6 +203,11 @@ impl Thread {
         wasm_bindgen_futures::JsFuture::from(finished(self))
             .await
             .map(|_| ())
+    }
+
+    pub fn destruction_error(&self) -> Option<JsValue> {
+        let error = destruction(self);
+        (!error.is_undefined()).then_some(error)
     }
 
     pub fn retirement_received(&self) -> bool {

@@ -1,15 +1,2 @@
-postMessage(
-    JSON.stringify({
-        Ready: {
-            version: 0,
-            operations: [],
-            options: {
-                build: 'old bundle',
-                timeout_ms: 5000,
-                capacity: 32,
-                max_payload_bytes: 1048576,
-                max_outstanding_bytes: 4194304
-            }
-        }
-    })
-);
+// Configure with protocol version one and an empty build ID.
+postMessage(new Uint8Array([0, 1, 0, 32, 64]).buffer);

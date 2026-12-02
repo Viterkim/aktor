@@ -1,42 +1,26 @@
 use super::*;
-use crate::task::{AktorTaskReply, AktorTaskRequest, AktorTaskState};
+use crate::task::{AktorTaskCast, AktorTaskRequest, AktorTaskSend};
 use core::time::Duration;
 
-impl<'a, S, I, O, Fut, Role> SendRequest for AktorTaskRequest<'a, S, I, O, Fut, Role>
-where
-    S: Send + 'static,
-    I: Send + 'static,
-    O: Send + 'static,
-    Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
-{
-    type Reply = AktorTaskReply<O>;
+impl<S: 'static, O> SendRequest for AktorTaskRequest<S, O> {
+    type Send = AktorTaskSend<S, O>;
 
-    async fn send(self) -> Self::Reply {
-        self.send().await
+    fn send(self) -> Self::Send {
+        self.send()
     }
 }
-impl<'a, S, I, O, Fut, Role> TimeoutRequest for AktorTaskRequest<'a, S, I, O, Fut, Role>
-where
-    S: Send + 'static,
-    I: Send + 'static,
-    O: Send + 'static,
-    Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
-{
-    type Timed = crate::Timeout<Self>;
+impl<S: 'static, O> TimeoutRequest for AktorTaskRequest<S, O> {
+    type Timed = crate::AktorTimeout<Self>;
 
     fn timeout(self, duration: Duration) -> Self::Timed {
         self.timeout(duration)
     }
 }
-impl<'a, S, I, Fut, Role> CastRequest for AktorTaskRequest<'a, S, I, (), Fut, Role>
-where
-    S: Send + 'static,
-    I: Send + 'static,
-    Fut: Future<Output = (AktorTaskState<S>, ())> + Send + 'static,
-{
+impl<S: 'static> CastRequest for AktorTaskRequest<S, ()> {
     type Output = ();
+    type Cast = AktorTaskCast<S>;
 
-    async fn cast(self) {
-        drop(self.send().await);
+    fn cast(self) -> Self::Cast {
+        self.cast()
     }
 }

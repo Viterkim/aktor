@@ -1,19 +1,44 @@
 use super::*;
-use crate::{dispatch::Export, message::LocalFuture};
+use crate::dispatch::Export;
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
+use crate::message::LocalFuture;
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
+use core::any::Any;
 use core::{
-    any::{Any, TypeId, type_name},
+    any::{TypeId, type_name},
     marker::PhantomData,
 };
+#[cfg(test)]
+use er::*;
 
 pub struct Registration(pub fn() -> Option<Registered>);
 inventory::collect!(Registration);
 
-type Run = for<'a> fn(&'a mut dyn Any, &'a [u8]) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>>;
-#[cfg(feature = "testing")]
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
+type Run = for<'a> fn(
+    &'a mut dyn Any,
+    Payload<'static>,
+) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>>;
+#[cfg(all(
+    feature = "testing",
+    any(test, all(feature = "remote", unix, not(target_family = "wasm")))
+))]
 type MockRun = for<'a> fn(
     &'a mut crate::testing::Handlers,
-    &'a [u8],
-) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>>;
+    Payload<'static>,
+) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>>;
 
 pub struct Registered {
     name: &'static str,
@@ -22,9 +47,19 @@ pub struct Registered {
     input: &'static str,
     output: &'static str,
     codec: &'static str,
+    wire_shape: fn(&mut crate::data::WireShape),
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     remote: bool,
-    run: Run,
-    #[cfg(feature = "testing")]
+    #[cfg(any(
+        test,
+        all(feature = "remote", unix, not(target_family = "wasm")),
+        all(target_family = "wasm", feature = "wasm_browser_worker_server")
+    ))]
+    run: Result<Run, MissingHandlerErr>,
+    #[cfg(all(
+        feature = "testing",
+        any(test, all(feature = "remote", unix, not(target_family = "wasm")))
+    ))]
     mock: MockRun,
 }
 impl Registered {
@@ -33,24 +68,38 @@ impl Registered {
     }
 
     fn signature(&self) -> String {
-        format!(
-            "{}: {} -> {}{}",
-            self.name, self.input, self.output, self.codec,
-        )
-    }
+        let mut shape = crate::data::WireShape::default();
+        (self.wire_shape)(&mut shape);
 
-    pub fn execute<'a>(
-        &self,
-        state: &'a mut dyn Any,
-        input: &'a [u8],
-    ) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>> {
-        (self.run)(state, input)
+        format!(
+            "{}: {} -> {} {:016x}{}",
+            self.name, self.input, self.output, shape.hash, self.codec,
+        )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
+pub fn execute<'a>(
+    operation: &Registered,
+    state: &'a mut dyn Any,
+    input: Payload<'static>,
+) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>> {
+    match operation.run {
+        Ok(run) => run(state, input),
+        Err(error) => {
+            Box::pin(async move { er_bail!(WorkerError::new(WorkerCause::Setup), error) })
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, aktor_macros::AktorData)]
 pub struct Operations(pub Vec<String>);
 impl Operations {
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub fn for_remote<S: 'static, Role: 'static>() -> Self {
         let mut operations: Vec<_> = registered::<S, Role>()
             .filter(|operation| operation.remote)
@@ -61,10 +110,17 @@ impl Operations {
     }
 
     pub fn supports(&self, required: &Self) -> bool {
-        required
-            .0
-            .iter()
-            .all(|operation| self.0.binary_search(operation).is_ok())
+        if self.0.is_sorted() {
+            required
+                .0
+                .iter()
+                .all(|operation| self.0.binary_search(operation).is_ok())
+        } else {
+            required
+                .0
+                .iter()
+                .all(|operation| self.0.contains(operation))
+        }
     }
 
     pub fn for_actor<S: 'static, Role: 'static>() -> Self {
@@ -77,25 +133,62 @@ impl Operations {
     }
 }
 
+/// Operations offered by an actor during the worker or remote handshake.
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_workers")
+))]
 pub struct Registry(Vec<Registered>);
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_workers")
+))]
 impl Registry {
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, all(feature = "remote", unix, not(target_family = "wasm"))))]
+    fn reported(tree: ErTree<WorkerError>) -> (WorkerError, String) {
+        let report = crate::report::user_report(tree.er_snapshot());
+        (tree.top, report)
+    }
+
+    #[cfg(all(
+        feature = "testing",
+        any(test, all(feature = "remote", unix, not(target_family = "wasm")))
+    ))]
     pub async fn dispatch_mock(
         &self,
         handlers: &mut crate::testing::Handlers,
         name: String,
-        input: Vec<u8>,
-    ) -> Result<Vec<u8>, WorkerError> {
-        let operation = self.resolve(&name).ok_or_else(|| {
-            WorkerError::new(CallError::NotAdmitted, WorkerCause::UnknownOperation(name))
-        })?;
-        (operation.mock)(handlers, &input).await
+        input: impl Into<Payload<'static>>,
+    ) -> Result<Vec<u8>, (WorkerError, String)> {
+        let result = match self.resolve(&name) {
+            Some(operation) => (operation.mock)(handlers, input.into()).await,
+            None => Err(er_new!(WorkerError::new(WorkerCause::UnknownOperation(
+                name
+            )))),
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(Self::reported(error)),
+        }
     }
 
-    pub fn for_remote<S: 'static, Role: 'static>() -> Result<Self, WorkerError> {
-        Self::collect(registered::<S, Role>().filter(|operation| operation.remote))
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    pub fn for_remote<S: 'static, Role: 'static>() -> Result<Self, (WorkerError, String)> {
+        match Self::collect(registered::<S, Role>().filter(|operation| operation.remote))
+            .er(|| WorkerError::new(WorkerCause::Setup))
+        {
+            Ok(registry) => Ok(registry),
+            Err(error) => Err(Self::reported(error)),
+        }
     }
 
+    #[cfg(any(
+        test,
+        all(feature = "remote", unix, not(target_family = "wasm")),
+        all(target_family = "wasm", feature = "wasm_browser_worker_server")
+    ))]
     pub fn resolve(&self, name: &str) -> Option<&Registered> {
         if self.0.len() <= 16 {
             return self.0.iter().find(|operation| operation.name == name);
@@ -113,27 +206,83 @@ impl Registry {
             .map(|index| &self.0[index])
     }
 
-    pub fn for_actor<S: 'static, Role: 'static>() -> Result<Self, WorkerError> {
-        Self::collect(registered::<S, Role>())
+    #[cfg(any(test, all(target_family = "wasm", feature = "wasm_browser_workers")))]
+    pub fn for_actor<S: 'static, Role: 'static>() -> ErResult<Self, WorkerError> {
+        Self::collect(registered::<S, Role>()).er(|| WorkerError::new(WorkerCause::Setup))
     }
+}
 
-    fn collect(operations: impl Iterator<Item = Registered>) -> Result<Self, WorkerError> {
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_workers")
+))]
+#[derive(Er)]
+pub struct CollectOperationsErr {
+    pub operation: &'static str,
+    pub msg: &'static str,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_workers")
+))]
+impl Registry {
+    fn collect(
+        operations: impl Iterator<Item = Registered>,
+    ) -> ErResult<Self, CollectOperationsErr> {
         let mut operations: Vec<_> = operations.collect();
 
         operations.sort_unstable_by_key(|operation| operation.name);
 
         for pair in operations.windows(2) {
             if pair[0].name == pair[1].name {
-                return Err(WorkerError::setup(
-                    CallError::NotAdmitted,
-                    format!("duplicate worker operation {:?}", pair[0].name),
+                er_bail!(CollectOperationsErr::new(
+                    pair[0].name,
+                    "duplicate worker operation, functions declared inside other functions share \
+                     their module's name. Give one of them #[aktor(name = \"...\")]",
                 ));
             }
         }
 
         Ok(Self(operations))
     }
+}
 
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_worker_server", target_family = "wasm")
+))]
+#[derive(Clone, Copy, Er)]
+pub struct MissingHandlerErr {
+    pub operation: &'static str,
+    pub selector: &'static str,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_workers")
+))]
+impl Registry {
+    /// Collect the contract's operations and check that this worker build serves all of them.
+    #[cfg(any(
+        test,
+        all(feature = "wasm_browser_worker_server", target_family = "wasm")
+    ))]
+    pub fn for_worker<C: crate::AktorWorkerContract>() -> ErResult<Self, WorkerError> {
+        let registry = Self::for_actor::<C::State, C::Role>()?;
+
+        for operation in &registry.0 {
+            operation.run.er(|| WorkerError::new(WorkerCause::Setup))?;
+        }
+
+        Ok(registry)
+    }
+
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub fn operations(&self) -> Operations {
         let mut operations: Vec<_> = self.0.iter().map(Registered::signature).collect();
 
@@ -141,30 +290,55 @@ impl Registry {
         Operations(operations)
     }
 
+    #[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
+    pub fn worker_build<C: crate::AktorWorkerContract>(&self) -> String {
+        let mut shape = crate::data::WireShape::default();
+        shape.ty::<C::Config>();
+        shape.ty::<C::Ready>();
+        shape.ty::<C::StartError>();
+        shape.ty::<C::EndError>();
+
+        for operation in &self.0 {
+            shape.name(operation.name);
+            shape.name(operation.codec);
+            (operation.wire_shape)(&mut shape);
+        }
+
+        format!("{:016x}", shape.hash)
+    }
+
+    #[cfg(any(test, all(feature = "remote", unix, not(target_family = "wasm"))))]
     pub async fn dispatch<S: 'static>(
         &self,
         state: &mut S,
         name: String,
-        input: Vec<u8>,
-    ) -> Result<Vec<u8>, WorkerError> {
-        let operation = self.resolve(&name).ok_or_else(|| {
-            WorkerError::new(CallError::Discarded, WorkerCause::UnknownOperation(name))
-        })?;
-
-        operation.execute(state, &input).await
+        input: impl Into<Payload<'static>>,
+    ) -> Result<Vec<u8>, (WorkerError, String)> {
+        let result = match self.resolve(&name) {
+            Some(operation) => execute(operation, state, input.into()).await,
+            None => Err(er_new!(WorkerError::new(WorkerCause::UnknownOperation(
+                name
+            )))),
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(Self::reported(error)),
+        }
     }
 }
 
 pub struct Exporter<E, C = crate::dispatch::DataCodec> {
     pub name: &'static str,
+    pub selector: &'static str,
     pub export: PhantomData<(E, C)>,
 }
 
+#[doc(hidden)]
 pub trait Register {
-    fn register(self) -> Option<Registered>;
+    fn register<const SERVE: bool>(self) -> Option<Registered>;
 }
 impl<E, C> Register for &Exporter<E, C> {
-    fn register(self) -> Option<Registered> {
+    fn register<const SERVE: bool>(self) -> Option<Registered> {
         None
     }
 }
@@ -175,7 +349,7 @@ where
     E::Role: 'static,
     E::Input: 'static,
 {
-    fn register(self) -> Option<Registered> {
+    fn register<const SERVE: bool>(self) -> Option<Registered> {
         Some(Registered {
             name: self.name,
             state: TypeId::of::<E::State>(),
@@ -183,52 +357,79 @@ where
             input: type_name::<E::Input>(),
             output: type_name::<E::Output>(),
             codec: <C as Codec<E::Input>>::NAME,
+            wire_shape: |shape| {
+                <C as Codec<E::Input>>::wire_shape(shape);
+                <C as Codec<E::Output>>::wire_shape(shape);
+            },
+            #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
             remote: E::REMOTE,
-            run: run::<E, C>,
-            #[cfg(feature = "testing")]
+            #[cfg(any(
+                test,
+                all(feature = "remote", unix, not(target_family = "wasm")),
+                all(target_family = "wasm", feature = "wasm_browser_worker_server")
+            ))]
+            run: if SERVE {
+                Ok(run::<E, C>)
+            } else {
+                Err(MissingHandlerErr {
+                    operation: self.name,
+                    selector: self.selector,
+                })
+            },
+            #[cfg(all(
+                feature = "testing",
+                any(test, all(feature = "remote", unix, not(target_family = "wasm")))
+            ))]
             mock: run_mock::<E, C>,
         })
     }
 }
 
-#[cfg(feature = "testing")]
+#[cfg(all(
+    feature = "testing",
+    any(test, all(feature = "remote", unix, not(target_family = "wasm")))
+))]
 fn run_mock<'a, E, C>(
     handlers: &'a mut crate::testing::Handlers,
-    input: &'a [u8],
-) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>>
+    bytes: Payload<'static>,
+) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>>
 where
     E: Export<C>,
     E::Input: 'static,
     C: Codec<E::Input> + Codec<E::Output>,
 {
     Box::pin(async move {
-        let input = <C as Codec<E::Input>>::decode(input).map_err(|mut error| {
-            error.outcome = CallError::Discarded;
-            error
+        let input = crate::worker::wire::codec(<C as Codec<E::Input>>::decode(&bytes), || {
+            WorkerError::new(WorkerCause::Codec)
         })?;
+        drop(bytes);
+
         let output = handlers
             .run(E::NAME, Box::new(input))
             .await
-            .map_err(|error| {
-                WorkerError::new(
-                    CallError::Discarded,
-                    WorkerCause::UnknownOperation(error.operation),
-                )
+            .er_with(|error| {
+                WorkerError::new(WorkerCause::UnknownOperation(error.operation.clone()))
             })?;
         let output = output
             .downcast::<E::Output>()
-            .map_err(|_| WorkerError::new(CallError::OutcomeUnknown, WorkerCause::Protocol))?;
-        <C as Codec<E::Output>>::encode(&output).map_err(|mut error| {
-            error.outcome = CallError::OutcomeUnknown;
-            error
+            .ok()
+            .er(|| WorkerError::new(WorkerCause::Protocol))?;
+
+        crate::worker::wire::codec(<C as Codec<E::Output>>::encode(&output), || {
+            WorkerError::new(WorkerCause::Codec)
         })
     })
 }
 
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
 fn run<'a, E, C>(
     state: &'a mut dyn Any,
-    input: &'a [u8],
-) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>>
+    input: Payload<'static>,
+) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>>
 where
     E: Export<C> + Default,
     C: Codec<E::Input> + Codec<E::Output>,
@@ -236,7 +437,7 @@ where
     Box::pin(async move {
         let state = state
             .downcast_mut::<E::State>()
-            .ok_or_else(|| WorkerError::new(CallError::Discarded, WorkerCause::Protocol))?;
+            .er(|| WorkerError::new(WorkerCause::Protocol))?;
 
         run_export::<E, C>(E::default(), state, input).await
     })
@@ -251,35 +452,71 @@ fn registered<S: 'static, Role: 'static>() -> impl Iterator<Item = Registered> {
         })
 }
 
-pub async fn dispatch<S: 'static, Role: 'static>(
-    state: &mut S,
-    name: String,
-    input: Vec<u8>,
-) -> Result<Vec<u8>, WorkerError> {
-    Registry::for_actor::<S, Role>()?
-        .dispatch(state, name, input)
-        .await
+// Worker builds register ordinary calls too. Native transport only needs explicit remote exports.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(feature = "wasm_browser_workers")]
+macro_rules! __aktor_register_worker {
+    ($export:ty, $function:ident, $name:expr, $codec:ty, $serve:meta) => {
+        $crate::__aktor_register!($export, $function, $name, $codec, $serve);
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(feature = "wasm_browser_workers"))]
+macro_rules! __aktor_register_worker {
+    ($($operation:tt)*) => {};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __aktor_require_codec {
+    ($export:ty, $codec:ty) => {
+        const _: () = {
+            const fn require_codec<E, C>()
+            where
+                E: $crate::dispatch::Export<C>,
+                C: $crate::worker::Codec<E::Input> + $crate::worker::Codec<E::Output>,
+            {
+            }
+
+            require_codec::<$export, $codec>();
+        };
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+#[cfg(all(aktor_serve_selected, target_family = "wasm"))]
+macro_rules! __aktor_serve {
+    ($serve:meta) => {{
+        #[allow(unexpected_cfgs)]
+        let selected = ::core::cfg!($serve);
+        selected
+    }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(all(aktor_serve_selected, target_family = "wasm")))]
+macro_rules! __aktor_serve {
+    ($serve:meta) => {
+        true
+    };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __aktor_register {
-    ($export:ty, $name:expr, $codec:ty, true) => {
-        const _: () = {
-            fn require_codec<E, C>()
-            where
-                E: $crate::dispatch::Export<C>,
-                C: $crate::worker::Codec<E::Input> + $crate::worker::Codec<E::Output>,
-            {}
-
-            let _ = require_codec::<$export, $codec>;
-        };
-        $crate::__aktor_register!($export, $name, $codec);
+    ($export:ty, $function:ident, $name:expr, $codec:ty, true, $serve:meta) => {
+        $crate::__aktor_require_codec!($export, $codec);
+        $crate::__aktor_register!($export, $function, $name, $codec, $serve);
     };
-    ($export:ty, $name:expr, $codec:ty, false) => {
-        $crate::__aktor_register!($export, $name, $codec);
+    ($export:ty, $function:ident, $name:expr, $codec:ty, false, $serve:meta) => {
+        $crate::__aktor_register_worker!($export, $function, $name, $codec, $serve);
     };
-    ($export:ty, $name:expr, $codec:ty) => {
+    ($export:ty, $function:ident, $name:expr, $codec:ty, $serve:meta) => {
         const _: () = {
             fn registration() -> ::core::option::Option<$crate::worker::Registered> {
                 use $crate::worker::Register as _;
@@ -287,37 +524,25 @@ macro_rules! __aktor_register {
                 // Local calls don't need a transport codec.
                 (&&$crate::worker::Exporter::<$export, $codec> {
                     name: $name,
+                    selector: ::core::stringify!($serve),
                     export: ::core::marker::PhantomData,
-                }).register()
+                }).register::<{ $crate::__aktor_serve!($serve) }>()
             }
 
-            #[cfg(not(target_family = "wasm"))]
             $crate::worker::inventory::submit! {
                 $crate::worker::Registration(registration)
             }
 
             #[cfg(target_family = "wasm")]
-            const _: () = {
-                static NODE: $crate::worker::inventory::Node = $crate::worker::inventory::Node {
-                    value: &$crate::worker::Registration(registration),
-                    next: ::core::cell::UnsafeCell::new(::core::option::Option::None),
-                    initialized: ::core::sync::atomic::AtomicBool::new(false),
-                };
-
-                // Exporting the constructor also pulls its object out of dependency archives.
-                #[unsafe(export_name = ::core::concat!(
-                    "__aktor_register_", ::core::module_path!(), "@", ::core::env!("CARGO_PKG_VERSION"),
-                    ":", ::core::line!(), ":", ::core::column!()
-                ))]
-                pub extern "C" fn initialize() {
-                    // NODE.value is the Registration stored in NODE. Inventory guards repeat calls.
-                    unsafe { $crate::worker::inventory::ErasedNode::submit(NODE.value, &NODE) }
-                }
-
-                #[used]
-                #[unsafe(link_section = ".init_array")]
-                static CTOR: extern "C" fn() = initialize;
-            };
+            #[allow(unsafe_code)]
+            // Pull registrations from dependency archives into the Wasm module.
+            #[unsafe(export_name = ::core::concat!(
+                "__aktor_register_", ::core::module_path!(), "@", ::core::env!("CARGO_PKG_VERSION"),
+                ":", ::core::file!(), ":", ::core::line!(), ":", ::core::column!(), ":", ::core::stringify!($function)
+            ))]
+            pub extern "C" fn anchor() {
+                ::core::hint::black_box(registration as fn() -> _);
+            }
         };
     };
 }
@@ -333,8 +558,8 @@ mod tests {
 
     fn first<'a>(
         state: &'a mut dyn Any,
-        _: &'a [u8],
-    ) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>> {
+        _: Payload<'static>,
+    ) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>> {
         Box::pin(async move {
             state.downcast_mut::<State>().unwrap().0 += 1;
             Ok(Vec::new())
@@ -343,8 +568,8 @@ mod tests {
 
     fn second<'a>(
         state: &'a mut dyn Any,
-        _: &'a [u8],
-    ) -> LocalFuture<'a, Result<Vec<u8>, WorkerError>> {
+        _: Payload<'static>,
+    ) -> LocalFuture<'a, ErResult<Vec<u8>, WorkerError>> {
         Box::pin(async move {
             state.downcast_mut::<State>().unwrap().0 += 17;
             Ok(Vec::new())
@@ -359,17 +584,15 @@ mod tests {
             input: "()",
             output: "()",
             codec: "",
+            wire_shape: |shape| shape.ty::<()>(),
+            #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
             remote: false,
-            run,
-            #[cfg(feature = "testing")]
-            mock: |_, _| {
-                Box::pin(async {
-                    Err(WorkerError::new(
-                        CallError::NotAdmitted,
-                        WorkerCause::Protocol,
-                    ))
-                })
-            },
+            run: Ok(run),
+            #[cfg(all(
+                feature = "testing",
+                any(test, all(feature = "remote", unix, not(target_family = "wasm")))
+            ))]
+            mock: |_, _| Box::pin(async { er_bail!(WorkerError::new(WorkerCause::Protocol)) }),
         })
     }
 
@@ -379,36 +602,45 @@ mod tests {
     inventory::submit!(Registration(|| operation::<Second>(second)));
 
     #[tokio::test]
-    async fn names_are_unambiguous() {
+    async fn names_are_unambiguous() -> ErTest {
         let mut state = State(0);
 
-        assert!(Registry::for_actor::<State, Duplicate>().is_err());
+        er_assert_err!(
+            Registry::for_actor::<State, Duplicate>(),
+            WorkerError {
+                cause: WorkerCause::Setup,
+                ..
+            }
+        );
 
-        let error = dispatch::<State, Duplicate>(&mut state, "same operation".into(), Vec::new())
+        let first = Registry::for_actor::<State, First>().er_test()?;
+        first
+            .dispatch(&mut state, "same operation".into(), Vec::new())
             .await
-            .unwrap_err();
-
-        assert!(format!("{error:#}").contains("same operation"));
-        assert_eq!(state.0, 0);
-
-        dispatch::<State, First>(&mut state, "same operation".into(), Vec::new())
+            .er_test()?;
+        Registry::for_actor::<State, Second>()
+            .er_test()?
+            .dispatch(&mut state, "same operation".into(), Vec::new())
             .await
-            .unwrap();
-        dispatch::<State, Second>(&mut state, "same operation".into(), Vec::new())
-            .await
-            .unwrap();
+            .er_test()?;
         assert_eq!(state.0, 18);
 
-        let unknown = dispatch::<State, First>(&mut state, "unknown".into(), Vec::new())
-            .await
-            .unwrap_err();
+        let unknown = er_assert_err!(
+            first
+                .dispatch(&mut state, "unknown".into(), Vec::new())
+                .await
+        );
 
-        assert!(format!("{unknown}").contains("unknown"));
+        assert!(
+            matches!(unknown.0.cause, WorkerCause::UnknownOperation(name) if name == "unknown")
+        );
         assert_eq!(state.0, 18);
+
+        Ok(())
     }
 
     #[test]
-    fn lookup() {
+    fn lookup() -> ErTest {
         for count in [0, 1, 16, 17, 85, 256] {
             let registry = Registry(
                 (0..count)
@@ -437,5 +669,8 @@ mod tests {
                 assert!(registry.resolve(unknown).is_none());
             }
         }
+
+        assert!(Operations(vec!["z".into(), "a".into()]).supports(&Operations(vec!["z".into()])));
+        Ok(())
     }
 }

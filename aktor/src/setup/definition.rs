@@ -1,78 +1,75 @@
-use super::{
-    AktorMode, AktorNew, AktorStart, AktorStartContext, AktorStartError, AktorThreadFuture,
-};
-use crate::{AktorGroup, AktorSetupError};
-use core::marker::PhantomData;
+use super::{Member, group::Launch};
+use crate::AktorGroup;
+use core::convert::Infallible;
 
-/// Return an actor setup from a helper without naming its closure types.
-pub struct AktorDefinition<Handles> {
-    setup: Box<dyn DefinitionStart<Handles> + Send>,
-}
-
-trait DefinitionStart<Handles> {
-    fn begin(&self, group: &mut AktorGroup) -> Result<(), AktorSetupError>;
-    fn start(
-        self: Box<Self>,
-        context: AktorStartContext<AktorGroup>,
-    ) -> AktorThreadFuture<Result<Handles, AktorStartError>>;
-}
-
-struct DefinitionSetup<Setup, Mode> {
-    setup: Setup,
-    mode: PhantomData<fn() -> Mode>,
-}
-impl<Setup, Mode, Handles> DefinitionStart<Handles> for DefinitionSetup<Setup, Mode>
-where
-    Setup: AktorStart<
-            Mode,
-            Group = AktorGroup,
-            Handles = Handles,
-            Startup = AktorThreadFuture<Result<Handles, AktorStartError>>,
-        >,
+/// Return a native actor setup from a helper as `impl AktorDefinition<Handle, InitErr>`.
+#[cfg(not(target_family = "wasm"))]
+pub trait AktorDefinition<Handle, E = Infallible, O = (), Args = (), Path = ()>:
+    Member<
+        Inputs = Args,
+        Membership: crate::setup::MainMembers,
+        Group = AktorGroup,
+        Handles = Handle,
+        Dependency = Handle,
+        Opened = O,
+        Error = E,
+        Pending: Send,
+    > + Launch<Path>
+    + Send
 {
-    fn begin(&self, group: &mut AktorGroup) -> Result<(), AktorSetupError> {
-        self.setup.begin(group)
-    }
-
-    fn start(
-        self: Box<Self>,
-        context: AktorStartContext<AktorGroup>,
-    ) -> AktorThreadFuture<Result<Handles, AktorStartError>> {
-        self.setup.start_in(context)
-    }
+}
+#[cfg(not(target_family = "wasm"))]
+impl<T, Handle, E, O, Args, Path> AktorDefinition<Handle, E, O, Args, Path> for T where
+    T: Member<
+            Inputs = Args,
+            Membership: crate::setup::MainMembers,
+            Group = AktorGroup,
+            Handles = Handle,
+            Dependency = Handle,
+            Opened = O,
+            Error = E,
+            Pending: Send,
+        > + Launch<Path>
+        + Send
+{
 }
 
-impl<S: 'static, Start, Kind: AktorMode, Role, End> AktorNew<S, Start, Kind, Role, End> {
-    /// Hide the callback types when returning a native actor definition from a helper.
-    pub fn definition<Mode, Handles>(self) -> AktorDefinition<Handles>
-    where
-        Self: AktorStart<
-                Mode,
-                Group = AktorGroup,
-                Handles = Handles,
-                Startup = AktorThreadFuture<Result<Handles, AktorStartError>>,
-            > + Send
-            + 'static,
-        Mode: 'static,
-    {
-        AktorDefinition {
-            setup: Box::new(DefinitionSetup {
-                setup: self,
-                mode: PhantomData,
-            }),
-        }
-    }
+/// Return a setup that runs on a local executor.
+#[cfg(feature = "local")]
+pub trait LocalDefinition<Handle, E = Infallible, Group = AktorGroup, O = (), Args = (), Path = ()>:
+    Member<
+        Inputs = Args,
+        Membership: crate::setup::MainMembers,
+        Group = Group,
+        Handles = Handle,
+        Dependency = Handle,
+        Opened = O,
+        Error = E,
+    > + Launch<Path>
+{
 }
-impl<Handles> AktorStart for AktorDefinition<Handles> {
-    type Group = AktorGroup;
-    type Handles = Handles;
-    type Startup = AktorThreadFuture<Result<Handles, AktorStartError>>;
+#[cfg(feature = "local")]
+impl<T, Handle, E, Group, O, Args, Path> LocalDefinition<Handle, E, Group, O, Args, Path> for T where
+    T: Member<
+            Inputs = Args,
+            Membership: crate::setup::MainMembers,
+            Group = Group,
+            Handles = Handle,
+            Dependency = Handle,
+            Opened = O,
+            Error = E,
+        > + Launch<Path>
+{
+}
 
-    fn begin(&self, group: &mut Self::Group) -> Result<(), AktorSetupError> {
-        self.setup.begin(group)
-    }
-
-    fn start_in(self, context: AktorStartContext<Self::Group>) -> Self::Startup {
-        self.setup.start(context)
-    }
+/// Return a browser actor setup with its opened value.
+#[cfg(target_family = "wasm")]
+pub trait AktorDefinition<Handle, E = Infallible, O = (), Args = (), Path = ()>:
+    LocalDefinition<Handle, E, AktorGroup, O, Args, Path>
+{
+}
+#[cfg(target_family = "wasm")]
+impl<T, Handle, E, O, Args, Path> AktorDefinition<Handle, E, O, Args, Path> for T where
+    T: LocalDefinition<Handle, E, AktorGroup, O, Args, Path>
+{
 }

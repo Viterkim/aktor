@@ -21,6 +21,11 @@ impl Instant {
         )
     }
 
+    #[cfg(feature = "wasm_browser_workers")]
+    pub(crate) fn as_nanos(self) -> u128 {
+        self.0.as_nanos()
+    }
+
     pub fn checked_add(self, duration: Duration) -> Option<Self> {
         self.0.checked_add(duration).map(Self)
     }

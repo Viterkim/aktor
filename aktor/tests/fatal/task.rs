@@ -1,4 +1,5 @@
 use super::*;
+use er::*;
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -28,10 +29,10 @@ impl std::task::Wake for QueueWake {
 }
 
 #[test]
-fn runtime() {
-    let Ok(case) = std::env::var("AKTOR_CHILD") else {
-        for case in ["queue", "hooks", "intervals", "unpolled", "wake"] {
-            let output = support::child("task::runtime", case);
+fn runtime() -> ErTest {
+    let Ok(case) = std::env::var("AKTOR_TEST_CASE") else {
+        for case in ["queue", "hooks", "intervals", "wake"] {
+            let output = support::run_test("task::runtime", case);
             assert!(
                 output.status.success(),
                 "{case}: {}",
@@ -39,85 +40,63 @@ fn runtime() {
             );
         }
 
-        return;
+        return Ok(());
     };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
-    let mut group = AktorGroup::with_grace(Duration::from_secs(1));
+        .er_test()?;
     let entered = Arc::new(Notify::new());
-    let handle = runtime.block_on(async {
-        group.start_threaded().unwrap();
-        let unpolled = case == "unpolled";
-        let starting = unpolled.then(|| InputDrop);
-        let start = async move || {
-            std::hint::black_box(&starting);
-            Ok::<_, AktorSetupError>(0_u32)
-        };
-        let ending = unpolled.then(|| InputDrop);
-        let mut closures: AktorClosures<u32, _, AktorKind::TokioTask, _> = AktorClosures {
-            start,
-            end: async move |_: u32| {
-                std::hint::black_box(&ending);
+    let (handle, group) = runtime.block_on(async {
+        let before = (case == "hooks").then_some(()).map(|_| InputDrop);
+        let after = (case == "hooks").then_some(()).map(|_| InputDrop);
+        let mut hooks = AktorHooks {
+            before_each: move |_: &mut u32, _| {
+                std::hint::black_box(&before);
             },
-            intervals: vec![],
-            before_each: None,
-            after_each: None,
+            after_each: move |_: &mut u32, _| {
+                std::hint::black_box(&after);
+            },
+            intervals: Vec::new(),
         };
-
-        if case == "hooks" {
-            let before = InputDrop;
-            let after = InputDrop;
-
-            closures.before_each = Some(
-                (move |_: &mut u32, _| {
-                    std::hint::black_box(&before);
-                })
-                .into(),
-            );
-            closures.after_each = Some(
-                (move |_: &mut u32, _| {
-                    std::hint::black_box(&after);
-                })
-                .into(),
-            );
-        }
 
         if case == "intervals" {
             for _ in 0..2 {
                 let capture = InputDrop;
 
-                closures.intervals.push(AktorInterval {
-                    every: Duration::from_secs(60),
-                    run: (move |_: AktorTaskState<u32>| {
+                hooks.intervals.push(AktorInterval::new(
+                    Duration::from_secs(60),
+                    move |_: AktorTaskState<u32>| {
                         std::hint::black_box(&capture);
                         async {}
-                    })
-                    .into(),
-                });
+                    },
+                ));
             }
         }
 
-        let mut starting = Box::pin(aktor_start_in(
-            &group,
-            AktorNew {
-                name: AktorName::new("cancelled queue"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioTask,
-                closures,
-                options: AktorNewOptions { capacity: 2 },
+        let started = aktor_start(AktorSetup {
+            actors: AktorNew {
+                name: "cancelled queue".into(),
+                kind: AktorKind::TokioTask {
+                    stuck: AktorStuck::Kill,
+                    runtime: tokio::runtime::Handle::current(),
+                },
+                start: aktor::AktorStart::Ready(async || 0_u32),
+                end: (),
+                hooks,
+                capacity: 2,
             },
-        ));
+            on_close: |_| {},
+            grace: aktor::AktorGrace {
+                duration: Duration::from_secs(1),
+                stuck: aktor::AktorGroupStuck::KeepRunning,
+            },
+        });
+        let (started, _) = started.await.er_test()?;
+        let handle = started.clone();
+        let group = started;
 
-        if unpolled {
-            assert!(support::poll(&mut starting).is_pending());
-            drop(starting);
-            return None;
-        }
-
-        let handle = starting.await.unwrap();
         drop(pending(&handle, entered.clone()).send().await);
         entered.notified().await;
 
@@ -126,33 +105,23 @@ fn runtime() {
             queued(&handle, InputDrop).cast().await;
         }
 
-        Some(handle)
-    });
-    let complete = group.completion();
-    let mut waiting = handle
-        .as_ref()
-        .map(|handle| Box::pin(pending(handle, Arc::new(Notify::new())).send()));
+        ErTest::Ok((handle, group))
+    })?;
+    let complete = group.wait_until_closed();
+    let mut waiting = Box::pin(pending(&handle, Arc::new(Notify::new())).send());
 
     if case == "wake" {
         let waker = std::task::Waker::from(Arc::new(QueueWake));
         let context = &mut std::task::Context::from_waker(&waker);
 
-        assert!(
-            waiting
-                .as_mut()
-                .unwrap()
-                .as_mut()
-                .poll(context)
-                .is_pending()
-        );
+        assert!(waiting.as_mut().poll(context).is_pending());
     }
 
     drop(runtime);
     drop(group);
 
-    let report = executor::block_on(complete.wait());
+    let report = executor::block_on(complete);
     assert!(report.failed(), "{report}");
-    assert!(!report.timed_out, "{report}");
     let text = report.to_string();
     assert_eq!(text.matches("input drop failed").count(), 2, "{text}");
     if case == "wake" {
@@ -160,59 +129,57 @@ fn runtime() {
     }
     drop(waiting);
     drop(handle);
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn cancellation() {
-    if std::env::var("AKTOR_CHILD").is_err() {
-        let output = support::child("task::cancellation", "task");
+async fn cancellation() -> ErTest {
+    if std::env::var("AKTOR_TEST_CASE").is_err() {
+        let output = support::run_test("task::cancellation", "task");
 
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        return;
+        return Ok(());
     }
 
     let cleaned = Arc::new(Mutex::new(None));
     let saved = cleaned.clone();
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("cancelled task"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioTask,
-            closures: AktorClosures {
-                start: async || Ok::<_, AktorSetupError>(0_u32),
-                end: async move |state: u32| {
-                    *saved.lock().unwrap() = Some(state);
-                    Ok::<_, AktorCleanupError>(())
-                },
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
+            name: "cancelled task".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
             },
-            options: AktorNewOptions { capacity: 32 },
+            start: aktor::AktorStart::Ready(async || 0_u32),
+            end: async move |state: u32| {
+                *saved.lock().unwrap() = Some(state);
+            },
+            hooks: AktorHooks::NONE,
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_millis(400),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_millis(400),
+            stuck: aktor::AktorGroupStuck::KeepRunning,
         },
-    })
-    .await
-    .unwrap();
+    });
+    let (actors, _) = actors.await.er_test()?;
 
     let entered = Arc::new(Notify::new());
 
-    drop(pending(&actors.handles, entered.clone()).send().await);
+    drop(pending(&actors, entered.clone()).send().await);
     entered.notified().await;
 
-    let report = actors.shutdown().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
-    assert!(report.timed_out);
-    assert_eq!(cleaned.lock().unwrap().take(), Some(85));
-    assert_eq!(
-        actors.completion().wait().await.actors[0].kind,
-        Some(AktorExecution::TokioTask)
-    );
+    assert!(report.failed(), "{report}");
+    assert!(cleaned.lock().unwrap().is_none());
+
+    Ok(())
 }

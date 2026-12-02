@@ -8,7 +8,7 @@ trap 'rm -f "$artifact"' EXIT
 host=$(rustc ${1:+"+$1"} -vV | sed -n 's/^host: //p')
 
 cargo ${1:+"+$1"} build -p aktor --features tokio,embassy_cross_core,wasm_browser_workers \
-    --target "$host" --message-format=json > "$artifact"
+    --target "$host" --message-format=json-render-diagnostics > "$artifact"
 
 cargo run --quiet --locked --manifest-path "$extras_dir/checks/Cargo.toml" \
     --bin macros -- "$artifact" "${1:-}"

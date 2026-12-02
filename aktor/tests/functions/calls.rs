@@ -1,5 +1,5 @@
 use super::*;
-use futures_util::FutureExt;
+use er::*;
 
 type DbResult<T> = Result<T, QueryError>;
 
@@ -8,7 +8,7 @@ pub struct Db {
     pub rows: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Er, PartialEq, Eq)]
 pub struct QueryError;
 
 #[aktor]
@@ -18,12 +18,12 @@ pub async fn insert(db: &mut Db, row: String) -> usize {
     db.rows.len() - 1
 }
 
-#[aktor]
+#[aktor(latest)]
 pub async fn find(db: &Db, id: usize) -> Option<String> {
     db.rows.get(id).cloned()
 }
 
-#[aktor]
+#[aktor(latest)]
 pub async fn fail(_db: &Db) -> Result<(), QueryError> {
     Err(QueryError)
 }
@@ -40,18 +40,20 @@ async fn insert_and_find<T: Into<String> + Send + 'static>(db: &mut Db, row: T) 
 }
 
 #[tokio::test]
-async fn composed_task() {
+async fn composed_task() -> ErTest {
     let task = tokio::spawn(async {
         let mut db = Db::default();
         insert_and_find(&mut db, "BingoManden").await
     });
 
-    assert_eq!(task.await.unwrap().as_deref(), Some("BingoManden"));
+    assert_eq!(task.await.er_test()?.as_deref(), Some("BingoManden"));
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn typed() {
-    let (db, actor) = spawn_thread(Db::default(), 8).unwrap();
+async fn typed() -> ErTest {
+    let (db, app) = thread_actor(Db::default());
 
     let id: usize = insert(&db, "BingoManden".into()).await;
     let row: Option<String> = find(&db, id).await;
@@ -59,17 +61,21 @@ async fn typed() {
     assert_eq!(row.as_deref(), Some("BingoManden"));
     assert_eq!(fail(&db).await, Err(QueryError));
 
-    let reply: Reply<DbResult<usize>> = aliased::request(&db).send().await;
+    let reply: Reply<DbResult<usize>> = aliased(&db).send().await;
 
     assert_eq!(reply.await, Ok(1));
 
     drop(db);
-    actor.join().unwrap();
 
-    let (db, mut listener) = channel::<Db>(2).unwrap();
+    app.close_now();
+    assert!(!app.wait_until_closed().await.failed());
+
+    let (db, app) = thread_actor(Db {
+        rows: vec!["BingoManden".into(), "BingoKvinde".into()],
+    });
 
     struct Panel {
-        search: find::LatestSender<aktor::message::LatestSender<(usize,)>>,
+        search: find::Sender,
     }
 
     let (search, mut results) = find(&db, 0).latest();
@@ -79,16 +85,9 @@ async fn typed() {
     panel.search.send(0);
     panel.search.send(1);
     other.send();
+    aliased(&db).await.er_test()?;
 
-    let mut state = Db {
-        rows: vec!["BingoManden".into(), "BingoKvinde".into()],
-    };
-
-    listener.recv().await.unwrap().run(&mut state).await;
-    listener.recv().await.unwrap().run(&mut state).await;
     panel.search.send(0);
-    assert!(results.next().now_or_never().is_none());
-    listener.recv().await.unwrap().run(&mut state).await;
     assert_eq!(
         results.next().await.flatten().as_deref(),
         Some("BingoManden")
@@ -98,4 +97,9 @@ async fn typed() {
     assert_eq!(results.next().await, None);
     drop(other);
     assert_eq!(other_results.next().await, None);
+
+    app.close_now();
+    assert!(!app.wait_until_closed().await.failed());
+
+    Ok(())
 }

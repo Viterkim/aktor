@@ -1,50 +1,83 @@
-use super::WorkerError;
-#[cfg(feature = "serde")]
-use super::{decode, encode};
-#[cfg(feature = "serde")]
-use crate::dispatch::SerdeCodec;
 use crate::{
-    data::{self, AktorData},
+    data::{self, AktorData, DataError},
     dispatch::DataCodec,
-    message::CallError,
 };
-#[cfg(feature = "serde")]
-use serde::{Serialize, de::DeserializeOwned};
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_workers", target_family = "wasm")
+))]
+use er::*;
 
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_workers", target_family = "wasm")
+))]
+pub(super) fn codec<T, E: core::error::Error + 'static>(
+    result: Result<T, DataError>,
+    context: impl FnOnce() -> E,
+) -> ErResult<T, E> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(context().er_add(crate::report::codec_error(error))),
+    }
+}
+
+/// Wire format and handshake name used by a remote client and its server.
 pub trait Codec<T> {
     const NAME: &'static str;
 
-    fn encode(value: &T) -> Result<Vec<u8>, WorkerError>;
-    fn decode(bytes: &[u8]) -> Result<T, WorkerError>;
-
-    fn decode_output(bytes: &[u8]) -> Result<T, WorkerError> {
-        Self::decode(bytes).map_err(|mut error| {
-            error.outcome = CallError::OutcomeUnknown;
-            error
-        })
+    #[doc(hidden)]
+    fn wire_shape(shape: &mut data::WireShape) {
+        shape.name(core::any::type_name::<T>());
     }
+
+    fn encode(value: &T) -> Result<Vec<u8>, DataError>;
+    fn decode(bytes: &[u8]) -> Result<T, DataError>;
 }
-#[cfg(feature = "serde")]
-impl<T: Serialize + DeserializeOwned> Codec<T> for SerdeCodec {
-    const NAME: &'static str = "";
+// Same bytes and same handshake name as the codec it wraps.
+impl<T, C: Codec<T>> Codec<T> for crate::dispatch::RemoteCodec<C> {
+    const NAME: &'static str = C::NAME;
 
-    fn encode(value: &T) -> Result<Vec<u8>, WorkerError> {
-        encode(value)
+    fn wire_shape(shape: &mut data::WireShape) {
+        C::wire_shape(shape);
     }
 
-    fn decode(bytes: &[u8]) -> Result<T, WorkerError> {
-        decode(bytes)
+    fn encode(value: &T) -> Result<Vec<u8>, DataError> {
+        C::encode(value)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<T, DataError> {
+        C::decode(bytes)
     }
 }
 
 impl<T: AktorData> Codec<T> for DataCodec {
     const NAME: &'static str = " [aktor-data]";
 
-    fn encode(value: &T) -> Result<Vec<u8>, WorkerError> {
-        data::encode(value)
+    fn wire_shape(shape: &mut data::WireShape) {
+        shape.ty::<T>();
     }
 
-    fn decode(bytes: &[u8]) -> Result<T, WorkerError> {
-        data::decode(bytes)
+    fn encode(value: &T) -> Result<Vec<u8>, DataError> {
+        data::encode_value(value)
     }
+
+    fn decode(bytes: &[u8]) -> Result<T, DataError> {
+        data::decode_value(bytes)
+    }
+}
+
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+#[derive(Clone, Debug, aktor_macros::AktorData)]
+pub struct WireFailure {
+    #[aktor(skip)]
+    pub failure_id: Option<crate::FailureId>,
+    pub error: super::WorkerError<Vec<u8>>,
+    pub report: String,
 }

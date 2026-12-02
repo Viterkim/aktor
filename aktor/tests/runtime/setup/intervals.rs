@@ -1,27 +1,33 @@
 use super::*;
+use std::time::Duration;
+
+#[derive(Er)]
+enum BackupErr {
+    Open,
+    Schema,
+}
 
 #[tokio::test]
-async fn backup() {
+async fn backup() -> ErTest {
     let (saved, backup) = tokio::sync::oneshot::channel();
     let mut saved = Some(saved);
-    let mut destination = rusqlite::Connection::open_in_memory().unwrap();
+    let mut destination = rusqlite::Connection::open_in_memory().er_test()?;
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("SQLite backup"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: async || {
-                    let db = rusqlite::Connection::open_in_memory()
-                        .map_err(|error| AktorSetupError::new(error.to_string(), ()))?;
+            name: "SQLite backup".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: aktor::AktorStart::Try(async || {
+                let db = rusqlite::Connection::open_in_memory().er(BackupErr::open)?;
 
-                    db.execute_batch("CREATE TABLE saved(value); INSERT INTO saved VALUES(85)")
-                        .map_err(|error| AktorSetupError::new(error.to_string(), ()))?;
-                    Ok::<_, AktorSetupError>(db)
-                },
-                intervals: vec![AktorInterval {
-                    every: Duration::from_millis(1),
-                    run: (async move |db: &mut rusqlite::Connection| {
+                db.execute_batch("CREATE TABLE saved(value); INSERT INTO saved VALUES(85)")
+                    .er(BackupErr::schema)?;
+                ErOk::<_, BackupErr>(db)
+            }),
+            end: (),
+            hooks: AktorHooks {
+                intervals: vec![AktorInterval::new(
+                    Duration::from_millis(1),
+                    async move |db: &mut rusqlite::Connection| {
                         let result = (|| {
                             rusqlite::backup::Backup::new(db, &mut destination)?
                                 .run_to_completion(5, Duration::ZERO, None)?;
@@ -30,28 +36,26 @@ async fn backup() {
                             })
                         })();
                         if let Some(saved) = saved.take() {
-                            let _result = saved.send(result);
+                            saved.send(result).unwrap();
                         }
-                    })
-                    .into(),
-                }],
-
-                end: (),
-                before_each: None,
-                after_each: None,
+                    },
+                )],
+                before_each: (),
+                after_each: (),
             },
-            options: AktorNewOptions { capacity: 32 },
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_secs(5),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: aktor::AktorGroupStuck::KeepRunning,
         },
-    })
-    .await
-    .unwrap();
+    });
+    let (actors, _) = actors.await.er_test()?;
 
-    assert_eq!(backup.await.unwrap().unwrap(), 85);
-    assert!(!actors.shutdown().await.failed());
+    assert_eq!(backup.await.er_test()?.er_test()?, 85);
+    actors.close_now();
+    assert!(!actors.wait_until_closed().await.failed());
 
     struct IntervalDrop;
     impl Drop for IntervalDrop {
@@ -64,39 +68,38 @@ async fn backup() {
     let notify = observed.clone();
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("Haandboldfuglen"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-                end: (),
-                intervals: vec![AktorInterval {
-                    every: Duration::from_millis(1),
-                    run: (async move |counter: &mut Counter| {
+            name: "Haandboldfuglen".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+            end: (),
+            hooks: AktorHooks {
+                intervals: vec![AktorInterval::new(
+                    Duration::from_millis(1),
+                    async move |counter: &mut Counter| {
                         counter.0.set(85);
                         notify.notify_one();
                         std::future::pending::<()>().await;
-                    })
-                    .into(),
-                }],
-                before_each: None,
-                after_each: None,
+                    },
+                )],
+                before_each: (),
+                after_each: (),
             },
-            options: AktorNewOptions { capacity: 32 },
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_millis(200),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_millis(200),
+            stuck: aktor::AktorGroupStuck::KeepRunning,
         },
-    })
-    .await
-    .unwrap();
+    });
+    let (actors, _) = actors.await.er_test()?;
 
     observed.notified().await;
 
-    let report = actors.shutdown().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
-    assert!(report.timed_out);
+    assert!(report.failed(), "{report}");
 
     #[cfg(feature = "local")]
     {
@@ -108,115 +111,130 @@ async fn backup() {
                 let notify = observed.clone();
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
-                        name: AktorName::new("local interval"),
-                        role: AktorNoRole,
+                        name: "local interval".into(),
                         kind: AktorKind::TokioLocal(&executor),
-                        closures: AktorClosures {
-                            start: async || Ok::<_, AktorSetupError>(0_u32),
-                            end: (),
-                            intervals: vec![AktorInterval {
-                                every: Duration::from_millis(1),
-                                run: (async move |_: &mut u32| {
+                        start: aktor::AktorStart::Ready(async || 0_u32),
+                        end: (),
+                        hooks: AktorHooks {
+                            intervals: vec![AktorInterval::new(
+                                Duration::from_millis(1),
+                                async move |_: &mut u32| {
                                     notify.notify_one();
                                     std::future::pending::<()>().await;
-                                })
-                                .into(),
-                            }],
-                            before_each: None,
-                            after_each: None,
+                                },
+                            )],
+                            before_each: (),
+                            after_each: (),
                         },
-                        options: AktorNewOptions { capacity: 32 },
+                        capacity: 32,
                     },
-                    shutdown: |_| {},
-                    options: AktorOptions {
-                        shutdown_grace: Duration::from_millis(200),
+                    on_close: |_| {},
+                    grace: aktor::AktorGrace {
+                        duration: Duration::from_millis(200),
+                        stuck: aktor::AktorGroupStuck::KeepRunning,
                     },
-                })
-                .await
-                .unwrap();
+                });
+                let (actors, _) = actors.await.er_test()?;
 
                 observed.notified().await;
 
-                let report = actors.shutdown().await;
-
-                assert!(report.timed_out);
-                assert!(report.failure.is_none(), "{report}");
+                actors.close_now();
+                let report = actors.wait_until_closed().await;
+                assert!(
+                    report.failed() && report.to_string().contains("local interval"),
+                    "{report}"
+                );
 
                 let interval = IntervalDrop;
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
-                        name: AktorName::new("local idle interval"),
-                        role: AktorNoRole,
+                        name: "local idle interval".into(),
                         kind: AktorKind::TokioLocal(&executor),
-                        closures: AktorClosures {
-                            start: async || {
-                                Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0))))
-                            },
-                            end: (),
-                            intervals: vec![AktorInterval {
-                                every: Duration::from_secs(3600),
-                                run: (async move |_: &mut Counter| {
+                        start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                        end: (),
+                        hooks: AktorHooks {
+                            intervals: vec![AktorInterval::new(
+                                Duration::from_secs(3600),
+                                async move |_: &mut Counter| {
                                     let _keep = &interval;
-                                })
-                                .into(),
-                            }],
-                            before_each: None,
-                            after_each: None,
+                                },
+                            )],
+                            before_each: (),
+                            after_each: (),
                         },
-                        options: AktorNewOptions { capacity: 32 },
+                        capacity: 32,
                     },
-                    shutdown: |_| {},
-                    options: AktorOptions {
-                        shutdown_grace: Duration::from_secs(5),
+                    on_close: |_| {},
+                    grace: aktor::AktorGrace {
+                        duration: Duration::from_secs(5),
+                        stuck: aktor::AktorGroupStuck::KeepRunning,
                     },
-                })
-                .await
-                .unwrap();
+                });
+                let (actors, _) = actors.await.er_test()?;
 
-                let (_input, mut output) = add::latest(&actors.handles);
-                let report = actors.shutdown().await;
+                let (_input, mut output) = add::latest(&actors);
+                actors.close_now();
+                let report = actors.wait_until_closed().await;
 
                 assert!(report.failed(), "{report}");
-                assert_eq!(report.failure.unwrap().actor, "local idle interval");
-                use futures_util::FutureExt;
-                assert!(output.next().now_or_never().is_none());
+
+                er_assert_err!(
+                    output.next().await.er_test()?,
+                    aktor::local::AktorDeliveryError
+                );
+                assert!(output.next().await.is_none());
+
+                ErTest::Ok(())
             })
-            .await;
+            .await?;
     }
 
     let interval = IntervalDrop;
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("idle interval"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: async || Ok::<_, AktorSetupError>(0u32),
-                end: (),
-                intervals: vec![AktorInterval {
-                    every: Duration::from_secs(3600),
-                    run: (async move |_: &mut u32| {
+            name: "idle interval".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: aktor::AktorStart::Ready(async || 0u32),
+            end: (),
+            hooks: AktorHooks {
+                intervals: vec![AktorInterval::new(
+                    Duration::from_secs(3600),
+                    async move |_: &mut u32| {
                         let _keep = &interval;
-                    })
-                    .into(),
-                }],
-                before_each: None,
-                after_each: None,
+                    },
+                )],
+                before_each: (),
+                after_each: (),
             },
-            options: AktorNewOptions { capacity: 32 },
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_secs(5),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: aktor::AktorGroupStuck::KeepRunning,
         },
-    })
-    .await
-    .unwrap();
+    });
+    let (actors, _) = actors.await.er_test()?;
 
-    let report = actors.shutdown().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
     assert!(report.failed(), "{report}");
-    assert_eq!(report.failure.unwrap().actor, "idle interval");
+
+    Ok(())
+}
+
+#[aktor]
+async fn count_call(
+    _: &mut u32,
+    gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    if let Some((entered, release)) = gate {
+        entered.notify_one();
+        release.notified().await;
+    }
+    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 async fn close_interval(waiting: bool) {
@@ -224,49 +242,42 @@ async fn close_interval(waiting: bool) {
     let performed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let end = cleaned.clone();
     let actors = aktor_start(AktorSetup {
-        actors: aktor_setups! {
-            timed: AktorNew {
-                name: AktorName::new("interval owner"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioThread,
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(0_u32),
-                    end: async move |_: u32| {
-                        end.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    },
-                    intervals: vec![AktorInterval {
-                        every: Duration::from_secs(1),
-                        run: (async |value: &mut u32| {
+        actors: (
+            AktorNew {
+                name: "interval owner".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: aktor::AktorStart::Ready(async || 0_u32),
+                end: async move |_: u32| {
+                    end.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+                hooks: AktorHooks {
+                    intervals: vec![AktorInterval::new(
+                        Duration::from_secs(1),
+                        async |value: &mut u32| {
                             *value += 1;
-                        })
-                        .into(),
-                    }],
-                    before_each: None,
-                    after_each: None,
+                        },
+                    )],
+                    before_each: (),
+                    after_each: (),
                 },
-                options: AktorNewOptions { capacity: 1 },
+                capacity: 1,
             },
-            sibling: AktorNew {
-                name: AktorName::new("sibling"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioThread,
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(0_u32),
-                    end: (),
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
-                },
-                options: AktorNewOptions { capacity: 32 },
+            AktorNew {
+                name: "sibling".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: aktor::AktorStart::Ready(async || 0_u32),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             },
+        ),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: aktor::AktorGroupStuck::KeepRunning,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_secs(5),
-        },
-    })
-    .await
-    .unwrap();
+    });
+    let (actors, _) = actors.await.unwrap();
 
     tokio::task::yield_now().await;
     tokio::time::pause();
@@ -286,31 +297,15 @@ async fn close_interval(waiting: bool) {
         let count = performed.clone();
 
         drop(
-            message::call_async(
-                &actors.handles.timed.handle,
-                async move |_: &mut u32, ()| {
-                    signal.notify_one();
-                    release.notified().await;
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                },
-                (),
-            )
-            .send()
-            .await,
+            count_call(&actors.0, Some((signal, release)), count)
+                .send()
+                .await,
         );
 
         entered.notified().await;
 
         let count = performed.clone();
-        let queued = message::call(
-            &actors.handles.timed.handle,
-            move |_: &mut u32, ()| {
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            },
-            (),
-        )
-        .send()
-        .now_or_never();
+        let queued = count_call(&actors.0, None, count).send().now_or_never();
 
         if queued.is_none() {
             gate.notify_one();
@@ -321,23 +316,17 @@ async fn close_interval(waiting: bool) {
         tokio::task::yield_now().await;
     }
 
-    let completed = actors.handles.timed.shutdown();
+    actors.close_now();
+    let completed = actors.wait_until_closed();
 
     gate.notify_one();
-    completed.await.unwrap();
+    completed.await.into_result().unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     tokio::time::resume();
     awake.abort();
-    assert!(
-        !actors.killswitch().is_stopping(),
-        "interval outlived its actor"
-    );
-    assert_eq!(
-        message::call(&actors.handles.sibling.handle, |value, ()| *value, ()).await,
-        0
-    );
-    assert!(!actors.shutdown().await.failed());
+    actors.close_now();
+    assert!(!actors.wait_until_closed().await.failed());
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(
         performed.load(std::sync::atomic::Ordering::Relaxed),
@@ -346,27 +335,35 @@ async fn close_interval(waiting: bool) {
 }
 
 #[tokio::test]
-async fn interval_close() {
+async fn interval_close() -> ErTest {
     close_interval(false).await;
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn interval_admission() {
+async fn interval_admission() -> ErTest {
     close_interval(true).await;
+
+    Ok(())
 }
 
 #[cfg(feature = "local")]
-#[allow(clippy::type_complexity)]
-fn local_interval<Kind>(
+type IntervalActor<K, I, E, Sig> = AktorNew<u32, aktor::AktorStart<I>, K, E, Sig>;
+
+#[cfg(feature = "local")]
+type CounterStart = Result<u32, (core::convert::Infallible, String)>;
+
+#[cfg(feature = "local")]
+fn local_interval<Kind, Signature>(
     kind: Kind,
     timed: bool,
     cleaned: Arc<std::sync::atomic::AtomicUsize>,
-) -> AktorNew<
-    u32,
-    impl core::ops::AsyncFnOnce() -> Result<u32, AktorSetupError> + 'static,
+) -> IntervalActor<
     Kind,
-    AktorNoRole,
-    impl core::ops::AsyncFnMut(u32) -> Result<(), AktorCleanupError> + 'static,
+    impl core::ops::AsyncFnOnce() -> CounterStart + 'static,
+    impl core::ops::AsyncFnMut(u32) + 'static,
+    Signature,
 >
 where
     Kind: setup::kind::AktorMode<
@@ -375,31 +372,27 @@ where
         >,
 {
     AktorNew {
-        name: AktorName::new(if timed { "interval owner" } else { "sibling" }),
-        role: AktorNoRole,
+        name: if timed { "interval owner" } else { "sibling" }.into(),
         kind,
-        closures: AktorClosures {
-            start: async || Ok::<_, AktorSetupError>(0_u32),
-            end: async move |_: u32| {
-                cleaned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok::<_, AktorCleanupError>(())
-            },
+        start: aktor::AktorStart::Try(async || -> CounterStart { Ok(0) }),
+        end: async move |_: u32| {
+            cleaned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        },
+        hooks: AktorHooks {
             intervals: if timed {
-                vec![AktorInterval {
-                    every: Duration::from_secs(1),
-                    run: (async |value: &mut u32| {
+                vec![AktorInterval::new(
+                    Duration::from_secs(1),
+                    async |value: &mut u32| {
                         *value += 1;
-                    })
-                    .into(),
-                }]
+                    },
+                )]
             } else {
                 vec![]
             },
-
-            before_each: None,
-            after_each: None,
+            before_each: (),
+            after_each: (),
         },
-        options: AktorNewOptions { capacity: 1 },
+        capacity: 1,
     }
 }
 
@@ -419,11 +412,12 @@ impl local::clock::AktorGroupClock for IntervalClock {
 }
 
 #[cfg(feature = "local")]
-type LocalCounter<Clock> = local::Handle<u32, 0, (), (), Clock>;
+type LocalCounter<Clock> = local::Handle<u32, (), Clock>;
 
 #[cfg(feature = "local")]
-async fn close_local_interval<Group: setup::group::AktorSetupGroup, Clock>(
-    actors: AktorStarted<(LocalCounter<Clock>, LocalCounter<Clock>), Group>,
+async fn close_local_interval<Clock, F: Future<Output = AktorShutdownReport>>(
+    actors: &(LocalCounter<Clock>, LocalCounter<Clock>),
+    close: impl Fn() -> F,
     cleaned: Arc<std::sync::atomic::AtomicUsize>,
     waiting: bool,
 ) {
@@ -453,7 +447,7 @@ async fn close_local_interval<Group: setup::group::AktorSetupGroup, Clock>(
 
         drop(
             local::Request::new(
-                &actors.handles.0,
+                &actors.0,
                 operation,
                 async move |_: &mut u32, ()| {
                     signal.notify_one();
@@ -463,14 +457,15 @@ async fn close_local_interval<Group: setup::group::AktorSetupGroup, Clock>(
                 (),
             )
             .send()
-            .await,
+            .await
+            .unwrap(),
         );
 
         entered.notified().await;
 
         let count = performed.clone();
         let queued = local::Request::new(
-            &actors.handles.0,
+            &actors.0,
             operation,
             async move |value: &mut u32, ()| {
                 *value += 1;
@@ -490,42 +485,23 @@ async fn close_local_interval<Group: setup::group::AktorSetupGroup, Clock>(
         tokio::task::yield_now().await;
     }
 
-    let completed = actors.handles.0.shutdown();
+    let completed = close();
 
     gate.notify_one();
-    completed.await.unwrap();
+    completed.await.into_result().unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     tokio::time::resume();
     awake.abort();
-    assert!(!Group::is_stopping(&actors.killswitch()));
-    assert_eq!(
-        local::Request::new(
-            &actors.handles.1,
-            operation,
-            async |value: &mut u32, ()| *value,
-            (),
-        )
-        .await,
-        0
-    );
 
-    let probe = local::Request::new(
-        &actors.handles.0,
-        operation,
-        async |value: &mut u32, ()| *value,
-        (),
-    );
+    let probe = local::Request::new(&actors.0, operation, async |value: &mut u32, ()| *value, ());
 
-    assert!(probe.now_or_never().is_none());
-    assert!(
-        Group::is_stopping(&actors.killswitch()),
-        "ordinary lost calls stopped reporting failure"
-    );
+    assert!(matches!(
+        probe.await,
+        Err((aktor::local::AktorDeliveryError, _))
+    ));
 
-    let report = actors.shutdown().await;
-
-    assert_eq!(report.failure.unwrap().actor, "interval owner");
+    assert!(!close().await.failed());
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(
         performed.load(std::sync::atomic::Ordering::Relaxed),
@@ -535,7 +511,7 @@ async fn close_local_interval<Group: setup::group::AktorSetupGroup, Clock>(
 
 #[cfg(feature = "local")]
 #[tokio::test]
-async fn local_close() {
+async fn local_close() -> ErTest {
     let executor = Rc::new(tokio::task::LocalSet::new());
 
     executor
@@ -549,9 +525,9 @@ async fn local_close() {
                         let make_kind = || {
                             let executor = executor.clone();
 
-                            AktorKind::Local::<IntervalClock>(move |future| {
+                            AktorKind::Local::<IntervalClock, _, _>(move |future| {
                                 executor.spawn_local(future);
-                                Ok(())
+                                Ok::<(), ((), String)>(())
                             })
                         };
 
@@ -560,15 +536,21 @@ async fn local_close() {
                                 local_interval(make_kind(), true, cleaned.clone()),
                                 local_interval(make_kind(), false, sibling),
                             ),
-                            shutdown: |_| {},
-                            options: AktorOptions {
-                                shutdown_grace: Duration::from_secs(5),
-                            },
-                        })
-                        .await
-                        .unwrap();
+                            on_close: |_| {},
+                            grace: Duration::from_secs(5),
+                        });
+                        let (actors, _) = actors.await.er_test()?;
 
-                        close_local_interval(actors, cleaned, waiting).await;
+                        close_local_interval(
+                            &actors,
+                            || {
+                                actors.close_now();
+                                actors.wait_until_closed()
+                            },
+                            cleaned,
+                            waiting,
+                        )
+                        .await;
                     } else {
                         let actors = aktor_start(AktorSetup {
                             actors: (
@@ -579,111 +561,58 @@ async fn local_close() {
                                 ),
                                 local_interval(AktorKind::TokioLocal(&executor), false, sibling),
                             ),
-                            shutdown: |_| {},
-                            options: AktorOptions {
-                                shutdown_grace: Duration::from_secs(5),
+                            on_close: |_| {},
+                            grace: aktor::AktorGrace {
+                                duration: Duration::from_secs(5),
+                                stuck: aktor::AktorGroupStuck::KeepRunning,
                             },
-                        })
-                        .await
-                        .unwrap();
+                        });
+                        let (actors, _) = actors.await.er_test()?;
 
-                        close_local_interval(actors, cleaned, waiting).await;
+                        close_local_interval(
+                            &actors,
+                            || {
+                                actors.close_now();
+                                actors.wait_until_closed()
+                            },
+                            cleaned,
+                            waiting,
+                        )
+                        .await;
                     }
                 }
             }
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn pause() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::oneshot;
-
-    let observed = Arc::new(Notify::new());
-    let notify = observed.clone();
-    let runs = Arc::new(AtomicUsize::new(0));
-    let count = runs.clone();
-    let cleaned = Arc::new(Mutex::new(Vec::new()));
-    let end = cleaned.clone();
-    let (release, gate) = oneshot::channel();
-    let mut gate = Some(gate);
-    let actors = aktor_start(AktorSetup {
+async fn zero_interval() -> ErTest {
+    let result = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("interval counter"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: async || Ok::<_, AktorSetupError>(0_u32),
-                end: async move |state: u32| {
-                    end.lock().unwrap().push(state);
-                },
-                intervals: vec![AktorInterval {
-                    every: Duration::from_secs(1),
-                    run: (async move |state: &mut u32| {
-                        *state += 1;
-                        count.fetch_add(1, Ordering::SeqCst);
-                        notify.notify_one();
-
-                        if let Some(gate) = gate.take() {
-                            let _released = gate.await;
-                        }
-                    })
-                    .into(),
-                }],
-                before_each: None,
-                after_each: None,
+            name: "invalid interval".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            capacity: 1,
+            start: AktorStart::Ready(async || 0_u32),
+            end: (),
+            hooks: AktorHooks {
+                intervals: vec![AktorInterval::new(Duration::ZERO, async |_: &mut u32| {})],
+                before_each: (),
+                after_each: (),
             },
-            options: AktorNewOptions { capacity: 32 },
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_secs(5),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(1),
+            stuck: AktorGroupStuck::KeepRunning,
         },
     })
-    .await
-    .unwrap();
-
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-
-    let awake = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
-
-    tokio::time::advance(Duration::from_millis(1001)).await;
-    observed.notified().await;
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-    release.send(()).unwrap();
-    assert_eq!(
-        message::call(&actors.handles.handle, |state, ()| *state, ()).await,
-        1
-    );
-    actors.handles.control.pause().await.unwrap();
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-    actors
-        .handles
-        .control
-        .resume(|| Ok::<_, AktorSetupError>(100))
-        .await
-        .unwrap();
-    observed.notified().await;
-    assert_eq!(
-        message::call(&actors.handles.handle, |state, ()| *state, ()).await,
-        101
-    );
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-    tokio::time::advance(Duration::from_millis(100)).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-    tokio::time::resume();
-    awake.abort();
-
-    assert!(!actors.shutdown().await.failed());
-    assert_eq!(*cleaned.lock().unwrap(), [1, 101]);
+    .await;
+    let (_, report) = er_assert_err!(result);
+    assert!(report.contains("ZeroInterval"), "{report}");
+    Ok(())
 }

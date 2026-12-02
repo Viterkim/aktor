@@ -1,3 +1,7 @@
+// A TokioTask call runs on another task, so a body holding an `Rc` across `.await` has to be
+// rejected. rustc used to say "future cannot be sent between threads safely" and point at the `Rc`.
+// Since calls are `IntoFuture` it only says the call isn't a future, until the dispatch redesign
+// can ask for `Send` where the call gets built.
 use aktor::*;
 use core::time::Duration;
 use std::rc::Rc;
@@ -9,30 +13,24 @@ async fn read(_: &mut u32) -> usize {
     *value
 }
 
-async fn queued() {
-    let actors = aktor_start(AktorSetup {
+async fn queued(kind: AktorKind::TokioTask) {
+    let (actors, _) = aktor_start(AktorSetup {
         actors: AktorNew {
-
-            name: AktorName::new("counter"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioTask,
-            closures: AktorClosures {
-start: async || Ok::<_, AktorSetupError>(0_u32),
-
-                end: (),
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
-            },
-            options: AktorNewOptions { capacity: 32 },
+            name: "counter".into(),
+            kind,
+            start: AktorStart::Ready(async || 0_u32),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_secs(5),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
         },
     })
     .await
     .unwrap();
 
-    read(&actors.handles).await;
+    read(&actors).await;
 }

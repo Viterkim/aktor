@@ -1,48 +1,124 @@
 use super::*;
-use crate::{
-    listener::failure::{FailureKind, Failures},
-    message::Message,
-};
+use crate::message::{AktorStateError, AktorStateResult};
+use crate::owner_tasks::External;
+use crate::{AktorJob, AktorJobOutput, AktorOwnerTask};
+
+use core::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+pub fn channel<M>(capacity: usize) -> AktorStateResult<(Arc<HandleInner<M>>, Mailbox<M>)> {
+    if capacity == 0 {
+        return Err(AktorStateError::ZeroCapacity);
+    }
+
+    if capacity > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(AktorStateError::CapacityTooLarge);
+    }
+
+    Ok(build(capacity))
+}
+
+/// One slot for a handle whose actor never launched, the caller closes it right away.
+pub fn closed_channel<M>() -> (Arc<HandleInner<M>>, Mailbox<M>) {
+    build(1)
+}
+
+fn build<M>(capacity: usize) -> (Arc<HandleInner<M>>, Mailbox<M>) {
+    let admission = Arc::new(Admission::new(capacity));
+    let (sender, receiver) = mailbox::channel(admission.permits.clone());
+    let (finished, waiting) = watch::channel(false);
+
+    let jobs = Arc::new(External::default());
+    let handle = Arc::new(HandleInner {
+        jobs: Arc::downgrade(&jobs),
+        sender,
+        finished: waiting,
+        admission: admission.clone(),
+    });
+
+    (
+        handle,
+        Mailbox {
+            jobs,
+            receiver,
+            admission,
+            finished,
+        },
+    )
+}
+
+impl<M> HandleInner<M> {
+    #[track_caller]
+    pub fn spawn<O, E>(
+        &self,
+        work: impl Future<Output = O> + Send + 'static,
+        policy: AktorJob,
+        from: JobFrom,
+    ) -> AktorOwnerTask<O::Value, E>
+    where
+        O: AktorJobOutput<E> + 'static,
+        E: Send + Sync + 'static,
+        O::Value: Send + 'static,
+    {
+        External::spawn(&self.jobs, &self.admission, work, policy, from)
+    }
+
+    /// Finish what's queued, then stop.
+    pub fn request_close(&self) {
+        self.admission.close(|| self.sender.nudge());
+    }
+}
 
 impl Admission {
-    pub fn set_standard(&self, standard: bool) {
-        self.standard
-            .store(standard, std::sync::atomic::Ordering::Release);
-    }
-
-    pub fn is_standard(&self) -> bool {
-        self.standard.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn new() -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
-            standard: std::sync::atomic::AtomicBool::new(false),
+            lost: Default::default(),
+            terminal: Default::default(),
+            #[cfg(aktor_dedicated)]
+            actor: Default::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(capacity)),
             state: ReentrantMutex::new(RefCell::new(AdmissionState {
-                open: true,
-                epoch: 0,
-                group: None,
                 phase: Phase::Running,
+                refused: None,
                 sessions: Vec::new(),
                 prune_at: 64,
+                callbacks: Default::default(),
+                jobs: BTreeMap::new(),
+                next_callback: 0,
+                #[cfg(not(target_family = "wasm"))]
+                stopping_callbacks: None,
             })),
-            changed: watch::channel(0).0,
+            changed: watch::channel(()).0,
         }
     }
 
-    pub fn manage(&self, name: String, group: crate::group::KillSwitch) {
-        self.state.lock().borrow_mut().group = Some((name, group));
+    #[cfg(aktor_dedicated)]
+    pub fn manage(&self, group: crate::AktorKillSwitch, name: &str) {
+        self.actor.get_or_init(|| Actor {
+            runner: group.is_runner(),
+            group,
+            name: name.into(),
+        });
     }
 
-    pub fn group(&self) -> Option<crate::group::KillSwitch> {
-        self.state
-            .lock()
-            .borrow()
-            .group
-            .as_ref()
-            .map(|(_, group)| group.clone())
+    #[cfg(aktor_dedicated)]
+    pub fn actor(&self) -> Option<&Actor> {
+        self.actor.get()
     }
 
-    pub fn watch(&self) -> watch::Receiver<u64> {
+    #[cfg(aktor_dedicated)]
+    pub fn runner(&self) -> Option<(&crate::AktorKillSwitch, &str)> {
+        self.actor()
+            .filter(|actor| actor.runner)
+            .map(|actor| (&actor.group, actor.name.as_str()))
+    }
+
+    #[cfg(aktor_dedicated)]
+    pub fn runner_closing(&self) -> bool {
+        self.runner().is_some_and(|(group, _)| group.is_stopping())
+    }
+
+    pub fn watch(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
 
@@ -50,37 +126,31 @@ impl Admission {
         self.state.lock().borrow().phase
     }
 
-    pub fn epoch(&self) -> Option<u64> {
-        let lock = self.state.lock();
-        let state = lock.borrow();
-        state.open.then_some(state.epoch)
+    pub fn calls_closed(&self) -> bool {
+        self.phase().is_closing()
     }
 
-    pub fn admit<S>(
+    pub fn admit<M>(
         &self,
-        epoch: u64,
-        permit: mailbox::Permit<'_, S>,
-        message: Message<S>,
-    ) -> Result<(), Message<S>> {
+        sender: &mailbox::Sender<M>,
+        permit: mailbox::Permit<'_>,
+        message: M,
+    ) -> Result<(), M> {
         let lock = self.state.lock();
-        let valid = {
-            let state = lock.borrow();
-            state.open && state.epoch == epoch
-        };
 
-        if !valid {
+        if lock.borrow().phase.is_closing() {
             drop(lock);
             drop(permit);
             return Err(message);
         }
 
-        let result = permit.commit(message);
+        let result = permit.commit(sender, message);
 
         drop(lock);
 
         match result {
             Ok(ready) => {
-                ready.notify_one();
+                ready.wake();
                 Ok(())
             }
             Err((permit, message)) => {
@@ -90,31 +160,83 @@ impl Admission {
         }
     }
 
-    pub fn lost(&self) {
-        let group = self.state.lock().borrow().group.clone();
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    pub fn refused_call(&self) -> crate::message::ForwardError {
+        let receipt = self.state.lock().borrow().refused.clone();
+        crate::queue::forward((crate::delivery::RemoteOutcome::NotAdmitted, receipt))
+    }
 
-        if let Some((name, group)) = group {
-            group.fail(crate::group::AktorFailureReport {
-                kind: None,
-                actor: name,
-                phase: "call".into(),
-                message: "actor stopped without returning the operation's output".into(),
-            });
+    pub fn admit_job(
+        self: &Arc<Self>,
+        job: &Arc<crate::owner_tasks::Shared>,
+        from: JobFrom,
+        push: impl FnOnce(JobPermit),
+    ) -> JobAdmission {
+        let lock = self.state.lock();
+        let mut state = lock.borrow_mut();
+        let runner_closing = match from {
+            JobFrom::Member => false,
+            #[cfg(aktor_dedicated)]
+            JobFrom::Runner => self.runner_closing(),
+        };
+        if state.phase.is_closing() || self.permits.is_closed() || runner_closing {
+            return JobAdmission::Closing;
+        }
+
+        let id = Arc::as_ptr(job) as usize;
+        state.jobs.insert(id, job.clone());
+        drop(state);
+
+        push(JobPermit {
+            admission: self.clone(),
+            id,
+        });
+        JobAdmission::Queued
+    }
+
+    pub(crate) fn cut_jobs(&self, owner: &crate::owner_tasks::JobOwner, last_cut: bool) {
+        let jobs = self.jobs((!last_cut).then_some(AktorJob::FinishBeforeEnd));
+        for job in jobs {
+            match job.policy {
+                AktorJob::DropAtStop => {}
+                AktorJob::FinishBeforeEnd => job.cut(owner),
+            }
+            if last_cut {
+                job.abandon(owner);
+            }
         }
     }
 
-    pub fn rejected(&self) {
-        if !self.group().is_some_and(|group| group.is_stopping()) {
-            self.lost();
+    fn jobs(&self, policy: Option<AktorJob>) -> Vec<Arc<crate::owner_tasks::Shared>> {
+        let lock = self.state.lock();
+        let state = lock.borrow();
+
+        state
+            .jobs
+            .values()
+            .filter(|job| policy.is_none_or(|policy| job.policy == policy))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn on_stop(&self, callback: Box<dyn FnOnce() + Send>) -> usize {
+        {
+            let lock = self.state.lock();
+            let mut state = lock.borrow_mut();
+            if !state.phase.is_closing() {
+                let id = state.next_callback;
+                state.next_callback += 1;
+                state.callbacks.insert(id, callback);
+                return id;
+            }
         }
+        callback();
+        usize::MAX
     }
 
-    pub fn close(&self) {
-        self.set(|_| Phase::Paused);
-    }
-
-    pub fn open(&self) {
-        self.set(|_| Phase::Running);
+    pub(crate) fn unregister(&self, id: usize) {
+        let callback = self.state.lock().borrow_mut().callbacks.remove(&id);
+        drop(callback);
     }
 
     pub fn register_session(&self, callback: Arc<dyn Fn(Phase) -> bool + Send + Sync>) {
@@ -142,34 +264,72 @@ impl Admission {
         callback(phase);
     }
 
-    pub fn shutdown(&self) {
-        self.set(|phase| Phase::Closing {
-            paused: matches!(phase, Phase::Paused),
-        });
+    pub fn shutdown(self: &Arc<Self>) {
+        self.close(|| {});
     }
 
-    fn set(&self, transition: impl FnOnce(Phase) -> Phase) {
-        let lock = self.state.lock();
-        let mut state = lock.borrow_mut();
+    pub(crate) fn is_closed(&self) -> bool {
+        self.permits.is_closed()
+    }
 
-        if matches!(state.phase, Phase::Closing { .. }) {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn wait_callbacks(&self) -> std::io::Result<()> {
+        let waiting = self.state.lock().borrow_mut().stopping_callbacks.take();
+        if let Some(mut waiting) = waiting
+            && let Some(error) = waiting.recv().await
+        {
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn close(self: &Arc<Self>, nudge: impl FnOnce()) {
+        #[cfg(not(target_family = "wasm"))]
+        let mut callbacks = None;
+
+        let previous = {
+            let lock = self.state.lock();
+            let mut state = lock.borrow_mut();
+            if !state.phase.is_closing() {
+                state.refused = self.lost.get().cloned();
+                #[cfg(not(target_family = "wasm"))]
+                if !state.callbacks.is_empty() {
+                    let (running, waiting) = tokio::sync::mpsc::channel(1);
+                    state.stopping_callbacks = Some(waiting);
+                    callbacks = Some(running);
+                }
+            }
+            core::mem::replace(&mut state.phase, Phase::Closing)
+        };
+        if previous.is_closing() {
+            nudge();
             return;
         }
 
-        let phase = transition(state.phase);
-        let open = matches!(phase, Phase::Running);
-
-        state.phase = phase;
-        state.open = open;
-        state.epoch = state.epoch.wrapping_add(1);
-
-        let epoch = state.epoch;
-
-        drop(state);
-        drop(lock);
-
-        let mut failures = Failures::new(String::new());
-        failures.capture(FailureKind::Teardown, || self.changed.send_replace(epoch));
+        let mut first = None;
+        notify(&mut first, || self.permits.close());
+        notify(&mut first, nudge);
+        notify(&mut first, || self.changed.send_replace(()));
+        for job in self.jobs(Some(AktorJob::DropAtStop)) {
+            notify(&mut first, || job.stop());
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(callbacks) = callbacks {
+            let admission = self.clone();
+            let running = callbacks.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("aktor stop callbacks".into())
+                .spawn(move || {
+                    admission.run_callbacks();
+                    drop(running);
+                })
+            {
+                drop(callbacks.try_send(error));
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        self.run_callbacks();
 
         let callbacks: Vec<_> = {
             let lock = self.state.lock();
@@ -180,16 +340,60 @@ impl Admission {
         };
 
         for callback in callbacks {
-            failures.capture(FailureKind::Teardown, || callback(phase));
+            notify(&mut first, || {
+                callback(Phase::Closing);
+            });
         }
 
-        failures.resume();
+        if let Some(payload) = first {
+            resume_unwind(payload);
+        }
+    }
+
+    fn run_callbacks(&self) {
+        loop {
+            let stop = self.state.lock().borrow_mut().callbacks.pop_first();
+            match stop {
+                Some((_, stop)) => stop(),
+                None => return,
+            }
+        }
+    }
+}
+
+fn notify(first: &mut Option<Box<dyn std::any::Any + Send>>, action: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
+        match first {
+            Some(_) => crate::panic::dispose_secondary(payload),
+            None => *first = Some(payload),
+        }
+    }
+}
+
+impl Phase {
+    pub fn is_closing(self) -> bool {
+        match self {
+            Phase::Running => false,
+            Phase::Closing => true,
+        }
+    }
+}
+
+impl Drop for JobPermit {
+    fn drop(&mut self) {
+        self.admission
+            .state
+            .lock()
+            .borrow_mut()
+            .jobs
+            .remove(&self.id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use er::*;
 
     struct AdmissionWake(Arc<Admission>);
     impl std::task::Wake for AdmissionWake {
@@ -206,15 +410,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notification_releases_admission() {
+    async fn notification_releases_admission() -> ErTest {
         use core::{
             future::Future,
             task::{Context, Waker},
         };
 
-        let (handle, mut listener) = crate::listener::channel::<usize>(1).unwrap();
+        let (inner, mut mailbox) = crate::queue::channel(1).unwrap();
+        let handle = crate::listener::Handle::<usize>::new(inner);
         let waker = Waker::from(Arc::new(AdmissionWake(handle.inner.admission.clone())));
-        let mut receiver = Box::pin(listener.recv());
+        let mut receiver = Box::pin(mailbox.receiver.recv());
 
         assert!(
             receiver
@@ -223,136 +428,28 @@ mod tests {
                 .is_pending()
         );
 
-        crate::message::call(&handle, |_, ()| (), ()).cast().await;
+        crate::message::call_async(
+            &handle,
+            crate::operation::Operation {
+                name: "test",
+                caller: std::panic::Location::caller(),
+            },
+            async |_, ()| (),
+            (),
+        )
+        .cast()
+        .await;
         drop(receiver);
-        listener.try_recv().unwrap().run(&mut 0).await;
+        mailbox.receiver.try_recv().er_test()?.run(&mut 0).await;
+
+        Ok(())
     }
 
     #[test]
-    fn closing_sessions() {
-        use crate::latest::{SendLatest, Session};
-        use core::{
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        use std::{
-            sync::atomic::{AtomicUsize, Ordering},
-            task::Wake,
-        };
-
-        struct BrokenWake;
-        impl Wake for BrokenWake {
-            fn wake(self: Arc<Self>) {
-                panic!("session wake failed");
-            }
-        }
-
-        struct CountWake(AtomicUsize);
-        impl Wake for CountWake {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        struct BrokenInput;
-        impl Drop for BrokenInput {
-            fn drop(&mut self) {
-                panic!("session input drop failed");
-            }
-        }
-
-        let (handle, mut listener) = crate::listener::channel::<()>(1).unwrap();
-        let operation = crate::operation::Operation {
-            name: "closing sessions",
-            caller: std::panic::Location::caller(),
-        };
-        let (_first, mut first) = (&handle).session(operation, async |_: &mut (), _: ()| ());
-        let (second, mut second_output) =
-            (&handle).session(operation, async |_: &mut (), _: BrokenInput| ());
-        let (_third, mut third) = (&handle).session(operation, async |_: &mut (), _: ()| ());
-        let broken = Waker::from(Arc::new(BrokenWake));
-        let count = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker = Waker::from(count.clone());
-
-        handle.inner.admission.close();
-        second.send(BrokenInput);
-
-        let _pending = Box::pin(first.next())
-            .as_mut()
-            .poll(&mut Context::from_waker(&broken));
-        let _pending = Box::pin(second_output.next())
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker));
-        let _pending = Box::pin(third.next())
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker));
-
-        let mut failures = Failures::new("closing sessions".into());
-        failures.capture(FailureKind::Runtime, || listener.close());
-
-        assert_eq!(count.0.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            Box::pin(third.next())
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker)),
-            Poll::Ready(None)
-        );
-        let failure = failures.first.unwrap();
-        assert_eq!(
-            failure.payload.downcast_ref::<&str>(),
-            Some(&"session wake failed")
-        );
-        assert!(
-            failure
-                .diagnostics
-                .iter()
-                .any(|error| error.diagnostics.contains("session input drop failed"))
-        );
-
-        #[cfg(feature = "local")]
-        {
-            let (handle, _owner) = crate::local::channel::<(), 1, ()>().unwrap();
-            let count = Arc::new(CountWake(AtomicUsize::new(0)));
-            let waker = Waker::from(count.clone());
-            let (_first, mut first) = (&handle).session(operation, async |_: &mut (), _: ()| ());
-            let (_second, mut second) = (&handle).session(operation, async |_: &mut (), _: ()| ());
-            let _pending = Box::pin(first.next())
-                .as_mut()
-                .poll(&mut Context::from_waker(&broken));
-            let _pending = Box::pin(second.next())
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker));
-
-            let _failure =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(handle.shutdown())));
-            assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        }
-
-        #[cfg(feature = "embassy_cross_core")]
-        {
-            let (handle, _owner) = crate::cross_core::channel::<()>(1).unwrap();
-            let count = Arc::new(CountWake(AtomicUsize::new(0)));
-            let waker = Waker::from(count.clone());
-            let (_first, mut first) = (&handle).session(operation, async |_: &mut (), _: ()| ());
-            let (_second, mut second) = (&handle).session(operation, async |_: &mut (), _: ()| ());
-            let _pending = Box::pin(first.next())
-                .as_mut()
-                .poll(&mut Context::from_waker(&broken));
-            let _pending = Box::pin(second.next())
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker));
-
-            let _failure =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(handle.shutdown())));
-            assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        }
-    }
-
-    #[test]
-    fn live_sessions() {
+    fn live_sessions() -> ErTest {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let admission = Admission::new();
+        let admission = Admission::new(1);
         let calls = Arc::new(AtomicUsize::new(0));
         let mut sessions = Vec::new();
 
@@ -368,11 +465,13 @@ mod tests {
         }
 
         assert_eq!(calls.load(Ordering::Relaxed), 512);
+
+        Ok(())
     }
 
     #[test]
-    fn session_churn() {
-        let admission = Admission::new();
+    fn session_churn() -> ErTest {
+        let admission = Admission::new(1);
 
         for _ in 0..1000 {
             let session = Arc::new(());
@@ -383,11 +482,13 @@ mod tests {
         }
 
         assert_eq!(admission.state.lock().borrow().sessions.len(), 1);
+
+        Ok(())
     }
 
     #[test]
-    fn session_registration() {
-        let admission = Arc::new(Admission::new());
+    fn session_registration() -> ErTest {
+        let admission = Arc::new(Admission::new(1));
         let observed = Arc::downgrade(&admission);
 
         admission.register_session(Arc::new(move |_| {
@@ -408,30 +509,29 @@ mod tests {
         let callback_entered = entered.clone();
         let callback_resume = resume.clone();
         let observed = Arc::downgrade(&admission);
-        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_pause = paused.clone();
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_close = closed.clone();
 
         let registration = std::thread::spawn(move || {
             registering.register_session(Arc::new(move |phase| {
-                if matches!(phase, Phase::Running) {
+                if !phase.is_closing() {
                     callback_entered.wait();
                     callback_resume.wait();
                 }
 
                 let current = observed.upgrade().unwrap().phase();
 
-                saw_pause.store(
-                    matches!(current, Phase::Paused),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                saw_close.store(current.is_closing(), std::sync::atomic::Ordering::SeqCst);
                 true
             }));
         });
 
         entered.wait();
-        admission.close();
+        admission.shutdown();
         resume.wait();
         registration.join().unwrap();
-        assert!(paused.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+
+        Ok(())
     }
 }

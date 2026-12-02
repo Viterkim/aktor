@@ -1,9 +1,8 @@
 use super::super::*;
 use core::future::poll_fn;
 
-impl<S, const N: usize, E, Role, Clock> Handle<S, N, E, Role, Clock> {
-    #[doc(hidden)]
-    pub async fn wait_closing(&self) {
+impl<S, Role, Clock, End, Member: Copy> Handle<S, Role, Clock, End, Member> {
+    pub(crate) async fn wait_closing(&self) {
         let changed = self.inner.closed.listen();
 
         poll_fn(|cx| {
@@ -19,81 +18,74 @@ impl<S, const N: usize, E, Role, Clock> Handle<S, N, E, Role, Clock> {
     }
 
     #[cfg(any(
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm")),
-        feature = "wasm_browser_workers",
+        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
         all(feature = "browser_local", target_family = "wasm")
     ))]
-    #[doc(hidden)]
-    pub fn manage(&self, name: alloc::string::String, kill: crate::KillSwitch) {
-        *self.inner.group.borrow_mut() = Some((name, kill.into()));
+    pub(crate) fn manage_on(
+        &self,
+        name: alloc::string::String,
+        kind: crate::AktorExecution,
+        kill: crate::AktorKillSwitch,
+    ) -> Handle<S, Role, Clock, End> {
+        let id = kill.actor_id();
+        self.inner
+            .completion
+            .set_group(name, kind, StopSignal::Native(kill));
+        self.with_membership(id)
     }
 
-    pub fn downgrade(&self) -> WeakHandle<S, N, E, Role, Clock> {
+    pub fn downgrade(&self) -> WeakHandle<S, Role, Clock, End, Member> {
         WeakHandle {
             inner: Rc::downgrade(&self.inner),
+            result: Rc::downgrade(&self.result),
+            membership: self.membership,
             role: PhantomData,
         }
     }
 
-    /// Wait for setup, returning a diagnostic on failure.
-    pub async fn ready(&self) -> Result<(), OwnerError> {
-        self.ready_with_data()
-            .await
-            .map_err(SharedOwnerError::without_data)
+    pub(crate) async fn observe_ready(&self) -> Result<(), (SharedOwnerError<()>, ErSnapshot)> {
+        self.completion().observe_startup().await
     }
 
-    /// Wait for setup and get the error with its application data.
-    pub async fn ready_with_data(&self) -> Result<(), SharedOwnerError<E>> {
-        let changed = self.inner.completion.changed.listen();
-
-        poll_fn(|context| {
-            changed.register(context);
-
-            match self.inner.completion.ready.borrow().clone() {
-                Some(result) => Poll::Ready(result.map_err(|error| {
-                    SharedOwnerError::from_failure(
-                        error,
-                        &self.inner.completion.diagnostics.borrow(),
-                    )
-                })),
-                None => Poll::Pending,
-            }
-        })
-        .await
-    }
-
-    pub fn new_handle(&self) -> Self {
-        self.inner.handles.set(self.inner.handles.get() + 1);
-
-        Self {
-            inner: self.inner.clone(),
-            role: PhantomData,
-        }
-    }
-
-    pub fn with_role<NewRole>(self) -> Handle<S, N, E, NewRole, Clock> {
+    pub(crate) fn bind_role<NewRole>(self) -> Handle<S, NewRole, Clock, End, Member> {
         self.inner.handles.set(self.inner.handles.get() + 1);
 
         Handle {
             inner: self.inner.clone(),
+            result: self.result.clone(),
+            membership: self.membership,
             role: PhantomData,
         }
     }
 
-    /// Start closing now, queued calls finish before cleanup.
-    pub fn shutdown(&self) -> Completion<E> {
-        self.inner.close();
-        self.completion()
-    }
-
-    pub fn completion(&self) -> Completion<E> {
+    /// Wait for this mailbox owner without asking it to stop.
+    pub fn completion(&self) -> Completion<End> {
         Completion {
             inner: self.inner.completion.clone(),
+            result: self.result.clone(),
         }
     }
 }
-impl<S, const N: usize, E, Role, Clock> Drop for Handle<S, N, E, Role, Clock> {
+impl<S, Role, Clock, End> Handle<S, Role, Clock, End, ()> {
+    /// Stop serving calls, `end` still runs. Shutdown does this once an actor's grace is up.
+    pub(crate) fn cancel_calls(&self) {
+        self.inner.cancelled.set(true);
+        self.inner.closed.notify();
+    }
+
+    /// Start closing now, queued calls finish before cleanup.
+    pub fn shutdown(&self) -> Completion<End> {
+        self.inner.close();
+        self.completion()
+    }
+}
+
+impl<S, Role, Clock, End, Member: Copy> Clone for Handle<S, Role, Clock, End, Member> {
+    fn clone(&self) -> Self {
+        self.with_membership(self.membership)
+    }
+}
+impl<S, Role, Clock, End, Member> Drop for Handle<S, Role, Clock, End, Member> {
     fn drop(&mut self) {
         let handles = self.inner.handles.get() - 1;
 
@@ -105,25 +97,85 @@ impl<S, const N: usize, E, Role, Clock> Drop for Handle<S, N, E, Role, Clock> {
     }
 }
 
-impl<S, const N: usize, E, Role, Clock> WeakHandle<S, N, E, Role, Clock> {
-    pub fn upgrade(&self) -> Option<Handle<S, N, E, Role, Clock>> {
+impl<S, Role, Clock, End, Member: Copy> WeakHandle<S, Role, Clock, End, Member> {
+    #[cfg(any(
+        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+        all(
+            feature = "browser_local",
+            target_family = "wasm",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) async fn wait_closing(&self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let changed = inner.closed.listen();
+
+        poll_fn(|cx| {
+            changed.register(cx);
+
+            if inner.open.get() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    #[cfg(any(
+        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+        all(
+            feature = "browser_local",
+            target_family = "wasm",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn shutdown(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.close();
+        }
+    }
+
+    #[cfg(any(
+        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+        all(
+            feature = "browser_local",
+            target_family = "wasm",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn cancel_calls(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.cancelled.set(true);
+            inner.closed.notify();
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Handle<S, Role, Clock, End, Member>> {
         let inner = self.inner.upgrade()?;
 
         if !inner.open.get() {
             return None;
         }
 
+        let result = self.result.upgrade()?;
         inner.handles.set(inner.handles.get() + 1);
         Some(Handle {
+            result,
             inner,
+            membership: self.membership,
             role: PhantomData,
         })
     }
 }
-impl<S, const N: usize, E, Role, Clock> Clone for WeakHandle<S, N, E, Role, Clock> {
+impl<S, Role, Clock, End, Member: Copy> Clone for WeakHandle<S, Role, Clock, End, Member> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            result: self.result.clone(),
+            membership: self.membership,
             role: PhantomData,
         }
     }

@@ -1,102 +1,97 @@
 use super::super::*;
 use core::{
-    future::poll_fn,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 
-impl<'a, S, O: 'static, Role> WorkerRequest<'a, S, O, Role> {
-    pub fn new(
-        worker: &'a Worker<S, Role, impl Sized>,
-        operation: &str,
-        input: Result<Vec<u8>, WorkerError>,
-    ) -> Self
-    where
-        O: DeserializeOwned,
-    {
-        Self::with_decoder(worker, operation, input, codec::decode_output)
+#[derive(Er)]
+enum AdmitErr {
+    Closed,
+    IdExhausted,
+    NoInput,
+}
+impl AdmitErr {
+    fn worker_error(&self) -> WorkerError {
+        WorkerError::new(match self {
+            Self::Closed => WorkerCause::Closed,
+            Self::IdExhausted | Self::NoInput => WorkerCause::Protocol,
+        })
     }
-
-    pub fn with_decoder(
-        worker: &'a Worker<S, Role, impl Sized>,
-        operation: &str,
-        input: Result<Vec<u8>, WorkerError>,
-        decoder: fn(&[u8]) -> Result<O, WorkerError>,
-    ) -> Self {
-        Self {
-            inner: &worker.inner,
-            state: PhantomData,
-            operation: operation.into(),
-            input: Some(input.map_err(|error| error.without_data())),
-            encoder: None,
-            decoder,
-            admission: None,
-            reply: None,
-            parked: false,
-        }
-    }
-
-    fn size(&mut self) -> Result<usize, WireError> {
-        if let Some(encoder) = self.encoder.take() {
-            self.input = Some(encoder());
-        }
-
+}
+impl<S, I, O: 'static, Role> WorkerRequest<S, I, O, Role> {
+    fn encode(&mut self, max_bytes: usize) -> Result<usize, WireFailure> {
         let input = self
             .input
-            .as_ref()
-            .ok_or_else(|| WireError::new(CallError::NotAdmitted, WorkerCause::Closed))?
-            .as_ref()
-            .map_err(Clone::clone)?;
+            .take()
+            .er(AdmitErr::no_input)
+            .er_with(AdmitErr::worker_error)?;
+        let encoded = crate::worker::wire::codec((self.encoder)(&input), || {
+            WorkerError::new(WorkerCause::Codec)
+        })?;
+        let bytes = encoded.len().saturating_add(self.operation.name.len());
+        self.encoded = Some(encoded);
 
-        let bytes = input.len().saturating_add(self.operation.len());
-
-        Ok(bytes.min(self.inner.options.max_outstanding_bytes))
+        Ok(bytes.min(max_bytes))
     }
 
     fn submit(
         &mut self,
         count: OwnedSemaphorePermit,
         bytes: OwnedSemaphorePermit,
-    ) -> Result<(), WireError> {
-        let inner = self.inner;
-
+        wants_reply: bool,
+    ) -> ErResult<(), AdmitErr> {
+        let inner = self
+            .sender
+            .as_ref()
+            .unwrap_or_else(|| crate::message::consumed());
         if inner.closed.get() {
-            return Err(WireError::new(CallError::NotAdmitted, WorkerCause::Closed));
+            er_bail!(AdmitErr::Closed);
         }
 
         let id = inner.next.get();
+        inner
+            .next
+            .set(id.checked_add(1).er(AdmitErr::id_exhausted)?);
 
-        inner.next.set(
-            id.checked_add(1)
-                .ok_or_else(|| WireError::new(CallError::NotAdmitted, WorkerCause::Closed))?,
-        );
+        let input = self.encoded.take().er(AdmitErr::no_input)?;
+        let answer = wants_reply.then(|| {
+            let (answer, response) = oneshot::channel();
+            let decoder = self.decoder;
+            let answer: Answer = Box::new(move |output, record| {
+                if answer.is_closed() {
+                    return output.err().map(record);
+                }
 
-        let input = self
-            .input
-            .take()
-            .ok_or_else(|| WireError::new(CallError::NotAdmitted, WorkerCause::Closed))??;
-        let (answer, response) = oneshot::channel();
-        let decoder = self.decoder;
-        let answer: Answer = Box::new(move |output| {
-            if answer.is_closed() {
-                return output.err();
-            }
+                match output.and_then(|bytes| decoder(&bytes)) {
+                    Ok(value) => {
+                        // The caller can drop its reply while the worker is answering.
+                        let _ = answer.send(value);
+                        None
+                    }
+                    Err(error) => Some(record(error)),
+                }
+            });
 
-            let output =
-                output.and_then(|bytes| decoder(&bytes).map_err(|error| error.without_data()));
-            let failure = output.as_ref().err().cloned();
+            self.reply = Some(WorkerReply {
+                response,
+                inner: Rc::downgrade(inner),
+                runner: self.runner.clone(),
+                id,
+                status: crate::turn::ReplyStatus::Waiting,
+                dead: Default::default(),
+            });
 
-            let _sent = answer.send(output);
-            failure
+            answer
         });
 
         inner.outstanding.borrow_mut().insert(
             id,
             Work {
-                answer: Some(answer),
+                operation: self.operation,
+                answer,
                 input: Some(Incoming::Call {
                     id,
-                    operation: self.operation.clone(),
+                    operation: self.operation.name.into(),
                     input,
                 }),
                 service: None,
@@ -108,51 +103,85 @@ impl<'a, S, O: 'static, Role> WorkerRequest<'a, S, O, Role> {
         inner.queue.borrow_mut().push_back(id);
         inner.pump();
 
-        self.reply = Some(WorkerReply {
-            response,
-            inner: Rc::downgrade(inner),
-            group: inner.group.borrow().clone(),
-            id,
-            parked: false,
-            taken: false,
-            error: None,
-        });
-
         Ok(())
     }
 
-    pub(in crate::worker::browser) fn poll_submit(
+    fn lost<T>(&mut self, cx: &mut Context<'_>) -> Poll<T> {
+        let runner = self.runner.as_ref().map(|(group, name)| (group, &**name));
+        self.dead.pending_in_group(cx, runner)
+    }
+
+    fn poll_checked(&mut self, cx: &mut Context<'_>, wants_reply: bool) -> Poll<()> {
+        if self.stopped {
+            return self.lost(cx);
+        }
+
+        let result = ready!(self.poll_submit(cx, wants_reply));
+        let sender = self.sender.take();
+        let Err(mut error) = result else {
+            return Poll::Ready(());
+        };
+        let inner = sender.unwrap_or_else(|| crate::message::consumed());
+
+        if error.failure_id.is_none() && error.error.cause != WorkerCause::Closed {
+            let id = inner.record_at(self.operation.phase(), &error);
+            error.failure_id = Some(id);
+            inner.reject_recorded(error.clone());
+        }
+
+        self.stopped = true;
+        self.input = None;
+        self.encoded = None;
+        self.admission = None;
+        self.lost(cx)
+    }
+
+    fn poll_submit(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), WireError>> {
+        wants_reply: bool,
+    ) -> Poll<Result<(), WireFailure>> {
         if let Some(reply) = &self.reply {
-            if reply.taken {
+            if reply.status == crate::turn::ReplyStatus::Taken {
                 crate::message::consumed();
             }
             return Poll::Ready(Ok(()));
         }
 
+        let sender = self
+            .sender
+            .as_ref()
+            .unwrap_or_else(|| crate::message::consumed());
+        if sender.closed.get()
+            || self
+                .runner
+                .as_ref()
+                .is_some_and(|(group, _)| self.dead.runner_closed(cx, group))
+        {
+            return Poll::Ready(Err(WireFailure::new(WorkerCause::Closed)));
+        }
+
         if self.admission.is_none() {
-            let size = self.size()?;
-            let inner = self.inner;
+            let inner = sender.clone();
+            let size = match self.encode(inner.options.max_outstanding_bytes) {
+                Ok(size) => size,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
 
             self.admission = Some(Box::pin(async move {
-                observe(inner.ready.subscribe()).await?;
+                if let Err(failure) = observe(inner.ready.subscribe()).await {
+                    return Err(failure.error);
+                }
 
-                let closed = || WireError::new(CallError::NotAdmitted, WorkerCause::Closed);
-                let count = inner
-                    .count
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| closed())?;
+                let closed = || WorkerError::new(WorkerCause::Closed);
+                let count = inner.count.clone().acquire_owned().await.er(closed)?;
 
                 let bytes = inner
                     .bytes
                     .clone()
                     .acquire_many_owned(size as u32)
                     .await
-                    .map_err(|_| closed())?;
+                    .er(closed)?;
 
                 Ok((count, bytes))
             }));
@@ -165,98 +194,34 @@ impl<'a, S, O: 'static, Role> WorkerRequest<'a, S, O, Role> {
         match admission.as_mut().poll(cx) {
             Poll::Ready(Ok((count, bytes))) => {
                 self.admission = None;
-                Poll::Ready(self.submit(count, bytes))
+                self.submit(count, bytes, wants_reply)
+                    .er_with(AdmitErr::worker_error)?;
+                Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
                 self.admission = None;
-
-                Poll::Ready(Err(WireError {
-                    outcome: CallError::NotAdmitted,
-                    ..error
-                }))
+                Poll::Ready(Err(error))
             }
             Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.parked {
-            return Poll::Pending;
-        }
-
-        match self.poll_submit(cx) {
-            Poll::Ready(Err(error)) => {
-                self.parked = true;
-                self.admission = None;
-
-                if self.inner.failed.get() {
-                    return self.inner.park(error);
-                }
-
-                if error.outcome == CallError::NotAdmitted
-                    && error.cause == WorkerCause::Closed
-                    && self.inner.closed.get()
-                {
-                    let stopping = self
-                        .inner
-                        .group
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|(_, group)| group.is_stopping());
-                    if stopping {
-                        Poll::Pending
-                    } else {
-                        self.inner.lost(error)
-                    }
-                } else {
-                    self.inner.lost(error)
-                }
-            }
-            Poll::Ready(Ok(())) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
+    pub fn timeout(self, duration: core::time::Duration) -> crate::AktorTimeout<Self> {
+        crate::AktorTimeout::browser(self, duration)
     }
 
-    pub fn timeout(self, duration: core::time::Duration) -> crate::Timeout<Self> {
-        crate::Timeout::browser(self, duration, |request| crate::timeout::WaitStatus {
-            admitted: request.reply.is_some(),
-        })
-    }
-
-    /// Wait for admission and return a refusal without waiting for cleanup.
-    pub async fn admit(mut self) -> Result<WorkerReply<O>, WorkerError> {
-        poll_fn(|cx| self.poll_submit(cx))
-            .await
-            .map_err(WireError::without_data)?;
-
-        self.reply
-            .take()
-            .ok_or_else(|| WorkerError::new(CallError::NotAdmitted, WorkerCause::Closed))
-    }
-
-    pub async fn send(mut self) -> WorkerReply<O> {
-        poll_fn(|cx| self.poll_send(cx)).await;
-
-        match self.reply.take() {
-            Some(reply) => reply,
-            None => {
-                core::future::pending::<()>().await;
-                fatal(WireError::new(CallError::NotAdmitted, WorkerCause::Closed))
-            }
-        }
+    pub fn send(self) -> WorkerRequestSend<S, I, O, Role> {
+        WorkerRequestSend(self)
     }
 }
-impl<S, O: 'static, Role> Future for WorkerRequest<'_, S, O, Role> {
+impl<S, I, O, Role> Unpin for WorkerRequest<S, I, O, Role> {}
+impl<S, I, O: 'static, Role> Future for WorkerRequest<S, I, O, Role> {
     type Output = O;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if this.parked {
-            return Poll::Pending;
-        }
-
-        ready!(this.poll_send(cx));
+        ready!(this.poll_checked(cx, true));
 
         match this.reply.as_mut() {
             Some(reply) => Pin::new(reply).poll(cx),
@@ -264,8 +229,41 @@ impl<S, O: 'static, Role> Future for WorkerRequest<'_, S, O, Role> {
         }
     }
 }
-impl<S, Role> WorkerRequest<'_, S, (), Role> {
-    pub async fn cast(self) {
-        drop(self.send().await);
+impl<S, I, Role> WorkerRequest<S, I, (), Role> {
+    pub fn cast(self) -> WorkerRequestCast<S, I, Role> {
+        WorkerRequestCast(self)
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct WorkerRequestSend<S, I, O, Role = ()>(WorkerRequest<S, I, O, Role>);
+impl<S, I, O, Role> Unpin for WorkerRequestSend<S, I, O, Role> {}
+impl<S, I, O: 'static, Role> Future for WorkerRequestSend<S, I, O, Role> {
+    type Output = WorkerReply<O>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let request = &mut self.get_mut().0;
+        ready!(request.poll_checked(cx, true));
+
+        let reply = request
+            .reply
+            .take()
+            .unwrap_or_else(|| crate::message::consumed());
+        Poll::Ready(reply)
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct WorkerRequestCast<S, I, Role = ()>(WorkerRequest<S, I, (), Role>);
+impl<S, I, Role> Unpin for WorkerRequestCast<S, I, Role> {}
+impl<S, I, Role> Future for WorkerRequestCast<S, I, Role> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let request = &mut self.get_mut().0;
+        ready!(request.poll_checked(cx, false));
+
+        drop(request.reply.take());
+        Poll::Ready(())
     }
 }

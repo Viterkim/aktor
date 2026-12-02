@@ -1,125 +1,80 @@
 use super::super::*;
-use core::task::ready;
+use crate::turn::ReplyStatus;
 
 impl<O> Reply<O> {
-    /// Receive the call outcome without waiting for actor cleanup.
-    /// An outcome does not confirm retirement of the actor or its external work.
-    pub async fn receive_settled(mut self) -> Result<O, CallError> {
-        let output = match self.error.take() {
-            Some(error) => Err(error),
-            None => core::future::poll_fn(|cx| self.answer.poll(cx)).await,
-        };
-
-        self.taken = true;
-        output
+    pub fn lost<T>(&mut self, cx: &mut Context<'_>) -> Poll<T> {
+        self.dead.pending_in_group(cx, self.admission.runner())
     }
 
-    #[doc(hidden)]
-    pub async fn receive(mut self) -> Result<O, CallError> {
-        let output = core::future::poll_fn(|cx| self.poll_result(cx)).await;
-        self.taken = true;
-        output
+    pub fn waiting<T>(&mut self, cx: &mut Context<'_>) -> Poll<T> {
+        self.dead.waiting_in_group(cx, self.admission.runner())
     }
 
-    /// Take a ready output once. A pending reply can still be awaited.
     pub fn try_take(&mut self) -> Option<O> {
-        if self.taken || self.parked {
+        if self.status != ReplyStatus::Waiting {
             return None;
         }
 
-        if self.closing.is_none() {
-            match self.answer.try_take()? {
-                Ok(output) => {
-                    self.taken = true;
-                    return Some(output);
-                }
-                Err(error) => self.close(error),
+        let result = self.answer.as_ref()?.try_take()?;
+        match result {
+            Ok(value) => {
+                self.status = ReplyStatus::Taken;
+                Some(value)
+            }
+            Err(_) => {
+                self.status = ReplyStatus::Lost;
+                None
             }
         }
-
-        if matches!(self.finished.has_changed(), Ok(false)) {
-            return None;
-        }
-
-        if self.group.is_some() {
-            self.admission.lost();
-            self.parked = true;
-            None
-        } else {
-            stopped()
-        }
     }
 
-    pub fn timeout(&mut self, duration: core::time::Duration) -> crate::Timeout<&mut Self> {
-        let standard = self.admission.is_standard();
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    /// Receive the outcome that the Unix server sends to its peer.
+    pub async fn forward(mut self) -> Result<O, crate::message::ForwardError> {
+        let result =
+            core::future::poll_fn(|cx| self.answer.as_ref().unwrap_or_else(|| consumed()).poll(cx))
+                .await;
+        self.status = ReplyStatus::Taken;
 
-        crate::Timeout::queued(
-            self,
-            duration,
-            |_| crate::timeout::WaitStatus { admitted: true },
-            standard,
-        )
+        result.map_err(crate::queue::forward)
     }
 
-    pub async fn wait_closed(&mut self) {
-        let _result = self.finished.changed().await;
-    }
-
-    fn close(&mut self, error: CallError) {
-        let mut finished = self.finished.clone();
-
-        self.closing = Some(Box::pin(async move {
-            let _result = finished.changed().await;
-        }));
-        self.error = Some(error);
-    }
-
-    fn poll_result(&mut self, cx: &mut Context<'_>) -> Poll<Result<O, CallError>> {
-        if self.closing.is_none() {
-            match ready!(self.answer.poll(cx)) {
-                Ok(output) => return Poll::Ready(Ok(output)),
-                Err(error) => self.close(error),
-            }
-        }
-
-        if let Some(closing) = &mut self.closing {
-            ready!(closing.as_mut().poll(cx));
-        }
-
-        match self.error {
-            Some(error) => Poll::Ready(Err(error)),
-            None => Poll::Ready(Err(CallError::OutcomeUnknown)),
-        }
+    pub fn timeout(&mut self, duration: core::time::Duration) -> crate::AktorTimeout<&mut Self> {
+        crate::AktorTimeout::queued(self, duration)
     }
 }
 impl<O> Future for Reply<O> {
     type Output = O;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
-        let this = self.get_mut();
-
-        if this.parked {
-            return Poll::Pending;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.status {
+            ReplyStatus::Waiting => {}
+            ReplyStatus::Lost => return self.lost(cx),
+            ReplyStatus::Taken => consumed(),
         }
 
-        match ready!(this.poll_result(cx)) {
-            Ok(output) => {
-                this.taken = true;
-                Poll::Ready(output)
+        let output = match self.answer.as_ref().unwrap_or_else(|| consumed()).poll(cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => return self.waiting(cx),
+        };
+        match output {
+            Ok(value) => {
+                self.status = ReplyStatus::Taken;
+                Poll::Ready(value)
             }
-            Err(_) if this.group.is_some() => {
-                this.admission.lost();
-                this.parked = true;
-                Poll::Pending
+            Err(_) => {
+                self.status = ReplyStatus::Lost;
+                self.lost(cx)
             }
-            Err(_) => stopped(),
         }
     }
 }
 impl<O> Drop for Reply<O> {
     fn drop(&mut self) {
-        if !self.taken {
-            self.answer.abandon();
+        if self.status == ReplyStatus::Waiting
+            && let Some(answer) = &self.answer
+        {
+            answer.abandon();
         }
     }
 }

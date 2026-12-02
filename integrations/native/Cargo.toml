@@ -16,6 +16,9 @@ aktor = { workspace = true, features = ["macros"] }
 bevy_tasks = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync"], optional = true }
 
+[dev-dependencies]
+er.workspace = true
+
 [lints]
 workspace = true
 

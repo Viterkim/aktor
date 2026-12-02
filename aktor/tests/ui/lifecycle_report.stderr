@@ -1,2 +1,4 @@
-expected `Result<u32, AktorError>`
-found `Result<u32, Error>`
+error[E0271]
+type mismatch resolving
+expected enum `Result<Result<u32,
+found enum `Result<u32,

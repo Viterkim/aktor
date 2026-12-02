@@ -1,0 +1,3 @@
+error[E0283]: type annotations needed
+cannot infer type of the type parameter `Path` declared on the function `aktor_start`
+multiple `impl`s satisfying

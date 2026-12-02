@@ -1,88 +1,205 @@
 use super::*;
 #[cfg(feature = "std")]
-use crate::panic::{dispose_secondary, panic_message};
+use crate::panic::{dispose_with, panic_tree};
+use crate::report::PanicErr;
 
 impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
     fn drop(&mut self) {
-        if self.control.completed.borrow().is_some() {
+        if self.control.published.get() {
             return;
         }
 
-        let kill = KillSwitch {
+        let kill = AktorKillSwitch {
             control: self.control.clone(),
-            startup_failure: None,
+            startup_failure: crate::start_context::Registration::new(self.control.root),
         };
 
-        kill.fail(AktorFailureReport {
-            kind: None,
-            actor: "application".into(),
-            phase: "driver".into(),
-            message: "actor group driver cancelled".into(),
-        });
+        let message = if self.control.shutdown_hook.borrow().is_some() {
+            "The local shutdown driver was dropped. A pending shutdown callback can only finish while a caller waits for the report."
+        } else {
+            crate::report::LOST_REPORT
+        };
+        let loss = kill.fail(er_new!(crate::AktorFailureSource::GroupDriver, message).into());
 
-        cancel_callers(&self.control);
+        self.control.driver_loss.set(Some(loss));
 
         let entries = core::mem::take(&mut *self.owners.borrow_mut());
 
         for entry in entries.into_iter().rev() {
-            if let Some(error) = contain(entry.shutdown) {
-                self.control.report.borrow_mut().application.push(error);
-            }
+            let record = |error| {
+                kill.owner_failure(
+                    entry.id,
+                    er_new!(
+                        crate::AktorFailureSource::Actor {
+                            id: (),
+                            name: entry.name.clone(),
+                            kind: entry.kind,
+                            phase: crate::AktorPhase::Drop,
+                        },
+                        error
+                    )
+                    .into(),
+                );
+            };
+            contain(entry.shutdown, record);
+            contain(|| drop(entry.owner), record);
 
             if !entry.finished {
-                self.control.report.borrow_mut().actors.push(AktorOutcome {
-                    retirement: crate::RetirementStatus::Unconfirmed,
-                    kind: Some(entry.kind),
-                    actor: entry.name,
-                    diagnostics: alloc::vec![AktorError::new(
-                        "actor owner cancelled before cleanup finished",
-                        ()
-                    )],
-                    timed_out: false,
-                });
-            }
-
-            if let Some(error) = contain(|| drop(entry.owner)) {
-                self.control.report.borrow_mut().application.push(error);
+                let status = (entry.status)();
+                let retirement = status.retirement();
+                self.control
+                    .report
+                    .borrow_mut()
+                    .actor_mut(entry.id)
+                    .expect("registered actor")
+                    .owner_outcome(OwnerOutcome {
+                        retirement,
+                        init: status.init,
+                        ran_past_grace: false,
+                    });
             }
         }
 
-        let hook = self.control.shutdown_hook.borrow_mut().take();
-
-        if let Some(error) = contain(|| drop(hook)) {
-            self.control.report.borrow_mut().application.push(error);
-        }
-
-        let mut report = self.control.report.borrow().clone();
-
-        report.failure = self.control.failure.borrow().clone();
-        *self.control.completed.borrow_mut() = Some(report);
-        self.control.changed.notify();
+        finish_without_driver(&self.control);
     }
 }
 
-pub fn contain(action: impl FnOnce()) -> Option<AktorError> {
-    capture(action).err()
+pub fn finish_without_driver<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
+    // The executor may still hold its queue borrowed. A waiter drives a pending callback.
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    if poll_final_hook(control, &mut cx).is_ready() {
+        control.publish();
+    } else {
+        control.changed.notify();
+    }
 }
 
-pub fn capture<T>(action: impl FnOnce() -> T) -> Result<T, AktorError> {
+pub fn prepare_callback<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
+    let Some(run) = control.shutdown_hook.borrow_mut().take() else {
+        return;
+    };
+
+    let report = control.freeze().clone();
+    let budget = Clock::deadline(crate::report::callback_budget(control.grace));
+    let mut timer = Clock::wait(budget);
+    let hard_deadline = control.deadline.get().unwrap_or(budget);
+    let mut hard = Clock::wait(hard_deadline);
+    let mut hook = run(report);
+    let recording = Rc::downgrade(control);
+
+    *control.final_hook.borrow_mut() = Some(Box::pin(poll_fn(move |cx| {
+        let polled = hook.as_mut().poll(cx);
+        let now = Clock::deadline(core::time::Duration::ZERO);
+        if now > hard_deadline
+            || now > budget
+            || (polled.is_pending()
+                && (timer.as_mut().poll(cx).is_ready() || hard.as_mut().poll(cx).is_ready()))
+        {
+            if let Some(recording) = recording.upgrade() {
+                recording.record_failure(
+                    recording.root,
+                    er_new!(
+                        crate::AktorFailureSource::ShutdownCallback,
+                        "Shutdown callback exceeded its deadline"
+                    )
+                    .into(),
+                );
+            }
+            return Poll::Ready(());
+        }
+        polled
+    })));
+}
+
+pub fn poll_final_hook<Clock: AktorGroupClock>(
+    control: &Rc<Control<Clock>>,
+    cx: &mut core::task::Context<'_>,
+) -> Poll<()> {
+    match control.observer.get() {
+        Observer::Startup => {
+            control.observer.set(Observer::RolledBack);
+            control.changed.notify();
+            return Poll::Pending;
+        }
+        Observer::RolledBack => return Poll::Pending,
+        Observer::Shutdown => {}
+    }
+
+    prepare_callback(control);
+    if control.polling_final.get() {
+        return Poll::Pending;
+    }
+    let Some(mut future) = control.final_hook.borrow_mut().take() else {
+        return Poll::Ready(());
+    };
+
+    control.polling_final.set(true);
+
+    let polled = capture(
+        || future.as_mut().poll(cx),
+        |_, error| {
+            control.record_failure(
+                control.root,
+                er_new!(crate::AktorFailureSource::ShutdownCallback, error).into(),
+            );
+        },
+    )
+    .unwrap_or(Poll::Ready(()));
+
+    control.polling_final.set(false);
+    if polled.is_pending() {
+        *control.final_hook.borrow_mut() = Some(future);
+    } else {
+        contain(
+            || drop(future),
+            |error| {
+                control.record_failure(
+                    control.root,
+                    er_new!(crate::AktorFailureSource::ShutdownCallback, error).into(),
+                );
+            },
+        );
+    }
+    polled
+}
+
+impl OwnerStatus {
+    pub fn retirement(&self) -> OwnerExit {
+        match self.cleanup {
+            CleanupStatus::Returned => OwnerExit::Released,
+            CleanupStatus::Interrupted => OwnerExit::Terminated,
+        }
+    }
+}
+
+pub fn contain(action: impl FnOnce(), mut record: impl FnMut(ErTree<PanicErr>)) {
+    capture(action, |_, error| record(error));
+}
+
+pub(super) fn capture<T>(
+    action: impl FnOnce() -> T,
+    record: impl FnMut(bool, ErTree<PanicErr>),
+) -> Option<T> {
     #[cfg(feature = "std")]
     {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-
         match catch_unwind(AssertUnwindSafe(action)) {
-            Ok(output) => Ok(output),
+            Ok(output) => Some(output),
             Err(payload) => {
-                let message = panic_message(&payload);
-
-                dispose_secondary(payload);
-                Err(AktorError::new(message, ()))
+                let mut record = record;
+                if !payload.is::<crate::local::panic::Reported>() {
+                    record(false, panic_tree(&payload));
+                }
+                dispose_with(payload, |nested| record(true, panic_tree(nested)));
+                None
             }
         }
     }
     #[cfg(not(feature = "std"))]
     {
-        Ok(action())
+        // Embedded panic handlers never return a payload to this driver.
+        let _ = record;
+        Some(action())
     }
 }
 
@@ -91,8 +208,6 @@ pub fn poll_owners<Clock: AktorGroupClock>(
     cx: &mut core::task::Context<'_>,
     control: &Rc<Control<Clock>>,
 ) {
-    poll_callers(control, cx);
-
     let mut entries = core::mem::take(&mut *owners.borrow_mut());
 
     for entry in entries.iter_mut() {
@@ -100,125 +215,70 @@ pub fn poll_owners<Clock: AktorGroupClock>(
             continue;
         }
 
-        let (error, fallback) = match capture(|| entry.owner.as_mut().poll(cx)) {
-            Ok(Poll::Pending) => continue,
-            Ok(Poll::Ready(error)) => (error, crate::RetirementStatus::Confirmed),
-            Err(error) => {
-                KillSwitch {
-                    control: control.clone(),
-                    startup_failure: None,
+        let kill = || AktorKillSwitch {
+            control: control.clone(),
+            startup_failure: crate::start_context::Registration::new(entry.id),
+        };
+        let record = |phase, error| {
+            kill().owner_failure(
+                entry.id,
+                er_new!(
+                    crate::AktorFailureSource::Actor {
+                        id: (),
+                        name: entry.name.clone(),
+                        kind: entry.kind,
+                        phase,
+                    },
+                    error
+                )
+                .into(),
+            );
+        };
+        let polled = capture(
+            || entry.owner.as_mut().poll(cx),
+            |dropped, error| {
+                let phase = if dropped {
+                    crate::AktorPhase::Drop
+                } else {
+                    crate::AktorPhase::Runner
+                };
+                record(phase, error);
+            },
+        );
+        match polled {
+            Some(Poll::Pending) => continue,
+            Some(Poll::Ready(error)) => {
+                if let Some(error) = error {
+                    kill().owner_failure(entry.id, error);
                 }
-                .fail(AktorFailureReport {
-                    kind: Some(entry.kind),
-                    actor: entry.name.clone(),
-                    phase: "owner".into(),
-                    message: error.diagnostics.clone(),
-                });
-
+            }
+            None => {
                 let owner = core::mem::replace(&mut entry.owner, Box::pin(async { None }));
-
-                if let Some(secondary) = contain(|| drop(owner)) {
-                    control.report.borrow_mut().application.push(secondary);
-                }
-
-                (Some(error), crate::RetirementStatus::Unconfirmed)
+                contain(
+                    || drop(owner),
+                    |error| record(crate::AktorPhase::Drop, error),
+                );
             }
         };
 
         entry.finished = true;
+        control.changed.notify();
+        let status = (entry.status)();
+        let retirement = status.retirement();
+        let mut report = control.report.borrow_mut();
 
-        let mut diagnostics = core::mem::take(&mut *entry.diagnostics.borrow_mut());
-
-        diagnostics.extend(error);
-        control.report.borrow_mut().actors.push(AktorOutcome {
-            retirement: entry
-                .cleanup_completed
-                .as_ref()
-                .map_or(fallback, |receipt| {
-                    if receipt.get() {
-                        crate::RetirementStatus::Confirmed
-                    } else {
-                        crate::RetirementStatus::Unconfirmed
-                    }
-                }),
-            kind: Some(entry.kind),
-            actor: entry.name.clone(),
-            diagnostics,
-            timed_out: false,
-        });
+        report
+            .actor_mut(entry.id)
+            .expect("registered actor")
+            .owner_outcome(OwnerOutcome {
+                retirement,
+                init: status.init,
+                ran_past_grace: status.ran_past_grace,
+            });
     }
 
     let registered = core::mem::take(&mut *owners.borrow_mut());
 
     entries.extend(registered);
     *owners.borrow_mut() = entries;
-}
-
-pub fn cancel_callers<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
-    let callers = core::mem::take(&mut *control.callers.borrow_mut());
-
-    for caller in callers {
-        if let Some(error) = contain(|| drop(caller)) {
-            task_failure(control, "task drop", error);
-        }
-    }
-}
-
-fn poll_callers<Clock: AktorGroupClock>(
-    control: &Rc<Control<Clock>>,
-    cx: &mut core::task::Context<'_>,
-) {
-    let callers = core::mem::take(&mut *control.callers.borrow_mut());
-    let mut waiting = Vec::new();
-
-    for mut caller in callers {
-        let pending = if control.stopping.get() {
-            false
-        } else {
-            match capture(|| caller.as_mut().poll(cx)) {
-                Ok(Poll::Pending) => true,
-                Ok(Poll::Ready(())) => false,
-                Err(error) => {
-                    task_failure(control, "task", error);
-                    false
-                }
-            }
-        };
-
-        if pending && !control.stopping.get() {
-            waiting.push(caller);
-        } else if let Some(error) = contain(|| drop(caller)) {
-            task_failure(control, "task drop", error);
-        }
-    }
-
-    let registered = core::mem::take(&mut *control.callers.borrow_mut());
-
-    waiting.extend(registered);
-    *control.callers.borrow_mut() = waiting;
-
-    if control.stopping.get() {
-        cancel_callers(control);
-    }
-}
-
-fn task_failure<Clock: AktorGroupClock>(
-    control: &Rc<Control<Clock>>,
-    phase: &str,
-    error: AktorError,
-) {
-    let kill = KillSwitch {
-        control: control.clone(),
-        startup_failure: None,
-    };
-
-    let primary = kill.fail(AktorFailureReport {
-        kind: None,
-        actor: "application".into(),
-        phase: phase.into(),
-        message: error.diagnostics.clone(),
-    });
-    if !primary {
-        kill.record_diagnostic(error);
-    }
 }

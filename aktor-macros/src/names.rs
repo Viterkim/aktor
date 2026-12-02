@@ -1,7 +1,7 @@
-use proc_macro2::{Span, TokenStream, TokenTree};
+use proc_macro2::{Group, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::HashSet;
-use syn::{Block, Ident, Signature};
+use syn::{Ident, Signature};
 
 pub struct Names {
     pub state: Ident,
@@ -17,11 +17,11 @@ pub struct Names {
     pub reserved: HashSet<String>,
 }
 impl Names {
-    pub fn new(signature: &Signature, body: &Block, extra: TokenStream) -> Self {
+    pub fn new(signature: &Signature, body: &Group, extra: TokenStream) -> Self {
         let mut reserved = HashSet::new();
 
         collect(signature.to_token_stream(), &mut reserved);
-        collect(body.to_token_stream(), &mut reserved);
+        collect(body.stream(), &mut reserved);
         collect(extra, &mut reserved);
 
         Self {
@@ -48,16 +48,21 @@ impl Names {
     }
 }
 
-pub fn collect(tokens: TokenStream, reserved: &mut HashSet<String>) {
+pub fn collect(tokens: TokenStream, reserved: &mut HashSet<String>) -> bool {
+    let mut macro_syntax = false;
+
     for token in tokens {
         match token {
             TokenTree::Ident(ident) => {
                 reserved.insert(ident.to_string().trim_start_matches("r#").to_owned());
             }
-            TokenTree::Group(group) => collect(group.stream(), reserved),
+            TokenTree::Group(group) => macro_syntax |= collect(group.stream(), reserved),
+            TokenTree::Punct(punct) => macro_syntax |= punct.as_char() == '!',
             _ => {}
         }
     }
+
+    macro_syntax
 }
 
 pub fn binding(reserved: &mut HashSet<String>, base: &str) -> Ident {

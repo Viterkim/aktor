@@ -8,11 +8,12 @@ publish.workspace = true
 
 [dependencies]
 aktor = { workspace = true, features = ["macros", "embassy", "embassy_cross_core"] }
-er = { workspace = true, default-features = true }
+er = { workspace = true, features = ["macros", "src_locations"] }
 embassy-time.workspace = true
 embassy-sync.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
+er = { workspace = true, features = ["std"] }
 critical-section = { workspace = true, features = ["std"] }
 embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
 embassy-time = { workspace = true, features = ["std", "generic-queue-8"] }
@@ -22,6 +23,9 @@ embassy-executor = { workspace = true, features = ["platform-cortex-m", "executo
 
 [dev-dependencies]
 futures-util = { workspace = true, features = ["alloc", "async-await", "std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", default-features = false, features = ["process"] }
 
 [lints]
 workspace = true

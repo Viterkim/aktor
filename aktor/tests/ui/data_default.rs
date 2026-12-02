@@ -15,5 +15,5 @@ pub fn encode() {
         value: 7,
         cache: Cache,
     };
-    let _ = data::encode(&message);
+    data::encode(&message).unwrap();
 }

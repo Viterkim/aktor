@@ -1,0 +1,5 @@
+error[E0277]
+cannot start as main
+A start can only take handles from members listed before it.
+!setup::
+!AktorRole

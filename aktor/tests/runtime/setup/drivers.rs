@@ -1,7 +1,8 @@
 use super::*;
+use std::time::Duration;
 
 #[tokio::test]
-async fn interval_launch() {
+async fn interval_launch() -> ErTest {
     let executor = tokio::task::LocalSet::new();
 
     executor
@@ -17,75 +18,61 @@ async fn interval_launch() {
                 let spawned = tasks.clone();
                 let startup = aktor_start(AktorSetup {
                     actors: AktorNew {
-                        name: AktorName::new("local interval launch"),
-                        role: AktorNoRole,
-                        kind: AktorKind::Local::<local::clock::Tokio>(move |future| {
+                        name: "local interval launch".into(),
+                        kind: AktorKind::Local::<local::clock::Tokio, _, _>(move |future| {
                             let index = launched.get();
                             launched.set(index + 1);
 
                             if index == accepted + 1 {
-                                return Err(AktorSetupError::new("interval launcher rejected", ()));
+                                return Err(((), String::from("interval launcher rejected")));
                             }
 
                             spawned.borrow_mut().push(tokio::task::spawn_local(future));
-                            Ok(())
+                            Ok::<(), ((), String)>(())
                         }),
-                        closures: AktorClosures {
-                            start: async || Ok(()),
-                            end: async move |_: ()| end.set(end.get() + 1),
+                        start: aktor::AktorStart::Ready(async || ()),
+                        end: async move |_: ()| end.set(end.get() + 1),
+                        hooks: AktorHooks {
                             intervals: (0..=accepted)
-                                .map(|_| AktorInterval {
-                                    every: Duration::from_secs(60),
-                                    run: (async |_: &mut ()| {}).into(),
+                                .map(|_| {
+                                    AktorInterval::new(
+                                        Duration::from_secs(60),
+                                        async |_: &mut ()| {},
+                                    )
                                 })
                                 .collect(),
-                            before_each: None,
-                            after_each: None,
+                            before_each: (),
+                            after_each: (),
                         },
-                        options: Default::default(),
+                        capacity: 32,
                     },
-                    shutdown: move |report| *callback.borrow_mut() = Some(report),
-                    options: AktorOptions {
-                        shutdown_grace: Duration::from_secs(1),
-                    },
+                    on_close: move |report| *callback.borrow_mut() = Some(report),
+                    grace: Duration::from_secs(1),
                 });
-                let completion = startup.completion();
-                let error = match startup.await {
-                    Ok(_) => panic!("rejected interval launch returned an actor"),
-                    Err(error) => error,
-                };
-                let report = completion.await;
+                let (_, report_text) = startup.await.err().expect("interval launch succeeded");
                 let tasks = std::mem::take(&mut *tasks.borrow_mut());
 
                 for task in tasks {
                     tokio::time::timeout(Duration::from_secs(1), task)
                         .await
                         .expect("accepted launcher task survived rollback")
-                        .unwrap();
+                        .er_test()?;
                 }
 
-                assert!(format!("{error:#}").contains("interval launcher rejected"));
-                assert_eq!(cleaned.get(), 1);
-
-                for report in [&report, observed.borrow().as_ref().unwrap()] {
-                    assert!(report.failed(), "{report}");
-                    assert!(!report.timed_out, "{report}");
-
-                    assert_eq!(
-                        report
-                            .to_string()
-                            .matches("interval launcher rejected")
-                            .count(),
-                        1
-                    );
-                }
+                assert_eq!(report_text.matches("interval launcher rejected").count(), 1);
+                assert_eq!(cleaned.get(), 0);
+                assert!(observed.borrow().is_none());
             }
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn custom() {
+async fn custom() -> ErTest {
     struct RunnerDrop(bool);
     impl Drop for RunnerDrop {
         fn drop(&mut self) {
@@ -112,15 +99,14 @@ async fn custom() {
                 let log = before.clone();
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
-                        name: AktorName::new("custom counter"),
-                        role: AktorNoRole,
+                        name: "custom counter".into(),
                         kind: AktorKind::Custom(
                             local::clock::Tokio,
                             move |future| {
                                 spawn.spawn_local(future);
-                                Ok(())
+                                Ok::<(), ((), String)>(())
                             },
-                            async move |mut runner: AktorRunner<'_, Counter, 0, ()>| {
+                            async move |mut runner: AktorInbox<'_, Counter>| {
                                 let _keep = &held;
 
                                 if mode == 2 {
@@ -144,41 +130,32 @@ async fn custom() {
                                 Ok(())
                             },
                         ),
-                        closures: AktorClosures {
-                            start: async || {
-                                Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0))))
-                            },
-                            end: async move |state: Counter| {
-                                count.set(count.get() + 1);
-                                end.set(Some(state.0.get()));
-                                Ok::<_, AktorCleanupError>(())
-                            },
-                            intervals: vec![],
-                            before_each: Some(
-                                (move |_: &mut Counter, _: operation::Operation| {
-                                    log.set(log.get() + 1);
-                                })
-                                .into(),
-                            ),
-                            after_each: None,
+                        start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                        end: async move |state: Counter| {
+                            count.set(count.get() + 1);
+                            end.set(Some(state.0.get()));
                         },
-                        options: AktorNewOptions { capacity: 32 },
+                        hooks: AktorHooks {
+                            intervals: vec![],
+                            before_each: move |_: &mut Counter, _: operation::Operation| {
+                                log.set(log.get() + 1);
+                            },
+                            after_each: (),
+                        },
+                        capacity: 32,
                     },
-                    shutdown: |_| {},
-                    options: AktorOptions {
-                        shutdown_grace: Duration::from_millis(100),
-                    },
-                })
-                .await
-                .unwrap();
+                    on_close: |_| {},
+                    grace: Duration::from_millis(100),
+                });
+                let (actors, _) = actors.await.er_test()?;
 
                 if mode == 3 {
                     entered.notified().await;
 
-                    let report = actors.shutdown().await;
+                    actors.close_now();
+                    let report = actors.wait_until_closed().await;
 
-                    assert!(report.timed_out, "{report}");
-                    assert_eq!(ended.get(), None);
+                    assert!(ended.get().is_none());
                     let text = report.to_string();
                     assert_eq!(
                         text.matches("pending runner drop died").count(),
@@ -188,69 +165,64 @@ async fn custom() {
                 } else if mode == 2 {
                     entered.notify_one();
 
-                    let report = actors.completion().await;
+                    let report = actors.wait_until_closed().await;
 
                     assert!(report.failed(), "{report}");
                     assert_eq!(ended.get(), Some(0));
                     assert!(
                         report
-                            .failure
-                            .unwrap()
-                            .message
-                            .contains("before draining admission")
+                            .to_string()
+                            .contains("RunnerError::StoppedBeforeDraining")
                     );
                 } else if mode == 1 {
-                    drop(add(&actors.handles, 3).send().await);
-                    tokio::time::timeout(
+                    drop(add(&actors, 3).send().await.er_test()?);
+                    let report = tokio::time::timeout(
                         Duration::from_millis(200),
-                        actors.killswitch().wait_stopping(),
+                        actors.wait_until_closed(),
                     )
                     .await
                     .expect("discarded call left the custom runner alive");
 
-                    let report = actors.completion().await;
-
                     assert!(report.failed(), "{report}");
                     assert_eq!(ended.get(), Some(0));
-                    assert!(
-                        report
-                            .failure
-                            .unwrap()
-                            .message
-                            .contains("discarded admitted work")
-                    );
+                    assert!(report.to_string().contains("RunnerError::DiscardedCall"));
                 } else {
-                    assert_eq!(add(&actors.handles, 0).await, Err("give me something"));
-                    assert_eq!(add(&actors.handles, 3).await, Ok(3));
+                    assert_eq!(add(&actors, 0).await, Ok(Err("give me something")));
+                    assert_eq!(add(&actors, 3).await, Ok(Ok(3)));
 
-                    let (input, mut output) = add::latest(&actors.handles);
+                    let (input, mut output) = add::latest(&actors);
 
                     input.send(4);
 
-                    let report = actors.shutdown().await;
+                    actors.close_now();
+                    let report = actors.wait_until_closed().await;
 
                     assert!(!report.failed(), "{report}");
                     assert_eq!(ended.get(), Some(7));
                     assert_eq!(before.get(), 3);
-                    assert_eq!(output.next().await, Some(Ok(7)));
+                    assert_eq!(output.next().await, Some(Ok(Ok(7))));
                     assert!(output.next().await.is_none());
                     drop(input);
                 }
 
-                assert_eq!(cleanup_calls.get(), u32::from(mode != 3));
+                assert_eq!(cleanup_calls.get(), i32::from(mode != 3));
             }
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn local_panic() {
+async fn local_panic() -> ErTest {
     use futures_util::FutureExt;
     use std::panic::AssertUnwindSafe;
 
     for phase in 0..4 {
         for cleanup_failure in 0..3 {
-            let (handle, mut owner) = local::channel::<u32, 1, ()>().unwrap();
+            let (handle, mut owner) = local::channel::<u32, (), ()>(1).unwrap();
 
             if phase == 1 {
                 owner.hooks.before_each = Some(Box::new(|_, _| panic!("before died")));
@@ -281,54 +253,52 @@ async fn local_panic() {
                 (),
             )
             .cast()
-            .await;
+            .await
+            .er_test()?;
 
             let cleaned = Rc::new(Cell::new(0));
             let cleanup = cleaned.clone();
             let completion = owner.completion();
-            let result = AssertUnwindSafe(owner.run_custom(
-                7,
-                async move |_| {
-                    cleanup.set(cleanup.get() + 1);
+            let result = er_assert_err!(
+                AssertUnwindSafe(owner.run_custom(
+                    7,
+                    async move |_| {
+                        cleanup.set(cleanup.get() + 1);
 
-                    match cleanup_failure {
-                        1 => Err(AktorCleanupError::new("cleanup refused", ())),
-                        2 => panic!("cleanup died"),
-                        _ => Ok(()),
-                    }
-                },
-                async move |runner: local::AktorRunner<'_, u32, 1>| {
-                    if phase == 3 {
-                        panic!("custom died");
-                    }
+                        match cleanup_failure {
+                            1 => Err(((), "cleanup refused".into())),
+                            2 => panic!("cleanup died"),
+                            _ => Ok(()),
+                        }
+                    },
+                    async move |runner: local::AktorInbox<'_, u32>| {
+                        if phase == 3 {
+                            panic!("custom died");
+                        }
 
-                    local::serve(runner).await
-                },
-            ))
-            .catch_unwind()
-            .await
-            .unwrap_err();
+                        local::serve(runner).await
+                    },
+                ))
+                .catch_unwind()
+                .await
+            );
 
             assert_eq!(result.downcast_ref::<&str>(), Some(&name));
             assert_eq!(cleaned.get(), 1);
 
-            let diagnostics = completion.diagnostics();
-
-            assert_eq!(diagnostics.len(), usize::from(cleanup_failure != 0));
+            let report = er_assert_err!((&completion).await).1;
             if cleanup_failure == 1 {
-                assert_eq!(
-                    diagnostics[0].diagnostics,
-                    "actor cleanup failed: cleanup refused"
-                );
+                assert!(report.contains("cleanup refused"));
             }
-            assert!(completion.wait().await.is_err());
         }
     }
+
+    Ok(())
 }
 
 #[cfg(feature = "embassy_cross_core")]
 #[tokio::test]
-async fn cross_core_panic() {
+async fn cross_core_panic() -> ErTest {
     use futures_util::FutureExt;
     use std::panic::AssertUnwindSafe;
     #[aktor]
@@ -340,7 +310,7 @@ async fn cross_core_panic() {
         let (handle, owner) = cross_core::channel::<u32>(1).unwrap();
         let completion = handle.completion();
 
-        crash(&handle).cast().await;
+        crash(&handle).cast().await.er_test()?;
 
         let cleaned = Rc::new(Cell::new(0));
         let cleanup = cleaned.clone();
@@ -350,7 +320,7 @@ async fn cross_core_panic() {
                 cleanup.set(cleanup.get() + 1);
 
                 match cleanup_failure {
-                    1 => Err(AktorCleanupError::new("cleanup refused", ())),
+                    1 => Err((cross_core::OwnerError::Completion, "cleanup refused".into())),
                     2 => panic!("cleanup died"),
                     _ => Ok(()),
                 }
@@ -360,148 +330,139 @@ async fn cross_core_panic() {
         .await;
 
         assert_eq!(
-            result.unwrap_err().downcast_ref::<&str>(),
+            er_assert_err!(result).downcast_ref::<&str>(),
             Some(&"cross core died")
         );
         assert_eq!(cleaned.get(), 1);
-        assert!(completion.wait().await.is_err());
-        assert_eq!(completion.diagnostics().is_empty(), cleanup_failure == 0);
+        let report = er_assert_err!(completion.await).1;
+        if cleanup_failure == 1 {
+            assert!(report.contains("cleanup refused"));
+        }
     }
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn local() {
+async fn local() -> ErTest {
     let executor = tokio::task::LocalSet::new();
     let count = Rc::new(Cell::new(0));
     let before = count.clone();
     let finished = Rc::new(Cell::new(0));
     let end = finished.clone();
     let thread = |name: &str| AktorNew {
-        name: AktorName::new(name),
-        role: AktorNoRole,
-        kind: AktorKind::TokioThread,
-        closures: AktorClosures {
-            start: async || Ok::<_, AktorSetupError>(85_u32),
-            end: (),
-            intervals: vec![],
-            before_each: None,
-            after_each: None,
-        },
-        options: Default::default(),
+        name: name.into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || 85_u32),
+        end: (),
+        hooks: AktorHooks::NONE,
+        capacity: 32,
     };
 
     let actors = executor
-        .run_until(aktor_start(AktorSetup {
-            actors: (
-                thread("first"),
-                AktorNew {
-                    name: AktorName::new("local counter"),
-                    role: aktors::Users,
-                    kind: AktorKind::TokioLocal(&executor),
-                    closures: AktorClosures {
-                        start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
+        .run_until(async {
+            let actors = aktor_start(AktorSetup {
+                actors: (
+                    thread("first"),
+                    AktorNew {
+                        name: "local counter".into(),
+                        kind: AktorKind::TokioLocal(&executor),
+                        start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                         end: async move |counter: Counter| {
                             end.set(counter.0.get());
-                            Ok::<_, AktorCleanupError>(())
                         },
-                        before_each: Some(
-                            (move |_: &mut Counter, _: operation::Operation| {
+                        hooks: AktorHooks {
+                            intervals: vec![],
+                            before_each: move |_: &mut Counter, _: operation::Operation| {
                                 before.set(before.get() + 1);
-                            })
-                            .into(),
-                        ),
-                        intervals: vec![],
-                        after_each: None,
+                            },
+                            after_each: (),
+                        },
+                        capacity: 32,
                     },
-                    options: AktorNewOptions { capacity: 32 },
+                    thread("last"),
+                ),
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    stuck: aktor::AktorGroupStuck::KeepRunning,
                 },
-                thread("last"),
-            ),
-            shutdown: |_| {},
-            options: AktorOptions {
-                shutdown_grace: Duration::from_secs(5),
-            },
-        }))
-        .await
-        .unwrap();
+            });
 
-    assert_eq!(
-        message::call(&actors.handles.0.handle, |state, ()| *state, ()).await,
-        85
-    );
-    assert_eq!(
-        message::call(&actors.handles.2.handle, |state, ()| *state, ()).await,
-        85
-    );
+            let (actors, _) = actors.await.er_test()?;
+            ErTest::Ok(actors)
+        })
+        .await?;
+
+    assert_eq!(user_count(&actors.0).await, 85);
+    assert_eq!(user_count(&actors.2).await, 85);
 
     tokio::time::pause();
 
-    let mut request = Box::pin(local_add(&actors.handles.1, 10).timeout(Duration::from_secs(85)));
+    let mut request = Box::pin(local_add(&actors.1, 10).timeout(Duration::from_secs(85)));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
 
     assert!(request.as_mut().poll(&mut context).is_pending());
     tokio::time::advance(Duration::from_secs(86)).await;
     assert!(matches!(
         request.as_mut().poll(&mut context),
-        std::task::Poll::Ready(Err(AktorTimeoutError { admitted: true, .. }))
+        std::task::Poll::Ready(Err(AktorTimeoutError { .. }))
     ));
     drop(request);
     tokio::time::resume();
 
     executor
         .run_until(async {
-            assert_eq!(local_add(&actors.handles.1, 5).await, Ok(15));
+            assert_eq!(local_add(&actors.1, 5).await, Ok(Ok(15)));
 
-            let (sender, mut results) = local_add::latest(&actors.handles.1);
+            let (sender, mut results) = local_add::latest(&actors.1);
 
             sender.send(3);
-            assert_eq!(results.next().await, Some(Ok(18)));
+            assert_eq!(results.next().await, Some(Ok(Ok(18))));
 
-            assert!(!actors.shutdown().await.failed());
+            actors.close_now();
+            assert!(!actors.wait_until_closed().await.failed());
             assert_eq!(count.get(), 3);
             assert_eq!(finished.get(), 18);
 
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
-                    name: AktorName::new("supplied executor"),
-                    role: aktors::Users,
-                    kind: AktorKind::Local::<local::clock::Tokio>(|future| {
+                    name: "supplied executor".into(),
+                    kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
                         tokio::task::spawn_local(future);
-                        Ok(())
+                        Ok::<(), ((), String)>(())
                     }),
-                    closures: AktorClosures {
-                        start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-                        end: (),
-                        intervals: vec![],
-                        before_each: None,
-                        after_each: None,
-                    },
-                    options: AktorNewOptions { capacity: 32 },
+                    start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                    end: (),
+                    hooks: AktorHooks::NONE,
+                    capacity: 32,
                 },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
-                },
-            })
-            .await
-            .unwrap();
+                on_close: |_| {},
+                grace: Duration::from_secs(5),
+            });
+            let (actors, _) = actors.await.er_test()?;
 
-            assert_eq!(local_add(&actors.handles, 85).await, Ok(85));
+            assert_eq!(local_add(&actors, 85).await, Ok(Ok(85)));
 
-            let (sender, mut results) = local_add::latest(&actors.handles);
+            let (sender, mut results) = local_add::latest(&actors);
 
             sender.send(1);
-            assert_eq!(results.next().await, Some(Ok(86)));
+            assert_eq!(results.next().await, Some(Ok(Ok(86))));
 
-            let report = actors.shutdown().await;
+            actors.close_now();
+            let report = actors.wait_until_closed().await;
 
             assert!(!report.failed(), "{report}");
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn local_time() {
+async fn local_time() -> ErTest {
     use futures_util::FutureExt;
     use local::clock::{AktorGroupClock, Tokio};
 
@@ -527,39 +488,33 @@ async fn local_time() {
             let end = cleaned.clone();
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
-                    name: AktorName::new("virtual time"),
-                    role: AktorNoRole,
-                    kind: AktorKind::Local::<Tokio>(|future| {
+                    name: "virtual time".into(),
+                    kind: AktorKind::Local::<Tokio, _, _>(|future| {
                         tokio::task::spawn_local(future);
-                        Ok(())
+                        Ok::<(), ((), String)>(())
                     }),
-                    closures: AktorClosures {
-                        start: async || Ok::<_, AktorSetupError>(()),
-                        end: async move |_: ()| {
-                            tokio::time::sleep(Duration::from_secs(4)).await;
-                            end.set(end.get() + 1);
-                            Ok::<_, AktorCleanupError>(())
-                        },
-                        intervals: vec![AktorInterval {
-                            every: Duration::from_secs(5),
-                            run: (async move |_: &mut ()| {
+                    start: aktor::AktorStart::Ready(async || ()),
+                    end: async move |_: ()| {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        end.set(end.get() + 1);
+                    },
+                    hooks: AktorHooks {
+                        intervals: vec![AktorInterval::new(
+                            Duration::from_secs(5),
+                            async move |_: &mut ()| {
                                 count.set(count.get() + 1);
                                 notify.notify_one();
-                            })
-                            .into(),
-                        }],
-                        before_each: None,
-                        after_each: None,
+                            },
+                        )],
+                        before_each: (),
+                        after_each: (),
                     },
-                    options: AktorNewOptions { capacity: 32 },
+                    capacity: 32,
                 },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
-                },
-            })
-            .await
-            .unwrap();
+                on_close: |_| {},
+                grace: Duration::from_secs(5),
+            });
+            let (actors, _) = actors.await.er_test()?;
 
             tokio::task::yield_now().await;
             tokio::time::advance(Duration::from_secs(4)).await;
@@ -569,7 +524,8 @@ async fn local_time() {
             ticked.notified().await;
             assert_eq!(ticks.get(), 1);
 
-            let mut shutdown = Box::pin(actors.shutdown());
+            actors.close_now();
+            let mut shutdown = actors.wait_until_closed();
 
             assert!((&mut shutdown).now_or_never().is_none());
             tokio::task::yield_now().await;
@@ -582,12 +538,16 @@ async fn local_time() {
 
             assert!(!report.failed(), "{report}");
             assert_eq!(cleaned.get(), 1);
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn local_deadline() {
+async fn local_deadline() -> ErTest {
     use futures_util::FutureExt;
 
     struct Clock;
@@ -601,89 +561,103 @@ async fn local_deadline() {
         }
     }
 
-    let mut group = local::AktorGroup::<Clock>::new();
-    let completion = group.completion();
-
-    assert!(completion.try_report().is_none());
-
-    let driver = group
-        .listen_with(async |_| {
-            core::future::pending::<()>().await;
-            Ok::<_, AktorError>(())
-        })
-        .unwrap();
-
-    let _handle = group
-        .spawn::<u32, 1, ()>(AktorArgs {
+    let driver = Rc::new(std::cell::RefCell::new(None));
+    let task = driver.clone();
+    let spawn = move |future| {
+        task.borrow_mut().replace(future);
+        Ok::<(), ((), String)>(())
+    };
+    let observed = Rc::new(Cell::new(false));
+    let seen = observed.clone();
+    let start = aktor_start(AktorSetup {
+        actors: AktorNew {
             name: "pending setup".into(),
-            capacity: 1,
-            setup: async || {
+            kind: AktorKind::Local::<Clock, _, _>(spawn),
+            start: aktor::AktorStart::Ready(async || {
                 core::future::pending::<()>().await;
-                Ok(0)
-            },
-            cleanup: async |_| Ok(()),
-        })
-        .unwrap();
-
-    let mut driver = Box::pin(driver);
-
+                0u32
+            }),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 1,
+        },
+        on_close: async move |_| {
+            seen.set(true);
+            core::future::pending::<()>().await;
+        },
+        grace: Duration::from_secs(1),
+    });
+    let mut driver = driver.take().er_test()?;
     assert!((&mut driver).now_or_never().is_none());
-    group.killswitch().stop();
+    drop(start);
+    driver.await;
+    assert!(observed.get());
 
-    let report = driver.await;
-
-    assert!(report.timed_out);
-    assert!(completion.try_report().unwrap().timed_out);
-    assert!(group.completion().await.timed_out);
+    Ok(())
 }
 
 #[tokio::test]
-async fn local_driver_loss() {
-    {
-        use futures_util::FutureExt;
+async fn driver_loss_during_callback() -> ErTest {
+    use futures_util::FutureExt;
 
-        struct HookError;
-        impl Drop for HookError {
+    let driver = Rc::new(Cell::new(None));
+    let slot = driver.clone();
+    let spawn = move |future| {
+        slot.set(Some(future));
+        Ok::<(), ((), String)>(())
+    };
+    let (release, held) = tokio::sync::oneshot::channel();
+    let (app, _) = aktor_start(AktorSetup {
+        actors: AktorKind::Local::<local::clock::Tokio, _, _>(spawn),
+        on_close: async move |_| held.await.unwrap(),
+        grace: Duration::from_secs(5),
+    })
+    .await
+    .er_test()?;
+
+    drop(driver.take().er_test()?);
+    assert!(app.wait_until_closed().now_or_never().is_none());
+
+    release.send(()).er_test()?;
+    let report = tokio::time::timeout(Duration::from_secs(1), app.wait_until_closed()).await?;
+    assert!(report.failed());
+    app.close_now();
+    assert_eq!(
+        report.to_string(),
+        app.wait_until_closed().await.to_string()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_driver_loss() -> ErTest {
+    {
+        struct HookPanic;
+        impl Drop for HookPanic {
             fn drop(&mut self) {
-                panic!("local final hook data drop died");
+                panic!("observer panic payload dropped");
             }
         }
-
-        for error in [false, true] {
-            let mut group = local::AktorGroup::<local::clock::Tokio>::new();
-            let driver = group
-                .listen_with(async move |_| {
-                    if error {
-                        let _resource = HookError;
-                        Err(AktorCleanupError::new("local final hook failed", ()))
-                    } else {
-                        std::panic::panic_any(HookError)
-                    }
-                })
-                .unwrap();
-
-            group.killswitch().stop();
-
-            let report = match std::panic::AssertUnwindSafe(driver).catch_unwind().await {
-                Ok(report) => report,
-                Err(payload) => {
-                    core::mem::forget(payload);
-                    panic!("local final hook escaped shutdown");
-                }
-            };
-
-            assert!(report.failed());
-
-            assert_eq!(report.failure.as_ref().unwrap().phase, "cleanup");
-            let sentinel = if error {
-                "local final hook data drop died"
-            } else {
-                "panic payload had no message"
-            };
-            assert!(report.to_string().contains(sentinel));
-
-            assert!(group.completion().await.failed());
-        }
+        let (observed, received) = tokio::sync::oneshot::channel();
+        let (opening, driver) = super::manual::launch::<local::clock::Tokio, _, _, _, _, _>(
+            AktorKind::Local::<local::clock::Tokio, _, _>(|_| -> Result<(), ((), String)> {
+                panic!("second driver")
+            }),
+            Duration::from_secs(1),
+            move |report| -> () {
+                observed.send(report.to_string()).unwrap();
+                std::panic::panic_any(HookPanic);
+            },
+        );
+        let (group, _) = opening.await.er_test()?;
+        group.close_now();
+        let stop = group.wait_until_closed();
+        let report = tokio::time::timeout(Duration::from_secs(1), driver)
+            .await?
+            .er_test()?
+            .to_string();
+        assert_eq!(received.await.er_test()?, report);
+        assert_eq!(stop.await.to_string(), report);
     }
     {
         struct UnpolledHook;
@@ -693,45 +667,50 @@ async fn local_driver_loss() {
             }
         }
 
-        let mut group = local::AktorGroup::<local::clock::Tokio>::new();
-        let driver = group.listen().unwrap();
-        let completion = group.completion();
+        let driver = Rc::new(std::cell::RefCell::new(None));
+        let task = driver.clone();
         let hook = UnpolledHook;
-        let _handle = group
-            .spawn_with_hooks(
-                AktorArgs::new(
-                    "unpolled local owner",
-                    async || core::future::pending::<Result<u32, AktorSetupError>>().await,
-                    async |_| Ok(()),
-                ),
-                local::hooks::AktorHooks {
-                    before_each: Some(Box::new(move |_: &mut u32, _: operation::Operation| {
+        let seen = Rc::new(Cell::new(None));
+        let callback = seen.clone();
+        let started = aktor_start(AktorSetup {
+            actors: AktorNew {
+                name: "unpolled local owner".into(),
+                kind: AktorKind::Local::<local::clock::Tokio, _, _>(move |future| {
+                    task.borrow_mut().replace(future);
+                    Ok::<(), ((), String)>(())
+                }),
+                start: aktor::AktorStart::Try(async || {
+                    core::future::pending::<Result<u32, ((), String)>>().await
+                }),
+                end: (),
+                hooks: AktorHooks {
+                    before_each: move |_: &mut u32, _: operation::Operation| {
                         let _keep = &hook;
-                    })),
-                    ..Default::default()
+                    },
+                    after_each: (),
+                    intervals: vec![],
                 },
-                AktorExecution::Local,
-            )
-            .unwrap();
+                capacity: 32,
+            },
+            on_close: async move |report: AktorShutdownReport| {
+                tokio::task::yield_now().await;
+                callback.set(Some(report.failed()));
+            },
+            grace: Duration::from_secs(5),
+        });
+        let running = driver.take().er_test()?;
 
-        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(driver)));
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(running)));
 
         assert!(
             dropped.is_ok(),
             "owner destruction escaped the group driver"
         );
 
-        let report = tokio::time::timeout(Duration::from_millis(100), completion)
-            .await
-            .unwrap();
-
-        assert!(report.failed());
-        assert!(
-            report
-                .application
-                .iter()
-                .any(|error| error.diagnostics.contains("unpolled hook"))
-        );
+        let (_, report) =
+            er_assert_err!(tokio::time::timeout(Duration::from_secs(2), started).await?);
+        assert_eq!(seen.get(), None);
+        assert!(report.to_string().contains("unpolled hook"));
     }
 
     let executor = tokio::task::LocalSet::new();
@@ -743,58 +722,46 @@ async fn local_driver_loss() {
             let failed_cleaned = Rc::new(Cell::new(false));
             let failed_end = failed_cleaned.clone();
             let first = AktorNew {
-                name: AktorName::new("faulty local owner"),
-                role: AktorNoRole,
-                kind: AktorKind::Local::<local::clock::Tokio>(|future| {
+                name: "faulty local owner".into(),
+                kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
                     tokio::task::spawn_local(future);
-                    Ok(())
+                    Ok::<(), ((), String)>(())
                 }),
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-                    end: async move |_: Counter| {
-                        failed_end.set(true);
-                        Ok::<_, AktorCleanupError>(())
-                    },
-                    intervals: vec![],
-                    before_each: Some(
-                        (|_: &mut Counter, _: operation::Operation| panic!("local operation died"))
-                            .into(),
-                    ),
-                    after_each: None,
+                start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                end: async move |_: Counter| {
+                    failed_end.set(true);
                 },
-                options: AktorNewOptions { capacity: 32 },
+                hooks: AktorHooks {
+                    intervals: vec![],
+                    before_each: |_: &mut Counter, _: operation::Operation| {
+                        panic!("local operation died")
+                    },
+                    after_each: (),
+                },
+                capacity: 32,
             };
 
             let second = AktorNew {
-                name: AktorName::new("other local owner"),
-                role: AktorNoRole,
-                kind: AktorKind::Local::<local::clock::Tokio>(|_| {
-                    Err(AktorError::new("driver already started", ()))
+                name: "other local owner".into(),
+                kind: AktorKind::Local::<local::clock::Tokio, _, _>(|_| {
+                    Err(((), String::from("driver already started")))
                 }),
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-                    end: async move |_: Counter| {
-                        end.set(true);
-                        Ok::<_, AktorCleanupError>(())
-                    },
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
+                start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                end: async move |_: Counter| {
+                    end.set(true);
                 },
-                options: AktorNewOptions { capacity: 32 },
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             };
 
             let actors = aktor_start(AktorSetup {
-                actors: aktor_setups! { first, second },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
-                },
-            })
-            .await
-            .unwrap();
-            let reply = add(&actors.handles.first, 1).send().await;
-            let report = actors.completion().await;
+                actors: (first, second),
+                on_close: |_| {},
+                grace: Duration::from_secs(5),
+            });
+            let (actors, _) = actors.await.er_test()?;
+            let reply = add(&actors.0, 1).send().await.er_test()?;
+            let report = actors.wait_until_closed().await;
 
             assert!(report.failed());
             assert!(
@@ -805,49 +772,44 @@ async fn local_driver_loss() {
                 cleaned.get(),
                 "another owner's cleanup was cancelled by the panic"
             );
-            assert!(
-                report
-                    .failure
-                    .unwrap()
-                    .message
-                    .contains("local operation died")
-            );
+            assert!(report.to_string().contains("local operation died"));
             drop(reply);
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
 
     let executor = tokio::task::LocalSet::new();
     let actors = executor
-        .run_until(aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: AktorName::new("local counter"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioLocal(&executor),
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
+        .run_until(async {
+            let actors = aktor_start(AktorSetup {
+                actors: AktorNew {
+                    name: "local counter".into(),
+                    kind: AktorKind::TokioLocal(&executor),
+                    start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                     end: (),
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
+                    hooks: AktorHooks::NONE,
+                    capacity: 32,
                 },
-                options: AktorNewOptions { capacity: 32 },
-            },
-            shutdown: |_| {},
-            options: AktorOptions {
-                shutdown_grace: Duration::from_secs(5),
-            },
-        }))
-        .await
-        .unwrap();
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                },
+            });
+
+            let (actors, _) = actors.await.er_test()?;
+            ErTest::Ok(actors)
+        })
+        .await?;
 
     drop(executor);
 
-    let report = tokio::time::timeout(Duration::from_secs(1), actors.completion())
+    let report = tokio::time::timeout(Duration::from_secs(1), actors.wait_until_closed())
         .await
-        .unwrap();
+        .er_test()?;
 
     assert!(report.failed());
-    assert!(!report.timed_out);
 
     let executor = tokio::task::LocalSet::new();
 
@@ -855,38 +817,31 @@ async fn local_driver_loss() {
         .run_until(async {
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
-                    name: AktorName::new("local failure"),
-                    role: AktorNoRole,
+                    name: "local failure".into(),
                     kind: AktorKind::TokioLocal(&executor),
-                    closures: AktorClosures {
-                        start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-                        end: (),
+                    start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                    end: (),
+                    hooks: AktorHooks {
                         intervals: vec![],
-                        before_each: Some(
-                            (|_: &mut Counter, _: operation::Operation| {
-                                panic!("before died");
-                            })
-                            .into(),
-                        ),
-                        after_each: None,
+                        before_each: |_: &mut Counter, _: operation::Operation| {
+                            panic!("before died");
+                        },
+                        after_each: (),
                     },
-                    options: AktorNewOptions { capacity: 32 },
+                    capacity: 32,
                 },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    stuck: aktor::AktorGroupStuck::KeepRunning,
                 },
-            })
-            .await
-            .unwrap();
+            });
+            let (actors, _) = actors.await.er_test()?;
 
-            let report = tokio::select! {
-                report = actors.completion() => report,
-                _ = add(&actors.handles, 1) => panic!("failed actor replied"),
-            };
-            let failure = report.failure.unwrap();
-
-            assert!(failure.message.contains("before died"));
+            let error = er_assert_err!(add(&actors, 1).await);
+            let report = actors.wait_until_closed().await;
+            assert!(error.1.contains("before died"));
+            assert!(report.to_string().contains("before died"));
 
             struct Hook;
             impl Drop for Hook {
@@ -899,52 +854,54 @@ async fn local_driver_loss() {
                 let hook = Hook;
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
-                        name: AktorName::new("local hook drop"),
-                        role: aktors::Users,
+                        name: "local hook drop".into(),
                         kind: AktorKind::TokioLocal(&executor),
-                        closures: AktorClosures {
-                            start: async || Ok::<_, AktorSetupError>(85_u32),
-                            end: async move |_: u32| {
-                                if cleanup_fails {
-                                    Err(AktorCleanupError::new("primary cleanup failed", ()))
-                                } else {
-                                    Ok::<_, AktorCleanupError>(())
-                                }
-                            },
-                            intervals: vec![],
-                            before_each: Some(
-                                (move |_: &mut u32, _: operation::Operation| {
-                                    let _keep = &hook;
-                                })
-                                .into(),
-                            ),
-                            after_each: None,
+                        start: aktor::AktorStart::Ready(async || 85_u32),
+                        end: async move |_: u32| {
+                            if cleanup_fails {
+                                Err(((), String::from("primary cleanup failed")))
+                            } else {
+                                Ok(())
+                            }
                         },
-                        options: AktorNewOptions { capacity: 32 },
+                        hooks: AktorHooks {
+                            intervals: vec![],
+                            before_each: move |_: &mut u32, _: operation::Operation| {
+                                let _keep = &hook;
+                            },
+                            after_each: (),
+                        },
+                        capacity: 32,
                     },
-                    shutdown: |_| {},
-                    options: AktorOptions {
-                        shutdown_grace: Duration::from_secs(5),
+                    on_close: |_| {},
+                    grace: aktor::AktorGrace {
+                        duration: Duration::from_secs(5),
+                        stuck: aktor::AktorGroupStuck::KeepRunning,
                     },
-                })
-                .await
-                .unwrap();
+                });
+                let (actors, _) = actors.await.er_test()?;
 
-                let (_input, mut output) = user_count::latest(&actors.handles);
-                let report = actors.shutdown().await;
+                let (_input, mut output) = user_count::latest(&actors);
+                actors.close_now();
+                let report = actors.wait_until_closed().await;
 
                 assert!(report.failed());
 
-                let failure = report.failure.unwrap();
-
-                assert!(failure.message.contains(if cleanup_fails {
+                assert!(report.to_string().contains(if cleanup_fails {
                     "primary cleanup failed"
                 } else {
                     "hook drop died"
                 }));
-                use futures_util::FutureExt;
-                assert!(output.next().now_or_never().is_none());
+                er_assert_err!(
+                    output.next().await.er_test()?,
+                    aktor::local::AktorDeliveryError
+                );
+                assert!(output.next().await.is_none());
             }
+
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }

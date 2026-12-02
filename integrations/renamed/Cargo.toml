@@ -6,7 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+worker = ["actor/wasm_browser_worker_server"]
+
 [dependencies]
 actor = { package = "aktor", path = "../../aktor", default-features = false, features = ["macros", "tokio", "wasm_browser_workers"] }
 er = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

@@ -1,18 +1,29 @@
 use super::request::{ReadBody, WriteBody};
 use super::*;
 use crate::dispatch::{
-    CallOutput, OwnedState, Read, ReadCall, ReadOpaque, ReadState, Write, WriteCall, WriteOpaque,
-    WriteState,
+    CallOutput, OwnedState, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState,
 };
 use core::{future::Future, ops::AsyncFnOnce};
 
-impl<S: 'static, Role> ReadState<S, Role> for &Handle<S, Role> {
+impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> ReadState<S, Role>
+    for &Handle<S, Role, Member>
+{
     type Lease = OwnedState<S>;
 }
-impl<S: 'static, Role> WriteState<S, Role> for &Handle<S, Role> {
+impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> WriteState<S, Role>
+    for &Handle<S, Role, Member>
+{
     type Lease = OwnedState<S>;
 }
-impl<'a, S: 'static, I: 'static, O: 'static, Role> ReadCall<S, I, O, Role> for &'a Handle<S, Role> {
+impl<
+    'a,
+    S: 'static,
+    I: Send + 'static,
+    O: Send + 'static,
+    Role,
+    Member: Copy + Send + Sync + 'static,
+> ReadCall<S, I, O, Role> for &'a Handle<S, Role, Member>
+{
     type Request<Fut> = Request<'a, S, I, O, Role>;
 
     fn dispatch<F, Fut>(
@@ -29,8 +40,14 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role> ReadCall<S, I, O, Role> for &
         Request::new(self, operation, Box::new(ReadBody(function)), input)
     }
 }
-impl<'a, S: 'static, I: 'static, O: 'static, Role> WriteCall<S, I, O, Role>
-    for &'a Handle<S, Role>
+impl<
+    'a,
+    S: 'static,
+    I: Send + 'static,
+    O: Send + 'static,
+    Role,
+    Member: Copy + Send + Sync + 'static,
+> WriteCall<S, I, O, Role> for &'a Handle<S, Role, Member>
 {
     type Request<Fut> = Request<'a, S, I, O, Role>;
 
@@ -48,31 +65,9 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role> WriteCall<S, I, O, Role>
         Request::new(self, operation, Box::new(WriteBody(function)), input)
     }
 }
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Read<S, I, O, Role>
-    for &'a Handle<S, Role>
+impl<'a, S: 'static, I: Send + 'static, Role, Member: Copy + Send + Sync + 'static>
+    ReadOpaque<S, I, Role> for &'a Handle<S, Role, Member>
 {
-    type Request = Request<'a, S, I, O, Role>;
-
-    fn dispatch<F>(self, operation: Operation, function: F, input: I) -> Self::Request
-    where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-    {
-        Request::new(self, operation, Box::new(ReadBody(function)), input)
-    }
-}
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Write<S, I, O, Role>
-    for &'a Handle<S, Role>
-{
-    type Request = Request<'a, S, I, O, Role>;
-
-    fn dispatch<F>(self, operation: Operation, function: F, input: I) -> Self::Request
-    where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
-    {
-        Request::new(self, operation, Box::new(WriteBody(function)), input)
-    }
-}
-impl<'a, S: 'static, I: Send + 'static, Role> ReadOpaque<S, I, Role> for &'a Handle<S, Role> {
     type Output<Fut: Future>
         = Request<'a, S, I, <Fut::Output as CallOutput>::Output, Role>
     where
@@ -93,7 +88,9 @@ impl<'a, S: 'static, I: Send + 'static, Role> ReadOpaque<S, I, Role> for &'a Han
         Request::new(self, operation, Box::new(ReadBody(function)), input)
     }
 }
-impl<'a, S: 'static, I: Send + 'static, Role> WriteOpaque<S, I, Role> for &'a Handle<S, Role> {
+impl<'a, S: 'static, I: Send + 'static, Role, Member: Copy + Send + Sync + 'static>
+    WriteOpaque<S, I, Role> for &'a Handle<S, Role, Member>
+{
     type Output<Fut: Future>
         = Request<'a, S, I, <Fut::Output as CallOutput>::Output, Role>
     where

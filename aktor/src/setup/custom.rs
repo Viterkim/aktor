@@ -1,74 +1,161 @@
 use super::*;
+use crate::setup::arguments::LocalStart;
 use crate::{
-    AktorError, AktorRunner,
+    AktorInbox,
     local::{self, clock::AktorGroupClock},
-    message::LocalFuture,
 };
 use core::ops::AsyncFnOnce;
 
-impl<S: 'static, Start, Clock, Runner, Role, End, CM> AktorStart<CM>
-    for AktorNew<S, Start, kind::Custom<Clock, Runner>, Role, End>
+impl<S: 'static, Args: 'static, Start, Clock, Runner, End, EM: 'static, E, X, Before, After> Member
+    for AktorNew<
+        S,
+        AktorStart<Start, Args>,
+        kind::Custom<Clock, Runner>,
+        End,
+        (EM, E),
+        Before,
+        After,
+    >
 where
+    Before: crate::setup::closures::EachHook<
+            <kind::Custom<Clock, Runner> as crate::setup::AktorMode>::Each<S>,
+        >,
+    After: crate::setup::closures::EachHook<
+            <kind::Custom<Clock, Runner> as crate::setup::AktorMode>::Each<S>,
+        >,
     Clock: AktorGroupClock,
-    Start: AsyncFnOnce() -> Result<S, crate::AktorSetupError> + 'static,
-    End: crate::setup::closures::AktorEndCall<S, CM> + 'static,
-    Runner: for<'a> AsyncFnOnce(AktorRunner<'a, S, 0, ()>) -> Result<(), AktorError> + 'static,
+    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
+    X: Into<(E, String)> + 'static,
+    E: 'static,
+    End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
+    End::Error: 'static,
+    Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> Result<(), (local::RunnerError, String)>
+        + 'static,
 {
+    type Inputs = Args;
+
+    type Dependency = Self::Handles;
+    type Membership = crate::setup::AktorGroupMember;
     type Group = local::AktorGroup<Clock>;
-    type Handles = local::Handle<S, 0, (), Role, Clock>;
-    type Startup = LocalFuture<'static, Result<Self::Handles, AktorStartError>>;
+    type Error = E;
+    type Handles = local::Handle<S, (), Clock, End::Error>;
+    type Opened = ();
+    type Pending = Self::Handles;
+}
 
-    fn begin(&self, group: &mut Self::Group) -> Result<(), AktorSetupError> {
-        let driver = group.listen()?;
-
-        (self.kind.spawn)(Box::pin(async move {
-            driver.await;
-        }))
+impl<S: 'static, Args: 'static, Start, Clock, Runner, End, EM: 'static, E, X, Before, After> Launch
+    for AktorNew<
+        S,
+        AktorStart<Start, Args>,
+        kind::Custom<Clock, Runner>,
+        End,
+        (EM, E),
+        Before,
+        After,
+    >
+where
+    Before: crate::setup::closures::EachHook<
+            <kind::Custom<Clock, Runner> as crate::setup::AktorMode>::Each<S>,
+        >,
+    After: crate::setup::closures::EachHook<
+            <kind::Custom<Clock, Runner> as crate::setup::AktorMode>::Each<S>,
+        >,
+    Clock: AktorGroupClock,
+    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
+    X: Into<(E, String)> + 'static,
+    E: 'static,
+    End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
+    End::Error: 'static,
+    Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> Result<(), (local::RunnerError, String)>
+        + 'static,
+{
+    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
+        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
     }
 
-    fn start_in(self, context: AktorStartContext<Self::Group>) -> Self::Startup {
+    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
+        false
+    }
+
+    fn actor_name(&self, _: GroupCreation) -> &str {
+        &self.name
+    }
+
+    fn dependency(
+        _: GroupCreation,
+        pending: &<Self as Member>::Pending,
+    ) -> <Self as Member>::Dependency {
+        pending.clone()
+    }
+
+    fn opened(
+        _: GroupCreation,
+        handle: <Self as Member>::Pending,
+    ) -> crate::setup::group::OpenResult<Self> {
+        Ok((handle, ()))
+    }
+
+    fn begin(
+        &self,
+        _: GroupCreation,
+        group: &mut local::AktorGroup<Clock>,
+    ) -> ErResult<(), AktorStartReason> {
+        group.spawn_driver(self.kind.spawn.clone())
+    }
+
+    fn closed(
+        _: GroupCreation,
+        name: &str,
+        group: &local::AktorGroup<Clock>,
+    ) -> <Self as Member>::Handles {
+        super::driven::closed_handle(name, group)
+    }
+
+    fn launch(
+        self,
+        mut context: AktorStartContext<local::AktorGroup<Clock>>,
+        inputs: Args,
+    ) -> AktorLaunch<Self> {
+        let this = pair_start!(
+            self,
+            inputs,
+            context,
+            local_call,
+            crate::setup::impls::pair_start,
+            EM
+        );
+
         let kind::Custom {
             spawn,
             runner,
             clock,
-        } = self.kind;
-
-        let AktorClosures {
-            start,
-            end,
-            intervals,
-            before_each,
-            after_each,
-        } = self.closures;
+        } = this.kind;
 
         let setup = AktorNew {
-            name: self.name,
-            role: AktorNoRole,
+            name: this.name,
             kind: kind::Custom {
                 spawn: spawn.clone(),
                 runner: (),
                 clock,
             },
-            closures: AktorClosures {
-                start,
-                end,
-                intervals: intervals
+            start: this.start,
+            end: this.end,
+            hooks: AktorHooks {
+                intervals: this
+                    .hooks
+                    .intervals
                     .into_iter()
                     .map(|interval| AktorInterval {
                         every: interval.every,
                         run: interval.run,
                     })
                     .collect(),
-                before_each,
-                after_each,
+                before_each: this.hooks.before_each,
+                after_each: this.hooks.after_each,
             },
-            options: self.options,
+            capacity: this.capacity,
         };
 
-        Box::pin(async move {
-            super::driven::start_custom(setup, context, move |future| spawn(future), runner)
-                .await
-                .map(local::Handle::with_role)
-        })
+        super::driven::launch_custom(setup, context, move |future| spawn(future), runner)
     }
 }

@@ -1,50 +1,37 @@
+#[cfg(any(aktor_shared_group, feature = "local"))]
+mod error;
+#[cfg(aktor_dedicated)]
+mod native;
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub(crate) use error::consumed;
+#[cfg(aktor_dedicated)]
+pub use native::*;
+
 use alloc::boxed::Box;
 use core::{future::Future, pin::Pin};
-use er::Er;
-
-mod error;
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
-mod native;
-#[doc(hidden)]
-pub use error::consumed;
-#[cfg(any(
-    any(
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm"))
-    ),
-    feature = "local"
-))]
-#[doc(hidden)]
-pub use error::stopped;
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
-pub use native::*;
+use er::*;
 
 #[derive(Clone, Copy, Er, PartialEq, Eq)]
 pub enum AktorStateError {
     NotStarted,
-    InvalidCapacity,
+    ZeroCapacity,
+    CapacityTooLarge,
     Closed,
 }
 
 pub type AktorStateResult<T> = Result<T, AktorStateError>;
 
-#[cfg_attr(feature = "transport", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Er, PartialEq, Eq)]
-pub enum CallError {
-    NotAdmitted,
-    Discarded,
-    OutcomeUnknown,
-}
+#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+pub use crate::delivery::{
+    RemoteCause, RemoteDeliveryCause, RemoteDeliveryError, RemoteOutcome, RemoteRejection,
+};
 
 pub type LocalFuture<'a, O> = Pin<Box<dyn Future<Output = O> + 'a>>;
 
-#[doc(hidden)]
-pub fn boxed<'a, F: Future + 'a>(future: F) -> LocalFuture<'a, F::Output> {
-    Box::pin(future)
-}
+#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+/// A Unix remote server translates failed delivery into a peer response.
+pub type ForwardError = (
+    (crate::delivery::RemoteDeliveryError, alloc::string::String),
+    Option<crate::FailureId>,
+);

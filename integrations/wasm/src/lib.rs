@@ -9,6 +9,8 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+#[path = "../../../aktor/tests/support/local_group.rs"]
+mod manual;
 struct State {
     text: String,
 }
@@ -16,12 +18,15 @@ struct State {
 struct Line(String);
 
 #[derive(Er)]
+pub struct CheckErr(pub &'static str);
+
+#[derive(Er)]
 struct AppendErr;
 
-#[aktor]
+#[aktor(latest)]
 async fn append(state: &mut State, line: Line) -> ErResult<String, AppendErr> {
     if line.0.is_empty() {
-        er_bail!(AppendErr);
+        er_bail!(());
     }
 
     state.text.push_str(&line.0);
@@ -33,10 +38,11 @@ async fn hold(
     state: &mut State,
     started: Rc<Signal<NoopRawMutex, ()>>,
     release: Rc<Signal<NoopRawMutex, ()>>,
-) -> ErResult<String, AppendErr> {
+) -> String {
     started.signal(());
     release.wait().await;
-    append(state, Line("a".into())).await
+    state.text.push('a');
+    state.text.clone()
 }
 
 async fn yield_once() {
@@ -71,128 +77,150 @@ impl embassy_time_driver::Driver for Clock {
 #[cfg(target_family = "wasm")]
 embassy_time_driver::time_driver_impl!(static CLOCK:Clock=Clock);
 
-async fn listening() -> Result<(), &'static str> {
-    let mut actors = embassy::AktorGroup::new();
-    let kill = actors.killswitch();
-    let closing = actors
-        .listen_with(async |_| Ok::<_, AktorError>(()))
-        .map_err(|_| "listener")?;
-    let setup = async || {
-        Ok::<_, AktorError>(State {
+fn lines(
+    name: &str,
+    end: impl AsyncFnOnce(State) + 'static,
+) -> impl embassy::AktorDefinition<embassy::Handle<State, ()>> {
+    AktorNew {
+        name: name.into(),
+        kind: AktorKind::EmbassyLocal(|_| Err(((), "group driver already running".into()))),
+        start: AktorStart::Ready(async || State {
             text: String::new(),
-        })
-    };
+        }),
+        end,
+        hooks: AktorHooks::NONE,
+        capacity: 1,
+    }
+}
 
-    let cleanup = async |_| Ok::<_, AktorError>(());
-    let mut args = AktorArgs::new("lines", setup, cleanup);
-
-    args.capacity = 1;
-
-    let actor = actors.spawn::<State, 1, ()>(args).map_err(|_| "actor")?;
+async fn listening(
+    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+) -> ErResult<(), CheckErr> {
+    let (opening, closing) = manual::launch(
+        lines("lines", async |_| ()),
+        core::time::Duration::from_secs(5),
+        async |_| (),
+        #[cfg(target_family = "wasm")]
+        producer,
+    );
     let work = async {
+        let (actors, _) = opening.await.er("start listener")?;
+        let actor = actors.1.clone();
         let value = append(&actor, Line("ordinary startup".into()))
             .await
-            .unwrap_report();
+            .er("listener delivery")
+            .and_then(|result| result.er("listener append"));
 
-        drop(actors);
+        actors.close_now();
+        let report = actors.wait_until_closed().await;
+        assert!(!report.failed(), "{report}");
         value
     };
 
     let (report, value) = join(closing, work).await;
 
-    if !kill.is_stopping() {
-        return Err("dropped group did not close");
-    }
-
-    if report.failed() || value != "ordinary startup" || report.actors.len() != 1 {
-        return Err("listener shutdown");
+    if report.er("listener callback")?.failed() || value? != "ordinary startup" {
+        er_bail!("listener shutdown");
     }
 
     Ok(())
 }
 
-async fn grouped() -> Result<(), &'static str> {
+async fn grouped(
+    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+) -> ErResult<(), CheckErr> {
     let cleaned = Rc::new(Cell::new(false));
     let cleanup = cleaned.clone();
-    let value = embassy::AktorGroup::new()
-        .run(
-            async move |group| {
-                let actor = group
-                    .spawn::<State, 1, ()>(AktorArgs {
-                        name: "lines".into(),
-                        capacity: 1,
-                        setup: async || {
-                            Ok(State {
-                                text: String::new(),
-                            })
-                        },
-                        cleanup: async move |_| {
-                            cleanup.set(true);
-                            Ok(())
-                        },
-                    })
-                    .unwrap();
 
-                let (sender, mut results) = append::latest(&actor);
+    let (opening, closing) = manual::launch(
+        lines("lines", async move |_| cleanup.set(true)),
+        core::time::Duration::from_secs(5),
+        async |_| (),
+        #[cfg(target_family = "wasm")]
+        producer,
+    );
+    let work = async {
+        let (group, _) = opening.await.er("start grouped actor")?;
+        let actor = group.1.clone();
+        let value = async {
+            let (sender, mut results) = append::latest(&actor);
 
-                sender.send(Line("b".into()));
-                sender.send(Line("c".into()));
-                drop(sender);
-                assert_eq!(results.next().await.unwrap().unwrap_report(), "c");
-                assert!(results.next().await.is_none());
-                Ok::<_, AktorError>(17)
-            },
-            async |_| Ok::<_, AktorError>(()),
-        )
-        .await
-        .map_err(|_| "local group")?;
+            sender.send(Line("b".into()));
+            sender.send(Line("c".into()));
+            drop(sender);
+            assert_eq!(
+                results
+                    .next()
+                    .await
+                    .er("latest ended")?
+                    .er("latest delivery")?
+                    .er("latest append")?,
+                "c"
+            );
+            assert!(results.next().await.is_none());
+            ErOk::<_, CheckErr>(17)
+        }
+        .await;
 
-    if value != Some(17) || !cleaned.get() {
-        return Err("local group cleanup");
+        group.close_now();
+        value
+    };
+    let (report, value) = join(closing, work).await;
+
+    if report.er("group callback")?.failed() {
+        er_bail!("local group");
     }
 
-    let timed = embassy::AktorGroup::with_grace(core::time::Duration::from_micros(10))
-        .run(
-            async |group| {
-                let actor = group
-                    .spawn::<State, 1, ()>(AktorArgs {
-                        name: "stuck cleanup".into(),
-                        capacity: 1,
-                        setup: async || {
-                            Ok(State {
-                                text: String::new(),
-                            })
-                        },
-                        cleanup: async |_| {
-                            core::future::pending::<()>().await;
-                            Ok(())
-                        },
-                    })
-                    .unwrap();
+    if value? != 17 || !cleaned.get() {
+        er_bail!("local group cleanup");
+    }
 
-                append(&actor, Line("a".into())).await.unwrap_report();
-                Ok::<_, AktorError>(())
-            },
-            async |_| Ok::<_, AktorError>(()),
-        )
-        .await
-        .err()
-        .ok_or("group timeout")?;
+    let (opening, closing) = manual::launch(
+        lines("stuck cleanup", async |_| core::future::pending().await),
+        core::time::Duration::from_micros(10),
+        async |_| (),
+        #[cfg(target_family = "wasm")]
+        producer,
+    );
+    let work = async {
+        let (group, _) = opening.await.er("start grouped actor")?;
+        let actor = group.1.clone();
+        let result = async {
+            append(&actor, Line("a".into()))
+                .await
+                .er("timeout delivery")?
+                .er("timeout append")?;
+            ErOk::<_, CheckErr>(())
+        }
+        .await;
 
-    if !timed.report.timed_out {
-        return Err("group timeout outcome");
+        group.close_now();
+        result
+    };
+    let (timed, result) = join(closing, work).await;
+    result?;
+
+    if !timed.er("timeout callback")?.failed() {
+        er_bail!("group timeout outcome");
     }
 
     Ok(())
 }
 
-async fn timeout_limits() -> Result<(), &'static str> {
+async fn timeout_limits(
+    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+) -> ErResult<(), CheckErr> {
     while embassy_time::Instant::now().as_ticks() == 0 {
         yield_once().await;
     }
 
-    let (actor, owner) = embassy::channel::<State, 1, ()>().map_err(|_| "timeout channel")?;
-    let mut reply = append::request(&actor, Line("kept".into())).send().await;
+    let (actor, owner) = aktor::local::channel::<State, (), aktor::local::clock::Embassy>(
+        1,
+        #[cfg(target_family = "wasm")]
+        producer,
+    )
+    .er("channel")?;
+    let mut reply = append(&actor, Line("kept".into())).send().await.unwrap();
     let mut context = Context::from_waker(Waker::noop());
 
     let mut request =
@@ -200,7 +228,7 @@ async fn timeout_limits() -> Result<(), &'static str> {
 
     for _ in 0..2 {
         if request.as_mut().poll(&mut context).is_ready() {
-            return Err("huge request timeout expired");
+            er_bail!("huge request timeout expired");
         }
     }
 
@@ -210,7 +238,7 @@ async fn timeout_limits() -> Result<(), &'static str> {
 
     for _ in 0..2 {
         if timeout.as_mut().poll(&mut context).is_ready() {
-            return Err("huge reply timeout expired");
+            er_bail!("huge reply timeout expired");
         }
     }
 
@@ -228,23 +256,23 @@ async fn timeout_limits() -> Result<(), &'static str> {
         let mut timeout = Box::pin(reply.timeout(duration));
 
         if timeout.as_mut().poll(&mut context).is_ready() {
-            return Err("positive timeout expired on first poll");
+            er_bail!("positive timeout expired on first poll");
         }
 
         TICKS.fetch_add(ticks - 1, std::sync::atomic::Ordering::Relaxed);
 
         if timeout.as_mut().poll(&mut context).is_ready() {
-            return Err("positive timeout lost its clock tick");
+            er_bail!("positive timeout lost its clock tick");
         }
 
         TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let Poll::Ready(Err(error)) = timeout.as_mut().poll(&mut context) else {
-            return Err("positive timeout did not expire");
+            er_bail!("positive timeout did not expire");
         };
 
-        if !error.admitted {
-            return Err("reply admission lost");
+        if error.duration != duration {
+            er_bail!("reply timeout lost its duration");
         }
     }
 
@@ -252,20 +280,20 @@ async fn timeout_limits() -> Result<(), &'static str> {
         .timeout(std::time::Duration::ZERO)
         .await
         .err()
-        .ok_or("zero request timeout")?;
+        .er("zero request timeout")?;
 
-    if error.admitted {
-        return Err("full request was admitted");
+    if !error.duration.is_zero() {
+        er_bail!("expected a zero timeout");
     }
 
     let error = reply
         .timeout(std::time::Duration::ZERO)
         .await
         .err()
-        .ok_or("zero reply timeout")?;
+        .er("zero reply timeout")?;
 
-    if !error.admitted {
-        return Err("reply was not admitted");
+    if !error.duration.is_zero() {
+        er_bail!("expected a zero timeout");
     }
 
     drop(reply);
@@ -279,16 +307,18 @@ async fn timeout_limits() -> Result<(), &'static str> {
                 if state.text == "kept" {
                     Ok(())
                 } else {
-                    Err(AktorCleanupError::new("timed out operation was lost", ()))
+                    Err(((), "timed out operation was lost".into()))
                 }
             },
         )
         .await
-        .map_err(|_| "timeout ownership")?;
+        .er("timeout ownership")?;
     Ok(())
 }
 
-async fn local_setup() -> Result<(), &'static str> {
+async fn local_setup(
+    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+) -> ErResult<(), CheckErr> {
     use aktor::message::LocalFuture;
 
     let tasks: Rc<RefCell<Vec<LocalFuture<'static, ()>>>> = Rc::new(RefCell::new(Vec::new()));
@@ -297,39 +327,29 @@ async fn local_setup() -> Result<(), &'static str> {
     let ended = cleaned.clone();
     let work = async move {
         let actors = aktor_start(AktorSetup {
+            #[cfg(target_family = "wasm")]
+            producer,
             actors: AktorNew {
-                name: AktorName::new("host executor"),
-                role: AktorNoRole,
-                kind: AktorKind::Local::<local::clock::Embassy>(move |future| {
+                name: "host executor".into(),
+                kind: AktorKind::Local::<local::clock::Embassy, _, _>(move |future| {
                     spawner.borrow_mut().push(future);
-                    Ok(())
+                    Ok::<(), ((), String)>(())
                 }),
-                closures: AktorClosures {
-                    start: async || {
-                        Ok::<_, AktorSetupError>(State {
-                            text: String::new(),
-                        })
-                    },
-
-                    end: async move |_: State| {
-                        ended.set(true);
-                        Ok::<_, AktorCleanupError>(())
-                    },
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
+                start: AktorStart::Ready(async || State {
+                    text: String::new(),
+                }),
+                end: async move |_: State| {
+                    ended.set(true);
                 },
-                options: AktorNewOptions { capacity: 32 },
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             },
-            shutdown: |_| {},
-            options: AktorOptions {
-                shutdown_grace: core::time::Duration::from_secs(5),
-            },
-        })
-        .await
-        .map_err(|_| "host setup")?;
+            on_close: |_| {},
+            grace: core::time::Duration::from_secs(5),
+        });
+        let (actors, _) = actors.await.er("host setup")?;
 
-        let (input, mut output) = append::latest(&actors.handles);
+        let (input, mut output) = append::latest(&actors);
 
         input.send(Line("a".into()));
         input.send(Line("b".into()));
@@ -337,28 +357,31 @@ async fn local_setup() -> Result<(), &'static str> {
         let latest = output
             .next()
             .await
-            .ok_or("host latest ended")?
-            .unwrap_report();
+            .er("host latest ended")?
+            .er("host latest delivery")?
+            .er("host latest append")?;
 
         if latest != "b" {
-            return Err("host latest input");
+            er_bail!("host latest input");
         }
 
-        if append(&actors.handles, Line("c".into()))
+        if append(&actors, Line("c".into()))
             .await
-            .unwrap_report()
+            .er("host delivery")?
+            .er("host append")?
             != "bc"
         {
-            return Err("host ordinary input");
+            er_bail!("host ordinary input");
         }
 
-        let report = actors.shutdown().await;
+        actors.close_now();
+        let report = actors.wait_until_closed().await;
 
-        if report.failed() || report.actors[0].kind != Some(AktorExecution::Local) {
-            return Err("host cleanup report");
+        if report.failed() {
+            er_bail!("host cleanup report");
         }
 
-        Ok(())
+        ErOk::<_, CheckErr>(())
     };
 
     let mut work = Box::pin(work);
@@ -374,17 +397,34 @@ async fn local_setup() -> Result<(), &'static str> {
     .await?;
 
     if !cleaned.get() {
-        return Err("host cleanup");
+        er_bail!("host cleanup");
     }
 
     Ok(())
 }
 
-async fn exercise() -> Result<(), &'static str> {
-    local_setup().await?;
-    timeout_limits().await?;
+async fn exercise(
+    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+) -> ErResult<(), CheckErr> {
+    local_setup(
+        #[cfg(target_family = "wasm")]
+        producer,
+    )
+    .await?;
+    timeout_limits(
+        #[cfg(target_family = "wasm")]
+        producer,
+    )
+    .await?;
 
-    let (actor, owner) = embassy::channel::<State, 1, &'static str>().map_err(|_| "channel")?;
+    let (actor, owner) =
+        aktor::local::channel::<State, &'static str, aktor::local::clock::Embassy>(
+            1,
+            #[cfg(target_family = "wasm")]
+            producer,
+        )
+        .er("channel")?;
+    let opening = owner.startup();
     let cleaned = Rc::new(Cell::new(false));
     let cleanup = cleaned.clone();
     let run = owner.run_with(
@@ -402,120 +442,132 @@ async fn exercise() -> Result<(), &'static str> {
     );
 
     let client = async {
-        actor.ready().await.map_err(|_| "setup")?;
+        opening.await.er("setup")?;
 
-        let error = append(&actor, Line(String::new()))
+        let AppendErr = append(&actor, Line(String::new()))
             .await
+            .unwrap()
             .err()
-            .ok_or("domain error")?;
-
-        if !error.er_report_string().contains("AppendErr") {
-            return Err("diagnostics");
-        }
+            .er("domain error")?
+            .top;
 
         let started = Rc::new(Signal::new());
         let release = Rc::new(Signal::new());
-        let running = hold::request(&actor, started.clone(), release.clone())
+        let running = hold(&actor, started.clone(), release.clone())
             .send()
-            .await;
+            .await
+            .unwrap();
 
         started.wait().await;
 
-        drop(append::request(&actor, Line("b".into())).send().await);
+        drop(append(&actor, Line("b".into())).send().await.unwrap());
 
-        let waiting = append::request(&actor, Line("c".into()));
+        let waiting = append(&actor, Line("c".into()));
 
         release.signal(());
 
-        if running.await.map_err(|_| "running call")? != "a" {
-            return Err("running output");
+        if running.await.er("running call")? != "a" {
+            er_bail!("running output");
         }
 
-        if waiting.send().await.await.map_err(|_| "queued call")? != "abc" {
-            return Err("queued output");
+        if waiting
+            .send()
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+            .er("queued call")?
+            != "abc"
+        {
+            er_bail!("queued output");
         }
 
-        let last = append::request(&actor, Line("d".into())).send().await;
+        let last = append(&actor, Line("d".into())).send().await.unwrap();
         let completed = actor.shutdown();
-        let observer = completed.new_observer();
+        let observer = completed.clone();
 
         drop(actor);
 
-        if last.await.map_err(|_| "last call")? != "abcd" {
-            return Err("last output");
+        if last.await.unwrap().er("last call")? != "abcd" {
+            er_bail!("last output");
         }
 
-        (&completed).await.map_err(|_| "borrowed completion")?;
-        observer.await.map_err(|_| "completion observer")?;
-        completed.await.map_err(|_| "completion")?;
-        Ok(())
+        if let Err((error, report)) = (&completed).await {
+            er_bail!("borrowed completion", (error.without_data(), report));
+        }
+        if let Err((error, report)) = observer.await {
+            er_bail!("completion observer", (error.without_data(), report));
+        }
+        if let Err((error, report)) = completed.await {
+            er_bail!("completion", (error.without_data(), report));
+        }
+        ErOk::<_, CheckErr>(())
     };
 
     let (owner, client) = join(run, client).await;
 
-    owner.map_err(|_| "owner")?;
+    owner.er("owner")?;
     client?;
 
     if !cleaned.get() {
-        return Err("cleanup");
+        er_bail!("cleanup");
     }
 
-    let (actor, owner) =
-        embassy::channel::<State, 1, ErTree<AppendErr>>().map_err(|_| "cleanup channel")?;
-    let completion = actor.shutdown();
+    let (actor, owner) = aktor::local::channel::<State, AppendErr, aktor::local::clock::Embassy>(
+        1,
+        #[cfg(target_family = "wasm")]
+        producer,
+    )
+    .er("channel")?;
+    let completion = owner.completion();
+    drop(actor.shutdown());
     let result = owner
         .run(
             State {
                 text: String::new(),
             },
-            async |_| {
-                let tree = ErTree::new(AppendErr, ["backup folder is read only"]);
-
-                Err(AktorCleanupError {
-                    diagnostics: tree.er_report_string(),
-                    data: tree,
-                })
-            },
+            async |_| er_bail!(AppendErr, "backup folder is read only"),
         )
         .await;
 
-    let error = result.err().ok_or("cleanup failure")?;
+    let (_, report) = result.err().er("cleanup failure")?;
 
-    if !format!("{error:#}").contains("backup folder is read only") {
-        return Err("cleanup diagnostics");
+    if !report.contains("backup folder is read only") {
+        er_bail!("cleanup diagnostics");
     }
 
-    let typed = completion
-        .wait_with_data()
-        .await
-        .err()
-        .ok_or("typed cleanup observation")?;
-    let embassy::OwnerFailure::Cleanup(cleanup) = &*typed.error else {
-        return Err("cleanup kind");
+    let (typed, _) = (&completion).await.err().er("typed cleanup observation")?;
+    let embassy::OwnerError::Cleanup(AppendErr) = &*typed.cause else {
+        er_bail!("cleanup kind");
     };
 
-    if cleanup.data.er_snapshot().entries.len() != 2 {
-        return Err("cleanup structure");
+    let (observed, _) = (&completion).await.err().er("cleanup observation")?;
+
+    if !Rc::ptr_eq(&typed.cause, &observed.cause) {
+        er_bail!("retained cleanup failure");
     }
 
-    let observed = completion
-        .wait_with_data()
-        .await
-        .err()
-        .ok_or("cleanup observation")?;
-
-    if !Rc::ptr_eq(&typed.error, &observed.error) {
-        return Err("retained cleanup failure");
-    }
-
-    listening().await?;
-    grouped().await?;
+    listening(
+        #[cfg(target_family = "wasm")]
+        producer,
+    )
+    .await?;
+    grouped(
+        #[cfg(target_family = "wasm")]
+        producer,
+    )
+    .await?;
     Ok(())
 }
 
 #[cfg(target_family = "wasm")]
-pub fn check() -> Result<(), &'static str> {
-    let mut exercise = Box::pin(exercise());
+pub fn check(
+    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+) -> ErResult<(), CheckErr> {
+    let mut exercise = Box::pin(exercise(
+        #[cfg(target_family = "wasm")]
+        producer,
+    ));
     let mut context = Context::from_waker(Waker::noop());
 
     for _ in 0..128 {
@@ -527,11 +579,11 @@ pub fn check() -> Result<(), &'static str> {
         }
     }
 
-    Err("executor did not finish")
+    er_bail!("executor did not finish")
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn check() -> Result<(), &'static str> {
+pub fn check() -> ErResult<(), CheckErr> {
     use std::{
         sync::Arc,
         task::Wake,
@@ -549,7 +601,10 @@ pub fn check() -> Result<(), &'static str> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let waker = Waker::from(Arc::new(Wakeup(thread::current())));
     let mut context = Context::from_waker(&waker);
-    let mut exercise = Box::pin(exercise());
+    let mut exercise = Box::pin(exercise(
+        #[cfg(target_family = "wasm")]
+        producer,
+    ));
 
     loop {
         if let Poll::Ready(result) = exercise.as_mut().poll(&mut context) {
@@ -559,7 +614,7 @@ pub fn check() -> Result<(), &'static str> {
         let remaining = deadline.saturating_duration_since(Instant::now());
 
         if remaining.is_zero() {
-            return Err("executor did not finish");
+            er_bail!("executor did not finish");
         }
 
         thread::park_timeout(remaining);
@@ -568,16 +623,24 @@ pub fn check() -> Result<(), &'static str> {
 
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
-pub extern "C" fn aktor_check() -> u32 {
-    u32::from(check().is_err())
+pub extern "C" fn aktor_check(high: u64, low: u64) -> u32 {
+    let Some(producer) = core::num::NonZeroU128::new((u128::from(high) << 64) | u128::from(low))
+    else {
+        return 1;
+    };
+    u32::from(check(producer).is_err())
 }
 
 #[cfg(test)]
 mod tests {
+    use er::*;
+
     #[test]
-    fn local() {
+    fn local() -> ErTest {
         for _ in 0..4 {
-            assert_eq!(super::check(), Ok(()));
+            super::check()?;
         }
+
+        Ok(())
     }
 }

@@ -1,6 +1,7 @@
-use actor::listener::spawn_local;
 use actor::*;
+#[cfg(not(target_family = "wasm"))]
 use er::*;
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 #[derive(Default)]
@@ -22,20 +23,64 @@ pub struct Update {
     pub cached: String,
 }
 
-#[aktor(data)]
+#[cfg(any(not(target_family = "wasm"), feature = "worker"))]
+mod storage {
+    pub fn increment(state: &mut super::State, by: usize) {
+        state.value += by;
+    }
+}
+
+#[aktor(worker, latest)]
 pub async fn update(state: &mut State, input: Update) -> Update {
-    state.value += input.by;
+    storage::increment(state, input.by);
     Update {
         by: state.value,
         cached: input.cached,
     }
 }
 
-#[derive(Er)]
-struct MainError;
+impl AktorWorkerContract for State {
+    type State = Self;
+    type Role = ();
+    type Config = ();
+    type Ready = ();
+    type StartError = ();
+    type EndError = ();
+}
 
+#[cfg(target_family = "wasm")]
+#[aktor]
+async fn local_count(value: &mut u32) -> u32 {
+    *value += 1;
+    *value
+}
+
+#[cfg(target_family = "wasm")]
+pub async fn call_page(worker: &worker::Worker<State>, input: Update) {
+    assert_eq!(local_count(&mut 0).await, 1);
+    let (sender, _) = update(worker, input).latest();
+    let sender: update::Sender = sender;
+    sender.send(Update {
+        by: 1,
+        cached: String::new(),
+    });
+    add(worker, 1).await;
+}
+
+#[cfg(target_family = "wasm")]
+pub async fn update_runner(
+    runner: &AktorRunner<worker::Worker<State>>,
+    input: Update,
+) -> Result<Update, AktorRunnerEnded> {
+    update(runner, input).await
+}
+
+#[cfg(target_family = "wasm")]
+fn main() {}
+
+#[cfg(not(target_family = "wasm"))]
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), ErReport<MainError>> {
+async fn main() -> ErMain {
     let operations = actor::worker::Operations::for_actor::<State, ()>();
 
     assert_eq!(operations.0.len(), 2);
@@ -65,63 +110,46 @@ async fn main() -> Result<(), ErReport<MainError>> {
         }
     );
 
-    let executor = tokio::task::LocalSet::new();
+    let actors = actor::aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "named counter".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
+            },
+            start: actor::AktorStart::Ready(async || State::default()),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 32,
+        },
+        on_close: |_| {},
+        grace: actor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: actor::AktorGroupStuck::KeepRunning,
+        },
+    });
+    let (actors, _) = actors.await.er(())?;
 
-    executor
-        .run_until(async {
-            let (state, actor) = spawn_local(&executor, State::default(), 8).er(())?;
+    assert_eq!(add(&actors, 85).await, 85);
 
-            assert_eq!(add(&state, 2).await, 2);
+    let input = Update {
+        by: 1,
+        cached: "kept locally".into(),
+    };
+    assert_eq!(
+        update(&actors, input.clone()).await,
+        Update {
+            by: 86,
+            cached: input.cached.clone()
+        }
+    );
 
-            drop(state);
-            actor.await.er(())?;
+    let (sender, mut results) = update(&actors, input).latest();
+    assert_eq!(results.next().await.unwrap().by, 87);
+    drop((sender, results));
 
-            let actors = actor::aktor_start(AktorSetup {
-                actors: aktor_setups! {
-                    counter: AktorNew {
-                        name: AktorName::new("named counter"),
-                        role: AktorNoRole,
-                        kind: AktorKind::TokioTask,
-                        closures: AktorClosures {
-                            start: async || Ok::<_, AktorSetupError>(State::default()),
+    actors.close_now();
+    assert!(!actors.wait_until_closed().await.failed());
 
-                            end: (),
-                            intervals: vec![],
-                            before_each: None,
-                            after_each: None,
-                        },
-                        options: AktorNewOptions { capacity: 32 },
-                    },
-                },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
-                },
-            })
-            .await
-            .er(())?;
-
-            assert_eq!(add(&actors.handles.counter, 85).await, 85);
-
-            let input = Update {
-                by: 1,
-                cached: "kept locally".into(),
-            };
-            assert_eq!(
-                update(&actors.handles.counter, input.clone()).await,
-                Update {
-                    by: 86,
-                    cached: input.cached.clone()
-                }
-            );
-
-            let (sender, mut results) = update(&actors.handles.counter, input).latest();
-            assert_eq!(results.next().await.unwrap().by, 87);
-            drop((sender, results));
-
-            assert!(!actors.shutdown().await.failed());
-
-            Ok(())
-        })
-        .await
+    Ok(())
 }
