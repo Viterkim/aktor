@@ -1,24 +1,41 @@
-pub use crate::local::{
-    AktorArgs, Completion, LatestResults, LatestSender, Owner, OwnerError, OwnerFailure,
-    ShutdownReport,
-};
-use crate::{local, message::AktorStateError};
+use crate::local;
+pub use crate::local::{AktorShutdownReport, LatestResults, LatestSender, OwnerError};
+pub use crate::local::{Completion, Owner};
+use crate::setup::{Member, group::Launch};
 
 pub type AktorGroup = local::AktorGroup<local::clock::Embassy>;
-pub type GroupCompletion = local::GroupCompletion<local::clock::Embassy>;
-pub type KillSwitch = local::KillSwitch<local::clock::Embassy>;
 
-pub type Handle<S, const N: usize, E = core::convert::Infallible, Role = ()> =
-    local::Handle<S, N, E, Role, local::clock::Embassy>;
-pub type WeakHandle<S, const N: usize, E = core::convert::Infallible, Role = ()> =
-    local::WeakHandle<S, N, E, Role, local::clock::Embassy>;
-pub type Request<'a, S, const N: usize, E, O, Role = ()> =
-    local::Request<'a, S, N, E, O, Role, local::clock::Embassy>;
-pub type Reply<O> = local::Reply<O, local::clock::Embassy>;
-pub type Channel<S, const N: usize, E = core::convert::Infallible> =
-    local::Channel<S, N, E, local::clock::Embassy>;
-
-/// Capacity bounds queued work. One operation can also be running.
-pub fn channel<S, const N: usize, E>() -> Result<Channel<S, N, E>, AktorStateError> {
-    local::channel_with_clock::<S, N, E, local::clock::Embassy>(N)
+/// Return a sensor or other Embassy actor setup from a helper.
+pub trait AktorDefinition<Handle, E = core::convert::Infallible, O = (), Args = (), Path = ()>:
+    Member<
+        Inputs = Args,
+        Membership: crate::setup::MainMembers,
+        Group = AktorGroup,
+        Handles = Handle,
+        Dependency = Handle,
+        Opened = O,
+        Error = E,
+    > + Launch<Path>
+{
 }
+impl<T, Handle, E, O, Args, Path> AktorDefinition<Handle, E, O, Args, Path> for T where
+    T: Member<
+            Inputs = Args,
+            Membership: crate::setup::MainMembers,
+            Group = AktorGroup,
+            Handles = Handle,
+            Dependency = Handle,
+            Opened = O,
+            Error = E,
+        > + Launch<Path>
+{
+}
+
+pub type Handle<S, Role = (), End = core::convert::Infallible, Member = crate::ActorId> =
+    local::Handle<S, Role, local::clock::Embassy, End, Member>;
+pub type WeakHandle<S, Role = (), End = core::convert::Infallible, Member = crate::ActorId> =
+    local::WeakHandle<S, Role, local::clock::Embassy, End, Member>;
+pub type Request<'a, S, O, Role = (), End = core::convert::Infallible> =
+    local::Request<'a, S, O, Role, local::clock::Embassy, End>;
+pub type Reply<O> = local::Reply<O, local::clock::Embassy>;
+pub type Channel<S, E = core::convert::Infallible> = local::Channel<S, E, local::clock::Embassy>;

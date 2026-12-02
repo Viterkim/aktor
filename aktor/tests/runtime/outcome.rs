@@ -1,30 +1,16 @@
+#![cfg(feature = "testing")]
 use super::*;
-use aktor::message::CallError;
+use er::*;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 
-#[tokio::test]
-async fn saved_error() {
-    let (handle, mut listener) = channel::<()>(1).unwrap();
-    let mut reply = call(&handle, |_, ()| (), ()).admit().await.unwrap();
-
-    drop(listener.recv().await.unwrap());
-    let _output = reply.try_take();
-
-    let outcome = tokio::time::timeout(Duration::from_secs(1), reply.receive_settled())
-        .await
-        .unwrap();
-
-    assert_eq!(outcome, Err(CallError::Discarded));
-}
-
-struct Notice(Arc<Semaphore>, bool);
+struct Notice(Arc<AtomicUsize>, bool);
 impl Drop for Notice {
     fn drop(&mut self) {
-        self.0.add_permits(1);
+        self.0.fetch_add(1, Ordering::SeqCst);
 
         if self.1 {
             panic!("queued destructor");
@@ -33,124 +19,107 @@ impl Drop for Notice {
 }
 
 #[tokio::test]
-async fn settle_before_cleanup() {
-    let dropped = Arc::new(Semaphore::new(0));
-    let cleanup = dropped.clone();
-    let mut group = AktorGroup::new();
-
-    group.start().unwrap();
-
-    let owner = group
-        .spawn_async(AktorArgs::new(
-            "settlement",
-            async || Ok::<_, AktorSetupError>(()),
-            move |_| {
-                let cleanup = cleanup.clone();
-
-                async move {
-                    let _permit =
-                        tokio::time::timeout(Duration::from_secs(1), cleanup.acquire_many(2))
-                            .await
-                            .map_err(|_| AktorCleanupError::new("queued calls still alive", ()))?;
-
-                    Ok::<_, AktorCleanupError>(())
-                }
+async fn settle_before_cleanup() -> ErTest {
+    for force in [false, true] {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = dropped.clone();
+        let (end, cleaned) = oneshot::channel();
+        let actors = aktor_start(AktorSetup {
+            actors: AktorNew {
+                name: "settlement".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: aktor::AktorStart::Ready(async || ()),
+                end: move |_| end.send(count.load(Ordering::SeqCst)).unwrap(),
+                hooks: AktorHooks::NONE,
+                capacity: 2,
             },
-        ))
-        .await
-        .unwrap();
+            on_close: |_| {},
+            grace: aktor::AktorGrace {
+                duration: Duration::from_millis(100),
+                stuck: aktor::AktorGroupStuck::KeepRunning,
+            },
+        });
+        let (actors, _) = actors.await.er_test()?;
 
-    let (entered, entering) = oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel();
-
-    call(
-        &owner.handle,
-        move |_, ()| {
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        call(&actors, async move |_| {
             entered.send(()).unwrap();
-            released.recv().unwrap();
+            released.await.unwrap();
             panic!("operation failed");
-        },
-        (),
-    )
-    .cast()
-    .await;
-
-    entering.await.unwrap();
-
-    for broken in [true, false] {
-        call(
-            &owner.handle,
-            |_, notice| drop(notice),
-            Notice(dropped.clone(), broken),
-        )
+        })
         .cast()
         .await;
+        entering.await.er_test()?;
+
+        let first = Notice(dropped.clone(), true);
+        call(&actors, async move |_| drop(first)).cast().await;
+        let second = Notice(dropped, false);
+        let mut discarded = call(&actors, async move |_| drop(second)).send().await;
+
+        if force {
+            actors.close_now();
+        } else {
+            release.send(()).er_test()?;
+        }
+
+        let report = actors.wait_until_closed().await;
+        assert!(report.failed(), "{report}");
+
+        if force {
+            assert!(cleaned.await.is_err());
+        } else {
+            assert_eq!(cleaned.await.er_test()?, 2);
+        }
+
+        assert!(matches!(
+            discarded.timeout(Duration::from_millis(10)).await,
+            Err(AktorTimeoutError { .. })
+        ));
     }
 
-    release.send(()).unwrap();
-    let report = group.completion().await;
-
-    assert!(
-        !report.to_string().contains("queued calls still alive"),
-        "{report}"
-    );
-}
-
-struct StateDrop {
-    dropped: Arc<Semaphore>,
-    settled: Arc<AtomicBool>,
-}
-impl Drop for StateDrop {
-    fn drop(&mut self) {
-        self.settled
-            .store(self.dropped.available_permits() == 2, Ordering::SeqCst);
-    }
+    Ok(())
 }
 
 #[tokio::test]
-async fn generic_teardown() {
-    for mode in 0..3 {
-        let (handle, listener) = channel::<StateDrop>(3).unwrap();
-        let dropped = Arc::new(Semaphore::new(0));
-        let settled = Arc::new(AtomicBool::new(false));
-        let state = StateDrop {
-            dropped: dropped.clone(),
-            settled: settled.clone(),
-        };
+async fn discarded_call_leaves_end_failure_unread() -> ErTest {
+    let actors = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "retiring".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || ()),
+            end: async |_| Err(((), String::from("end failed"))),
+            hooks: AktorHooks::NONE,
+            capacity: 1,
+        },
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(1),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    });
+    let (actors, _) = actors.await.er_test()?;
+    let (entered, running) = oneshot::channel();
+    let (release, released) = oneshot::channel();
 
-        call(
-            &handle,
-            |_, ()| -> () {
-                panic!("operation failed");
-            },
-            (),
-        )
-        .cast()
-        .await;
+    call(&actors, async move |_| {
+        entered.send(()).unwrap();
+        released.await.unwrap();
+        aktor_retire();
+    })
+    .cast()
+    .await;
+    running.await.er_test()?;
 
-        for broken in [true, false] {
-            call(
-                &handle,
-                |_, notice| drop(notice),
-                Notice(dropped.clone(), broken),
-            )
-            .cast()
-            .await;
-        }
+    let mut queued = call(&actors, async |_| ()).send().await;
+    release.send(()).er_test()?;
+    let report = actors.wait_until_closed().await;
+    assert_eq!(report.to_string().matches("end failed").count(), 1);
 
-        match mode {
-            0 => {
-                let _result = AssertUnwindSafe(listener.run(state)).catch_unwind().await;
-            }
-            1 => {
-                let _result =
-                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(listener.run(state))));
-            }
-            _ => {
-                let _result = std::thread::spawn(move || listener.run_blocking(state)).join();
-            }
-        }
+    assert!(matches!(
+        queued.timeout(Duration::from_millis(10)).await,
+        Err(AktorTimeoutError { .. })
+    ));
 
-        assert!(settled.load(Ordering::SeqCst));
-    }
+    Ok(())
 }

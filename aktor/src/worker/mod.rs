@@ -1,58 +1,51 @@
-use crate::message::CallError;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
     target_os = "unknown"
 ))]
-mod browser;
-pub mod bytes;
-mod codec;
+pub(crate) mod browser;
 mod impls;
 mod registry;
 mod wire;
 
 #[cfg(all(
-    feature = "wasm_browser_workers",
+    feature = "wasm_browser_worker_server",
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub(crate) use browser::ShutdownDependency;
+pub use browser::{AktorReady, AktorServe, ServeFailure, serve_setup};
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
     target_os = "unknown"
 ))]
 pub use browser::{
-    Completion, LatestResults, LatestSender, OptionalReply, OptionalRequest, OptionalWorker,
-    Server, Worker, WorkerReply, WorkerRequest, retain_cleanup, retain_setup, serve, serve_for,
-    serve_setup, serve_with, setup_failed,
+    LatestResults, LatestSender, Worker, WorkerReply, WorkerRequest, WorkerRequestCast,
+    WorkerRequestSend,
 };
-pub use codec::{decode, encode};
 #[doc(hidden)]
 pub use inventory;
 pub use registry::Operations;
+#[cfg(any(
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_worker_server", target_family = "wasm")
+))]
+pub use registry::Registry;
 #[doc(hidden)]
-pub use registry::{Exporter, Register, Registered, Registration, Registry, dispatch};
-#[doc(hidden)]
+pub use registry::{Exporter, Register, Registered, Registration};
 pub use wire::Codec;
 
-pub use crate::dispatch::{Native, Remote};
-
-pub const VERSION: u32 = 2;
-
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_workers", target_family = "wasm")
 ))]
-type WireError = WorkerError<Vec<u8>>;
+use er::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const VERSION: u32 = 0;
+
+#[derive(Debug, Clone, aktor_macros::AktorData)]
 pub struct Options {
-    /// Same on both sides. Change it when the wire data format changes.
-    pub build: String,
     /// Ordinary calls waiting for replies, including the running call.
     pub capacity: usize,
     /// Soft byte budget for admitted calls. Oversized calls take the whole budget.
@@ -60,59 +53,45 @@ pub struct Options {
     pub max_outstanding_bytes: usize,
 }
 
-/// Whether the worker's managed resources have retired.
-/// Unconfirmed retirement keeps Aktor's ownership retained automatically.
-#[must_use = "check retirement before releasing or replacing the owner"]
-#[derive(Debug, Clone)]
-pub enum Retirement<E = ()> {
-    Confirmed(Result<(), WorkerError<E>>),
-    Unconfirmed(WorkerError<E>),
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, er::Er)]
-#[er(no_constructors, display = Self::fmt_display, display_alt = Self::fmt_details, debug = Self::fmt_display)]
-pub struct WorkerError<T = ()> {
-    pub outcome: CallError,
-    pub cause: WorkerCause,
-    #[er(source, skip)]
-    pub diagnostics: Option<crate::AktorDiagnostic>,
-    pub data: Option<T>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WorkerCause {
-    Closed,
-    Full,
-    Codec(String),
-    Setup,
-    Cleanup,
-    Crashed(String),
-    Protocol,
-    UnknownOperation(String),
-    Operations {
-        expected: Vec<String>,
-        actual: Vec<String>,
-    },
-}
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_workers", target_family = "wasm")
+))]
+mod error;
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_workers", target_family = "wasm")
+))]
+pub use error::{WorkerCause, WorkerError};
 
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
     target_os = "unknown"
 ))]
-#[derive(Serialize, Deserialize)]
-enum Incoming {
+use wire::WireFailure;
+
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+#[derive(aktor_macros::AktorData)]
+enum Incoming<P = Vec<u8>> {
     Call {
         id: u64,
-        operation: String,
-        #[serde(with = "bytes")]
-        input: Vec<u8>,
+        operation: std::borrow::Cow<'static, str>,
+        input: P,
     },
-    Shutdown,
+    Shutdown {
+        deadline_ns: u128,
+    },
     Initialize {
-        #[serde(with = "bytes")]
-        config: Vec<u8>,
+        config: P,
     },
+    Closing,
 }
 
 #[cfg(all(
@@ -120,51 +99,91 @@ enum Incoming {
     target_family = "wasm",
     target_os = "unknown"
 ))]
-#[derive(Serialize, Deserialize)]
-enum Outgoing {
+#[derive(Clone, Copy, PartialEq, aktor_macros::AktorData)]
+enum ScriptExit {
+    Running,
+    Aborted,
+}
+
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+#[derive(Clone, aktor_macros::AktorData)]
+enum Outgoing<P = Vec<u8>> {
     Configure {
         version: u32,
+        build: String,
         options: Options,
-        operations: Operations,
     },
     Ready {
+        payload: P,
         version: u32,
+        build: String,
         options: Options,
-        operations: Operations,
     },
-    SetupFailed(WireError),
+    SetupFailed(WireFailure, Option<WireFailure>),
     Started {
         id: u64,
     },
     Answer {
         id: u64,
-        #[serde(with = "bytes::result")]
-        output: Result<Vec<u8>, WireError>,
+        output: Result<P, WireFailure>,
     },
-    Finished(Result<(), WireError>),
+    Finished(Result<(), WireFailure>, Option<WireFailure>),
     SetupRetired,
-    Unconfirmed(WireError),
+    Unconfirmed(WireFailure),
+    InitNotRun {
+        version: u32,
+        error: WireFailure,
+    },
+    SetupPending(WireFailure),
+    ReadyFailed(WireFailure),
+    EndReturned(WireFailure, Option<WireFailure>),
+    Retired,
+    ReleaseFailed(WireFailure),
+    Panic {
+        report: String,
+        exit: ScriptExit,
+    },
+    OperationFailed(WireFailure),
+    TurnLost {
+        id: u64,
+    },
+    IntervalCut,
 }
 
-#[doc(hidden)]
-pub async fn run_export<E, C>(
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
+use crate::data::frame::Payload;
+
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(target_family = "wasm", feature = "wasm_browser_worker_server")
+))]
+async fn run_export<E, C>(
     export: E,
     state: &mut E::State,
-    input: &[u8],
-) -> Result<Vec<u8>, WorkerError>
+    bytes: Payload<'static>,
+) -> ErResult<Vec<u8>, WorkerError>
 where
     E: crate::dispatch::Export<C>,
     C: Codec<E::Input> + Codec<E::Output>,
 {
-    let input = <C as Codec<E::Input>>::decode(input).map_err(|mut error| {
-        error.outcome = CallError::Discarded;
-        error
+    let input = crate::worker::wire::codec(<C as Codec<E::Input>>::decode(&bytes), || {
+        WorkerError::new(WorkerCause::Codec)
     })?;
+
+    drop(bytes);
 
     let output = export.run(state, input).await;
 
-    <C as Codec<E::Output>>::encode(&output).map_err(|mut error| {
-        error.outcome = CallError::OutcomeUnknown;
-        error
+    crate::worker::wire::codec(<C as Codec<E::Output>>::encode(&output), || {
+        WorkerError::new(WorkerCause::Codec)
     })
 }

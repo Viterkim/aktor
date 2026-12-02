@@ -1,8 +1,9 @@
+use core::future::IntoFuture;
 extern crate std;
 
 use super::*;
-use aktor::{ShutdownReport, message::LocalFuture};
-use alloc::{boxed::Box, vec};
+use aktor::message::LocalFuture;
+use alloc::{boxed::Box, string::String, vec};
 use core::{
     cell::Cell,
     future::Future,
@@ -14,13 +15,17 @@ use embassy_executor::{Executor, Spawner};
 use futures_util::{FutureExt, future::select};
 
 mod cross_core;
+#[path = "../../../aktor/tests/support/local_group.rs"]
+mod manual;
+// aktor's own test helpers, some are gated on aktor features this crate doesn't have.
+#[allow(unexpected_cfgs)]
 #[path = "../../../aktor/tests/support/mod.rs"]
 pub mod support;
 
-static DONE: AtomicBool = AtomicBool::new(false);
+type ExerciseResult = Rc<RefCell<Option<ErTest>>>;
 
 type Gate = Rc<Signal<NoopRawMutex, ()>>;
-type Owner = embassy::Owner<Sensor, 2, &'static str>;
+type Owner = embassy::Owner<Sensor, &'static str>;
 
 #[embassy_executor::task(pool_size = 2)]
 async fn run_owner(
@@ -47,457 +52,459 @@ async fn run_owner(
     );
 
     if let Some(cancel) = cancel {
-        let _result = select(Box::pin(run), Box::pin(cancel.wait())).await;
+        if let futures_util::future::Either::Left((result, _)) =
+            select(Box::pin(run), Box::pin(cancel.wait())).await
+        {
+            result.unwrap();
+        }
     } else {
         run.await.unwrap();
     }
 }
 
 #[embassy_executor::task]
-async fn exercise(spawner: Spawner) {
-    cross_core::check(spawner).await;
-    latest_callbacks().await;
-    driver_cancellation().await;
-    setups(spawner).await;
+async fn exercise(spawner: Spawner, finished: ExerciseResult) {
+    let work = async {
+        cross_core::check(spawner).await?;
 
-    for close_first in [false, true] {
-        let (sensor, owner) = embassy::channel::<Sensor, 2, &'static str>().unwrap();
-        let mut request = record::request(&sensor, 1);
+        latest_callbacks().await?;
 
-        assert!(
-            Pin::new(&mut request)
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        driver_cancellation().await;
 
-        if close_first {
-            drop(sensor.shutdown());
+        setups(spawner).await?;
+
+        for close_first in [false, true] {
+            let (sensor, owner) =
+                aktor::local::channel::<Sensor, &'static str, aktor::local::clock::Embassy>(2)
+                    .unwrap();
+            let mut request = record(&sensor, 1).into_future();
+
+            assert!(
+                Pin::new(&mut request)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+
+            if close_first {
+                drop(sensor.shutdown());
+            }
+
+            let mut reply = request.send().await.unwrap();
+
+            assert!(reply.try_take().is_none());
+
+            let count = std::sync::Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
+            let waker = Waker::from(count.clone());
+
+            assert!(
+                Pin::new(&mut reply)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(reply.try_take().is_none());
+
+            let completion = sensor.shutdown();
+
+            owner
+                .run(
+                    Sensor {
+                        readings: Rc::new(RefCell::new(Vec::new())),
+                    },
+                    async |_| Ok(()),
+                )
+                .await
+                .unwrap();
+
+            assert!(
+                count.0.load(Ordering::Relaxed) > 0,
+                "try_take replaced the local reply waker"
+            );
+            assert_eq!(reply.try_take().er_test()?.er_test()?.er_test()?, 1);
+            assert!(reply.try_take().is_none());
+            (&completion).await.unwrap();
         }
 
-        let mut reply = request.send().await;
+        let values = Rc::new(RefCell::new(Vec::new()));
+        let cleaned = Rc::new(Cell::new(false));
+        let (sensor, owner) =
+            aktor::local::channel::<Sensor, &'static str, aktor::local::clock::Embassy>(2).unwrap();
 
-        assert!(reply.try_take().is_none());
+        let opening = owner.startup();
+        spawner.spawn(run_owner(owner, values.clone(), cleaned.clone(), None).unwrap());
+        opening.await.unwrap();
 
-        let count = std::sync::Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
-        let waker = Waker::from(count.clone());
+        let mut consumed = record(&sensor, 0).into_future();
 
+        er_assert_err!((&mut consumed).await.er_test()?, SensorError { value: 0 });
         assert!(
-            Pin::new(&mut reply)
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
+            std::panic::AssertUnwindSafe(consumed.send())
+                .catch_unwind()
+                .await
+                .is_err()
         );
-        assert!(reply.try_take().is_none());
 
-        let completion = sensor.shutdown();
+        let weak = sensor.downgrade();
 
-        owner
-            .run(
-                Sensor {
-                    readings: Rc::new(RefCell::new(Vec::new())),
-                },
-                async |_| Ok(()),
-            )
+        drop(weak.upgrade().unwrap());
+
+        let handle = sensor.clone();
+        let started = Rc::new(Signal::new());
+        let release = Rc::new(Signal::new());
+
+        let first = hold(&handle, started.clone(), release.clone())
+            .send()
             .await
             .unwrap();
 
+        started.wait().await;
+
+        drop(record(&sensor, 2).send().await.unwrap());
+
+        let second = record(&sensor, 3).send().await.unwrap();
+        assert!(record(&sensor, 4).send().now_or_never().is_none());
+
+        let completion = sensor.shutdown();
+
+        assert!(weak.upgrade().is_none());
         assert!(
-            count.0.load(Ordering::Relaxed) > 0,
-            "try_take replaced the local reply waker"
+            core::future::IntoFuture::into_future(&completion)
+                .now_or_never()
+                .is_none()
         );
-        assert_eq!(reply.try_take().unwrap().unwrap_report(), 1);
-        assert!(reply.try_take().is_none());
-        completion.wait().await.unwrap();
-    }
 
-    let values = Rc::new(RefCell::new(Vec::new()));
-    let cleaned = Rc::new(Cell::new(false));
-    let (sensor, owner) = embassy::channel::<Sensor, 2, &'static str>().unwrap();
+        let observer = completion.clone();
 
-    spawner.spawn(run_owner(owner, values.clone(), cleaned.clone(), None).unwrap());
-    sensor.ready().await.unwrap();
+        assert_eq!(
+            er_assert_err!(record(&sensor, 5).send().await).0,
+            aktor::local::AktorDeliveryError
+        );
 
-    let mut consumed = record::request(&sensor, 0);
+        release.signal(());
+        first.await.er_test()?.er_test()?;
+        second.await.er_test()?.er_test()?;
+        (&completion).await.unwrap();
+        observer.await.unwrap();
+        completion.await.unwrap();
 
-    assert!((&mut consumed).await.is_err());
-    assert!(
-        std::panic::AssertUnwindSafe(consumed.send())
-            .catch_unwind()
+        assert!(cleaned.get());
+        assert_eq!(*values.borrow(), vec![1, 2, 3]);
+
+        let (sensor, owner) =
+            aktor::local::channel::<Sensor, &'static str, aktor::local::clock::Embassy>(2).unwrap();
+        let opening = owner.startup();
+        let answer = record(&sensor, 1).send().await.unwrap();
+        let completion = owner.completion();
+
+        er_assert_err!(
+            owner
+                .run_with(async || Err(("setup", "setup".into())), async |_| Ok(()))
+                .await
+        );
+
+        assert_eq!(
+            er_assert_err!(answer.await).0,
+            aktor::local::AktorDeliveryError
+        );
+
+        let (first_error, _) = er_assert_err!((&completion).await);
+
+        assert!(matches!(
+            &*first_error.cause,
+            embassy::OwnerError::Setup("setup")
+        ));
+        er_assert_err!(opening.await, embassy::OwnerError::Setup(()));
+
+        let (sensor, owner) =
+            aktor::local::channel::<Sensor, &'static str, aktor::local::clock::Embassy>(2).unwrap();
+        let reply = record(&sensor, 4).send().await.unwrap();
+        let (input, mut output) = record(&sensor, 5).latest();
+        let completion = owner.completion();
+        drop(sensor.shutdown());
+
+        er_assert_err!(
+            owner
+                .run(
+                    Sensor {
+                        readings: Rc::new(RefCell::new(Vec::new())),
+                    },
+                    async |_| Err(("cleanup", "cleanup".into())),
+                )
+                .await
+        );
+
+        assert!(matches!(
+            &*er_assert_err!((&completion).await).0.cause,
+            embassy::OwnerError::Cleanup("cleanup")
+        ));
+        assert_eq!(reply.await.er_test()?.er_test()?, 1);
+        assert_eq!(output.next().await.er_test()?.er_test()?.er_test()?, 2);
+        er_assert_err!(
+            output.next().await.er_test()?,
+            aktor::local::AktorDeliveryError
+        );
+        assert!(output.next().await.is_none());
+        drop(input);
+
+        let (sensor, owner) =
+            aktor::local::channel::<Sensor, &'static str, aktor::local::clock::Embassy>(2).unwrap();
+        let readings = Rc::new(RefCell::new(Vec::new()));
+        let cleaned = Rc::new(Cell::new(false));
+        let cancel = Rc::new(Signal::new());
+
+        spawner.spawn(run_owner(owner, readings, cleaned.clone(), Some(cancel.clone())).unwrap());
+
+        let started = Rc::new(Signal::new());
+        let release = Rc::new(Signal::new());
+        let running = hold(&sensor, started.clone(), release)
+            .send()
             .await
-            .is_err()
-    );
+            .unwrap();
 
-    let weak = sensor.downgrade();
+        started.wait().await;
 
-    drop(weak.upgrade().unwrap());
+        let queued = record(&sensor, 2).send().await.unwrap();
 
-    let handle = sensor.new_handle().new_handle();
-    let started = Rc::new(Signal::new());
-    let release = Rc::new(Signal::new());
+        cancel.signal(());
 
-    let first = hold::request(&handle, started.clone(), release.clone())
-        .send()
-        .await;
+        assert_eq!(
+            er_assert_err!(running.await).0,
+            aktor::local::AktorDeliveryError
+        );
+        assert_eq!(
+            er_assert_err!(queued.await).0,
+            aktor::local::AktorDeliveryError
+        );
+        assert!(matches!(
+            *er_assert_err!(sensor.completion().await).0.cause,
+            embassy::OwnerError::Cancelled
+        ));
+        assert!(!cleaned.get());
 
-    started.wait().await;
+        let (sensor, owner) =
+            aktor::local::channel::<Sensor, &'static str, aktor::local::clock::Embassy>(2).unwrap();
 
-    drop(record::request(&sensor, 2).send().await);
+        spawner.spawn(sensor_owner(owner).unwrap());
 
-    let second = record::request(&sensor, 3).send().await;
-    assert!(record::request(&sensor, 4).send().now_or_never().is_none());
+        er_assert_err!(
+            record(&sensor, 0).await.er_test()?,
+            SensorError { value: 0 }
+        );
+        assert_eq!(record_many(&sensor, [4, 5]).await.er_test()?.er_test()?, 2);
 
-    let completion = sensor.shutdown();
+        let reply = record(&sensor, 9).send().await.unwrap();
+        let completion = sensor.completion();
 
-    assert!(weak.upgrade().is_none());
-    assert!(completion.wait().now_or_never().is_none());
+        drop(sensor);
 
-    let observer = completion.new_observer();
+        assert_eq!(reply.await.er_test()?.er_test()?, 3);
+        (&completion).await.unwrap();
 
-    assert!(
-        std::panic::AssertUnwindSafe(record(&sensor, 5).send())
-            .catch_unwind()
-            .await
-            .is_err()
-    );
+        grouped_call().await?;
 
-    release.signal(());
-    first.await.unwrap_report();
-    second.await.unwrap_report();
-    (&completion).await.unwrap();
-    observer.await.unwrap();
-    completion.await.unwrap();
+        listening(spawner).await?;
 
-    assert!(cleaned.get());
-    assert_eq!(*values.borrow(), vec![1, 2, 3]);
-
-    let (sensor, owner) = embassy::channel::<Sensor, 2, &'static str>().unwrap();
-    let answer = record::request(&sensor, 1).send().await;
-    let completion = sensor.completion();
-
-    owner
-        .run_with(
-            async || {
-                Err(AktorSetupError {
-                    diagnostics: "setup".into(),
-                    data: "setup",
-                })
-            },
-            async |_| Ok(()),
-        )
-        .await
-        .unwrap_err();
-
-    assert!(
-        std::panic::AssertUnwindSafe(answer)
-            .catch_unwind()
-            .await
-            .is_err()
-    );
-
-    let first_error = completion.wait_with_data().await.unwrap_err();
-
-    assert!(matches!(
-        &*first_error.error,
-        embassy::OwnerFailure::Setup(AktorSetupError { data: "setup", .. })
-    ));
-    assert!(Rc::ptr_eq(
-        &first_error.error,
-        &sensor.ready_with_data().await.unwrap_err().error
-    ));
-
-    let (sensor, owner) = embassy::channel::<Sensor, 2, &'static str>().unwrap();
-    let reply = record(&sensor, 4).send().await;
-    let (input, mut output) = record(&sensor, 5).latest();
-    let completion = sensor.shutdown();
-
-    owner
-        .run(
-            Sensor {
-                readings: Rc::new(RefCell::new(Vec::new())),
-            },
-            async |_| {
-                Err(AktorCleanupError {
-                    diagnostics: "cleanup".into(),
-                    data: "cleanup",
-                })
-            },
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        &*completion.wait_with_data().await.unwrap_err().error,
-        embassy::OwnerFailure::Cleanup(AktorCleanupError {
-            data: "cleanup",
-            ..
-        })
-    ));
-    assert_eq!(reply.await.unwrap_report(), 1);
-    assert_eq!(output.next().await.unwrap().unwrap_report(), 2);
-    assert!(support::panics(output.next()).await);
-    drop(input);
-
-    let (sensor, owner) = embassy::channel::<Sensor, 2, &'static str>().unwrap();
-    let readings = Rc::new(RefCell::new(Vec::new()));
-    let cleaned = Rc::new(Cell::new(false));
-    let cancel = Rc::new(Signal::new());
-
-    spawner.spawn(run_owner(owner, readings, cleaned.clone(), Some(cancel.clone())).unwrap());
-
-    let started = Rc::new(Signal::new());
-    let release = Rc::new(Signal::new());
-    let running = hold::request(&sensor, started.clone(), release)
-        .send()
-        .await;
-
-    started.wait().await;
-
-    let queued = record::request(&sensor, 2).send().await;
-
-    cancel.signal(());
-
-    assert!(
-        std::panic::AssertUnwindSafe(running)
-            .catch_unwind()
-            .await
-            .is_err()
-    );
-    assert!(
-        std::panic::AssertUnwindSafe(queued)
-            .catch_unwind()
-            .await
-            .is_err()
-    );
-    assert!(matches!(
-        sensor.completion().wait().await.unwrap_err().error,
-        embassy::OwnerFailure::Cancelled
-    ));
-    assert!(!cleaned.get());
-
-    let (sensor, owner) = embassy::channel::<Sensor, 2, &'static str>().unwrap();
-
-    spawner.spawn(sensor_owner(owner).unwrap());
-
-    let error = record(&sensor, 0).await.err().unwrap();
-
-    assert_eq!(error.top.value, 0);
-    assert_eq!(record_many(&sensor, [4, 5]).await.unwrap_report(), 2);
-
-    let reply = record::request(&sensor, 9).send().await;
-    let completion = sensor.completion();
-
-    drop(sensor);
-
-    assert_eq!(reply.await.unwrap_report(), 3);
-    completion.wait().await.unwrap();
-
-    listening(spawner).await;
-    grouped().await;
-    DONE.store(true, Ordering::Release);
+        grouped().await?;
+        ErTest::Ok(())
+    };
+    *finished.borrow_mut() = Some(work.await);
 }
 
 #[test]
-fn embassy() {
-    if std::env::var_os("AKTOR_CHILD").is_none() {
-        let output = support::child("tests::embassy", "owner");
+fn embassy() -> ErTest {
+    if std::env::var_os("AKTOR_TEST_CASE").is_none() {
+        let output = support::run_test("tests::embassy", "owner");
 
         assert!(
             output.status.success(),
             "{}",
             std::string::String::from_utf8_lossy(&output.stderr)
         );
-        return;
+        return Ok(());
     }
 
     let executor = Box::leak(Box::new(Executor::new()));
 
+    let result = Rc::new(RefCell::new(None));
     executor.run_until(
-        |spawner| spawner.spawn(exercise(spawner).unwrap()),
-        || DONE.load(Ordering::Acquire),
+        |spawner| match exercise(spawner, result.clone()) {
+            Ok(task) => spawner.spawn(task),
+            Err(error) => *result.borrow_mut() = Some(Err(error).er_test()),
+        },
+        || result.borrow().is_some(),
     );
+
+    result.borrow_mut().take().er_test()?
 }
 
-async fn grouped() {
+fn member_kind() -> AktorKind::EmbassyLocal {
+    AktorKind::EmbassyLocal(|_| Err(((), String::from("group driver already running"))))
+}
+
+fn value<S: 'static>(
+    name: &str,
+    state: S,
+) -> impl embassy::AktorDefinition<embassy::Handle<S, ()>> {
+    AktorNew {
+        name: name.into(),
+        kind: member_kind(),
+        start: aktor::AktorStart::Ready(async move || state),
+        end: (),
+        hooks: AktorHooks::NONE,
+        capacity: 1,
+    }
+}
+
+#[derive(Er)]
+struct GroupedErr;
+async fn grouped() -> ErResult<(), GroupedErr> {
     let readings = Rc::new(RefCell::new(Vec::new()));
     let values = readings.clone();
     let cleaned = Rc::new(Cell::new(false));
     let cleanup = cleaned.clone();
-    let output = embassy::AktorGroup::new()
-        .run(
-            async move |app| {
-                let sensor = app
-                    .spawn::<Sensor, 2, ()>(embassy::AktorArgs {
-                        name: "sensor".into(),
-                        capacity: 2,
-                        setup: async move || Ok(Sensor { readings: values }),
-                        cleanup: async move |_| {
-                            cleanup.set(true);
-                            Ok(())
-                        },
-                    })
-                    .unwrap();
 
-                let (search, mut found) = local_search(&sensor, Rc::<str>::from("kat")).latest();
+    let (opening, closing) = manual::launch(
+        AktorNew {
+            name: "sensor".into(),
+            kind: member_kind(),
+            start: aktor::AktorStart::Ready(async move || Sensor { readings: values }),
+            end: move |_: Sensor| cleanup.set(true),
+            hooks: AktorHooks::NONE,
+            capacity: 2,
+        },
+        core::time::Duration::from_secs(5),
+        async |_| (),
+    );
+    let work = async {
+        let (group, _) = opening.await.er(())?;
+        let sensor = group.1.clone();
+        let output = async {
+            let (search, mut found) = local_search(&sensor, Rc::<str>::from("kat")).latest();
 
-                search.send(Rc::<str>::from("katten"));
-                assert_eq!(found.next().await.as_deref(), Some("katten"));
-                drop(search);
-                drop(found);
+            search.send(Rc::<str>::from("katten"));
+            assert_eq!(
+                found.next().await.transpose().unwrap().as_deref(),
+                Some("katten")
+            );
+            drop(search);
+            drop(found);
 
-                let (sender, mut results) = record::latest(&sensor);
+            let (sender, mut results) = record::latest(&sensor);
 
-                sender.send(7);
-                sender.send(8);
-                drop(sender);
-                assert_eq!(results.next().await.unwrap().unwrap_report(), 1);
-                assert!(results.next().await.is_none());
-                assert_eq!(record(&sensor, 9).await.unwrap_report(), 2);
-                Ok::<_, AktorError>(17)
-            },
-            async |_| Ok::<_, AktorError>(()),
-        )
-        .await
-        .unwrap();
+            sender.send(7);
+            sender.send(8);
+            drop(sender);
+            assert_eq!(results.next().await.er(())?.er(())?.er(())?, 1);
+            assert!(results.next().await.is_none());
+            assert_eq!(record(&sensor, 9).await.er(())?.er(())?, 2);
+            ErOk::<_, GroupedErr>(17)
+        }
+        .await;
 
-    assert_eq!(output, Some(17));
+        group.close_now();
+        output
+    };
+    let (report, output) = futures_util::future::join(closing, work).await;
+    let report = report.unwrap();
+
+    assert!(!report.failed(), "{report}");
+    assert_eq!(output?, 17);
     assert_eq!(*readings.borrow(), vec![8, 9]);
     assert!(cleaned.get());
 
-    let deferred = Rc::new(RefCell::new(None));
-    let saved = deferred.clone();
-    let report = embassy::AktorGroup::new()
-        .run(
-            async |app| {
-                let sensor = app
-                    .spawn::<Sensor, 2, ()>(embassy::AktorArgs {
-                        name: "failed sensor".into(),
-                        capacity: 2,
-                        setup: async || Err(AktorSetupError::new("could not open sensor", ())),
-                        cleanup: async |_| Ok(()),
-                    })
-                    .unwrap();
-
-                let reply = record(&sensor, 1).send().await;
-
-                *saved.borrow_mut() = Some(reply);
-                core::future::pending::<()>().await;
-                panic!("application continued after owner failure");
-                #[allow(unreachable_code)]
-                Ok::<_, AktorError>(())
-            },
-            async |_| Ok::<_, AktorError>(()),
-        )
-        .await
-        .unwrap_err();
-
-    let mut reply = deferred.borrow_mut().take().unwrap();
-
-    assert!(reply.try_take().is_none());
-
-    for _ in 0..2 {
-        assert!(
-            Pin::new(&mut reply)
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    }
-
-    assert!(
-        report
-            .report
-            .failure
-            .unwrap()
-            .message
-            .contains("could not open sensor")
+    let (opening, closing) = manual::launch(
+        AktorNew {
+            name: "failed sensor".into(),
+            kind: member_kind(),
+            start: aktor::AktorStart::Try(async || {
+                Err::<Sensor, _>(((), String::from("could not open sensor")))
+            }),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 2,
+        },
+        core::time::Duration::from_secs(5),
+        async |_| (),
     );
+    let (report, result) = futures_util::future::join(closing, opening).await;
+    let (error, failure) = result.err().expect("failed initializer returned a handle");
+    assert!(matches!(error, AktorStartError::Initializer { .. }));
+
+    assert!(failure.contains("could not open sensor"));
+    assert!(report.is_none());
+
+    Ok(())
 }
 
-#[embassy_executor::task(pool_size = 2)]
-async fn group_owner(
-    closing: LocalFuture<'static, ShutdownReport>,
-    finished: Rc<Signal<NoopRawMutex, ShutdownReport>>,
-) {
-    finished.signal(closing.await);
-}
-
-async fn listening(spawner: Spawner) {
+#[derive(Er)]
+struct ListenErr;
+async fn listening(spawner: Spawner) -> ErResult<(), ListenErr> {
     for dropped in [false, true] {
-        let mut actors = embassy::AktorGroup::new();
-
-        assert!(matches!(
-            actors.spawn_value::<u32, 2>("early", 0),
-            Err(aktor::message::AktorStateError::NotStarted)
-        ));
-
-        let kill = actors.killswitch();
-        let closing = actors.listen().unwrap();
-        let completed = actors.completion();
-
-        assert!(
-            actors
-                .listen_with(async |_| Ok::<_, AktorError>(()))
-                .is_err()
-        );
-
         let readings = Rc::new(RefCell::new(Vec::new()));
         let values = readings.clone();
         let cleaned = Rc::new(Cell::new(false));
         let cleanup = cleaned.clone();
-        let setup = async move || Ok::<_, AktorError>(Sensor { readings: values });
-        let cleanup = async move |_| {
-            cleanup.set(true);
-            Ok::<_, AktorError>(())
-        };
-        let mut args = AktorArgs::new("sensor", setup, cleanup);
 
-        args.capacity = 2;
-
-        let sensor = actors.spawn::<Sensor, 2, ()>(args).unwrap();
         let plain_readings = Rc::new(RefCell::new(Vec::new()));
-        let plain = actors
-            .spawn_value::<Sensor, 2>(
-                "plain sensor",
-                Sensor {
-                    readings: plain_readings.clone(),
+        let (actors, _) = aktor_start(AktorSetup {
+            actors: (
+                AktorKind::Local::<local::clock::Embassy, _, _>(move |future| {
+                    spawner.spawn(setup_driver(future).er(())?);
+                    Ok::<(), (crate::SpawnDriverErr, String)>(())
+                }),
+                AktorNew {
+                    name: "sensor".into(),
+                    kind: member_kind(),
+                    start: aktor::AktorStart::Ready(async move || Sensor { readings: values }),
+                    end: move |_: Sensor| cleanup.set(true),
+                    hooks: AktorHooks::NONE,
+                    capacity: 2,
                 },
-            )
-            .unwrap();
-
+                value(
+                    "plain sensor",
+                    Sensor {
+                        readings: plain_readings.clone(),
+                    },
+                ),
+            ),
+            grace: core::time::Duration::from_secs(5),
+            on_close: |_| {},
+        })
+        .await
+        .er(())?;
+        let control = actors.clone();
+        let completed = actors.wait_until_closed();
+        let sensor = actors.1.clone();
+        let plain = actors.2.clone();
         let work = async {
-            assert_eq!(record(&plain, 9).await.unwrap_report(), 1);
-            assert_eq!(record(&sensor, 7).await.unwrap_report(), 1);
+            assert_eq!(record(&plain, 9).await.er(())?.er(())?, 1);
+            assert_eq!(record(&sensor, 7).await.er(())?.er(())?, 1);
 
             if dropped {
                 drop(actors);
+                assert!(control.wait_until_closed().now_or_never().is_none());
+                control.close_now();
             } else {
-                drop(actors.shutdown());
-                assert!(matches!(
-                    actors.spawn_value::<u32, 2>("late", 0),
-                    Err(aktor::message::AktorStateError::Closed)
-                ));
+                actors.close_now();
             }
+            ErOk::<_, ListenErr>(())
         };
 
-        let finished = Rc::new(Signal::new());
+        work.await?;
 
-        spawner.spawn(group_owner(closing, finished.clone()).unwrap());
-        work.await;
-
-        let report = finished.wait().await;
-
-        assert!(!(&completed).await.failed());
-        assert_eq!(completed.await.actors.len(), report.actors.len());
-        assert!(!report.failed());
+        let report = completed.await;
+        assert!(!report.failed(), "{report}");
         assert!(cleaned.get());
         assert_eq!(*readings.borrow(), [7]);
         assert_eq!(*plain_readings.borrow(), [9]);
         assert_eq!(Rc::strong_count(&plain_readings), 1);
-        assert!(kill.is_stopping());
     }
+
+    Ok(())
 }
 
 std::thread_local! {
-    static LATEST: RefCell<Option<embassy::LatestSender<(u32,)>>> = const { RefCell::new(None) };
-    static QUEUED: RefCell<Option<embassy::Handle<Sensor, 2, ()>>> = const { RefCell::new(None) };
+    static LATEST: RefCell<Option<record::Sender<embassy::LatestSender<(u32,)>>>> = const { RefCell::new(None) };
+    static QUEUED: RefCell<Option<embassy::Handle<Sensor, (), (), ()>>> = const { RefCell::new(None) };
 }
 
 struct QueueWake(AtomicBool);
@@ -506,9 +513,10 @@ impl std::task::Wake for QueueWake {
         if !self.0.swap(true, Ordering::SeqCst) {
             QUEUED.with(|handle| {
                 drop(
-                    record::request(handle.borrow().as_ref().unwrap(), 2)
+                    record(handle.borrow().as_ref().unwrap(), 2)
                         .send()
                         .now_or_never()
+                        .unwrap()
                         .unwrap(),
                 );
             });
@@ -517,11 +525,12 @@ impl std::task::Wake for QueueWake {
 }
 
 #[test]
-fn queue_callbacks() {
+fn queue_callbacks() -> ErTest {
     let readings = Rc::new(RefCell::new(Vec::new()));
-    let (handle, owner) = embassy::channel::<Sensor, 2, ()>().unwrap();
+    let (handle, owner) =
+        aktor::local::channel::<Sensor, (), aktor::local::clock::Embassy>(2).unwrap();
 
-    QUEUED.with(|stored| *stored.borrow_mut() = Some(handle.new_handle()));
+    QUEUED.with(|stored| *stored.borrow_mut() = Some(handle.clone()));
 
     let waker = Waker::from(std::sync::Arc::new(QueueWake(AtomicBool::new(false))));
     let mut owner = Box::pin(owner.run(
@@ -538,7 +547,11 @@ fn queue_callbacks() {
             .is_pending()
     );
 
-    let mut first = record::request(&handle, 1).send().now_or_never().unwrap();
+    let mut first = record(&handle, 1)
+        .send()
+        .now_or_never()
+        .er_test()?
+        .er_test()?;
 
     handle.shutdown();
 
@@ -546,7 +559,7 @@ fn queue_callbacks() {
 
     for _ in 0..8 {
         if let Poll::Ready(result) = owner.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            result.unwrap();
+            result.er_test()?;
             finished = true;
             break;
         }
@@ -554,16 +567,18 @@ fn queue_callbacks() {
 
     assert!(finished, "queued calls did not finish");
     assert_eq!(*readings.borrow(), [1, 2]);
-    assert_eq!(first.try_take().unwrap().unwrap_report(), 1);
+    assert_eq!(first.try_take().er_test()?.er_test()?.er_test()?, 1);
     QUEUED.with(|stored| drop(stored.borrow_mut().take()));
+
+    Ok(())
 }
 
 #[test]
 #[allow(unsafe_code)]
-fn reply_callbacks() {
+fn reply_callbacks() -> ErTest {
     use core::task::{RawWaker, RawWakerVTable};
 
-    type Run = LocalFuture<'static, Result<(), embassy::OwnerError<()>>>;
+    type Run = LocalFuture<'static, Result<(), (embassy::OwnerError, String)>>;
     std::thread_local! {
         static OWNER: RefCell<Option<Run>> = const { RefCell::new(None) };
     }
@@ -571,7 +586,12 @@ fn reply_callbacks() {
     fn clone(_: *const ()) -> RawWaker {
         OWNER.with(|owner| {
             if let Some(owner) = owner.borrow_mut().as_mut() {
-                let _ = owner.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(
+                    owner
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
             }
         });
 
@@ -583,8 +603,13 @@ fn reply_callbacks() {
     const CALLBACKS: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
 
     let readings = Rc::new(RefCell::new(Vec::new()));
-    let (handle, owner) = embassy::channel::<Sensor, 2, ()>().unwrap();
-    let mut reply = record(&handle, 1).send().now_or_never().unwrap();
+    let (handle, owner) =
+        aktor::local::channel::<Sensor, (), aktor::local::clock::Embassy>(2).unwrap();
+    let mut reply = record(&handle, 1)
+        .send()
+        .now_or_never()
+        .er_test()?
+        .er_test()?;
 
     OWNER.with(|stored| {
         *stored.borrow_mut() = Some(Box::pin(owner.run(Sensor { readings }, async |_| Ok(()))));
@@ -600,16 +625,16 @@ fn reply_callbacks() {
         panic!("completion during waker clone was lost")
     };
 
-    assert_eq!(result.unwrap_report(), 1);
+    assert_eq!(result.er_test()?.er_test()?, 1);
+
+    Ok(())
 }
 
 struct LatestWake(AtomicBool);
 impl std::task::Wake for LatestWake {
     fn wake(self: std::sync::Arc<Self>) {
         if !self.0.swap(true, Ordering::SeqCst) {
-            LATEST.with(|sender| {
-                aktor::latest::SendLatest::send(sender.borrow().as_ref().unwrap(), (2,))
-            });
+            LATEST.with(|sender| sender.borrow().as_ref().unwrap().send(2));
         }
     }
 }
@@ -620,12 +645,15 @@ impl Drop for LatestWake {
     }
 }
 
-async fn latest_callbacks() {
+#[derive(Er)]
+struct LatestCheckErr;
+async fn latest_callbacks() -> ErResult<(), LatestCheckErr> {
     let readings = Rc::new(RefCell::new(Vec::new()));
-    let (handle, owner) = embassy::channel::<Sensor, 2, ()>().unwrap();
+    let (handle, owner) =
+        aktor::local::channel::<Sensor, (), aktor::local::clock::Embassy>(2).unwrap();
     let (sender, mut results) = record::latest(&handle);
 
-    LATEST.with(|stored| *stored.borrow_mut() = Some(sender.inner.clone()));
+    LATEST.with(|stored| *stored.borrow_mut() = Some(sender.clone()));
 
     let wake = std::sync::Arc::new(LatestWake(AtomicBool::new(false)));
     let waker = Waker::from(wake.clone());
@@ -651,7 +679,7 @@ async fn latest_callbacks() {
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
-    assert_eq!(results.next().await.unwrap().unwrap_report(), 1);
+    assert_eq!(results.next().await.er(())?.er(())?.er(())?, 1);
     assert_eq!(*readings.borrow(), vec![2]);
 
     let mut next = Box::pin(results.next());
@@ -673,12 +701,14 @@ async fn latest_callbacks() {
     drop(sender);
     drop(handle);
     owner.await.unwrap();
+
+    Ok(())
 }
 
 use support::CountWake;
 
 std::thread_local! {
-    static CANCEL_OWNER: RefCell<Option<embassy::Owner<u32, 1, ()>>> = const { RefCell::new(None) };
+    static CANCEL_OWNER: RefCell<Option<embassy::Owner<u32, ()>>> = const { RefCell::new(None) };
 }
 
 struct CancelWake;
@@ -694,17 +724,23 @@ impl Drop for CancelWake {
 }
 
 #[test]
-fn completion_callbacks() {
+fn completion_callbacks() -> ErTest {
     for ready in [false, true] {
-        let (handle, owner) = embassy::channel::<u32, 1, ()>().unwrap();
+        let (handle, owner) =
+            aktor::local::channel::<u32, (), aktor::local::clock::Embassy>(1).unwrap();
 
+        let opening = owner.startup();
         CANCEL_OWNER.with(|stored| *stored.borrow_mut() = Some(owner));
 
         let completion = handle.completion();
-        let mut waiting: LocalFuture<'_, Result<(), embassy::OwnerError<()>>> = if ready {
-            Box::pin(handle.ready())
+        let mut waiting: LocalFuture<'_, Result<(), (embassy::OwnerError, String)>> = if ready {
+            Box::pin(opening)
         } else {
-            Box::pin(completion.wait())
+            Box::pin(async {
+                (&completion)
+                    .await
+                    .map_err(|(e, report)| (e.without_data(), report))
+            })
         };
 
         let waker = Waker::from(std::sync::Arc::new(CancelWake));
@@ -724,7 +760,7 @@ fn completion_callbacks() {
             panic!("owner cancellation did not reach its observer")
         };
 
-        assert!(matches!(error.error, embassy::OwnerFailure::Cancelled));
+        assert!(matches!(error.0, embassy::OwnerError::Cancelled));
     }
 
     struct Input;
@@ -734,7 +770,8 @@ fn completion_callbacks() {
         }
     }
 
-    let (handle, owner) = embassy::channel::<u32, 1, ()>().unwrap();
+    let (handle, owner) =
+        aktor::local::channel::<u32, (), aktor::local::clock::Embassy>(1).unwrap();
     let reply = embassy::Request::new(
         &handle,
         aktor::operation::Operation {
@@ -746,14 +783,19 @@ fn completion_callbacks() {
     )
     .send()
     .now_or_never()
-    .unwrap();
+    .er_test()?
+    .er_test()?;
 
     drop(reply);
 
     let completion = handle.completion();
     let wake = std::sync::Arc::new(CountWake::default());
     let waker = Waker::from(wake.clone());
-    let mut waiting = Box::pin(completion.wait());
+    let mut waiting = Box::pin(async {
+        (&completion)
+            .await
+            .map_err(|(e, report)| (e.without_data(), report))
+    });
 
     assert!(
         waiting
@@ -763,18 +805,19 @@ fn completion_callbacks() {
     );
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner))).is_err());
     assert!(wake.0.load(core::sync::atomic::Ordering::Relaxed) > 0);
-    assert!(
-        waiting
-            .now_or_never()
-            .expect("input destructor stranded completion")
-            .is_err()
+    er_assert_err!(
+        waiting.now_or_never().er_test()?,
+        embassy::OwnerError::Cancelled
     );
+
+    Ok(())
 }
 
 #[test]
-fn latest_cancellation_wakes() {
+fn latest_cancellation_wakes() -> ErTest {
     for running in [false, true] {
-        let (handle, owner) = embassy::channel::<Sensor, 2, ()>().unwrap();
+        let (handle, owner) =
+            aktor::local::channel::<Sensor, (), aktor::local::clock::Embassy>(2).unwrap();
         let started = Rc::new(Signal::new());
         let release = Rc::new(Signal::new());
         let (sender, mut results) = hold(&handle, started, release).latest();
@@ -817,77 +860,59 @@ fn latest_cancellation_wakes() {
             wake.0.load(Ordering::SeqCst) > before,
             "owner cancellation lost its wake"
         );
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                next.as_mut().poll(&mut Context::from_waker(&waker))
-            }))
-            .is_err()
-        );
+        assert!(matches!(
+            next.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Some(Err(_)))
+        ));
         drop(next);
+        assert!(matches!(
+            support::poll(Box::pin(results.next())),
+            Poll::Ready(None)
+        ));
         drop(sender);
     }
+
+    Ok(())
 }
 
 async fn driver_cancellation() {
     let waker = core::future::poll_fn(|cx| core::task::Poll::Ready(cx.waker().clone())).await;
 
-    for shutdown in [false, true] {
-        let mut group = embassy::AktorGroup::new();
-
-        if shutdown {
-            drop(group.shutdown());
-        } else {
-            group.killswitch().stop();
-        }
-
-        assert!(!group.shutdown().await.failed());
-        assert!(group.listen().is_err());
-        assert!(matches!(
-            group.spawn_value::<u32, 1>("late", 7),
-            Err(aktor::message::AktorStateError::Closed)
-        ));
-    }
-
     for stage in 0..5 {
-        let mut group = embassy::AktorGroup::new();
-        let completion = group.completion();
         let hook = Rc::new(Cell::new(false));
         let entered = hook.clone();
-        let mut driver = group
-            .listen_with(async move |_| {
-                entered.set(true);
-
-                if stage == 4 {
-                    core::future::pending::<()>().await;
-                }
-
-                Ok::<_, AktorError>(())
-            })
-            .unwrap();
-
-        let handle = group
-            .spawn::<Sensor, 2, ()>(AktorArgs {
+        let release = Rc::new(Signal::<NoopRawMutex, ()>::new());
+        let held = release.clone();
+        let (starting, mut driver) = manual::launch(
+            AktorNew {
                 name: "sensor".into(),
-                capacity: 2,
-                setup: async move || {
+                kind: member_kind(),
+                start: aktor::AktorStart::Ready(async move || {
                     if stage == 1 {
                         core::future::pending::<()>().await;
                     }
 
-                    Ok(Sensor {
+                    Sensor {
                         readings: Rc::new(RefCell::new(Vec::new())),
-                    })
-                },
-                cleanup: async move |_| {
+                    }
+                }),
+                end: async move |_: Sensor| {
                     if stage == 3 {
                         core::future::pending::<()>().await;
                     }
-
-                    Ok(())
                 },
-            })
-            .unwrap();
+                hooks: AktorHooks::NONE,
+                capacity: 2,
+            },
+            core::time::Duration::from_secs(5),
+            async move |_| {
+                entered.set(true);
 
+                if stage == 4 {
+                    held.wait().await;
+                }
+            },
+        );
         if stage != 0 {
             assert!(
                 driver
@@ -897,149 +922,78 @@ async fn driver_cancellation() {
             );
         }
 
-        if stage == 2 {
-            let _reply = hold(&handle, Rc::new(Signal::new()), Rc::new(Signal::new()))
-                .send()
-                .await;
-
+        if stage < 2 {
+            drop(driver);
+            assert!(starting.await.is_err());
+        } else {
+            let (group, _) = starting.await.unwrap();
+            if stage == 2 {
+                let _reply = hold(&group.1, Rc::new(Signal::new()), Rc::new(Signal::new()))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(support::poll(&mut driver).is_pending());
+            } else {
+                group.close_now();
+                assert!(support::poll(&mut driver).is_pending());
+            }
+            let mut observed = group.wait_until_closed();
+            let count = std::sync::Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
+            let observer_waker = Waker::from(count.clone());
             assert!(
-                driver
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
+                core::pin::Pin::new(&mut observed)
+                    .poll(&mut Context::from_waker(&observer_waker))
                     .is_pending()
             );
+            drop(driver);
+            assert!(count.0.load(Ordering::SeqCst) > 0);
+            if stage == 4 {
+                assert!((&mut observed).now_or_never().is_none());
+                release.signal(());
+            }
+            let report = observed.await;
+            assert_eq!(report.failed(), stage != 4, "{report}");
         }
-
-        if stage >= 3 {
-            drop(group.shutdown());
-            assert!(
-                driver
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-        }
-
-        let count = std::sync::Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
-        let observer_waker = Waker::from(count.clone());
-        let mut observed = Box::pin(completion.wait());
-
-        assert!(
-            observed
-                .as_mut()
-                .poll(&mut Context::from_waker(&observer_waker))
-                .is_pending()
-        );
-        drop(group.completion());
-        drop(driver);
-        assert!(count.0.load(Ordering::SeqCst) > 0);
-
-        let report = observed.now_or_never().expect("driver stranded completion");
-
-        assert!(report.failed());
-        assert!(group.listen().is_err());
-        assert!(matches!(
-            group.spawn_value::<u32, 1>("late", 7),
-            Err(aktor::message::AktorStateError::Closed)
-        ));
-        assert_eq!(hook.get(), stage == 4);
+        assert_eq!(hook.get(), stage >= 2);
     }
-
-    let group = embassy::AktorGroup::new();
-    let completion = group.completion();
-    let mut driver = Box::pin(group.run(
-        async |app| -> Result<(), AktorError> {
-            let _handle = app.spawn_value::<u32, 1>("counter", 0).unwrap();
-            core::future::pending().await
-        },
-        async |_| Ok::<_, AktorError>(()),
-    ));
-
-    assert!(
-        driver
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    drop(driver);
-    assert!(
-        completion
-            .wait()
-            .now_or_never()
-            .expect("run stranded completion")
-            .failed()
-    );
 }
 
-#[test]
-fn registration_from_actor() {
-    let group = Rc::new(RefCell::new(embassy::AktorGroup::new()));
-    let mut driver = group.borrow_mut().listen().unwrap();
-    let weak = Rc::downgrade(&group);
-    let handle = group
-        .borrow_mut()
-        .spawn::<u32, 1, ()>(AktorArgs {
-            name: "first".into(),
-            capacity: 1,
-            setup: async move || {
-                let _second = weak
-                    .upgrade()
-                    .unwrap()
-                    .borrow_mut()
-                    .spawn_value::<u32, 1>("second", 7)
-                    .unwrap();
-
-                Ok(0)
-            },
-            cleanup: async |_| Ok(()),
-        })
-        .unwrap();
-
-    assert!(
-        driver
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
+async fn grouped_call() -> ErTest {
+    let (opening, driver) = manual::launch(
+        (value("first", 7_u32), value("second", 17_u32)),
+        core::time::Duration::from_secs(5),
+        |_| {},
     );
-
-    let weak = Rc::downgrade(&group);
-    let reply = embassy::Request::new(
-        &handle,
-        aktor::operation::Operation {
-            name: "register",
+    let work = async {
+        let (app, _) = opening.await.er_test()?;
+        let sibling = app.1.1.clone();
+        let op = aktor::operation::Operation {
+            name: "read sibling",
             caller: core::panic::Location::caller(),
-        },
-        async move |_, ()| {
-            let _third = weak
-                .upgrade()
-                .unwrap()
-                .borrow_mut()
-                .spawn_value::<u32, 1>("third", 17)
-                .unwrap();
+        };
+        let reply = embassy::Request::new(
+            &app.1.0,
+            op,
+            async move |_, ()| {
+                embassy::Request::new(&sibling, op, async |value, ()| *value, ())
+                    .await
+                    .unwrap()
+            },
+            (),
+        )
+        .send()
+        .await
+        .er_test()?;
+        assert_eq!(reply.await, Ok(17));
+        app.close_now();
+        ErTest::Ok(())
+    };
+    let (report, result) = futures_util::future::join(driver, work).await;
+    result?;
 
-            17
-        },
-        (),
-    )
-    .send()
-    .now_or_never()
-    .unwrap();
+    assert!(!report.unwrap().failed());
 
-    assert!(
-        driver
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    assert_eq!(reply.now_or_never(), Some(17));
-
-    drop(handle);
-    drop(group.borrow().shutdown());
-
-    let report = driver.now_or_never().unwrap();
-
-    assert!(!report.failed());
-    assert_eq!(report.actors.len(), 3);
+    Ok(())
 }
 
 #[embassy_executor::task(pool_size = 2)]
@@ -1047,7 +1001,9 @@ async fn setup_driver(driver: LocalFuture<'static, ()>) {
     driver.await;
 }
 
-async fn setups(spawner: Spawner) {
+#[derive(Er)]
+struct SetupCheckErr;
+async fn setups(spawner: Spawner) -> ErResult<(), SetupCheckErr> {
     let events = Rc::new(Cell::new(0));
     let before = events.clone();
     let after = events.clone();
@@ -1056,160 +1012,124 @@ async fn setups(spawner: Spawner) {
     let tick: Gate = Rc::new(Signal::new());
     let interval = tick.clone();
     let first = AktorNew {
-        name: AktorName::new("local readings"),
-        role: AktorNoRole,
+        name: "local readings".into(),
         kind: AktorKind::EmbassyLocal(move |future| {
-            let task =
-                setup_driver(future).map_err(|_| AktorSetupError::new("no actor task slot", ()))?;
+            let task = setup_driver(future).er(())?;
 
             spawner.spawn(task);
-            Ok(())
+            Ok::<(), (crate::SpawnDriverErr, String)>(())
         }),
-        closures: AktorClosures {
-            start: async || {
-                Ok::<_, AktorSetupError>(Sensor {
-                    readings: Rc::new(RefCell::new(Vec::new())),
-                })
-            },
-
-            end: async move |_: Sensor| {
-                cleaned.set(true);
-                Ok::<_, AktorCleanupError>(())
-            },
-            intervals: vec![AktorInterval {
-                every: core::time::Duration::from_millis(1),
-                run: (async move |_: &mut Sensor| {
-                    interval.signal(());
-                })
-                .into(),
-            }],
-            before_each: Some(
-                (move |_: &mut Sensor, _: aktor::operation::Operation| {
-                    before.set(before.get() + 1);
-                })
-                .into(),
-            ),
-            after_each: Some(
-                (move |_: &mut Sensor, _: aktor::operation::Operation| {
-                    after.set(after.get() + 1);
-                })
-                .into(),
-            ),
+        start: aktor::AktorStart::Ready(async || Sensor {
+            readings: Rc::new(RefCell::new(Vec::new())),
+        }),
+        end: async move |_: Sensor| {
+            cleaned.set(true);
         },
-        options: AktorNewOptions { capacity: 32 },
+        hooks: AktorHooks {
+            intervals: vec![AktorInterval::new(
+                core::time::Duration::from_millis(1),
+                async move |_: &mut Sensor| {
+                    interval.signal(());
+                },
+            )],
+            before_each: move |_: &mut Sensor, _: aktor::operation::Operation| {
+                before.set(before.get() + 1);
+            },
+            after_each: move |_: &mut Sensor, _: aktor::operation::Operation| {
+                after.set(after.get() + 1);
+            },
+        },
+        capacity: 32,
     };
 
     let second = AktorNew {
-        name: AktorName::new("another sensor"),
-        role: AktorNoRole,
-        kind: AktorKind::EmbassyLocal(|_| {
-            Err(AktorSetupError::new("second driver must not start", ()))
+        name: "another sensor".into(),
+        kind: AktorKind::EmbassyLocal(|_| Err(((), String::from("second driver must not start")))),
+        start: aktor::AktorStart::Ready(async || Sensor {
+            readings: Rc::new(RefCell::new(Vec::new())),
         }),
-        closures: AktorClosures {
-            start: async || {
-                Ok::<_, AktorSetupError>(Sensor {
-                    readings: Rc::new(RefCell::new(Vec::new())),
-                })
-            },
-
-            end: (),
-            intervals: vec![],
-            before_each: None,
-            after_each: None,
-        },
-        options: AktorNewOptions { capacity: 32 },
+        end: (),
+        hooks: AktorHooks::NONE,
+        capacity: 32,
     };
 
     let actors = aktor_start(AktorSetup {
-        actors: aktor_setups! { first, second },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: core::time::Duration::from_secs(5),
-        },
-    })
-    .await
-    .unwrap();
+        actors: (first, second),
+        on_close: |_| {},
+        grace: core::time::Duration::from_secs(5),
+    });
+    let (actors, _) = actors.await.unwrap();
 
-    assert_eq!(record(&actors.handles.first, 85).await.unwrap_report(), 1);
-    assert!(record(&actors.handles.first, 0).await.is_err());
+    assert_eq!(record(&actors.0, 85).await.er(())?.er(())?, 1);
+    assert!(matches!(
+        record(&actors.0, 0).await.er(())?,
+        Err((SensorError { value: 0 }, _))
+    ));
 
-    let (input, mut output) = record::latest(&actors.handles.first);
+    let (input, mut output) = record::latest(&actors.0);
 
     input.send(1);
     input.send(2);
-    assert_eq!(output.next().await.unwrap().unwrap_report(), 2);
-    assert_eq!(
-        record_many(&actors.handles.second, [1, 2])
-            .await
-            .unwrap_report(),
-        2
-    );
+    assert_eq!(output.next().await.er(())?.er(())?.er(())?, 2);
+    assert_eq!(record_many(&actors.1, [1, 2]).await.er(())?.er(())?, 2);
     tick.wait().await;
     assert_eq!(events.get() % 2, 0);
 
-    let completion = actors.completion();
-    let report = actors.shutdown().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
     assert!(!report.failed(), "{report}");
     assert!(ended.get());
-    assert_eq!(completion.await.actors.len(), 2);
     assert!(output.next().await.is_none());
-    assert!(
-        report
-            .actors
-            .iter()
-            .all(|actor| actor.kind == Some(AktorExecution::EmbassyLocal))
-    );
-
     let never = || AktorNew {
-        name: AktorName::new("unpolled"),
-        role: AktorNoRole,
-        kind: AktorKind::EmbassyLocal(|_| Err(AktorSetupError::new("must not spawn", ()))),
-        closures: AktorClosures {
-            start: async || Ok::<_, AktorSetupError>(85_u32),
-
-            end: (),
-            intervals: vec![],
-            before_each: None,
-            after_each: None,
-        },
-        options: AktorNewOptions { capacity: 32 },
+        name: "unpolled".into(),
+        kind: AktorKind::EmbassyLocal(|_| Err(((), String::from("must not spawn")))),
+        start: aktor::AktorStart::Ready(async || 85_u32),
+        end: (),
+        hooks: AktorHooks::NONE,
+        capacity: 32,
     };
 
-    let startup = aktor_start(AktorSetup {
+    let started = aktor_start(AktorSetup {
         actors: never(),
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: core::time::Duration::from_secs(5),
-        },
+        on_close: |_| {},
+        grace: core::time::Duration::from_secs(5),
     });
-    let completion = startup.completion();
-
-    drop(startup);
-    assert!(completion.await.actors.is_empty());
-
-    let startup = aktor_start(AktorSetup {
-        actors: never(),
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: core::time::Duration::from_secs(5),
-        },
-    });
-    let completion = startup.completion();
-
-    assert!(startup.await.is_err());
-    assert!(completion.await.failed());
+    let (error, _) = started.await.err().unwrap();
+    assert!(matches!(error, aktor::AktorStartError::Failed));
 
     let actors = aktor_start(AktorSetup {
         actors: sensor_setup(spawner),
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: core::time::Duration::from_secs(5),
-        },
-    })
-    .await
-    .unwrap();
+        on_close: |_| {},
+        grace: core::time::Duration::from_secs(5),
+    });
+    let (actors, _) = actors.await.unwrap();
 
-    assert_eq!(record(&actors.handles, 85).await.unwrap_report(), 1);
-    assert!(!actors.shutdown().await.failed());
+    assert_eq!(record(&actors, 85).await.er(())?.er(())?, 1);
+    actors.close_now();
+    assert!(!actors.wait_until_closed().await.failed());
+
+    Ok(())
+}
+
+#[embassy_executor::task]
+async fn sensor_owner(owner: embassy::Owner<Sensor, &'static str>) {
+    owner
+        .run_with(
+            async || {
+                Timer::after_millis(1).await;
+
+                Ok(Sensor {
+                    readings: Rc::new(RefCell::new(Vec::new())),
+                })
+            },
+            async |sensor| {
+                Timer::after_millis(1).await;
+                drop(sensor);
+
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
 }

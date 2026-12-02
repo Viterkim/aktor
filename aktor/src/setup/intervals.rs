@@ -5,7 +5,7 @@ use core::cell::RefCell;
 
 pub struct LocalInterval<S> {
     pub every: Duration,
-    pub callback: Weak<RefCell<Option<AktorClosure<dyn AktorIntervalLogic<S>>>>>,
+    pub callback: Weak<RefCell<Option<Box<dyn AktorIntervalLogic<S>>>>>,
 }
 
 pub struct LocalIntervals<S> {

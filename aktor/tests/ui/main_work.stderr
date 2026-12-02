@@ -1,0 +1,4 @@
+error[E0277]
+AktorWork
+cannot start as main
+Use `aktor_run` for `AktorWork`.

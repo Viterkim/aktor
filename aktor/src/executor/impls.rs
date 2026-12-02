@@ -3,28 +3,49 @@ use core::{
     future::Future,
     task::{Context, Poll, Waker},
 };
-use std::{io, sync::Arc, task::Wake, thread};
+use er::*;
+#[cfg(test)]
+use std::io;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Wake,
+    thread,
+};
+
+#[derive(Er)]
+pub enum DriverError {
+    Runtime,
+    Disabled,
+}
 
 impl Driver {
-    pub fn new(standard: bool) -> io::Result<Self> {
-        #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-        if standard {
-            return Ok(Self::Std);
+    #[cfg(aktor_dedicated)]
+    pub fn new(backend: crate::owner::ThreadBackend) -> ErResult<Self, DriverError> {
+        match backend {
+            #[cfg(feature = "std_thread")]
+            crate::owner::ThreadBackend::Std => Ok(Self::Std),
+            #[cfg(feature = "tokio")]
+            crate::owner::ThreadBackend::Tokio => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .er(DriverError::runtime)?;
+                Ok(Self::Tokio(runtime))
+            }
         }
+    }
 
-        let _ = standard;
-
-        #[cfg(feature = "tokio")]
-        {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map(Self::Tokio)
+    #[cfg(not(target_family = "wasm"))]
+    pub fn clock(&self) -> crate::serve::Clock {
+        match self {
+            #[cfg(feature = "tokio")]
+            Self::Tokio(_) => crate::serve::Clock::Tokio,
+            #[cfg(feature = "std_thread")]
+            Self::Std => crate::serve::Clock::Std,
         }
-        #[cfg(not(feature = "tokio"))]
-        Err(io::Error::other(
-            "the Tokio driver requires the tokio feature",
-        ))
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -37,40 +58,23 @@ impl Driver {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Er)]
+pub(crate) struct SpawnErr {
+    name: &'static str,
+}
 impl Spawner {
-    pub fn current(standard: bool) -> Result<Self, io::Error> {
-        #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-        if standard {
-            return Ok(Self::Std);
-        }
-
-        let _ = standard;
-
-        #[cfg(feature = "tokio")]
-        {
-            tokio::runtime::Handle::try_current()
-                .map(Self::Tokio)
-                .map_err(io::Error::other)
-        }
-        #[cfg(not(feature = "tokio"))]
-        Err(io::Error::other(
-            "the Tokio spawner requires the tokio feature",
-        ))
-    }
-
-    pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
-        self.spawn_named("aktor observer", future)
-    }
-
-    pub fn spawn_named(
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn spawn_named(
         &self,
         name: &'static str,
         future: impl Future<Output = ()> + Send + 'static,
-    ) -> io::Result<()> {
-        #[cfg(test)]
-        let failure = check_spawn(name)?;
-
+    ) -> ErResult<(), SpawnErr> {
+        #[cfg(not(any(test, feature = "std_thread")))]
         let _ = name;
+
+        #[cfg(test)]
+        let failure = check_spawn(name).er(name)?;
 
         match self {
             #[cfg(feature = "tokio")]
@@ -86,14 +90,23 @@ impl Spawner {
                 Ok(())
             }
             #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-            Self::Std => thread::Builder::new()
-                .name(name.into())
-                .spawn(move || {
-                    #[cfg(test)]
-                    FAIL_SPAWN.with(|setting| setting.set(failure));
-                    block_on(future)
-                })
-                .map(|_| ()),
+            Self::Std => {
+                // Futures share the thread, each one keeps its own injected failure.
+                #[cfg(test)]
+                let future = {
+                    let mut future = Box::pin(future);
+
+                    core::future::poll_fn(move |cx| {
+                        let previous = FAIL_SPAWN.with(|setting| setting.replace(failure));
+                        let polled = future.as_mut().poll(cx);
+
+                        FAIL_SPAWN.with(|setting| setting.set(previous));
+                        polled
+                    })
+                };
+
+                super::shared::spawn(Box::pin(future)).er(name)
+            }
         }
     }
 
@@ -106,8 +119,19 @@ impl Spawner {
             Self::Tokio(_) => thread.join_async().await,
             #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
             Self::Std => {
-                thread.completion().wait().await;
-                thread.join()
+                let mut thread = thread;
+                thread.wait().await;
+                let (done, joined) = tokio::sync::oneshot::channel();
+
+                // The owner signalled before its thread local destructors ran.
+                std::thread::Builder::new()
+                    .name("aktor thread reaper".into())
+                    .spawn(move || drop(done.send(thread.join())))
+                    .map_err(crate::listener::DedicatedJoinError::Reaper)?;
+
+                joined
+                    .await
+                    .map_err(crate::listener::DedicatedJoinError::ReaperGone)?
             }
         }
     }
@@ -136,37 +160,45 @@ thread_local! {
     pub static FAIL_SPAWN_AFTER: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-struct ThreadWake(thread::Thread);
+struct ThreadWake {
+    thread: thread::Thread,
+    notified: AtomicBool,
+}
 impl Wake for ThreadWake {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-thread_local! {
-    static THREAD_WAKER: Waker = Waker::from(Arc::new(ThreadWake(thread::current())));
-}
-
-pub fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = THREAD_WAKER
-        .try_with(Waker::clone)
-        .unwrap_or_else(|_| Waker::from(Arc::new(ThreadWake(thread::current()))));
-    let mut context = Context::from_waker(&waker);
-    let mut future = core::pin::pin!(future);
-
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => thread::park(),
+        if !self.notified.swap(true, Ordering::Release) {
+            self.thread.unpark();
         }
     }
 }
 
-#[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    // The park token belongs to the whole thread. The future can eat it with a park of its own,
+    // and so can a nested block_on, so each call keeps its own flag for the wake.
+    let wake = Arc::new(ThreadWake {
+        thread: thread::current(),
+        notified: AtomicBool::new(false),
+    });
+    let waker = Waker::from(wake.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut future = core::pin::pin!(future);
+
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+
+        while !wake.notified.swap(false, Ordering::Acquire) {
+            thread::park();
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub async fn sleep_until(deadline: std::time::Instant) {
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());

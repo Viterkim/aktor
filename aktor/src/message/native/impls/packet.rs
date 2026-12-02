@@ -1,8 +1,10 @@
 use super::super::*;
+use crate::delivery::RemoteOutcome;
 
 impl<F, I, O> Packet<F, I, O> {
-    pub fn new(function: F, input: I) -> Self {
+    pub fn new(function: F, input: I, admission: Option<Arc<crate::queue::Admission>>) -> Self {
         Self {
+            admission,
             data: Mutex::new(Data {
                 function: Some((function, input)),
                 completion: Completion::Waiting(None),
@@ -10,67 +12,90 @@ impl<F, I, O> Packet<F, I, O> {
         }
     }
 
-    pub fn finish(&self, output: Result<O, CallError>) {
+    pub fn finish(&self, output: Result<O, crate::queue::CallLoss>) {
         let mut data = self.data.lock();
 
-        if matches!(data.completion, Completion::Waiting(_)) {
-            let old = std::mem::replace(&mut data.completion, Completion::Ready(output));
+        match data.completion {
+            Completion::Waiting(_) => {
+                let old = std::mem::replace(&mut data.completion, Completion::Ready(output));
 
-            drop(data);
+                drop(data);
 
-            if let Completion::Waiting(Some(waker)) = old {
-                waker.wake();
+                if let Completion::Waiting(Some(waker)) = old {
+                    waker.wake();
+                }
             }
-        } else {
+            Completion::Ready(_) | Completion::Abandoned | Completion::Consumed => {
+                drop(data);
+                drop(output);
+            }
+        }
+    }
+
+    pub fn poll_with(
+        &self,
+        waker: &Waker,
+        clone: impl FnOnce(&Waker) -> Waker,
+    ) -> Poll<Result<O, crate::queue::CallLoss>> {
+        let replacement;
+        let mut data = self.data.lock();
+
+        if let Completion::Waiting(waiting) = &data.completion {
+            if waiting
+                .as_ref()
+                .is_some_and(|waiting| waiting.will_wake(waker))
+            {
+                return Poll::Pending;
+            }
+
             drop(data);
-            drop(output);
+            replacement = clone(waker);
+            data = self.data.lock();
+
+            if let Completion::Waiting(waiting) = &mut data.completion {
+                let previous = waiting.replace(replacement);
+                drop(data);
+                drop(previous);
+                return Poll::Pending;
+            }
+        }
+
+        let old = std::mem::replace(&mut data.completion, Completion::Consumed);
+
+        drop(data);
+
+        match old {
+            Completion::Ready(output) => Poll::Ready(output),
+            Completion::Waiting(_) | Completion::Abandoned | Completion::Consumed => consumed(),
         }
     }
 }
-impl<S, F, I, O> Job<S> for Packet<F, I, O>
-where
-    F: FnOnce(&mut S, I) -> O + Send,
-    I: Send,
-    O: Send,
-{
-    fn run<'a>(
-        &'a self,
-        state: &'a mut S,
-        hooks: &'a mut crate::listener::hooks::AktorHooks<S>,
-        operation: crate::operation::Operation,
-    ) -> LocalFuture<'a, ()> {
-        Box::pin(async move {
-            let function = self.data.lock().function.take();
-
-            if let Some((function, input)) = function {
-                hooks.before(state, operation);
-
-                let output = function(state, input);
-
-                hooks.after(state, operation);
-                self.finish(Ok(output));
+impl<F, I, O> Drop for Packet<F, I, O> {
+    fn drop(&mut self) {
+        let data = self.data.get_mut();
+        if std::thread::panicking()
+            && let Some((function, input)) = data.function.take()
+        {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(input);
+            })) {
+                crate::panic::dispose_secondary(payload);
             }
-        })
-    }
-
-    fn close(&self) {
-        let function = self.data.lock().function.take();
-        let error = if function.is_some() {
-            CallError::Discarded
-        } else {
-            CallError::OutcomeUnknown
-        };
-
-        self.finish(Err(error));
-        drop(function);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(function);
+            })) {
+                crate::panic::dispose_secondary(payload);
+            }
+        }
     }
 }
 impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
-    fn try_take(&self) -> Option<Result<O, CallError>> {
+    fn try_take(&self) -> Option<Result<O, crate::queue::CallLoss>> {
         let mut data = self.data.lock();
 
-        if matches!(data.completion, Completion::Waiting(_)) {
-            return None;
+        match data.completion {
+            Completion::Waiting(_) => return None,
+            Completion::Ready(_) | Completion::Abandoned | Completion::Consumed => {}
         }
 
         let old = std::mem::replace(&mut data.completion, Completion::Consumed);
@@ -79,33 +104,12 @@ impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
 
         match old {
             Completion::Ready(output) => Some(output),
-            _ => consumed(),
+            Completion::Waiting(_) | Completion::Abandoned | Completion::Consumed => consumed(),
         }
     }
 
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<O, CallError>> {
-        let next = cx.waker().clone();
-        let mut data = self.data.lock();
-        let old = std::mem::replace(&mut data.completion, Completion::Consumed);
-
-        match old {
-            Completion::Ready(output) => {
-                drop(data);
-                drop(next);
-                Poll::Ready(output)
-            }
-            Completion::Waiting(previous) => {
-                data.completion = Completion::Waiting(Some(next));
-                drop(data);
-                drop(previous);
-                Poll::Pending
-            }
-            _ => {
-                drop(data);
-                drop(next);
-                consumed()
-            }
-        }
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<O, crate::queue::CallLoss>> {
+        self.poll_with(cx.waker(), Waker::clone)
     }
 
     fn abandon(&self) {
@@ -118,7 +122,7 @@ impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
     }
 }
 
-impl<S, F, I, O> Job<S> for AsyncJob<F, I, O>
+impl<S, F, I, O> Job<S> for Packet<F, I, O>
 where
     F: for<'s> core::ops::AsyncFnOnce(&'s mut S, I) -> O + Send,
     I: Send,
@@ -127,45 +131,53 @@ where
     fn run<'a>(
         &'a self,
         state: &'a mut S,
-        hooks: &'a mut crate::listener::hooks::AktorHooks<S>,
+        hooks: &'a mut crate::operation::hooks::CallHooks<S>,
         operation: crate::operation::Operation,
+        reply: bool,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
-            let function = self.0.data.lock().function.take();
-
+            let function = self.data.lock().function.take();
             if let Some((function, input)) = function {
-                hooks.before(state, operation);
+                let (function, (input, ())) = crate::panic::keep_during(function, || {
+                    crate::panic::keep_during(input, || hooks.before(state, operation))
+                });
 
                 let output = function(state, input).await;
 
-                hooks.after(state, operation);
-                self.0.finish(Ok(output));
+                let (output, ()) =
+                    crate::panic::keep_during(output, || hooks.after(state, operation));
+                if reply {
+                    self.finish(Ok(output));
+                }
             }
         })
     }
 
-    fn close(&self) {
-        let function = self.0.data.lock().function.take();
-        let error = if function.is_some() {
-            CallError::Discarded
-        } else {
-            CallError::OutcomeUnknown
+    fn close(&self, reply: bool) {
+        let function = self.data.lock().function.take();
+        let discarded = function.is_some();
+        let finish = || {
+            if reply {
+                let error = if discarded {
+                    RemoteOutcome::Discarded
+                } else {
+                    RemoteOutcome::OutcomeUnknown
+                };
+                self.finish(Err((
+                    error,
+                    self.admission.as_ref().and_then(|a| a.lost.get().cloned()),
+                )));
+            }
         };
 
-        self.0.finish(Err(error));
-        drop(function);
-    }
-}
-impl<F: Send, I: Send, O: Send> Answer<O> for AsyncJob<F, I, O> {
-    fn try_take(&self) -> Option<Result<O, CallError>> {
-        self.0.try_take()
-    }
-
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<O, CallError>> {
-        self.0.poll(cx)
-    }
-
-    fn abandon(&self) {
-        self.0.abandon();
+        if let Some((function, input)) = function {
+            let (function, ()) = crate::panic::keep_during(function, || {
+                let (input, ()) = crate::panic::keep_during(input, finish);
+                drop(input);
+            });
+            drop(function);
+        } else {
+            finish();
+        }
     }
 }

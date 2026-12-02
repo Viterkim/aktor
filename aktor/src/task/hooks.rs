@@ -1,21 +1,8 @@
 use super::{AktorTaskFuture, AktorTaskState};
-use crate::AktorClosure;
+use alloc::boxed::Box;
 use core::future::Future;
 
-pub trait AktorTaskEnd<S> {
-    fn run(self: Box<Self>, state: S) -> AktorTaskFuture<'static, Result<(), crate::AktorFailure>>;
-}
-impl<S, F, Fut> AktorTaskEnd<S> for F
-where
-    S: 'static,
-    F: FnOnce(S) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(), crate::AktorFailure>> + Send + 'static,
-{
-    fn run(self: Box<Self>, state: S) -> AktorTaskFuture<'static, Result<(), crate::AktorFailure>> {
-        Box::pin(self(state))
-    }
-}
-
+/// An interval run with an exclusive lease on the task state.
 pub trait AktorTaskInterval<S> {
     fn run(&mut self, state: AktorTaskState<S>) -> AktorTaskFuture<'static, ()>;
 }
@@ -30,13 +17,13 @@ where
     }
 }
 
-impl<S, F, Fut> From<F> for AktorClosure<dyn AktorTaskInterval<S> + Send>
+impl<S, F, Fut> From<F> for Box<dyn AktorTaskInterval<S> + Send>
 where
     S: 'static,
     F: FnMut(AktorTaskState<S>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     fn from(function: F) -> Self {
-        Self(Box::new(function))
+        Box::new(function)
     }
 }

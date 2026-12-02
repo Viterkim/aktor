@@ -1,9 +1,2 @@
-import init, { start_legacy_setup_worker, startup_failed } from './pkg/aktor_worker_proof.js';
-
-await init();
-
-try {
-    await start_legacy_setup_worker();
-} catch (error) {
-    startup_failed(String(error));
-}
+// A bootstrap that announces Ready before getting the page's config.
+postMessage(new Uint8Array([1, 0, 0, 0, 32, 64]).buffer);

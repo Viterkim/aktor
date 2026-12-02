@@ -6,6 +6,7 @@ cargo +1.95.0 test --manifest-path integrations/Cargo.toml -p aktor-embassy-proo
 cargo test --manifest-path integrations/Cargo.toml -p aktor-embassy-proof
 cargo clippy --manifest-path integrations/Cargo.toml -p aktor-embassy-proof --all-targets -- -D warnings
 
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Dwarnings"
 for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
     cargo +1.95.0 check -p aktor --target "$target"
     cargo check -p aktor --target "$target"

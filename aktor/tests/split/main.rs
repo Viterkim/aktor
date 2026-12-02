@@ -1,7 +1,8 @@
 #![cfg(feature = "macros")]
 
-use aktor::listener::spawn_local;
-use std::error::Error;
+use aktor::*;
+use er::*;
+use std::time::Duration;
 
 #[path = "get.rs"]
 pub mod get;
@@ -14,28 +15,33 @@ pub struct Database {
 }
 
 #[tokio::test]
-async fn modules() -> Result<(), Box<dyn Error>> {
-    let executor = tokio::task::LocalSet::new();
+async fn modules() -> ErTest {
+    let mut local = Database::default();
 
-    executor
-        .run_until(async {
-            let mut local = Database::default();
+    assert_eq!(post::row(&mut local, "local".into()).await, 0);
 
-            assert_eq!(post::row(&mut local, "local".into()).await, 0);
+    let (started, _) = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "database".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || Database::default()),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 32,
+        },
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    })
+    .await
+    .er_test()?;
+    let id = post::row(&started, "BingoManden".into()).await;
 
-            let (database, actor) = spawn_local(&executor, Database::default(), 8)?;
+    assert_eq!(get::row(&started, id).await.as_deref(), Some("BingoManden"));
 
-            let id = post::row(&database, "BingoManden".into()).await;
-
-            assert_eq!(
-                get::row(&database, id).await.as_deref(),
-                Some("BingoManden")
-            );
-
-            drop(database);
-            actor.await?;
-
-            Ok(())
-        })
-        .await
+    started.close_now();
+    assert!(!started.wait_until_closed().await.failed());
+    Ok(())
 }

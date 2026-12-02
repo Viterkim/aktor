@@ -1,4 +1,5 @@
 use super::*;
+use er::*;
 use rusqlite::Connection;
 
 mod queries {
@@ -41,30 +42,34 @@ async fn transaction(db: &mut Connection, name: String, commit: bool) -> rusqlit
 }
 
 #[tokio::test]
-async fn local() {
-    let mut db = open().unwrap();
+async fn local() -> ErTest {
+    let mut db = open().er_test()?;
 
     transaction(&mut db, "rollback".into(), false)
         .await
-        .unwrap();
+        .er_test()?;
 
     assert_eq!(
         db.query_row::<i64, _, _>("SELECT count(*) FROM users", [], |row| row.get(0))
-            .unwrap(),
+            .er_test()?,
         0
     );
 
-    transaction(&mut db, "kept".into(), true).await.unwrap();
-    assert_eq!(queries::name(&db, 1).await.unwrap(), "kept");
+    transaction(&mut db, "kept".into(), true).await.er_test()?;
+    assert_eq!(queries::name(&db, 1).await.er_test()?, "kept");
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn remote() {
-    let (db, task) = spawn_thread(open().unwrap(), 1).unwrap();
+async fn remote() -> ErTest {
+    let (db, app) = thread_actor(open().er_test()?);
 
-    transaction(&db, "actor".into(), true).await.unwrap();
-    assert_eq!(queries::name(&db, 1).await.unwrap(), "actor");
+    transaction(&db, "actor".into(), true).await.er_test()?;
+    assert_eq!(queries::name(&db, 1).await.er_test()?, "actor");
 
-    drop(db);
-    task.join_async().await.unwrap();
+    app.close_now();
+    assert!(!app.wait_until_closed().await.failed());
+
+    Ok(())
 }

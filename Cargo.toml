@@ -7,21 +7,21 @@ exclude = ["integrations"]
 license = "MIT-0"
 readme = "README.md"
 repository = "https://github.com/Viterkim/aktor"
-version = "0.0.12"
+version = "0.0.13"
 edition = "2024"
 rust-version = "1.95"
 publish = true
 
 [workspace.dependencies]
-aktor-macros = { version = "=0.0.12", path = "aktor-macros" }
-er = { version = "0.8", default-features = false, features = ["macros"] }
+aktor-macros = { version = "=0.0.13", path = "aktor-macros" }
+er = { version = "0.10", default-features = false, features = ["macros", "src_locations"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "3.0", features = ["full", "visit", "visit-mut"] }
 parking_lot = "0.13"
 pin-project-lite = "0.2"
-tokio = { version = "1.53.1", features = ["macros", "sync"] }
+tokio = { version = "1.54", features = ["macros", "sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 futures-core = { version = "0.3", default-features = false }
 futures-timer = "3"
@@ -32,10 +32,8 @@ embassy-sync = "0.8"
 portable-atomic = { version = "1", default-features = false, features = ["critical-section"] }
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 critical-section = "1"
-serde = { version = "1", features = ["derive"] }
 # Wasm constructor rooting uses inventory's node layout.
 inventory = "=0.3.25"
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 bytemuck = { version = "1", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 wasm-bindgen = "0.2"
@@ -44,6 +42,7 @@ gloo-timers = { version = ">=0.3, <0.5", features = ["futures"] }
 web-sys = { version = "0.3", features = ["Worker", "WorkerOptions", "WorkerType", "MessageEvent", "ErrorEvent", "DedicatedWorkerGlobalScope"] }
 js-sys = "0.3"
 rustix = { version = "1.1", default-features = false, features = ["process"] }
+socket2 = "0.6"
 rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 tempfile = "3"
 getrandom = "0.4"

@@ -1,9 +1,9 @@
 use crate::preferences::{read::read, write::write};
+use aktor::data::{DataError, Reader, Writer};
 use aktor::*;
-use aktor::{dispatch::SerdeCodec, message::CallError};
 use er::*;
 use futures_util::FutureExt;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sqlite_wasm_vfs::sahpool::{OpfsSAHError, OpfsSAHPoolUtil};
 use std::{
     cell::{Cell, RefCell},
@@ -14,7 +14,26 @@ use std::{
     task::{Context, Waker},
 };
 use wasm_bindgen::prelude::*;
-use worker::{Options, Worker, WorkerCause, WorkerError};
+use worker::{Options, Worker};
+
+#[derive(Er)]
+struct JsonErr;
+fn json(value: &impl serde::Serialize) -> Result<String, JsValue> {
+    Ok(serde_json::to_string(value).er::<JsonErr>(()).er_report()?)
+}
+
+pub fn startup<E: 'static>(
+    result: Result<(), (AktorStartError<E>, String)>,
+    initializer: impl FnOnce(E) -> serde_json::Value,
+) -> Result<(), (serde_json::Value, String)> {
+    result.map_err(|(error, report)| {
+        let reason = match error {
+            AktorStartError::Initializer { error, .. } => initializer(error),
+            AktorStartError::Failed => serde_json::Value::Null,
+        };
+        (reason, report)
+    })
+}
 
 #[aktor]
 async fn occupy(_: &Connection, millis: u32) -> u32 {
@@ -27,7 +46,7 @@ async fn occupy(_: &Connection, millis: u32) -> u32 {
     millis
 }
 
-#[aktor(serde)]
+#[aktor]
 async fn pause(db: &Connection, millis: u32) -> u32 {
     timer(db, Rc::new(millis)).await
 }
@@ -39,20 +58,26 @@ async fn timer(_: &Connection, millis: Rc<u32>) -> u32 {
     *millis
 }
 
-#[derive(serde::Deserialize)]
 struct CountInput {
     millis: u32,
-    #[serde(skip)]
     encoded: Rc<Cell<usize>>,
-    #[serde(skip)]
     dropped: Rc<Cell<usize>>,
 }
-impl serde::Serialize for CountInput {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl AktorData for CountInput {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
         self.encoded.set(self.encoded.get() + 1);
-        serde::Serialize::serialize(&(self.millis,), serializer)
+        writer.write(&self.millis)
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        Ok(Self {
+            millis: reader.read()?,
+            encoded: Rc::default(),
+            dropped: Rc::default(),
+        })
     }
 }
+
 impl Drop for CountInput {
     fn drop(&mut self) {
         self.dropped.set(self.dropped.get() + 1);
@@ -60,7 +85,7 @@ impl Drop for CountInput {
 }
 
 thread_local! {
-    static LATEST: RefCell<Option<worker::LatestSender<(String,)>>> = const { RefCell::new(None) };
+    static LATEST: RefCell<Option<read::Sender<worker::LatestSender<(String,)>>>> = const { RefCell::new(None) };
 }
 
 struct LatestWake;
@@ -80,138 +105,187 @@ fn js_error(error: impl Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
 
-#[derive(Er)]
-enum CloseErr {
-    Database(#[er(source, skip)] rusqlite::Error),
-    Storage(#[er(source, skip)] OpfsSAHError),
+#[derive(Er, AktorData)]
+pub enum CloseErr {
+    Database,
+    Storage,
 }
 fn close_database(db: Connection, pool: &OpfsSAHPoolUtil) -> ErResult<(), CloseErr> {
-    db.close().er_val(|(db, error)| {
+    if let Err((db, error)) = db.close() {
         drop(db);
-        CloseErr::database(error)
-    })?;
-
-    pool.pause_vfs().er_val(CloseErr::storage)
+        er_bail!(CloseErr::database(), error);
+    }
+    pool.pause_vfs().er(CloseErr::storage)
 }
 
-#[wasm_bindgen]
-pub async fn start_worker() -> Result<(), JsValue> {
+#[derive(Er)]
+enum OpenErr {
+    Busy,
+    Storage,
+    Database,
+    Schema,
+}
+#[derive(Er)]
+struct ReadStorageName {
+    thrown: String,
+}
+
+async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), OpenErr> {
     let pool = sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(
         &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
         true,
     )
-    .await
-    .map_err(|error| {
-        if let sqlite_wasm_vfs::sahpool::OpfsSAHError::CreateSyncAccessHandle(value) = &error {
-            let name = js_sys::Reflect::get(value, &JsValue::from_str("name"))
-                .ok()
-                .and_then(|name| name.as_string());
-
-            if name.as_deref() == Some("NoModificationAllowedError") {
-                return JsValue::from_str("preferences storage is already open in another tab");
+    .await;
+    let pool = match pool {
+        Ok(pool) => pool,
+        Err(error) => {
+            if let OpfsSAHError::CreateSyncAccessHandle(value) = &error {
+                match js_sys::Reflect::get(value, &JsValue::from_str("name")) {
+                    Ok(name)
+                        if name.as_string().as_deref() == Some("NoModificationAllowedError") =>
+                    {
+                        er_bail!(OpenErr::Busy, error);
+                    }
+                    Err(thrown) => {
+                        return Err(er_new!(OpenErr::Storage, error).er_add(er_new!(
+                            ReadStorageName {
+                                thrown: format!("{thrown:?}")
+                            }
+                        )));
+                    }
+                    Ok(_) => {}
+                }
             }
+            er_bail!(OpenErr::Storage, error);
         }
+    };
 
-        js_error(error)
-    })?;
-
-    let db = Connection::open("preferences.sqlite").map_err(js_error)?;
+    let db = Connection::open("preferences.sqlite").er(OpenErr::database)?;
 
     db.execute(
         "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         [],
     )
-    .map_err(js_error)?;
+    .er(OpenErr::schema)?;
 
-    let cleanup = async move |db: Connection| -> Result<(), AktorCleanupError> {
-        close_database(db, &pool).er_into(|report| report)
-    };
+    let volume = db
+        .query_row(
+            "SELECT value FROM preferences WHERE key = 'volume'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .er(OpenErr::database)?;
+    Ok((db, pool, Opened { volume }))
+}
 
-    let options = Options {
-        build: "preferences-v1".into(),
-        ..Options::default()
-    };
+#[derive(Er, AktorData, serde::Serialize)]
+pub enum DatabaseError {
+    Busy,
+    Open,
+}
 
-    worker::serve_with(db, cleanup, options)
-        .map_err(js_error)?
-        .wait()
-        .await
-        .map_err(js_error)?;
+#[derive(AktorData)]
+pub struct Opened {
+    volume: Option<String>,
+}
+
+pub(super) struct Database;
+impl AktorWorkerContract for Database {
+    type State = Connection;
+    type Role = ();
+    type Config = ();
+    type Ready = Opened;
+    type StartError = DatabaseError;
+    type EndError = CloseErr;
+}
+
+#[wasm_bindgen]
+pub async fn start_worker() -> Result<(), JsValue> {
+    worker::serve_setup::<Database>(crate::options(), |()| {
+        let pool = Rc::new(RefCell::new(None));
+        let opened = pool.clone();
+        AktorServe {
+            start: AktorStart::Try(async move || {
+                let (db, owner, ready) = open_database().await.er_with(|err| match err {
+                    OpenErr::Busy => DatabaseError::Busy,
+                    OpenErr::Storage | OpenErr::Database | OpenErr::Schema => DatabaseError::Open,
+                })?;
+                *opened.borrow_mut() = Some(owner);
+                Ok::<_, (DatabaseError, String)>(AktorReady { state: db, ready })
+            }),
+            end: move |db: Connection| close_database(db, &pool.take().unwrap()).er_split(),
+            hooks: AktorHooks::NONE,
+        }
+    })
+    .await?;
 
     Ok(())
 }
 
 #[wasm_bindgen]
 pub async fn sqlite_listener_check(url: String) -> Result<bool, JsValue> {
-    let mut actors = AktorGroup::new();
-    let kill = actors.killswitch();
-    let after = async |_| Ok::<_, AktorCleanupError>(());
-    let closing = actors.start_with(after).map_err(js_error)?;
-    let options = Options {
-        build: "preferences-v1".into(),
-        ..Options::default()
-    };
-    let database = actors
-        .worker::<Connection>("preferences", &url, options)
-        .await
-        .map_err(js_error)?;
+    let after = async |_| ();
+
+    let options = crate::options();
+    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
+        actors: crate::worker_setup::<Database>("preferences", &url, (), options),
+        grace: std::time::Duration::from_secs(5),
+        on_close: after,
+    })
+    .await
+    .map_err(|(_, report)| js_error(report))?;
+    let database = actors.clone();
 
     let saved = write(&database, "listener-proof".into(), "0.8".into()).await;
     let found = read(&database, "listener-proof".into()).await;
     let missing = read(&database, "listener-missing".into()).await;
-    let stayed_open = !kill.is_stopping();
+    let stayed_open = actors.wait_until_closed().now_or_never().is_none();
 
-    drop(actors);
-
-    let report = closing.wait().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
     Ok(saved.as_deref() == Ok("0.8")
         && found.as_deref() == Ok("0.8")
-        && missing.is_err()
+        && matches!(
+            missing,
+            Err((crate::preferences::StorageError::Missing(_), _))
+        )
         && stayed_open
-        && !report.failed()
-        && report.actors.len() == 1)
+        && !report.failed())
 }
 
 #[wasm_bindgen]
 pub struct Client {
-    worker: Worker<Connection>,
+    #[wasm_bindgen(readonly, getter_with_clone)]
+    pub volume_at_open: Option<String>,
+    worker: AktorStarted<Worker<Database>, aktor::AktorGroup>,
     url: String,
 }
 #[wasm_bindgen]
 impl Client {
-    #[wasm_bindgen(constructor)]
-    pub fn new(url: &str) -> Result<Client, JsValue> {
-        Ok(Self {
-            url: url.into(),
-            worker: Worker::with_options(
-                url,
-                Options {
-                    build: "preferences-v1".into(),
-                    ..Options::default()
-                },
-            )
-            .map_err(js_error)?,
-        })
+    pub async fn open(url: &str) -> Result<Client, JsValue> {
+        Self::limited(url, 32, 4 * 1024 * 1024).await
     }
 
-    pub async fn ready(&self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.worker.ready().await).map_err(js_error)
-    }
-
-    pub fn limited(url: &str, capacity: usize, bytes: usize) -> Result<Client, JsValue> {
-        Ok(Self {
-            url: url.into(),
-            worker: Worker::with_options(
-                url,
-                Options {
-                    build: "preferences-v1".into(),
-                    capacity,
-                    max_outstanding_bytes: bytes,
-                },
-            )
-            .map_err(js_error)?,
-        })
+    pub async fn limited(url: &str, capacity: usize, bytes: usize) -> Result<Client, JsValue> {
+        let options = Options {
+            capacity,
+            max_outstanding_bytes: bytes,
+        };
+        let starting = aktor_start(AktorSetup {
+            actors: crate::worker_setup::<Database>("preferences", url, (), options),
+            grace: std::time::Duration::from_secs(1),
+            on_close: |_| {},
+        });
+        match starting.await {
+            Ok((started, opened)) => Ok(Self {
+                url: url.into(),
+                volume_at_open: opened.volume,
+                worker: started,
+            }),
+            Err(error) => Err(json(&startup(Err(error), |error| serde_json::json!(error)))?.into()),
+        }
     }
 
     pub fn executing(&self) -> bool {
@@ -219,11 +293,11 @@ impl Client {
     }
 
     pub fn outstanding(&self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.worker.outstanding()).map_err(js_error)
+        json(&self.worker.outstanding())
     }
 
     pub fn abandon(&self, value: String) -> bool {
-        write::request(&self.worker, "abandoned".into(), value)
+        write(&self.worker, "abandoned".into(), value)
             .send()
             .now_or_never()
             .map(drop)
@@ -231,21 +305,21 @@ impl Client {
     }
 
     pub async fn queue_pause(&self, millis: u32) {
-        drop(pause::request(&self.worker, millis).send().await);
+        drop(pause(&self.worker, millis).send().await);
     }
 
-    pub fn observer(&self) -> Observer {
-        Observer {
-            completion: self.worker.completion(),
+    pub fn clone_client(&self) -> Client {
+        Self {
+            worker: self.worker.clone(),
+            volume_at_open: self.volume_at_open.clone(),
+            url: self.url.clone(),
         }
     }
 
-    pub fn begin_shutdown(&self) {
-        drop(self.worker.shutdown());
-    }
-
-    pub async fn finished(&self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.worker.completion().report().await).map_err(js_error)
+    pub async fn close_now(&self) -> Result<String, JsValue> {
+        self.worker.close_now();
+        let report = self.worker.wait_until_closed().await;
+        json(&report.into_result().er_report())
     }
 
     pub async fn latest_sequence(&self) -> Result<String, JsValue> {
@@ -302,7 +376,7 @@ impl Client {
             )));
         }
 
-        LATEST.with(|sender| *sender.borrow_mut() = Some(panel.inner.clone()));
+        LATEST.with(|sender| *sender.borrow_mut() = Some(panel.clone()));
 
         let waker = std::task::Waker::from(std::sync::Arc::new(LatestWake));
         let mut next = Box::pin(results.next());
@@ -326,8 +400,7 @@ impl Client {
         let final_result = results.next().await;
         let ended = results.next().await.is_none();
 
-        serde_json::to_string(&(current, independent, final_result, ended, bounded))
-            .map_err(js_error)
+        json(&(current, independent, final_result, ended, bounded))
     }
 
     pub async fn reservation(&self) -> Result<String, JsValue> {
@@ -341,69 +414,52 @@ impl Client {
         let timed = write(&self.worker, "other".into(), "y".repeat(4096))
             .timeout(core::time::Duration::from_millis(5))
             .await;
-        let not_admitted = timed.err().is_some_and(|error| !error.admitted);
-        let _ = reply
+        let timed_out = timed.is_err();
+        reply
             .await
             .map_err(|error| js_error(format!("{error:?}")))?;
 
-        serde_json::to_string(&(counted, not_admitted)).map_err(js_error)
+        json(&(counted, timed_out))
     }
 
     pub async fn rejection(&self) -> Result<String, JsValue> {
-        let mut group = AktorGroup::new();
         let (closed, closing) = tokio::sync::oneshot::channel();
         let notified = Rc::new(Cell::new(false));
         let notification = notified.clone();
-        group
-            .on_shutdown(move |report| {
-                notification.set(true);
-                let _sent = closed.send(report);
-            })
-            .map_err(js_error)?;
-        group.start().map_err(js_error)?;
-        let worker = group
-            .worker::<u32>(
+
+        let (group, _) = aktor::aktor_start(aktor::AktorSetup {
+            actors: crate::worker_setup::<crate::group::GroupWorker>(
                 "codec failure",
                 &self.url.replace("/worker.js", "/group-worker.js"),
-                Options {
-                    build: "group-v1".into(),
-                    ..Options::default()
-                },
-            )
-            .await
-            .map_err(js_error)?;
-        let completed = worker.completion();
-        let continued = Rc::new(Cell::new(false));
-        let after = continued.clone();
-        let failed = async {
-            worker::WorkerRequest::<u32, u32>::new(
-                &worker,
-                pause::NAME,
-                Err(WorkerError::new(
-                    CallError::NotAdmitted,
-                    WorkerCause::Codec("invalid input".into()),
-                )),
-            )
-            .await;
-            after.set(true);
-        };
-        futures_util::pin_mut!(failed);
-        let report = match futures_util::future::select(failed, closing).await {
-            futures_util::future::Either::Right((report, _)) => report.map_err(js_error)?,
-            futures_util::future::Either::Left(_) => return Err(js_error("failed call continued")),
-        };
-        assert!(!continued.get());
-        assert!(notified.get());
-        let codec = completed.report().await.unwrap_err();
-        assert!(report.failed());
-        assert!(
-            report
-                .actors
-                .iter()
-                .all(|actor| actor.diagnostics.is_empty())
+                (),
+                crate::options(),
+            ),
+            grace: std::time::Duration::from_secs(5),
+            on_close: move |report| {
+                notification.set(true);
+                closed.send(report).unwrap();
+            },
+        })
+        .await
+        .map_err(|(_, report)| js_error(report))?;
+        let worker = group.clone();
+
+        let mut codec = Transport::<u32, crate::group::BadInput, u32>::request(
+            &worker,
+            aktor::operation::Operation {
+                name: pause::NAME,
+                caller: core::panic::Location::caller(),
+            },
+            crate::group::BadInput("invalid input"),
         );
-        assert!(report.failure.unwrap().message.contains("invalid input"));
-        assert_eq!(codec.outcome, CallError::NotAdmitted);
+        assert!((&mut codec).now_or_never().is_none());
+        let report = group.wait_until_closed().await;
+        let callback = closing.await.map_err(js_error)?;
+        assert_eq!(callback.to_string(), report.to_string());
+        assert!(notified.get());
+        assert!(codec.now_or_never().is_none());
+        assert!(report.failed());
+        assert!(report.to_string().contains("invalid input"));
 
         let mut admitted = Vec::new();
         for _ in 0..4 {
@@ -412,12 +468,12 @@ impl Client {
         use aktor::{dispatch::Transport, operation::Operation};
         let encoded = Rc::new(Cell::new(0));
         let dropped = Rc::new(Cell::new(0));
-        let mut waiting = <&Worker<Connection> as Transport<
+        let mut waiting = <&Worker<Database> as Transport<
             Connection,
             CountInput,
             u32,
             (),
-            SerdeCodec,
+            dispatch::DataCodec,
         >>::request(
             &self.worker,
             Operation {
@@ -444,7 +500,7 @@ impl Client {
         let full_bytes = write(&self.worker, "diagnostic-budget".into(), "x".repeat(1024))
             .send()
             .await;
-        let mut waiting = pause::request(&self.worker, 0);
+        let mut waiting = pause(&self.worker, 0).into_future();
         assert!((&mut waiting).now_or_never().is_none());
         assert_eq!(self.worker.outstanding(), (1, 1024));
         assert_eq!(
@@ -459,7 +515,7 @@ impl Client {
 
         let healthy = read(&self.worker, "volume".into()).await;
 
-        serde_json::to_string(&(codec, healthy)).map_err(js_error)
+        json(&(report.to_string(), healthy))
     }
 
     pub async fn large(&self) -> Result<usize, JsValue> {
@@ -485,69 +541,56 @@ impl Client {
         let result = pause(&self.worker, millis)
             .timeout(core::time::Duration::from_millis(u64::from(timeout)))
             .await
-            .map_err(|error| error.admitted);
+            .map_err(|error| error.duration.as_millis() as u64);
 
-        serde_json::to_string(&result).map_err(js_error)
+        json(&result)
     }
 
     pub async fn submitted(&self) -> Result<String, JsValue> {
         let (_idle, mut results) = read(&self.worker, "absent".into()).latest();
 
-        assert!(results.next().await.unwrap().is_err());
+        assert!(
+            matches!(results.next().await, Some(Err((crate::preferences::StorageError::Missing(key), _))) if key == "absent")
+        );
 
-        let mut request = pause::request(&self.worker, 0);
+        let mut request = pause(&self.worker, 0).into_future();
+
         let pending = Pin::new(&mut request)
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending();
 
         let (ended, output) =
             futures_util::future::join(async { results.next().await.is_none() }, async {
-                drop(self.worker.shutdown());
+                self.worker.close_now();
+                let stopping = self.worker.wait_until_closed();
 
                 let reply = request.send().await;
                 let output = reply.await;
 
-                self.worker.completion().report().await.map_err(js_error)?;
+                stopping
+                    .await
+                    .into_result()
+                    .map_err(|(_, report)| js_error(report))?;
                 Ok::<_, JsValue>(output)
             })
             .await;
 
-        serde_json::to_string(&(pending, output?, ended)).map_err(js_error)
+        json(&(pending, output?, ended))
     }
 
     pub async fn write(&self, key: String, value: String) -> Result<String, JsValue> {
-        serde_json::to_string(&write(&self.worker, key, value).await).map_err(js_error)
+        json(&write(&self.worker, key, value).await)
     }
 
     pub async fn read(&self, key: String) -> Result<String, JsValue> {
-        serde_json::to_string(&read(&self.worker, key).await).map_err(js_error)
+        json(&read(&self.worker, key).await)
     }
 
     pub async fn occupy(&self, millis: u32) -> Result<String, JsValue> {
-        serde_json::to_string(&occupy(&self.worker, millis).await).map_err(js_error)
+        json(&occupy(&self.worker, millis).await)
     }
 
     pub async fn pause(&self, millis: u32) -> Result<String, JsValue> {
-        serde_json::to_string(&pause(&self.worker, millis).await).map_err(js_error)
-    }
-
-    pub fn terminate(&self) {
-        self.worker.terminate();
-    }
-}
-
-#[wasm_bindgen]
-pub fn startup_failed(error: String) -> Result<(), JsValue> {
-    worker::setup_failed(aktor::AktorSetupError::new(error, ())).map_err(js_error)
-}
-
-#[wasm_bindgen]
-pub struct Observer {
-    completion: worker::Completion,
-}
-#[wasm_bindgen]
-impl Observer {
-    pub async fn finished(&mut self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.completion.report().await).map_err(js_error)
+        json(&pause(&self.worker, millis).await)
     }
 }

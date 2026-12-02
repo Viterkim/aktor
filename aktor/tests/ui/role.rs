@@ -10,29 +10,27 @@ async fn read(state: &usize) -> usize {
 }
 
 async fn queued() {
-    let actors = aktor_start(AktorSetup {
-        actors: AktorNew {
-
-            name: AktorName::new("audio"),
+    let (actors, _) = aktor_start(AktorSetup {
+        actors: aktor::AktorRole {
             role: Audio,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-start: async || Ok::<_, AktorSetupError>(0_usize),
-
+            actor: AktorNew {
+                name: "audio".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: AktorStart::Ready(async || 0_usize),
                 end: (),
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             },
-            options: AktorNewOptions { capacity: 32 },
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_secs(5),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
         },
     })
     .await
     .unwrap();
 
-    let _request = read(&actors.handles);
+    let audio = actors.clone();
+    let _request = read(&audio);
 }

@@ -1,140 +1,62 @@
 use super::*;
-use crate::{Timeout, message::consumed, timeout::WaitStatus};
-use core::task::{Context, Poll};
+use crate::{
+    AktorTimeout,
+    message::consumed,
+    queue::{Admission, submit::Submission},
+    turn::{DeadCall, ReplyStatus},
+};
+use core::task::{Context, Poll, ready};
 use std::time::Duration;
 
-type Admission<'a, S> =
-    AktorTaskFuture<'a, Result<mpsc::Permit<'a, Message<S>>, mpsc::error::SendError<()>>>;
-type Pending<S, I, Fut> = (I, fn(AktorTaskState<S>, I) -> Fut);
-
-pub struct AktorTaskRequest<'a, S, I, O, Fut, Role = crate::AktorNoRole> {
-    sender_queue: &'a mpsc::Sender<Message<S>>,
-    role: PhantomData<fn() -> Role>,
+pub struct Prepared<S, I, Fut> {
+    sender: Arc<HandleInner<Message<S>>>,
     operation: Operation,
-    pending: Option<Pending<S, I, Fut>>,
-    admission: Option<Admission<'a, S>>,
-    sender: Option<oneshot::Sender<O>>,
-    reply: AktorTaskReply<O>,
-    parked: bool,
+    input: I,
+    factory: fn(AktorTaskState<S>, I) -> Fut,
 }
-// Input moves into the queue. No field exposes it as pinned.
-impl<S, I, O, Fut, Role> Unpin for AktorTaskRequest<'_, S, I, O, Fut, Role> {}
-impl<'a, S, I, O, Fut, Role> AktorTaskRequest<'a, S, I, O, Fut, Role> {
-    pub fn new(
-        handle: &'a AktorTask<S, Role>,
+impl<S, I, Fut> Prepared<S, I, Fut> {
+    pub fn new<Role>(
+        handle: &AktorTask<S, Role>,
         operation: Operation,
         input: I,
         factory: fn(AktorTaskState<S>, I) -> Fut,
     ) -> Self {
-        let (sender, receiver) = oneshot::channel();
-
         Self {
-            sender_queue: &handle.sender,
-            role: PhantomData,
+            sender: handle.inner.clone(),
             operation,
-            pending: Some((input, factory)),
-            admission: None,
-            sender: Some(sender),
-            reply: AktorTaskReply {
-                receiver,
-                kill: handle.kill.clone(),
-                admitted: false,
-                parked: false,
-                taken: false,
-                clock: handle.clock,
-            },
-            parked: false,
+            input,
+            factory,
         }
     }
-
-    pub fn timeout(self, duration: Duration) -> Timeout<Self> {
-        self.reply
-            .clock
-            .timeout(self, duration, |request| WaitStatus {
-                admitted: request.reply.admitted,
-            })
-    }
 }
-impl<'a, S, I, O, Fut, Role> AktorTaskRequest<'a, S, I, O, Fut, Role>
+impl<S, I, O, Fut> Prepared<S, I, Fut>
 where
     S: Send + 'static,
     I: Send + 'static,
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    fn submit(&mut self, send: impl FnOnce(Message<S>)) {
-        let (Some(pending), Some(reply)) = (self.pending.take(), self.sender.take()) else {
-            crate::message::consumed();
-        };
-        let (input, factory) = pending;
-
-        send(Message {
-            operation: self.operation,
-            job: Box::new(Call {
-                input: Some(input),
-                factory,
-                reply: Some(reply),
-                future: None,
-            }),
-        });
-
-        self.reply.admitted = true;
-    }
-
-    fn poll_submit(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.reply.taken {
-            consumed();
-        }
-
-        if self.reply.admitted {
-            return Poll::Ready(());
-        }
-
-        if self.parked || self.reply.kill.is_stopping() {
-            self.admission = None;
-            return Poll::Pending;
-        }
-
-        if self.admission.is_none()
-            && let Ok(permit) = self.sender_queue.try_reserve()
-        {
-            #[cfg(feature = "tokio")]
-            core::task::ready!(core::pin::pin!(tokio::task::coop::consume_budget()).poll(cx));
-            self.submit(|message| permit.send(message));
-            return Poll::Ready(());
-        }
-
-        let admission = self
-            .admission
-            .get_or_insert_with(|| Box::pin(self.sender_queue.reserve()));
-        let result = match admission.as_mut().poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(result) => result,
+    fn submit(self, reply: Option<oneshot::Sender<O>>) -> Pending<S> {
+        let job = Call {
+            state: CallState::Queued { input: self.input },
+            factory: self.factory,
+            reply,
         };
 
-        self.admission = None;
-
-        match result {
-            Ok(permit) => {
-                self.submit(|message| {
-                    permit.send(message);
-                });
-                Poll::Ready(())
-            }
-            Err(_) => {
-                self.parked = true;
-                self.reply.kill.stop();
-                Poll::Pending
-            }
+        Pending {
+            admission: self.sender.admission.clone(),
+            submission: Submission::Unsent {
+                sender: self.sender,
+                message: Message {
+                    operation: self.operation,
+                    job: Box::pin(job),
+                },
+            },
+            dead: Default::default(),
         }
-    }
-
-    pub async fn send(mut self) -> AktorTaskReply<O> {
-        core::future::poll_fn(|cx| self.poll_submit(cx)).await;
-        self.reply
     }
 }
-impl<S, I, O, Fut, Role> Future for AktorTaskRequest<'_, S, I, O, Fut, Role>
+impl<S, I, O, Fut> IntoFuture for Prepared<S, I, Fut>
 where
     S: Send + 'static,
     I: Send + 'static,
@@ -142,219 +64,213 @@ where
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
     type Output = O;
+    type IntoFuture = AktorTaskRequest<S, O>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let (sender, receiver) = oneshot::channel();
+        let reply = AktorTaskReply {
+            receiver,
+            #[cfg(aktor_dedicated)]
+            admission: self.sender.admission.clone(),
+            status: ReplyStatus::Waiting,
+            dead: Default::default(),
+        };
+
+        AktorTaskRequest {
+            pending: self.submit(Some(sender)),
+            reply,
+        }
+    }
+}
+impl<S, I, Fut> Prepared<S, I, Fut>
+where
+    S: Send + 'static,
+    I: Send + 'static,
+    Fut: Future<Output = (AktorTaskState<S>, ())> + Send + 'static,
+{
+    pub fn cast(self) -> AktorTaskCast<S> {
+        AktorTaskCast(self.submit(None))
+    }
+}
+
+struct Pending<S> {
+    submission: Submission<Message<S>>,
+    admission: Arc<Admission>,
+    dead: DeadCall,
+}
+impl<S: 'static> Pending<S> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self.submission.poll(&self.admission, cx) {
+            Poll::Ready(true) => Poll::Ready(()),
+            Poll::Ready(false) => {
+                #[cfg(aktor_dedicated)]
+                {
+                    self.dead.pending_in_group(cx, self.admission.runner())
+                }
+                #[cfg(not(aktor_dedicated))]
+                {
+                    self.dead.pending(cx)
+                }
+            }
+            Poll::Pending => {
+                #[cfg(aktor_dedicated)]
+                {
+                    self.dead.waiting_in_group(cx, self.admission.runner())
+                }
+                #[cfg(not(aktor_dedicated))]
+                {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+#[must_use = "await the request, or explicitly send or cast it"]
+pub struct AktorTaskRequest<S, O> {
+    pending: Pending<S>,
+    reply: AktorTaskReply<O>,
+}
+impl<S: Send + 'static, O: Send + 'static> AktorTaskRequest<S, O> {
+    pub fn new<I, Fut, Role>(
+        handle: &AktorTask<S, Role>,
+        operation: Operation,
+        input: I,
+        factory: fn(AktorTaskState<S>, I) -> Fut,
+    ) -> Self
+    where
+        I: Send + 'static,
+        Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
+    {
+        Prepared::new(handle, operation, input, factory).into_future()
+    }
+}
+impl<S: 'static, O> AktorTaskRequest<S, O> {
+    pub fn timeout(self, duration: Duration) -> AktorTimeout<Self> {
+        AktorTimeout::queued(self, duration)
+    }
+
+    pub fn send(self) -> AktorTaskSend<S, O> {
+        AktorTaskSend(Some(self))
+    }
+}
+impl<S> AktorTaskRequest<S, ()> {
+    pub fn cast(self) -> AktorTaskCast<S> {
+        AktorTaskCast(self.pending)
+    }
+}
+impl<S: 'static, O> Future for AktorTaskRequest<S, O> {
+    type Output = O;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
+        ready!(this.pending.poll(cx));
+        let output = ready!(Pin::new(&mut this.reply).poll(cx));
 
-        if this.poll_submit(cx).is_pending() {
-            return Poll::Pending;
-        }
+        this.pending.submission = Submission::Consumed;
+        Poll::Ready(output)
+    }
+}
 
-        Pin::new(&mut this.reply).poll(cx)
+#[must_use = "futures do nothing unless you await or poll them"]
+pub struct AktorTaskSend<S, O>(Option<AktorTaskRequest<S, O>>);
+impl<S: 'static, O> Future for AktorTaskSend<S, O> {
+    type Output = AktorTaskReply<O>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let request = &mut self.get_mut().0;
+        ready!(
+            request
+                .as_mut()
+                .unwrap_or_else(|| consumed())
+                .pending
+                .poll(cx)
+        );
+        Poll::Ready(request.take().unwrap_or_else(|| consumed()).reply)
+    }
+}
+
+#[must_use = "futures do nothing unless you await or poll them"]
+pub struct AktorTaskCast<S>(Pending<S>);
+impl<S: 'static> Future for AktorTaskCast<S> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.get_mut().0.poll(cx)
     }
 }
 
 pub struct AktorTaskReply<O> {
     receiver: oneshot::Receiver<O>,
-    kill: KillSwitch,
-    admitted: bool,
-    parked: bool,
-    taken: bool,
-    clock: TaskClock,
+    #[cfg(aktor_dedicated)]
+    admission: Arc<Admission>,
+    status: ReplyStatus,
+    dead: crate::turn::DeadCall,
 }
 impl<O> AktorTaskReply<O> {
+    fn lost(&mut self, cx: &mut Context<'_>) -> Poll<O> {
+        #[cfg(aktor_dedicated)]
+        {
+            self.dead.pending_in_group(cx, self.admission.runner())
+        }
+        #[cfg(not(aktor_dedicated))]
+        {
+            self.dead.pending(cx)
+        }
+    }
+
     pub fn try_take(&mut self) -> Option<O> {
-        if self.taken || self.parked {
+        if self.status != ReplyStatus::Waiting {
             return None;
         }
 
         match self.receiver.try_recv() {
             Ok(output) => {
-                self.taken = true;
+                self.status = ReplyStatus::Taken;
                 Some(output)
             }
             Err(oneshot::error::TryRecvError::Empty) => None,
             Err(oneshot::error::TryRecvError::Closed) => {
-                self.parked = true;
-                self.kill.stop();
+                self.status = ReplyStatus::Lost;
                 None
             }
         }
     }
 
-    pub fn timeout(&mut self, duration: Duration) -> Timeout<&mut Self> {
-        self.clock.timeout(self, duration, |reply| WaitStatus {
-            admitted: reply.admitted,
-        })
+    pub fn timeout(&mut self, duration: Duration) -> AktorTimeout<&mut Self> {
+        AktorTimeout::queued(self, duration)
     }
 }
 impl<O> Future for AktorTaskReply<O> {
     type Output = O;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
-        if self.parked {
-            return Poll::Pending;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this.status {
+            ReplyStatus::Taken => consumed(),
+            ReplyStatus::Lost => return this.lost(cx),
+            ReplyStatus::Waiting => {}
         }
 
-        match Pin::new(&mut self.receiver).poll(cx) {
+        match Pin::new(&mut this.receiver).poll(cx) {
+            Poll::Ready(Ok(value)) => {
+                this.status = ReplyStatus::Taken;
+                Poll::Ready(value)
+            }
             Poll::Ready(Err(_)) => {
-                self.parked = true;
-                self.kill.stop();
-                Poll::Pending
+                this.status = ReplyStatus::Lost;
+                this.lost(cx)
             }
-            Poll::Ready(Ok(output)) => {
-                self.taken = true;
-                Poll::Ready(output)
+            Poll::Pending => {
+                #[cfg(aktor_dedicated)]
+                {
+                    this.dead.waiting_in_group(cx, this.admission.runner())
+                }
+                #[cfg(not(aktor_dedicated))]
+                {
+                    Poll::Pending
+                }
             }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-#[cfg(all(test, feature = "tokio", not(target_family = "wasm")))]
-mod tests {
-    use super::*;
-    use crate::{
-        AktorCleanupError, AktorClosures, AktorKind, AktorName, AktorNew, AktorNewOptions,
-        AktorNoRole, AktorOptions, AktorSetup, AktorSetupError, aktor_start,
-    };
-    use std::sync::{
-        Mutex as Log,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use tokio::sync::Notify;
-
-    struct Input {
-        id: usize,
-        entered: Arc<Notify>,
-        gate: Arc<Notify>,
-        dropped: Arc<AtomicUsize>,
-    }
-    impl Drop for Input {
-        fn drop(&mut self) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    async fn work(
-        mut state: AktorTaskState<Vec<usize>>,
-        input: Input,
-    ) -> (AktorTaskState<Vec<usize>>, ()) {
-        state.push(input.id);
-        input.entered.notify_one();
-        input.gate.notified().await;
-        (state, ())
-    }
-
-    #[tokio::test]
-    async fn reserved_shutdown() {
-        for full in [false, true] {
-            let ended = Arc::new(Log::new(Vec::new()));
-            let cleanup = ended.clone();
-            let actors = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: AktorName::new("reserved"),
-                    role: AktorNoRole,
-                    kind: AktorKind::TokioTask,
-                    closures: AktorClosures {
-                        start: async || Ok::<_, AktorSetupError>(Vec::<usize>::new()),
-                        end: async move |state| {
-                            *cleanup.lock().unwrap() = state;
-                            Ok::<_, AktorCleanupError>(())
-                        },
-
-                        intervals: vec![],
-                        before_each: None,
-                        after_each: None,
-                    },
-                    options: AktorNewOptions { capacity: 1 },
-                },
-                shutdown: async |_| Ok::<_, aktor::AktorCleanupError>(()),
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
-                },
-            })
-            .await
-            .unwrap();
-
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let input = |id| Input {
-                id,
-                entered: Arc::new(Notify::new()),
-                gate: Arc::new(Notify::new()),
-                dropped: dropped.clone(),
-            };
-
-            let operation = Operation {
-                name: "reserved",
-                caller: std::panic::Location::caller(),
-            };
-            let first = input(1);
-            let running = first.entered.clone();
-            let release_first = first.gate.clone();
-            let second = input(2);
-            let waiting = second.entered.clone();
-            let release_second = second.gate.clone();
-
-            if full {
-                drop(
-                    AktorTaskRequest::new(&actors.handles, operation, first, work)
-                        .send()
-                        .await,
-                );
-
-                running.notified().await;
-                drop(
-                    AktorTaskRequest::new(&actors.handles, operation, second, work)
-                        .send()
-                        .await,
-                );
-            } else {
-                drop((first, second));
-            }
-
-            let third = input(3);
-
-            third.gate.notify_one();
-
-            let mut request = AktorTaskRequest::new(&actors.handles, operation, third, work);
-            let mut reservation = Box::pin(actors.handles.sender.clone().reserve_owned());
-
-            if full {
-                assert!(
-                    reservation
-                        .as_mut()
-                        .poll(&mut Context::from_waker(core::task::Waker::noop()))
-                        .is_pending()
-                );
-                release_first.notify_one();
-                waiting.notified().await;
-            }
-
-            let permit = reservation.await.unwrap();
-
-            assert!(!request.reply.admitted);
-            actors.killswitch().stop();
-            actors.handles.closed().await;
-
-            // Closing drains outstanding permits too. Input transfers on send.
-            request.submit(|message| {
-                permit.send(message);
-            });
-            assert!(request.reply.admitted);
-            drop(request);
-            release_second.notify_one();
-
-            let report = tokio::time::timeout(Duration::from_secs(1), actors.shutdown())
-                .await
-                .unwrap();
-
-            assert!(!report.failed(), "{report}");
-            assert_eq!(
-                *ended.lock().unwrap(),
-                if full { vec![1, 2, 3] } else { vec![3] }
-            );
-            assert_eq!(dropped.load(Ordering::Relaxed), 3);
         }
     }
 }

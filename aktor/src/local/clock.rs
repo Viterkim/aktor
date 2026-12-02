@@ -4,13 +4,10 @@
     feature = "embassy",
     feature = "browser_local"
 ))]
-use crate::{Timeout, timeout::WaitStatus};
+use crate::AktorTimeout;
 #[cfg(any(
     feature = "embassy",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    )
+    all(feature = "std_thread", not(target_family = "wasm"))
 ))]
 use alloc::boxed::Box;
 #[cfg(any(
@@ -27,17 +24,18 @@ use core::time::Duration;
     feature = "embassy",
     feature = "browser_local"
 ))]
-#[doc(hidden)]
+/// Clock used for call admission and reply timeouts on a local executor.
 pub trait AktorClock {
-    fn timeout<F>(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Timeout<F>;
+    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F>;
 }
 
 #[cfg(feature = "tokio")]
 pub struct Tokio;
 #[cfg(feature = "tokio")]
 impl AktorClock for Tokio {
-    fn timeout<F>(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Timeout<F> {
-        Timeout::native(future, duration, status)
+    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
+        // A TokioLocal handle can be awaited outside its runtime too.
+        AktorTimeout::queued(future, duration)
     }
 }
 
@@ -45,8 +43,8 @@ impl AktorClock for Tokio {
 pub struct Embassy;
 #[cfg(feature = "embassy")]
 impl AktorClock for Embassy {
-    fn timeout<F>(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Timeout<F> {
-        Timeout::local(future, duration, status)
+    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
+        AktorTimeout::local(future, duration)
     }
 }
 
@@ -62,14 +60,14 @@ pub struct Browser;
     target_os = "unknown"
 ))]
 impl AktorClock for Browser {
-    fn timeout<F>(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Timeout<F> {
-        Timeout::browser(future, duration, status)
+    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
+        AktorTimeout::browser(future, duration)
     }
 }
 
-#[doc(hidden)]
+/// The shutdown clock supplied by a custom local executor.
 pub trait AktorGroupClock: 'static {
-    type Deadline: Copy;
+    type Deadline: Copy + PartialOrd;
     const EXECUTION: crate::AktorExecution = crate::AktorExecution::Local;
 
     fn deadline(duration: core::time::Duration) -> Self::Deadline;
@@ -99,7 +97,9 @@ impl AktorGroupClock for Tokio {
     }
 
     fn wait(deadline: Self::Deadline) -> crate::message::LocalFuture<'static, ()> {
-        Box::pin(tokio::time::sleep_until(deadline.into()))
+        crate::group::shutdown::timer(
+            deadline.saturating_duration_since(tokio::time::Instant::now().into_std()),
+        )
     }
 }
 
@@ -117,10 +117,7 @@ impl AktorGroupClock for Browser {
     }
 
     fn wait(deadline: Self::Deadline) -> crate::message::LocalFuture<'static, ()> {
-        alloc::boxed::Box::pin(async move {
-            let _elapsed =
-                crate::group::shutdown::bounded(deadline, core::future::pending::<()>()).await;
-        })
+        alloc::boxed::Box::pin(crate::group::shutdown::sleep_until(deadline))
     }
 }
 
@@ -128,8 +125,8 @@ impl AktorGroupClock for Browser {
 pub struct Std;
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
 impl AktorClock for Std {
-    fn timeout<F>(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Timeout<F> {
-        Timeout::standard(future, duration, status)
+    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
+        AktorTimeout::standard(future, duration)
     }
 }
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]

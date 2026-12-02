@@ -1,12 +1,12 @@
 use super::*;
-use crate::dispatch::{CallOutput, Read, ReadOpaque, Write, WriteOpaque};
+use crate::dispatch::{CallOutput, ReadOpaque, WriteOpaque};
 use core::ops::AsyncFnOnce;
 
-impl<'a, S: 'static, const N: usize, E, I: 'static, Role, Clock> ReadOpaque<S, I, Role>
-    for &'a Handle<S, N, E, Role, Clock>
+impl<'a, S: 'static, I: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static>
+    ReadOpaque<S, I, Role> for &'a Handle<S, Role, Clock, End, Member>
 {
     type Output<Fut: Future>
-        = Request<'a, S, N, E, <Fut::Output as CallOutput>::Output, Role, Clock>
+        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock, End>
     where
         Fut::Output: CallOutput;
 
@@ -15,23 +15,27 @@ impl<'a, S: 'static, const N: usize, E, I: 'static, Role, Clock> ReadOpaque<S, I
         operation: Operation,
         function: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
+        _: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = factory;
-        Read::dispatch(self, operation, function, input)
+        Request::new(
+            self,
+            operation,
+            async move |state: &mut S, input| function(state, input).await,
+            input,
+        )
     }
 }
 
-impl<'a, S: 'static, const N: usize, E, I: 'static, Role, Clock> WriteOpaque<S, I, Role>
-    for &'a Handle<S, N, E, Role, Clock>
+impl<'a, S: 'static, I: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static>
+    WriteOpaque<S, I, Role> for &'a Handle<S, Role, Clock, End, Member>
 {
     type Output<Fut: Future>
-        = Request<'a, S, N, E, <Fut::Output as CallOutput>::Output, Role, Clock>
+        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock, End>
     where
         Fut::Output: CallOutput;
 
@@ -40,14 +44,13 @@ impl<'a, S: 'static, const N: usize, E, I: 'static, Role, Clock> WriteOpaque<S, 
         operation: Operation,
         function: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
+        _: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = factory;
-        Write::dispatch(self, operation, function, input)
+        Request::new(self, operation, function, input)
     }
 }

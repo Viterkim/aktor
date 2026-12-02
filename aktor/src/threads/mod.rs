@@ -1,20 +1,21 @@
-use crate::{AktorError, message::LocalFuture};
+pub(crate) mod lock;
+
+mod runtime;
+
+pub(crate) use runtime::Thread;
+
+use crate::report::user_report;
+use crate::{cross_core::OwnerError, message::LocalFuture};
 use alloc::{boxed::Box, collections::BTreeMap};
 use core::{
     cell::RefCell,
     sync::atomic::{AtomicU32, Ordering},
 };
+use er::*;
 use futures_util::future::{AbortHandle, Abortable};
 use wasm_bindgen::prelude::*;
 
-#[doc(hidden)]
-pub mod lock;
-mod runtime;
-pub use crate::cross_core::{Completion, Handle};
-#[doc(hidden)]
-pub use runtime::Thread;
-
-type Job = Box<dyn FnOnce() -> LocalFuture<'static, Result<(), AktorError>> + Send>;
+type Job = Box<dyn FnOnce() -> LocalFuture<'static, ErResult<(), OwnerError>> + Send>;
 
 static JOBS: lock::Mutex<RefCell<BTreeMap<u32, Job>>> =
     lock::Mutex::new(RefCell::new(BTreeMap::new()));
@@ -24,8 +25,7 @@ thread_local! {
     static ACTIVE: RefCell<Option<(u32, AbortHandle)>> = const { RefCell::new(None) };
 }
 
-#[doc(hidden)]
-pub fn insert(job: Job) -> u32 {
+pub(crate) fn insert(job: Job) -> u32 {
     JOBS.lock(|jobs| {
         let mut jobs = jobs.borrow_mut();
         let id = loop {
@@ -41,8 +41,7 @@ pub fn insert(job: Job) -> u32 {
     })
 }
 
-#[doc(hidden)]
-pub fn remove(id: u32) -> bool {
+pub(crate) fn remove(id: u32) -> bool {
     let job = JOBS.lock(|jobs| jobs.borrow_mut().remove(&id));
     let removed = job.is_some();
 
@@ -65,7 +64,7 @@ pub async fn __aktor_thread_start(id: u32) -> Result<(), JsValue> {
 
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(JsValue::from_str(&error.diagnostics)),
+        Ok(Err(error)) => Err(JsValue::from_str(&user_report(error.er_snapshot()))),
         Err(_) => Err(JsValue::from_str(
             "shared actor cancelled before cleanup completed",
         )),

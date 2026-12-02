@@ -1,647 +1,437 @@
-use aktor::*;
-use er::{Er, ErPresentationExt, ErTree};
-use std::{io, sync::Arc};
+#[cfg(feature = "testing")]
+#[path = "support/call.rs"]
+mod closure;
 
-#[derive(Er)]
-#[er(format = "open database {value}")]
-struct OpenErr {
-    value: u32,
+use aktor::*;
+use er::*;
+use std::{io, sync::Arc, time::Duration};
+
+async fn open() -> Result<u32, (core::convert::Infallible, String)> {
+    Ok(31)
 }
 #[derive(Er)]
-#[er(format = "close database {value}")]
 struct CloseErr {
     value: u32,
 }
-
-async fn open() -> Result<u32, AktorSetupError> {
-    Ok(31)
-}
-fn close(value: u32) -> Result<(), AktorCleanupError> {
-    Err(ErTree::new(
-        CloseErr { value },
+fn close(value: u32) -> Result<(), (CloseErr, String)> {
+    er_bail!(
+        value,
         [
-            io::Error::other("flush sentinel"),
-            io::Error::other("journal sentinel"),
+            io::Error::new(io::ErrorKind::WriteZero, "flush sentinel"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "journal sentinel"),
         ],
-    ))
-    .er_into(|report| report)
+    )
 }
 
 #[tokio::test]
-async fn direct() {
+async fn direct() -> ErTest {
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("tree"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: open,
-                end: close,
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
-            },
-            options: Default::default(),
+            name: "tree".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Try(open),
+            end: close,
+            hooks: AktorHooks::NONE,
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: Default::default(),
-    })
-    .await
-    .unwrap();
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    });
+    let (actors, _) = actors.await.er_test()?;
 
-    let report = actors.shutdown().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
+    assert!(report.to_string().contains("flush sentinel"));
     assert_eq!(report.to_string().matches("journal sentinel").count(), 1);
 
-    let error = actors.handles.completion().wait().await.unwrap_err();
-    let owner::OwnerFailure::Cleanup(errors) = &error.error else {
-        panic!("cleanup error lost");
-    };
-    let diagnostic = &errors.errors[0].diagnostics;
-
-    assert!(diagnostic.contains("journal sentinel"));
+    Ok(())
 }
 
 #[tokio::test]
-async fn rollback() {
-    let tree = ErTree::new(OpenErr { value: 17 }, [io::Error::other("open sentinel")]);
+async fn rollback() -> ErTest {
+    #[derive(Er)]
+    struct OpenErr {
+        value: u32,
+    }
+
+    let tree = er_new!(OpenErr::new(17_u32), io::Error::other("open sentinel"));
     let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cleanup = cleaned.clone();
-    let error = aktor_start(AktorSetup {
+    let (acquired, ready) = tokio::sync::oneshot::channel();
+    let actors = aktor_start(AktorSetup {
         actors: (
             AktorNew {
-                name: AktorName::new("ready"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioThread,
-                closures: AktorClosures {
-                    start: open,
-                    end: async move |value| {
-                        cleanup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        close(value)
-                    },
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
+                name: "ready".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: AktorStart::Try(async move || {
+                    let value = open().await?;
+                    acquired.send(()).unwrap();
+                    Ok::<_, (core::convert::Infallible, String)>(value)
+                }),
+                end: async move |value| {
+                    cleanup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    close(value)
                 },
-                options: Default::default(),
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             },
             AktorNew {
-                name: AktorName::new("failed"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioThread,
-                closures: AktorClosures {
-                    start: async move || Err::<(), _>(tree).er_into(|report| report),
-                    end: (),
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
-                },
-                options: Default::default(),
+                name: "journal".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: AktorStart::Try(async move || {
+                    ready.await.unwrap();
+                    Err::<(), _>(tree)
+                }),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             },
         ),
-        shutdown: |_| {},
-        options: Default::default(),
-    })
-    .await
-    .err()
-    .unwrap();
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    });
 
+    let (error, error_report) = er_assert_err!(actors.await);
+    assert!(matches!(
+        &error,
+        AktorStartError::Initializer {
+            error: AktorBranch::Second(OpenErr { value: 17 }),
+            ..
+        }
+    ));
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(format!("{error:#}").matches("open sentinel").count(), 1);
-    let wrapped = er::ErTree::from(error);
-    assert_eq!(
-        wrapped.er_report_string().matches("open sentinel").count(),
-        0
-    );
-    let report = wrapped.top.report.unwrap();
+    assert_eq!(error_report.matches("open sentinel").count(), 1);
+    assert!(error_report.contains("journal sentinel"));
 
-    assert!(report.failure.unwrap().message.contains("open sentinel"));
-    assert!(report.actors.iter().any(|actor| {
-        actor
-            .diagnostics
-            .iter()
-            .any(|error| error.diagnostics.contains("journal sentinel"))
-    }));
+    Ok(())
 }
 
 #[tokio::test]
-async fn recovery() {
-    let cleanup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls = cleanup_calls.clone();
+async fn task() -> ErTest {
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("recoverable"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: open,
-                end: async move |value| {
-                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                        close(value)
-                    } else {
-                        Ok(())
-                    }
-                },
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
+            name: "task tree".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
             },
-            options: Default::default(),
+            start: AktorStart::Try(open),
+            end: close,
+            hooks: AktorHooks::NONE,
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: Default::default(),
-    })
-    .await
-    .unwrap();
-    let controller = actors.handles.control.new_controller();
-    let actor = controller.clone();
-    let error = controller.replace(|| Ok(41)).await.unwrap_err();
-    let listener::ReplaceError::Cleanup(error) = error.error else {
-        panic!("replacement lost cleanup classification");
-    };
-
-    assert!(error.diagnostics.contains("close database 31"));
-    let error = actor
-        .resume(|| Err(AktorSetupError::new("resume sentinel", ())))
-        .await
-        .unwrap_err();
-    let listener::LifecycleError::Failed(error) = error.error else {
-        panic!("resume lost setup classification");
-    };
-
-    assert!(error.diagnostics.contains("resume sentinel"));
-    assert!(!actor.is_running());
-    assert!(!actors.killswitch().is_stopping());
-    controller.resume(|| Ok(43)).await.unwrap();
-    let error = actor
-        .replace(|| {
-            let tree = ErTree::new(OpenErr { value: 44 }, [] as [io::Error; 0]);
-            Err(tree).er_into(|report| report)
-        })
-        .await
-        .unwrap_err();
-    let listener::ReplaceError::Setup(error) = error.error else {
-        panic!("replacement lost setup classification");
-    };
-
-    assert!(error.diagnostics.contains("open database 44"));
-
-    use futures_util::FutureExt;
-    use tokio::sync::oneshot;
-
-    let (release, gate) = oneshot::channel();
-    let mut resume = Box::pin(actor.resume_async(move || async move {
-        gate.await.unwrap();
-        Err::<u32, _>(AktorSetupError::new("buffered resume error", ()))
-    }));
-
-    assert!(resume.as_mut().now_or_never().is_none());
-    release.send(()).unwrap();
-    actor.pause().await.unwrap();
-    drop(resume);
-
-    let (release, gate) = oneshot::channel();
-    let mut replace = Box::pin(actor.replace_async(move || async move {
-        gate.await.unwrap();
-        Err::<u32, _>(AktorSetupError::new("buffered replace error", ()))
-    }));
-
-    assert!(replace.as_mut().now_or_never().is_none());
-    release.send(()).unwrap();
-    actor.pause().await.unwrap();
-    drop(replace);
-
-    let failures = actor.take_abandoned_setup();
-    let [
-        listener::AbandonedSetup::Resume(resume),
-        listener::AbandonedSetup::Replace(replace),
-    ] = failures.as_slice()
-    else {
-        panic!("buffered lifecycle failures lost");
-    };
-
-    assert_eq!(resume.diagnostics, "buffered resume error");
-    assert_eq!(replace.diagnostics, "buffered replace error");
-
-    actor.resume(|| Ok(45)).await.unwrap();
-    assert!(!actors.shutdown().await.timed_out);
-    assert_eq!(cleanup_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
-}
-
-#[tokio::test]
-async fn task() {
-    let actors = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: AktorName::new("task tree"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioTask,
-            closures: AktorClosures {
-                start: open,
-                end: close,
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
-            },
-            options: Default::default(),
+        on_close: async |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
         },
-        shutdown: async |_| {},
-        options: Default::default(),
-    })
-    .await
-    .unwrap();
-    let report = actors.shutdown().await;
+    });
+    let (actors, _) = actors.await.er_test()?;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
     assert_eq!(report.to_string().matches("journal sentinel").count(), 1);
-    assert!(
-        actors.handles.cleanup.lock()[0]
-            .diagnostics
-            .contains("close database 31")
-    );
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn reports() {
-    let message = "entry sentinel\nfirst cause\nsecond cause";
-    let mut group = AktorGroup::new();
-    let completed = group
-        .start_with(move |_| Err(AktorCleanupError::new(message, ())))
-        .unwrap();
-    group.shutdown();
-    let report = completed.wait().await;
+async fn reports() -> ErTest {
+    let failure = er_new!(
+        CloseErr { value: 1 },
+        [io::Error::other(
+            "entry sentinel\nfirst cause\nsecond cause",
+        )],
+    );
 
-    assert_eq!(report.application[0].diagnostics, message);
+    let started = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "report".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || ()),
+            end: move |_| Err::<(), _>(failure),
+            hooks: AktorHooks::NONE,
+            capacity: 1,
+        },
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(1),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    });
+    let (started, _) = started.await.er_test()?;
+    started.close_now();
+    let report = started.wait_until_closed().await;
+
+    assert!(report.to_string().contains("entry sentinel"));
     assert_eq!(report.to_string().matches("entry sentinel").count(), 1);
 
-    let report = AktorGroup::new()
-        .run(
-            async |_| Err::<(), _>(AktorError::new("application sentinel", ())),
-            async |_| Err(AktorCleanupError::new("shutdown sentinel", ())),
-        )
-        .await
-        .unwrap_err();
-
-    assert_eq!(
-        report.report.application[0].diagnostics,
-        "application sentinel"
-    );
-    assert_eq!(
-        report.report.application[1].diagnostics,
-        "shutdown sentinel"
-    );
-
-    let report = AktorGroup::new()
-        .run(
-            async |_| -> Result<(), AktorError> { panic!("application panic sentinel") },
-            async |_| -> Result<(), AktorCleanupError> { panic!("shutdown panic sentinel") },
-        )
-        .await
-        .unwrap_err();
-    let text = &report.diagnostics.report;
-
-    assert_eq!(
-        text.matches("application panic sentinel").count(),
-        1,
-        "{text}"
-    );
-    assert_eq!(text.matches("shutdown panic sentinel").count(), 1, "{text}");
-    assert_eq!(report.report.failure.as_ref().unwrap().phase, "run");
-
-    let standalone = Aktor::spawn(SpawnArgs {
-        name: "standalone".into(),
-        capacity: 1,
-        failure: FailurePolicy::Unwind,
-        setup: || Ok(31),
-        cleanup: close,
-    })
-    .await
-    .unwrap();
-    let error = standalone.shutdown().await.unwrap_err();
-    let owner::OwnerFailure::Cleanup(errors) = &error.error else {
-        panic!("standalone cleanup lost");
-    };
-    assert!(errors.errors[0].diagnostics.contains("journal sentinel"));
-
-    let standalone = Aktor::spawn(SpawnArgs {
-        name: "standalone panic".into(),
-        capacity: 1,
-        failure: FailurePolicy::Unwind,
-        setup: || Ok(31_u32),
-        cleanup: |_| Ok::<_, AktorCleanupError>(()),
-    })
-    .await
-    .unwrap();
-    message::call(
-        &standalone.handle,
-        |_: &mut u32, ()| panic!("owner panic sentinel"),
-        (),
-    )
-    .cast()
-    .await;
-
-    let error = standalone.completion().await.unwrap_err();
-    assert_eq!(error.to_string(), "actor thread failed");
-    assert_eq!(
-        format!("{error:#}").matches("owner panic sentinel").count(),
-        1
-    );
+    Ok(())
 }
 
 #[tokio::test]
-async fn definition() {
-    let definition: AktorDefinition<Aktor<u32>> = AktorNew {
-        name: AktorName::new("definition"),
-        role: AktorNoRole,
-        kind: AktorKind::TokioThread,
-        closures: AktorClosures {
-            start: async || Ok(31),
-            end: async |_| Ok(()),
-            intervals: vec![],
-            before_each: None,
-            after_each: None,
-        },
-        options: Default::default(),
+async fn definition() -> ErTest {
+    fn definition() -> impl AktorDefinition<Aktor<u32>> {
+        AktorNew {
+            name: "definition".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || 31),
+            end: async |_| {},
+            hooks: AktorHooks::NONE,
+            capacity: 32,
+        }
     }
-    .definition();
     let actors = aktor_start(AktorSetup {
-        actors: definition,
-        shutdown: |_| {},
-        options: Default::default(),
-    })
-    .await
-    .unwrap();
+        actors: definition(),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    });
+    let (actors, _) = actors.await.er_test()?;
 
-    assert!(!actors.shutdown().await.failed());
+    actors.close_now();
+    assert!(!actors.wait_until_closed().await.failed());
+
+    Ok(())
 }
 
 #[cfg(feature = "local")]
 #[tokio::test]
-async fn local() {
+async fn local() -> ErTest {
     let executor = tokio::task::LocalSet::new();
     executor
         .run_until(async {
             let payload = std::rc::Rc::new(47);
             let original = payload.clone();
+            let (handle, owner) = local::channel::<(), (), ()>(1).unwrap();
+            let job_error = original.clone();
+            let job = handle.spawn(
+                async move { Err::<(), _>((job_error, String::new())) },
+                AktorJob::FinishBeforeEnd,
+            );
+            drop(handle.shutdown());
+            let (owner, job) = tokio::join!(owner.run((), async |_| Ok(())), job.into_future());
+            owner.er_test()?;
+            let (error, report) = er_assert_err!(job);
+            let AktorJobError::Application(error) = error else {
+                panic!("{report}");
+            };
+            assert!(std::rc::Rc::ptr_eq(&error, &original));
+
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
-                    name: AktorName::new("local payload"),
-                    role: AktorNoRole,
+                    name: "local payload".into(),
                     kind: AktorKind::TokioLocal(&executor),
-                    closures: AktorClosures {
-                        start: open,
-                        end: move |_| {
-                            Err(AktorCleanupError::new(format!("local error {payload}"), ()))
-                        },
-                        intervals: vec![],
-                        before_each: None,
-                        after_each: None,
-                    },
-                    options: Default::default(),
+                    start: AktorStart::Try(open),
+                    end: move |_| Err((payload.clone(), format!("local error {payload}"))),
+                    hooks: AktorHooks::NONE,
+                    capacity: 32,
                 },
-                shutdown: |_| {},
-                options: Default::default(),
-            })
-            .await
-            .unwrap();
-            let completed = actors.handles.completion();
-            let report = actors.shutdown().await;
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    stuck: AktorGroupStuck::KeepRunning,
+                },
+            });
+            let (actors, _) = actors.await.er_test()?;
+            let completed = (*actors).completion();
+            actors.close_now();
+            let report = actors.wait_until_closed().await;
             assert_eq!(report.to_string().matches("local error 47").count(), 1);
-            let error = completed.wait_with_data().await.unwrap_err();
-            let local::OwnerFailure::CleanupFailure(error) = &*error.error else {
+            let (error, completion_text) = er_assert_err!((&completed).await);
+            let local::OwnerError::Cleanup(data) = &*error.cause else {
                 panic!("local cleanup value lost");
             };
 
-            assert!(error.diagnostics.contains("local error 47"));
+            assert!(std::rc::Rc::ptr_eq(data, &original));
+            assert!(completion_text.contains("local error 47"));
 
             let startup_payload = original.clone();
-            let failed = aktor_start(AktorSetup {
+            let attempt = aktor_start(AktorSetup {
                 actors: AktorNew {
-                    name: AktorName::new("local startup"),
-                    role: AktorNoRole,
+                    name: "local startup".into(),
                     kind: AktorKind::TokioLocal(&executor),
-                    closures: AktorClosures {
-                        start: async move || {
-                            Err::<(), _>(AktorSetupError::new(
-                                format!("local error {startup_payload}"),
-                                (),
-                            ))
-                        },
-                        end: (),
-                        intervals: vec![],
-                        before_each: None,
-                        after_each: None,
-                    },
-                    options: Default::default(),
+                    start: AktorStart::Try(async move || {
+                        Err::<(), _>(((), format!("local error {startup_payload}")))
+                    }),
+                    end: (),
+                    hooks: AktorHooks::NONE,
+                    capacity: 32,
                 },
-                shutdown: |_| {},
-                options: Default::default(),
-            })
-            .await
-            .err()
-            .expect("local startup succeeded");
-            let AktorStartError::Init(error) = &failed.error else {
-                panic!("local startup value lost");
-            };
-
-            assert!(error.diagnostics.contains("local error 47"));
-            assert_eq!(format!("{failed:#}").matches("local error 47").count(), 1);
-            assert!(!format!("{failed:?}").contains("local error 47"));
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    stuck: AktorGroupStuck::KeepRunning,
+                },
+            });
+            let (failed, failed_report) = er_assert_err!(attempt.await);
+            assert!(matches!(failed, AktorStartError::Initializer { .. }));
+            assert_eq!(failed_report.matches("local error 47").count(), 1);
+            ErTest::Ok(())
         })
-        .await;
+        .await?;
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn validation() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn validation() -> ErTest {
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    async fn check<Setups, Mode>(actors: Setups, reason: &str, kind: AktorExecution)
+    async fn check<Path, Setups>(actors: Setups, capacity: usize)
     where
-        Setups: setup::AktorStart<Mode, Group = AktorGroup>,
+        Setups: AktorActors<Path, Group = AktorGroup>,
     {
         let (seen, callback) = tokio::sync::oneshot::channel();
         let startup = aktor_start(AktorSetup {
             actors,
-            shutdown: move |report| {
+            on_close: move |report| {
                 seen.send(report).unwrap();
             },
-            options: Default::default(),
+            grace: aktor::AktorGrace {
+                duration: Duration::from_secs(5),
+                stuck: AktorGroupStuck::KeepRunning,
+            },
         });
-        let completion = startup.completion();
-        let error = startup.await.err().expect("invalid setup succeeded");
+        let (_, report) = startup.await.err().expect("invalid setup succeeded");
 
-        assert!(matches!(
-            error.error,
-            AktorStartError::Setup(_) | AktorStartError::Thread(_)
-        ));
-        assert_eq!(format!("{error:#}").matches(reason).count(), 1);
+        assert!(
+            report.contains(&format!("InvalidCapacity({capacity})")),
+            "{report}"
+        );
 
-        for report in [callback.await.unwrap(), completion.wait().await] {
-            assert!(report.failed(), "{report}");
-            assert!(!report.timed_out);
-            let failure = report.failure.as_ref().unwrap();
-
-            assert_eq!(failure.kind, Some(kind));
-            assert_eq!(failure.phase, "setup");
-            assert_eq!(report.to_string().matches(reason).count(), 1);
-        }
+        assert!(!report.contains("aktor/src/"), "{report}");
+        assert!(callback.await.is_err());
     }
 
     for sibling in [false, true] {
         let invalid = AktorNew {
-            name: AktorName::new("invalid"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioThread,
-            closures: AktorClosures {
-                start: async || Ok(0_u32),
-                end: (),
-                intervals: vec![AktorInterval {
-                    every: std::time::Duration::ZERO,
-                    run: (async |_: &mut u32| {}).into(),
-                }],
-                before_each: None,
-                after_each: None,
-            },
-            options: Default::default(),
+            name: "invalid".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || 0_u32),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 0,
         };
-        let cleaned = Arc::new(AtomicUsize::new(0));
-        let cleanup = cleaned.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entry = entered.clone();
 
         if sibling {
             let healthy = AktorNew {
-                name: AktorName::new("healthy"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioThread,
-                closures: AktorClosures {
-                    start: async || Ok(()),
-                    end: move |()| {
-                        cleanup.fetch_add(1, Ordering::SeqCst);
-                    },
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
-                },
-                options: Default::default(),
+                name: "healthy".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: AktorStart::Ready(async move || entry.store(true, Ordering::SeqCst)),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             };
 
-            check(
-                (healthy, invalid),
-                "interval duration must be positive",
-                AktorExecution::TokioThread,
-            )
-            .await;
-            assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+            check(((), (healthy, invalid), ()), 0).await;
+            assert!(!entered.load(Ordering::SeqCst));
         } else {
-            check(
-                invalid,
-                "interval duration must be positive",
-                AktorExecution::TokioThread,
-            )
-            .await;
+            check(invalid, 0).await;
         }
     }
 
     check(
         AktorNew {
-            name: AktorName::new("invalid"),
-            role: AktorNoRole,
-            kind: AktorKind::TokioTask,
-            closures: AktorClosures {
-                start: async || Ok(()),
-                end: (),
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
+            name: "invalid".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
             },
-            options: AktorNewOptions { capacity: 0 },
+            start: AktorStart::Ready(async || ()),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: usize::MAX,
         },
-        "queue capacity must be positive",
-        AktorExecution::TokioTask,
+        usize::MAX,
     )
     .await;
+
+    Ok(())
 }
 
+#[cfg(feature = "testing")]
 #[tokio::test]
-async fn startup_during_shutdown() {
+async fn startup_during_shutdown() -> ErTest {
     use tokio::sync::Notify;
 
-    for panics in [false, true] {
-        let (seen, callback) = tokio::sync::oneshot::channel();
-        let mut group = AktorGroup::new();
-        let completion = group
-            .start_with(move |report| {
-                seen.send(report).unwrap();
-            })
-            .unwrap();
-        let actor = group.spawn_value("running", ()).await.unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let gate = release.clone();
-        let begin = entered.clone();
-        let mut startup = Box::pin(aktor_start_in(
-            &group,
-            AktorNew {
-                name: AktorName::new("starting"),
-                role: AktorNoRole,
-                kind: AktorKind::TokioTask,
-                closures: AktorClosures {
-                    start: async move || {
-                        begin.notify_one();
-                        gate.notified().await;
-
-                        if panics {
-                            panic!("secondary startup sentinel");
-                        }
-
-                        Err::<(), _>(AktorSetupError::new("secondary startup sentinel", ()))
-                    },
-                    end: (),
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
+    let (seen, callback) = tokio::sync::oneshot::channel();
+    let started = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "running".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || ()),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 32,
+        },
+        on_close: move |report| {
+            seen.send(report).unwrap();
+        },
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(1),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    });
+    let (started, _) = started.await.er_test()?;
+    let closing = started.wait_until_closed();
+    let actor = &started;
+    let entered = Arc::new(Notify::new());
+    let begin = entered.clone();
+    let spawning = aktor::aktor_run(
+        &started,
+        aktor::AktorRunnerSetup {
+            actors: aktor::AktorNew {
+                name: "starting".into(),
+                kind: AktorKind::TokioTask {
+                    stuck: aktor::AktorStuck::Leave,
+                    runtime: tokio::runtime::Handle::current(),
                 },
-                options: Default::default(),
+                start: AktorStart::Ready(async move || {
+                    begin.notify_one();
+                    core::future::pending::<()>().await
+                }),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             },
-        ));
+            grace: Duration::from_secs(1),
+            on_close: |_| {},
+        },
+    );
+    let mut startup = Box::pin(spawning);
 
-        tokio::select! {
-            _ = &mut startup => panic!("startup escaped its gate"),
-            _ = entered.notified() => {},
-        }
+    tokio::select! {
+        _ = &mut startup => panic!("startup escaped its gate"),
+        _ = entered.notified() => {},
+    }
 
-        message::call(
-            &actor.handle,
-            |_, ()| panic!("primary operation sentinel"),
-            (),
-        )
+    closure::call(actor, async |_| panic!("primary operation sentinel"))
         .cast()
         .await;
-        group.killswitch().wait_stopping().await;
-        release.notify_one();
-        assert!(startup.await.is_err());
+    let (error, _) = er_assert_err!(startup.await);
+    assert!(matches!(error, aktor::AktorStartError::Failed));
 
-        for report in [callback.await.unwrap(), completion.wait().await] {
-            assert_eq!(report.failure.as_ref().unwrap().actor, "running");
-            assert!(!report.timed_out);
-            let actor = report
-                .actors
-                .iter()
-                .find(|actor| actor.actor == "starting")
-                .unwrap();
-
-            assert_eq!(
-                actor
-                    .diagnostics
-                    .iter()
-                    .filter(|error| error.diagnostics.contains("secondary startup sentinel"))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                report
-                    .to_string()
-                    .matches("secondary startup sentinel")
-                    .count(),
-                1
-            );
-        }
+    for report in [callback.await.er_test()?, closing.await] {
+        assert_eq!(
+            report
+                .to_string()
+                .matches("primary operation sentinel")
+                .count(),
+            1
+        );
     }
+
+    Ok(())
 }

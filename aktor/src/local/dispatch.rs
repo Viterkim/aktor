@@ -1,15 +1,22 @@
 use super::*;
-use crate::dispatch::{OwnedState, Read, ReadCall, ReadState, Write, WriteCall, WriteState};
+use crate::dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState};
 use core::{future::Future, ops::AsyncFnOnce};
 
-impl<'a, S: 'static, const N: usize, E, I: 'static, O: 'static, Role, Clock> Read<S, I, O, Role>
-    for &'a Handle<S, N, E, Role, Clock>
+impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static>
+    ReadCall<S, I, O, Role> for &'a Handle<S, Role, Clock, End, Member>
 {
-    type Request = Request<'a, S, N, E, O, Role, Clock>;
+    type Request<Fut> = Request<'a, S, O, Role, Clock, End>;
 
-    fn dispatch<F>(self, operation: Operation, function: F, input: I) -> Self::Request
+    fn dispatch<F, Fut>(
+        self,
+        operation: Operation,
+        function: F,
+        input: I,
+        _: fn(Self::Lease, I) -> Fut,
+    ) -> Self::Request<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        Fut: Future<Output = (Self::Lease, O)>,
     {
         Request::new(
             self,
@@ -19,66 +26,34 @@ impl<'a, S: 'static, const N: usize, E, I: 'static, O: 'static, Role, Clock> Rea
         )
     }
 }
-impl<'a, S: 'static, const N: usize, E, I: 'static, O: 'static, Role, Clock> Write<S, I, O, Role>
-    for &'a Handle<S, N, E, Role, Clock>
-{
-    type Request = Request<'a, S, N, E, O, Role, Clock>;
 
-    fn dispatch<F>(self, operation: Operation, function: F, input: I) -> Self::Request
+impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static>
+    WriteCall<S, I, O, Role> for &'a Handle<S, Role, Clock, End, Member>
+{
+    type Request<Fut> = Request<'a, S, O, Role, Clock, End>;
+
+    fn dispatch<F, Fut>(
+        self,
+        operation: Operation,
+        function: F,
+        input: I,
+        _: fn(Self::Lease, I) -> Fut,
+    ) -> Self::Request<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        Fut: Future<Output = (Self::Lease, O)>,
     {
         Request::new(self, operation, function, input)
     }
 }
 
-impl<'a, S: 'static, const N: usize, E, I: 'static, O: 'static, Role, Clock> ReadCall<S, I, O, Role>
-    for &'a Handle<S, N, E, Role, Clock>
-{
-    type Request<Fut> = Request<'a, S, N, E, O, Role, Clock>;
-
-    fn dispatch<F, Fut>(
-        self,
-        operation: Operation,
-        function: F,
-        input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
-    where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
-    {
-        Read::dispatch(self, operation, function, input)
-    }
-}
-
-impl<'a, S: 'static, const N: usize, E, I: 'static, O: 'static, Role, Clock>
-    WriteCall<S, I, O, Role> for &'a Handle<S, N, E, Role, Clock>
-{
-    type Request<Fut> = Request<'a, S, N, E, O, Role, Clock>;
-
-    fn dispatch<F, Fut>(
-        self,
-        operation: Operation,
-        function: F,
-        input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
-    where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
-    {
-        Write::dispatch(self, operation, function, input)
-    }
-}
-
-impl<S: 'static, const N: usize, E, Role, Clock> ReadState<S, Role>
-    for &Handle<S, N, E, Role, Clock>
+impl<S: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static> ReadState<S, Role>
+    for &Handle<S, Role, Clock, End, Member>
 {
     type Lease = OwnedState<S>;
 }
-impl<S: 'static, const N: usize, E, Role, Clock> WriteState<S, Role>
-    for &Handle<S, N, E, Role, Clock>
+impl<S: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static> WriteState<S, Role>
+    for &Handle<S, Role, Clock, End, Member>
 {
     type Lease = OwnedState<S>;
 }

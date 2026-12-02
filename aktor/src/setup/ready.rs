@@ -1,10 +1,13 @@
-use alloc::rc::Rc;
+use super::{AktorStartReason, LaunchError, StartFailure};
+use crate::AktorGroupError;
+use alloc::{boxed::Box, rc::Rc};
 use core::{
     cell::{Cell, RefCell},
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
+use er::*;
 
 struct Shared<T> {
     value: RefCell<Option<T>>,
@@ -15,6 +18,29 @@ struct Shared<T> {
 pub struct Sender<T> {
     shared: Rc<Shared<T>>,
 }
+pub(crate) struct Startup<E>(Box<dyn FnOnce(Result<(), StartFailure<E>>)>);
+impl<E> Startup<E> {
+    pub fn send(self, value: Result<(), StartFailure<E>>) {
+        (self.0)(value);
+    }
+}
+
+pub(crate) fn startup<E: 'static>(
+    aborted: impl FnOnce() -> bool + 'static,
+    publish: impl FnOnce(Result<(), StartFailure<E>>) + 'static,
+) -> Startup<E> {
+    Startup(Box::new(move |result| {
+        if result.is_ok() && aborted() {
+            publish(Err(er_new!(
+                LaunchError::new(AktorStartReason::Stopping),
+                AktorGroupError::Stopping
+            )));
+        } else {
+            publish(result);
+        }
+    }))
+}
+
 pub struct Receiver<T> {
     shared: Rc<Shared<T>>,
 }
@@ -58,17 +84,15 @@ impl<T> Future for Receiver<T> {
     type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(value) = self.shared.value.borrow_mut().take() {
-            return Poll::Ready(Some(value));
-        }
-
-        if !self.shared.alive.get() {
-            return Poll::Ready(None);
-        }
-
         let previous = self.shared.wake.replace(Some(cx.waker().clone()));
         drop(previous);
-        Poll::Pending
+
+        if self.shared.alive.get() {
+            return Poll::Pending;
+        }
+
+        drop(self.shared.wake.take());
+        Poll::Ready(self.shared.value.take())
     }
 }
 

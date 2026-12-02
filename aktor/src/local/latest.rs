@@ -1,13 +1,11 @@
-use super::*;
-use crate::message::stopped;
-use core::pin::Pin;
-use core::task::Context;
-
-use crate::latest::{SendLatest, Session};
-use core::{future::poll_fn, ops::AsyncFnOnce};
-
 #[cfg(test)]
 mod tests;
+
+use super::*;
+use crate::latest::{SendLatest, Session};
+use core::pin::Pin;
+use core::task::Context;
+use core::{future::poll_fn, ops::AsyncFnOnce};
 
 pub struct LatestSender<I> {
     input: Rc<dyn Input<I>>,
@@ -35,14 +33,19 @@ pub struct LatestResults<O> {
     output: Rc<dyn Output<O>>,
 }
 impl<O> LatestResults<O> {
-    pub async fn next(&mut self) -> Option<O> {
+    pub async fn next(
+        &mut self,
+    ) -> Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>> {
         poll_fn(|cx| self.output.poll(cx)).await
     }
 }
 impl<O> futures_core::Stream for LatestResults<O> {
-    type Item = O;
+    type Item = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<O>> {
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>>> {
         self.output.poll(cx)
     }
 }
@@ -59,12 +62,15 @@ trait Input<I> {
 }
 
 trait Output<O> {
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<Option<O>>;
+    fn poll(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>>>;
     fn close_receiver(&self);
 }
 
-struct Shared<S, I, O, F, Role, const N: usize, E, Clock> {
-    handle: Handle<S, N, E, Role, Clock>,
+struct Shared<S, I, O, F, Role, Clock, End> {
+    handle: Handle<S, Role, Clock, End, ()>,
     state: RefCell<Slot<I, O>>,
     function: RefCell<F>,
     operation: crate::operation::Operation,
@@ -80,15 +86,15 @@ struct Slot<I, O> {
     running: bool,
     senders: usize,
     receiver: bool,
-    failed: bool,
+    failed: Option<Option<crate::Delivery>>,
     wake: Option<Waker>,
 }
 
-struct LatestJob<S, I, O, F, Role, const N: usize, E, Clock> {
-    shared: Rc<Shared<S, I, O, F, Role, N, E, Clock>>,
+struct LatestJob<S, I, O, F, Role, Clock, End> {
+    shared: Rc<Shared<S, I, O, F, Role, Clock, End>>,
     finished: bool,
 }
-impl<S, I, O, F, Role, const N: usize, E, Clock> Drop for LatestJob<S, I, O, F, Role, N, E, Clock> {
+impl<S, I, O, F, Role, Clock, End> Drop for LatestJob<S, I, O, F, Role, Clock, End> {
     fn drop(&mut self) {
         if self.finished {
             return;
@@ -96,26 +102,24 @@ impl<S, I, O, F, Role, const N: usize, E, Clock> Drop for LatestJob<S, I, O, F, 
 
         let mut slot = self.shared.state.borrow_mut();
 
+        slot.failed = Some(self.shared.handle.inner.completion.lost.get().cloned());
         slot.scheduled = false;
         slot.running = false;
-        slot.failed = true;
 
         let pending = slot.pending.take();
         let output = slot.output.take();
         let wake = slot.wake.take();
 
         drop(slot);
-        drop(pending);
-        drop(output);
-
         if let Some(wake) = wake {
-            wake.wake();
+            crate::local::wake(wake);
         }
+        drop((pending, output));
     }
 }
 
-impl<S: 'static, I: 'static, O: 'static, Role, F, const N: usize, E: 'static, Clock: 'static>
-    Shared<S, I, O, F, Role, N, E, Clock>
+impl<S: 'static, I: 'static, O: 'static, Role, F, Clock: 'static, End: 'static>
+    Shared<S, I, O, F, Role, Clock, End>
 where
     Role: 'static,
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + 'static,
@@ -127,7 +131,7 @@ where
             if slot.scheduled
                 || slot.running
                 || !slot.receiver
-                || slot.failed
+                || slot.failed.is_some()
                 || slot.pending.is_none()
             {
                 return;
@@ -142,7 +146,7 @@ where
         };
 
         self.handle.inner.service(Message {
-            _operation: self.operation,
+            operation: self.operation,
             job: Box::new(LatestJob {
                 shared: this,
                 finished: false,
@@ -150,23 +154,15 @@ where
         });
     }
 }
-impl<
-    S: 'static,
-    I: 'static,
-    O: 'static,
-    Role: 'static,
-    F,
-    const N: usize,
-    E: 'static,
-    Clock: 'static,
-> Input<I> for Shared<S, I, O, F, Role, N, E, Clock>
+impl<S: 'static, I: 'static, O: 'static, Role: 'static, F, Clock: 'static, End: 'static> Input<I>
+    for Shared<S, I, O, F, Role, Clock, End>
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + 'static,
 {
     fn send(&self, input: I) {
         let mut slot = self.state.borrow_mut();
 
-        if !slot.receiver || slot.failed || !self.handle.inner.open.get() {
+        if !slot.receiver || slot.failed.is_some() || !self.handle.inner.open.get() {
             return;
         }
 
@@ -195,45 +191,67 @@ where
         drop(slot);
 
         if let Some(wake) = wake {
-            wake.wake();
+            crate::local::wake(wake);
         }
     }
 }
-impl<S, I, O, F, Role, const N: usize, E, Clock> Output<O>
-    for Shared<S, I, O, F, Role, N, E, Clock>
-{
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<Option<O>> {
+impl<S, I, O, F, Role, Clock, End> Output<O> for Shared<S, I, O, F, Role, Clock, End> {
+    fn poll(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>>> {
         let replacement = cx.waker().clone();
         let mut slot = self.state.borrow_mut();
 
-        if let Some(output) = slot.output.take() {
-            return Poll::Ready(Some(output));
+        if !slot.receiver {
+            return Poll::Ready(None);
         }
 
-        if self
+        if slot.failed.is_none()
+            && let Some(output) = slot.output.take()
+        {
+            return Poll::Ready(Some(Ok(output)));
+        }
+
+        // A job cut by the owner leaves its input lost, even when `end` went fine after it.
+        let finished = self
             .handle
-            .inner
-            .completion
             .result
+            .outcome
             .borrow()
             .as_ref()
-            .is_some_and(Result::is_err)
-        {
-            drop(slot);
+            .map(Result::is_err);
 
-            if self.handle.inner.lost() {
-                return Poll::Pending;
-            }
-
-            stopped();
+        if let Some(outcome) = slot.failed.take().or_else(|| {
+            finished.filter(|failed| *failed).map(|_| {
+                self.handle
+                    .inner
+                    .completion
+                    .lost
+                    .get()
+                    .cloned()
+                    .or_else(|| {
+                        self.handle
+                            .inner
+                            .completion
+                            .returned
+                            .borrow()
+                            .first()
+                            .cloned()
+                    })
+            })
+        }) {
+            slot.receiver = false;
+            let error = crate::Delivery::reported(outcome.as_ref());
+            return Poll::Ready(Some(Err(error)));
         }
 
-        if !slot.failed
-            && (slot.senders == 0 || !self.handle.inner.open.get())
+        if (slot.senders == 0 || finished.is_some())
             && slot.pending.is_none()
             && !slot.running
             && !slot.scheduled
         {
+            slot.receiver = false;
             return Poll::Ready(None);
         }
 
@@ -256,7 +274,9 @@ impl<S, I, O, F, Role, const N: usize, E, Clock> Output<O>
 
         drop(slot);
         if scheduled {
-            self.handle.inner.cancel_service(self.this.as_ptr().cast());
+            self.handle
+                .inner
+                .cancel_service(self.this.as_ptr() as usize);
         }
         drop(pending);
         drop(output);
@@ -264,31 +284,23 @@ impl<S, I, O, F, Role, const N: usize, E, Clock> Output<O>
     }
 }
 
-impl<
-    S: 'static,
-    I: 'static,
-    O: 'static,
-    Role: 'static,
-    F,
-    const N: usize,
-    E: 'static,
-    Clock: 'static,
-> Job<S> for LatestJob<S, I, O, F, Role, N, E, Clock>
+impl<S: 'static, I: 'static, O: 'static, Role: 'static, F, Clock: 'static, End: 'static> Job<S>
+    for LatestJob<S, I, O, F, Role, Clock, End>
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + 'static,
 {
-    fn service_id(&self) -> Option<*const ()> {
-        Some(Rc::as_ptr(&self.shared).cast())
+    fn service_id(&self) -> Option<usize> {
+        Some(Rc::as_ptr(&self.shared) as usize)
     }
 
     fn run<'a>(
         &'a mut self,
         state: &'a mut S,
-        hooks: &'a mut hooks::AktorHooks<S>,
+        hooks: &'a mut hooks::CallHooks<S>,
         operation: Operation,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
-            let request = {
+            let (revision, input) = {
                 let mut slot = self.shared.state.borrow_mut();
 
                 slot.scheduled = false;
@@ -307,20 +319,21 @@ where
                 (slot.revision, input)
             };
 
-            let function = self.shared.function.borrow().clone();
+            let (input, function) =
+                hooks::keep_during(input, || self.shared.function.borrow().clone());
 
-            hooks.before(state, operation);
+            let (function, input) = hooks.before_call(state, operation, function, input);
 
-            let output = function(state, request.1).await;
+            let output = function(state, input).await;
 
-            hooks.after(state, operation);
+            let output = hooks.after_call(state, operation, output);
             self.finished = true;
 
             let mut slot = self.shared.state.borrow_mut();
 
             slot.running = false;
 
-            let discarded = if slot.receiver && slot.revision == request.0 {
+            let discarded = if slot.receiver && slot.revision == revision {
                 slot.output.replace(output)
             } else {
                 Some(output)
@@ -329,17 +342,24 @@ where
             let wake = slot.wake.take();
 
             drop(slot);
-            drop(discarded);
-            self.shared.schedule();
-
             if let Some(wake) = wake {
-                wake.wake();
+                crate::local::wake(wake);
             }
+
+            self.shared.schedule();
+            drop(discarded);
         })
     }
 }
-impl<S: 'static, I: 'static, O: 'static, Role: 'static, const N: usize, E: 'static, Clock: 'static>
-    Session<S, I, O, Role> for &Handle<S, N, E, Role, Clock>
+impl<
+    S: 'static,
+    I: 'static,
+    O: 'static,
+    Role: 'static,
+    Clock: 'static,
+    End: 'static,
+    Member: Copy + Send + Sync + 'static,
+> Session<S, I, O, Role> for &Handle<S, Role, Clock, End, Member>
 {
     type Sender = LatestSender<I>;
     type Results = LatestResults<O>;
@@ -352,40 +372,38 @@ impl<S: 'static, I: 'static, O: 'static, Role: 'static, const N: usize, E: 'stat
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
     {
-        let shared = Rc::new_cyclic(
-            |this: &Weak<Shared<S, I, O, F, Role, N, E, Clock>>| Shared {
-                handle: self.new_handle(),
-                state: RefCell::new(Slot {
-                    revision: 0,
-                    pending: None,
-                    output: None,
-                    scheduled: false,
-                    running: false,
-                    senders: 1,
-                    receiver: true,
-                    failed: false,
-                    wake: None,
-                }),
-                function: RefCell::new(function),
-                operation,
-                this: this.clone(),
-                wake_callback: Rc::new({
-                    let weak = this.clone();
+        let shared = Rc::new_cyclic(|this: &Weak<Shared<S, I, O, F, Role, Clock, End>>| Shared {
+            handle: self.with_membership(()),
+            state: RefCell::new(Slot {
+                revision: 0,
+                pending: None,
+                output: None,
+                scheduled: false,
+                running: false,
+                senders: 1,
+                receiver: true,
+                failed: None,
+                wake: None,
+            }),
+            function: RefCell::new(function),
+            operation,
+            this: this.clone(),
+            wake_callback: Rc::new({
+                let weak = this.clone();
 
-                    move || {
-                        weak.upgrade().is_some_and(|shared| {
-                            let wake = shared.state.borrow_mut().wake.take();
+                move || {
+                    weak.upgrade().is_some_and(|shared| {
+                        let wake = shared.state.borrow_mut().wake.take();
 
-                            if let Some(wake) = wake {
-                                wake.wake();
-                            }
+                        if let Some(wake) = wake {
+                            crate::local::wake(wake);
+                        }
 
-                            true
-                        })
-                    }
-                }),
-            },
-        );
+                        true
+                    })
+                }
+            }),
+        });
 
         self.inner.register_session(&shared.wake_callback);
         (
@@ -397,8 +415,8 @@ impl<S: 'static, I: 'static, O: 'static, Role: 'static, const N: usize, E: 'stat
     }
 }
 
-impl<S: 'static, I, O, Lease, Role, E, const N: usize, Clock, Wire>
-    crate::latest::TypedSession<S, I, O, Lease, Role, Wire> for &Handle<S, N, E, Role, Clock>
+impl<S: 'static, I, O, Lease, Role, Clock, End, Wire, Member: Copy + Send + Sync + 'static>
+    crate::latest::TypedSession<S, I, O, Lease, Role, Wire> for &Handle<S, Role, Clock, End, Member>
 where
     Self: crate::latest::Session<S, I, O, Role>,
 {

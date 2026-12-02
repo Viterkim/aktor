@@ -1,68 +1,61 @@
 use super::*;
-use crate::{Timeout, message::Reply};
+use crate::{
+    AktorTimeout,
+    call::{SendRequest, TimeoutRequest},
+    message::RequestSend,
+};
+use alloc::boxed::Box;
 use core::{
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
 
-trait Body<S, I, O> {
-    fn run(self: Box<Self>, state: &mut S, input: I) -> LocalFuture<'_, O>;
+trait Prepared<S, I, O, Role> {
+    fn request(self: Box<Self>, handle: &Handle<S, Role>, operation: Operation) -> Request<S, O>
+    where
+        O: Send;
 }
 
-struct ReadBody<F>(F);
-impl<S: 'static, I: 'static, O: 'static, F> Body<S, I, O> for ReadBody<F>
-where
-    F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-{
-    fn run(self: Box<Self>, state: &mut S, input: I) -> LocalFuture<'_, O> {
-        Box::pin(async move { self.0(state, input).await })
-    }
-}
-
-struct WriteBody<F>(F);
-impl<S: 'static, I: 'static, O: 'static, F> Body<S, I, O> for WriteBody<F>
+impl<S: 'static, I: Send + 'static, O: 'static, Role, F> Prepared<S, I, O, Role> for (F, I)
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
 {
-    fn run(self: Box<Self>, state: &mut S, input: I) -> LocalFuture<'_, O> {
-        Box::pin(async move { self.0(state, input).await })
+    fn request(self: Box<Self>, handle: &Handle<S, Role>, operation: Operation) -> Request<S, O>
+    where
+        O: Send,
+    {
+        let (function, input) = *self;
+        call_async(handle, operation, function, input)
     }
 }
 
-type Pending<S, I, O> = Box<(I, Box<dyn Body<S, I, O> + Send>)>;
-
-#[doc(hidden)]
+/// Dedicated actor request before its input enters the mailbox.
 pub struct Queued<'a, S, I, O, Role = ()> {
     handle: &'a Handle<S, Role>,
-    pending: Option<Pending<S, I, O>>,
+    pending: Option<Box<dyn Prepared<S, I, O, Role> + Send>>,
     operation: Operation,
-    running: Option<Request<'a, S, O>>,
+    running: Option<Request<S, O>>,
 }
-impl<'a, S: 'static, I: 'static, O: 'static, Role> Queued<'a, S, I, O, Role> {
-    pub fn operation(mut self, operation: Operation) -> Self {
-        self.operation = operation;
-
-        if let Some(request) = self.running.take() {
-            self.running = Some(request.operation(operation));
-        }
-
-        self
-    }
-
-    pub fn read<F>(handle: &'a Handle<S, Role>, operation: Operation, function: F, input: I) -> Self
+impl<'a, S: 'static, I: Send + 'static, O: 'static, Role> Queued<'a, S, I, O, Role> {
+    pub(crate) fn read<F>(
+        handle: &'a Handle<S, Role>,
+        operation: Operation,
+        function: F,
+        input: I,
+    ) -> Self
     where
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
     {
-        Self {
+        Self::write(
             handle,
-            pending: Some(Box::new((input, Box::new(ReadBody(function))))),
             operation,
-            running: None,
-        }
+            async move |state: &mut S, input| function(state, input).await,
+            input,
+        )
     }
 
-    pub fn write<F>(
+    pub(crate) fn write<F>(
         handle: &'a Handle<S, Role>,
         operation: Operation,
         function: F,
@@ -73,59 +66,52 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role> Queued<'a, S, I, O, Role> {
     {
         Self {
             handle,
-            pending: Some(Box::new((input, Box::new(WriteBody(function))))),
+            pending: Some(Box::new((function, input))),
             operation,
             running: None,
         }
     }
 }
 impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Queued<'a, S, I, O, Role> {
-    pub fn into_request(mut self) -> Request<'a, S, O> {
+    fn take_request(&mut self) -> Request<S, O> {
         if let Some(request) = self.running.take() {
             return request;
         }
 
-        let Some(pending) = self.pending.take() else {
-            crate::message::consumed();
-        };
-        let (input, body) = *pending;
-
-        call_async(
-            self.handle,
-            async move |state: &mut S, input| body.run(state, input).await,
-            input,
-        )
-        .operation(self.operation)
-    }
-
-    pub async fn send(self) -> Reply<O> {
-        self.into_request().send().await
-    }
-
-    pub fn timeout(self, duration: Duration) -> Timeout<Request<'a, S, O>> {
-        self.into_request().timeout(duration)
+        self.pending
+            .take()
+            .unwrap_or_else(|| crate::message::consumed())
+            .request(self.handle, self.operation)
     }
 }
+
+impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> SendRequest
+    for Queued<'a, S, I, O, Role>
+{
+    type Send = RequestSend<S, O>;
+
+    fn send(mut self) -> Self::Send {
+        self.take_request().send()
+    }
+}
+impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> TimeoutRequest
+    for Queued<'a, S, I, O, Role>
+{
+    type Timed = AktorTimeout<Request<S, O>>;
+
+    fn timeout(mut self, duration: Duration) -> Self::Timed {
+        self.take_request().timeout(duration)
+    }
+}
+
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future for Queued<'_, S, I, O, Role> {
     type Output = O;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
         if this.running.is_none() {
-            let Some(pending) = this.pending.take() else {
-                crate::message::consumed();
-            };
-            let (input, body) = *pending;
-
-            this.running = Some(
-                call_async(
-                    this.handle,
-                    async move |state: &mut S, input| body.run(state, input).await,
-                    input,
-                )
-                .operation(this.operation),
-            );
+            this.running = Some(this.take_request());
         }
 
         match &mut this.running {

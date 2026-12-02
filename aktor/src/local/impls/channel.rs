@@ -1,53 +1,87 @@
 use super::super::*;
 
-/// Capacity bounds queued work. One operation can also be running.
-pub fn channel<S, const N: usize, E>() -> Result<Channel<S, N, E>, AktorStateError> {
-    channel_with_capacity(N)
-}
-
-pub fn channel_with_capacity<S, const N: usize, E>(
+/// Create a standalone mailbox using the host clock for timeouts.
+pub fn channel<S, E, Clock>(
     capacity: usize,
-) -> Result<Channel<S, N, E>, AktorStateError> {
-    channel_with_clock::<S, N, E, ()>(capacity)
-}
-
-#[doc(hidden)]
-pub fn channel_with_clock<S, const N: usize, E, Clock>(
-    capacity: usize,
-) -> Result<Channel<S, N, E, Clock>, AktorStateError> {
+    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
+) -> crate::message::AktorStateResult<Channel<S, E, Clock>> {
     if capacity == 0 {
-        return Err(AktorStateError::InvalidCapacity);
+        return Err(crate::message::AktorStateError::ZeroCapacity);
     }
 
+    Ok(build(
+        capacity,
+        #[cfg(aktor_host_producer)]
+        producer,
+    ))
+}
+
+/// One slot for a handle whose actor never launched, the caller closes it right away.
+pub(crate) fn closed_channel<S, Clock, End>(
+    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
+) -> Channel<S, End, Clock> {
+    let (handle, owner) = build(
+        1,
+        #[cfg(aktor_host_producer)]
+        producer,
+    );
+    owner.inner.finish(Ok(()));
+    (handle, owner)
+}
+
+fn build<S, E, Clock>(
+    capacity: usize,
+    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
+) -> Channel<S, E, Clock> {
     let inner = Rc::new(Inner {
         queue: RefCell::new(VecDeque::new()),
-        services: RefCell::new(VecDeque::new()),
+        services: Default::default(),
         prefer_service: Cell::new(false),
-        group: RefCell::new(None),
         sessions: RefCell::new(alloc::vec::Vec::new()),
         prune_at: Cell::new(64),
         open: Cell::new(true),
+        cancelled: Cell::new(false),
         handles: Cell::new(1),
         capacity,
+        jobs: jobs::Jobs::default(),
+        owner_waker: RefCell::new(None),
+        space: Event::default(),
         closed: Event::default(),
         completion: Rc::new(Completed {
-            cleanup_completed: Rc::new(Cell::new(false)),
+            #[cfg(aktor_host_producer)]
+            producer,
+            group: RefCell::new(None),
+            lost: Default::default(),
+            refused: Default::default(),
+            returned: Default::default(),
+            cleanup_completed: Cell::new(false),
+            init: Cell::new(crate::InitState::NeverEntered),
             ready: RefCell::new(None),
-            result: RefCell::new(None),
+
             diagnostics: Rc::new(RefCell::new(alloc::vec::Vec::new())),
-            panic_reported: Cell::new(false),
+            cut_call: Cell::new(false),
+            ran_out: Cell::new(false),
             changed: Event::default(),
         }),
     });
 
-    Ok((
+    let result = Rc::new(Published {
+        outcome: RefCell::new(None),
+        later: RefCell::new(alloc::vec::Vec::new()),
+    });
+    (
         Handle {
+            membership: (),
+            result: result.clone(),
             inner: inner.clone(),
             role: PhantomData,
         },
         Owner {
-            inner,
-            hooks: hooks::AktorHooks::default(),
+            inner: Rc::new(OwnerState {
+                mailbox: inner,
+                result,
+            }),
+            hooks: hooks::CallHooks::NONE,
         },
-    ))
+    )
 }

@@ -1,5 +1,6 @@
 use super::*;
 use core::task::{Context, Poll};
+use er::*;
 use std::{
     sync::{
         Weak,
@@ -10,24 +11,41 @@ use std::{
 
 type TestPacket = Packet<fn(&mut (), ()), (), ()>;
 
-std::thread_local! {
-    static SERVICE_GATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+#[tokio::test]
+async fn admit_during_shutdown() -> ErTest {
+    let (inner, _mailbox) = crate::queue::channel(1).unwrap();
+    let handle = crate::listener::Handle::<()>::new(inner);
+    let request = call_async(
+        &handle,
+        crate::operation::Operation {
+            name: "test",
+            caller: std::panic::Location::caller(),
+        },
+        async |_, ()| (),
+        (),
+    );
+    handle.inner.admission.shutdown();
+
+    assert!(matches!(
+        core::pin::pin!(request.send())
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Pending
+    ));
+
+    Ok(())
 }
 
-pub fn before_service() {
-    let gate = SERVICE_GATE.with(|gate| gate.borrow_mut().take());
-
-    if let Some(gate) = gate {
-        gate();
-    }
-}
+use crate::queue::latest::SERVICE_GATE;
 
 #[test]
-fn cancelled_sessions() {
+fn cancelled_sessions() -> ErTest {
     use crate::latest::{SendLatest, Session};
 
-    let (handle, mut listener) = crate::listener::channel::<()>(1).unwrap();
+    let (inner, mailbox) = crate::queue::channel(1).unwrap();
+    let handle = crate::listener::Handle::<()>::new(inner);
 
+    let mut sessions = Vec::new();
     for _ in 0..1000 {
         let (sender, results) = (&handle).session(
             crate::operation::Operation {
@@ -37,18 +55,28 @@ fn cancelled_sessions() {
             async |_, input: u32| input,
         );
         sender.send(9);
-        drop((sender, results));
+        sessions.push((sender, results));
     }
 
-    assert!(listener.try_recv().is_err());
+    while let Some(session) = sessions.pop() {
+        drop(session);
+    }
+
+    er_assert_err!(
+        mailbox.receiver.try_recv(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn latest_publication() {
+async fn latest_publication() -> ErTest {
     use crate::latest::{SendLatest, Session};
     use std::{sync::mpsc, time::Duration};
 
-    let (handle, mut listener) = crate::listener::channel::<usize>(1).unwrap();
+    let (inner, mut mailbox) = crate::queue::channel(1).unwrap();
+    let handle = crate::listener::Handle::<usize>::new(inner);
     let (sender, results) = (&handle).session(
         crate::operation::Operation {
             name: "publication",
@@ -77,25 +105,36 @@ async fn latest_publication() {
     let entered = entering.recv_timeout(Duration::from_secs(5)).is_ok();
 
     if entered {
-        sender.send(2);
-        listener.close();
+        for value in 2..=1000 {
+            sender.send(value);
+        }
+        mailbox.admission.shutdown();
+        mailbox.receiver.close();
     }
 
     let mut state = 0;
 
     if entered {
-        listener.serve(&mut state).await;
+        mailbox
+            .receiver
+            .recv()
+            .await
+            .er_test()?
+            .run(&mut state)
+            .await;
     }
 
-    drop(listener);
+    drop(mailbox);
 
-    let _resumed = resume.send(());
+    resume.send(()).er_test()?;
 
     sending.join().unwrap();
 
     assert!(entered, "first sender never reached publication");
-    assert_eq!(state, 2, "shutdown lost the completed latest send");
+    assert_eq!(state, 1000, "shutdown lost the completed latest send");
     drop(results);
+
+    Ok(())
 }
 
 struct LockCheckingWake {
@@ -123,8 +162,8 @@ impl Drop for LockCheckingWake {
 fn operation(_: &mut (), _: ()) {}
 
 #[test]
-fn wake() {
-    let packet = Arc::new(TestPacket::new(operation, ()));
+fn wake() -> ErTest {
+    let packet = Arc::new(TestPacket::new(operation, (), None));
     let callbacks = Arc::new(AtomicUsize::new(0));
     let waker = Waker::from(Arc::new(LockCheckingWake {
         packet: Arc::downgrade(&packet),
@@ -136,11 +175,13 @@ fn wake() {
     packet.finish(Ok(()));
 
     assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+
+    Ok(())
 }
 
 #[test]
-fn replace() {
-    let packet = Arc::new(TestPacket::new(operation, ()));
+fn replace() -> ErTest {
+    let packet = Arc::new(TestPacket::new(operation, (), None));
     let callbacks = Arc::new(AtomicUsize::new(0));
     let first_waker = Waker::from(Arc::new(LockCheckingWake {
         packet: Arc::downgrade(&packet),
@@ -164,8 +205,50 @@ fn replace() {
 
     packet.finish(Ok(()));
 
-    assert_eq!(
+    assert!(matches!(
         packet.poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Ok(()))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn finish_during_waker_clone() {
+    let packet = TestPacket::new(operation, (), None);
+    let result = packet.poll_with(Waker::noop(), |waker| {
+        assert!(packet.data.try_lock().is_some());
+        packet.finish(Ok(()));
+        waker.clone()
+    });
+    assert!(matches!(result, Poll::Ready(Ok(()))));
+}
+
+#[test]
+fn close_after_wake_panics() {
+    struct BrokenInput;
+    impl Drop for BrokenInput {
+        fn drop(&mut self) {
+            panic!("input failed");
+        }
+    }
+
+    struct BrokenWake;
+    impl Wake for BrokenWake {
+        fn wake(self: Arc<Self>) {
+            panic!("wake failed");
+        }
+    }
+
+    let packet = Packet::new(async |_: &mut (), _: BrokenInput| (), BrokenInput, None);
+    let waker = Waker::from(Arc::new(BrokenWake));
+    assert!(packet.poll(&mut Context::from_waker(&waker)).is_pending());
+
+    let error =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| packet.close(true))).unwrap_err();
+    let report = crate::panic::panic_tree(&error).er_report();
+    assert!(
+        report.contains("wake failed") && report.contains("input failed"),
+        "{report}"
     );
 }

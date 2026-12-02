@@ -1,35 +1,10 @@
 use super::*;
 use crate::{
-    dispatch::{OwnedState, Read, ReadCall, ReadState, Write, WriteCall, WriteState},
-    listener::Operation,
+    dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState},
     message::Request,
+    operation::Operation,
 };
 use core::{future::Future, ops::AsyncFnOnce};
-
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Read<S, I, O, Role>
-    for &'a Aktor<S, Role>
-{
-    type Request = Request<'a, S, O>;
-
-    fn dispatch<F>(self, operation: Operation, function: F, input: I) -> Self::Request
-    where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-    {
-        Read::dispatch(&self.handle, operation, function, input)
-    }
-}
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Write<S, I, O, Role>
-    for &'a Aktor<S, Role>
-{
-    type Request = Request<'a, S, O>;
-
-    fn dispatch<F>(self, operation: Operation, function: F, input: I) -> Self::Request
-    where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
-    {
-        Write::dispatch(&self.handle, operation, function, input)
-    }
-}
 
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role: 'static>
     crate::latest::Session<S, I, O, Role> for &Aktor<S, Role>
@@ -45,43 +20,43 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role: 'static>
     }
 }
 
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
-    for &'a Aktor<S, Role>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
+    for &Aktor<S, Role>
 {
-    type Request<Fut> = Request<'a, S, O>;
+    type Request<Fut> = Request<S, O>;
 
     fn dispatch<F, Fut>(
         self,
         operation: Operation,
         function: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
+        factory: fn(Self::Lease, I) -> Fut,
     ) -> Self::Request<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Read::dispatch(self, operation, function, input)
+        ReadCall::dispatch(&self.handle, operation, function, input, factory)
     }
 }
 
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
-    for &'a Aktor<S, Role>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
+    for &Aktor<S, Role>
 {
-    type Request<Fut> = Request<'a, S, O>;
+    type Request<Fut> = Request<S, O>;
 
     fn dispatch<F, Fut>(
         self,
         operation: Operation,
         function: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
+        factory: fn(Self::Lease, I) -> Fut,
     ) -> Self::Request<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Write::dispatch(self, operation, function, input)
+        WriteCall::dispatch(&self.handle, operation, function, input, factory)
     }
 }
 

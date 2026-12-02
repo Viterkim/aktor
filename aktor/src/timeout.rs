@@ -5,82 +5,41 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
+use er::*;
 
-/// Timing out after admission stops waiting, the operation still belongs to Aktor.
-#[derive(er::Er, Clone, Copy, PartialEq, Eq)]
+/// After admission, a timeout stops the caller from waiting. Aktor still owns the operation.
+#[derive(Er, Clone, Copy, PartialEq, Eq)]
 pub struct AktorTimeoutError {
     pub duration: Duration,
-    pub admitted: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
 type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 type Timer = Pin<Box<dyn Future<Output = ()>>>;
 
-#[doc(hidden)]
-pub struct WaitStatus {
-    pub admitted: bool,
-}
-
-/// The duration starts when you begin awaiting it.
-pub struct Timeout<F> {
+/// The timer starts when you begin awaiting this future.
+pub struct AktorTimeout<F> {
     future: Pin<Box<F>>,
     duration: Duration,
     timer: Option<Timer>,
     clock: fn(Duration) -> Timer,
-    status: fn(&F) -> WaitStatus,
 }
-impl<F> Timeout<F> {
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-    #[doc(hidden)]
-    pub fn standard(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Self {
-        Self::new(future, duration, status, |duration| {
-            let deadline = crate::group::shutdown_deadline(std::time::Instant::now(), duration);
-            Box::pin(crate::executor::sleep_until(deadline))
-        })
+impl<F> AktorTimeout<F> {
+    #[cfg(all(feature = "local", feature = "std_thread", not(target_family = "wasm")))]
+    pub(crate) fn standard(future: F, duration: Duration) -> Self {
+        Self::new(future, duration, standard_clock)
     }
 
-    #[cfg(any(
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm"))
-    ))]
-    #[doc(hidden)]
-    pub fn queued(
-        future: F,
-        duration: Duration,
-        status: fn(&F) -> WaitStatus,
-        standard: bool,
-    ) -> Self {
-        #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-        if standard {
-            return Self::standard(future, duration, status);
-        }
-
-        let _ = standard;
-
-        #[cfg(feature = "tokio")]
-        {
-            Self::native(future, duration, status)
-        }
-        #[cfg(not(feature = "tokio"))]
-        {
-            Self::standard(future, duration, status)
-        }
-    }
-
-    #[cfg(feature = "tokio")]
-    #[doc(hidden)]
-    pub fn native(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            Self::new(future, duration, status, |duration| {
-                Box::pin(tokio::time::sleep(duration))
-            })
-        }
+    #[cfg(any(aktor_dedicated, feature = "tokio", feature = "bevy"))]
+    pub(crate) fn queued(future: F, duration: Duration) -> Self {
         #[cfg(target_family = "wasm")]
         {
-            Self::browser(future, duration, status)
+            Self::browser(future, duration)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::new(future, duration, crate::group::shutdown::timer)
         }
     }
 
@@ -90,23 +49,22 @@ impl<F> Timeout<F> {
             feature = "wasm_browser_workers",
             feature = "browser_local"
         ),
-        target_family = "wasm"
+        target_family = "wasm",
+        target_os = "unknown"
     ))]
-    #[doc(hidden)]
-    pub fn browser(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Self {
-        Self::new(future, duration, status, |duration| {
+    pub(crate) fn browser(future: F, duration: Duration) -> Self {
+        Self::new(future, duration, |duration| {
             Box::pin(browser_sleep(duration))
         })
     }
 
     #[cfg(feature = "embassy")]
-    #[doc(hidden)]
-    pub fn local(future: F, duration: Duration, status: fn(&F) -> WaitStatus) -> Self {
-        Self::new(future, duration, status, |duration| {
-            Box::pin(async move {
-                let deadline = embassy_deadline(embassy_time::Instant::now(), duration);
-                embassy_time::Timer::at(deadline).await;
-            })
+    pub(crate) fn local(future: F, duration: Duration) -> Self {
+        Self::new(future, duration, |duration| {
+            // Read the clock before the first poll of the wrapped future, its work counts too.
+            let deadline = embassy_deadline(embassy_time::Instant::now(), duration);
+
+            Box::pin(embassy_time::Timer::at(deadline))
         })
     }
 
@@ -116,24 +74,18 @@ impl<F> Timeout<F> {
             all(feature = "std_thread", not(target_family = "wasm"))
         ),
         feature = "embassy",
-        target_family = "wasm"
+        all(target_family = "wasm", target_os = "unknown")
     ))]
-    fn new(
-        future: F,
-        duration: Duration,
-        status: fn(&F) -> WaitStatus,
-        clock: fn(Duration) -> Timer,
-    ) -> Self {
+    fn new(future: F, duration: Duration, clock: fn(Duration) -> Timer) -> Self {
         Self {
             future: Box::pin(future),
             duration,
             timer: None,
-            status,
             clock,
         }
     }
 }
-impl<F: Future> Future for Timeout<F> {
+impl<F: Future> Future for AktorTimeout<F> {
     type Output = Result<F::Output, AktorTimeoutError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -142,16 +94,15 @@ impl<F: Future> Future for Timeout<F> {
             .timer
             .get_or_insert_with(|| (this.clock)(this.duration));
 
-        if let Poll::Ready(value) = this.future.as_mut().poll(cx) {
+        let result = this.future.as_mut().poll(cx);
+
+        if let Poll::Ready(value) = result {
             return Poll::Ready(Ok(value));
         }
 
         if timer.as_mut().poll(cx).is_ready() {
-            let status = (this.status)(this.future.as_ref().get_ref());
-
             return Poll::Ready(Err(AktorTimeoutError {
                 duration: this.duration,
-                admitted: status.admitted,
             }));
         }
 
@@ -159,9 +110,17 @@ impl<F: Future> Future for Timeout<F> {
     }
 }
 
+#[cfg(all(feature = "local", feature = "std_thread", not(target_family = "wasm")))]
+fn standard_clock(duration: Duration) -> Timer {
+    let deadline = crate::group::shutdown_deadline(std::time::Instant::now(), duration);
+
+    Box::pin(crate::executor::sleep_until(deadline))
+}
+
 #[cfg(any(
     all(
         target_family = "wasm",
+        target_os = "unknown",
         any(
             feature = "tokio",
             feature = "wasm_browser_workers",
@@ -170,7 +129,7 @@ impl<F: Future> Future for Timeout<F> {
     ),
     all(test, feature = "tokio")
 ))]
-pub fn browser_millis(duration: Duration) -> u32 {
+pub(crate) fn browser_millis(duration: Duration) -> u32 {
     let millis = duration.as_nanos().div_ceil(1_000_000);
     millis.min(i32::MAX as u128) as u32
 }
@@ -178,6 +137,7 @@ pub fn browser_millis(duration: Duration) -> u32 {
 #[cfg(any(
     all(
         target_family = "wasm",
+        target_os = "unknown",
         any(
             feature = "tokio",
             feature = "wasm_browser_workers",
@@ -186,20 +146,27 @@ pub fn browser_millis(duration: Duration) -> u32 {
     ),
     all(test, feature = "tokio")
 ))]
-async fn browser_timer<F: Future<Output = ()>>(
+fn browser_timer<F: Future<Output = ()>>(
     duration: Duration,
     mut schedule: impl FnMut(u32) -> F,
-) {
+) -> impl Future<Output = ()> {
+    // The first timer is armed right here, so the wait counts from this call and not from
+    // whenever the returned future first gets polled.
     let mut remaining = duration;
+    let mut chunk = browser_millis(remaining);
+    let mut timer = schedule(chunk);
 
-    loop {
-        let chunk = browser_millis(remaining);
+    async move {
+        loop {
+            timer.await;
+            remaining = remaining.saturating_sub(Duration::from_millis(u64::from(chunk)));
 
-        schedule(chunk).await;
-        remaining = remaining.saturating_sub(Duration::from_millis(u64::from(chunk)));
+            if remaining.is_zero() {
+                return;
+            }
 
-        if remaining.is_zero() {
-            return;
+            chunk = browser_millis(remaining);
+            timer = schedule(chunk);
         }
     }
 }
@@ -209,7 +176,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn browser_delays() {
+    async fn browser_delays() -> ErTest {
         let max = i32::MAX as u64;
 
         for (duration, expected) in [
@@ -233,6 +200,8 @@ mod tests {
             .await;
             assert_eq!(scheduled, expected);
         }
+
+        Ok(())
     }
 }
 
@@ -253,7 +222,7 @@ mod embassy_tests {
     use embassy_time::Instant;
 
     #[test]
-    fn deadlines() {
+    fn deadlines() -> ErTest {
         let now = Instant::from_ticks(17);
 
         assert_eq!(embassy_deadline(now, Duration::ZERO), now);
@@ -270,18 +239,20 @@ mod embassy_tests {
             embassy_deadline(Instant::from_ticks(u64::MAX - 1), Duration::from_secs(1)).as_ticks(),
             u64::MAX
         );
+
+        Ok(())
     }
 }
 
 #[cfg(all(
     target_family = "wasm",
+    target_os = "unknown",
     any(
         feature = "tokio",
         feature = "wasm_browser_workers",
         feature = "browser_local"
     )
 ))]
-#[doc(hidden)]
-pub async fn browser_sleep(duration: Duration) {
-    browser_timer(duration, gloo_timers::future::TimeoutFuture::new).await;
+pub(crate) fn browser_sleep(duration: Duration) -> impl Future<Output = ()> {
+    browser_timer(duration, gloo_timers::future::TimeoutFuture::new)
 }

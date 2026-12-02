@@ -1,185 +1,238 @@
 use super::*;
-use core::fmt;
 
-#[cfg(any(
-    test,
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    )
-))]
-pub fn diagnostics(error: &(dyn core::error::Error + 'static)) -> String {
-    fn source_diagnostics(error: &(dyn core::error::Error + 'static)) -> String {
-        let mut output = String::new();
-        let mut source = Some(error);
-
-        for _ in 0..64 {
-            let Some(error) = source else {
-                return output;
-            };
-            if !output.is_empty() {
-                output.push_str("\ncaused by: ");
-            }
-            output.push_str(&alloc::format!("{error:#}"));
-            source = error.source();
-        }
-
-        if source.is_some() {
-            output.push_str("\ncaused by: ... (source chain truncated)");
-        }
-        output
-    }
-
-    let render = || source_diagnostics(error);
-    #[cfg(feature = "std")]
-    {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)) {
-            Ok(diagnostics) => diagnostics,
-            Err(payload) => {
-                let message = alloc::format!(
-                    "error formatter panicked: {}",
-                    crate::panic::panic_message(&payload)
-                );
-
-                crate::panic::dispose_secondary(payload);
-                message
-            }
-        }
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        render()
+// A start function can keep its own error type. Only its Err turns into the pair used at launch.
+pub(crate) fn pair_start<S, Start, X, E>(
+    start: Start,
+) -> impl AsyncFnOnce() -> Result<S, (E, String)>
+where
+    Start: AsyncFnOnce() -> Result<S, X>,
+    X: Into<(E, String)>,
+{
+    async move || match start().await {
+        Ok(state) => Ok(state),
+        Err(error) => Err(error.into()),
     }
 }
 
-struct StartupDetails<'a> {
-    primary: &'a str,
-    report: Option<&'a crate::ShutdownReport>,
-    source_is_failure: bool,
-}
-impl fmt::Display for StartupDetails<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("actor startup failed")?;
-
-        if let Some(report) = &self.report {
-            if let Some(failure) = &report.failure {
-                if self.source_is_failure {
-                    write!(f, " for {}", failure.actor)?;
-                } else {
-                    write!(
-                        f,
-                        "\n{} failed during {}:\n{}",
-                        failure.actor, failure.phase, failure.message
-                    )?;
-                }
-            }
-
-            for actor in &report.actors {
-                for diagnostic in &actor.diagnostics {
-                    write!(f, "\n{} cleanup:\n{}", actor.actor, diagnostic.diagnostics)?;
-                }
-
-                if actor.timed_out {
-                    write!(f, "\n{} rollback did not finish", actor.actor)?;
-                }
-            }
-
-            for diagnostic in &report.application {
-                write!(f, "\nApplication shutdown:\n{}", diagnostic.diagnostics)?;
-            }
-
-            if report.timed_out {
-                write!(f, "\nRollback deadline reached")?;
-            }
-        }
-
-        write!(f, "\n{}", self.primary)?;
-
-        Ok(())
+/// The same for the kinds that take `FnOnce() -> impl Future`.
+#[cfg(any(feature = "bevy", all(feature = "tokio", not(target_family = "wasm"))))]
+pub(crate) fn pair_start_fn<Start, Fut, E>(start: Start) -> impl FnOnce() -> PairStart<Fut, E>
+where
+    Start: FnOnce() -> Fut,
+{
+    move || PairStart {
+        started: Box::pin(start()),
+        error: core::marker::PhantomData,
     }
 }
 
-impl AktorStartupError {
-    #[doc(hidden)]
-    pub fn fmt_details(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.diagnostics.report)
+/// A `start` future whose error turns into `(E, String)` when it's done. Built once per actor.
+#[cfg(any(feature = "bevy", all(feature = "tokio", not(target_family = "wasm"))))]
+pub(crate) struct PairStart<Fut, E> {
+    started: core::pin::Pin<Box<Fut>>,
+    error: core::marker::PhantomData<fn() -> E>,
+}
+#[cfg(any(feature = "bevy", all(feature = "tokio", not(target_family = "wasm"))))]
+impl<Fut, S, X, E> Future for PairStart<Fut, E>
+where
+    Fut: Future<Output = Result<S, X>>,
+    X: Into<(E, String)>,
+{
+    type Output = Result<S, (E, String)>;
+
+    fn poll(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        self.started.as_mut().poll(cx).map(|result| match result {
+            Ok(state) => Ok(state),
+            Err(error) => Err(error.into()),
+        })
     }
+}
 
-    pub fn from_failure(
-        error: AktorStartError,
-        primary: String,
-        report: Option<Box<crate::ShutdownReport>>,
-        source_is_failure: bool,
-    ) -> Self {
-        let details = alloc::format!(
-            "{}",
-            StartupDetails {
-                primary: &primary,
-                report: report.as_deref(),
-                source_is_failure,
-            }
-        );
-
+impl<S: 'static, Kind: AktorMode> AktorInterval<S, Kind> {
+    pub fn new(every: Duration, run: impl Into<Box<Kind::Interval<S>>>) -> Self {
         Self {
-            error,
-            diagnostics: Box::new(crate::AktorDiagnostic::new(
-                "actor initialization failed",
-                details,
-            )),
-            report,
-            source_is_failure,
+            every,
+            run: run.into(),
         }
     }
 }
 
-impl AktorName {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
-    }
+impl<S: 'static, Kind: AktorMode> AktorHooks<S, Kind> {
+    /// No intervals, nothing before or after each call. Most actors have none.
+    pub const NONE: Self = Self {
+        intervals: Vec::new(),
+        before_each: (),
+        after_each: (),
+    };
 }
 
-impl Default for AktorNewOptions {
-    fn default() -> Self {
-        Self { capacity: 32 }
+pub fn validate_fields<'a, S: 'static, K: AktorMode>(
+    name: &'a str,
+    capacity: usize,
+    intervals: &[AktorInterval<S, K>],
+) -> Result<(), InvalidMember<'a>> {
+    let invalid = |error| InvalidMember {
+        name,
+        kind: K::EXECUTION,
+        error,
+    };
+    if capacity == 0 || capacity > K::MAX_CAPACITY {
+        return Err(invalid(AktorSetupError::InvalidCapacity(capacity)));
     }
+
+    if intervals.iter().any(|interval| interval.every.is_zero()) {
+        return Err(invalid(AktorSetupError::ZeroInterval));
+    }
+
+    Ok(())
 }
 
-impl Default for AktorOptions {
-    fn default() -> Self {
+/// Every clone can close the app. Dropping a clone leaves the actors running.
+#[must_use]
+pub struct AktorStarted<
+    H,
+    #[cfg(any(
+        aktor_dedicated,
+        all(
+            target_family = "wasm",
+            any(feature = "browser_local", feature = "wasm_browser_workers")
+        )
+    ))] G = crate::AktorGroup,
+    #[cfg(not(any(
+        aktor_dedicated,
+        all(
+            target_family = "wasm",
+            any(feature = "browser_local", feature = "wasm_browser_workers")
+        )
+    )))] G,
+> {
+    handles: H,
+    group: G,
+}
+
+impl<H: Clone, G: AktorSetupGroup> Clone for AktorStarted<H, G> {
+    fn clone(&self) -> Self {
         Self {
-            shutdown_grace: Duration::from_secs(5),
+            handles: self.handles.clone(),
+            group: self.group.clone_app(),
         }
     }
 }
 
-impl<S: 'static, Start, Kind: AktorMode, Role, End> AktorNew<S, Start, Kind, Role, End> {
-    pub fn with_role<NewRole>(self, role: NewRole) -> AktorNew<S, Start, Kind, NewRole, End> {
-        AktorNew {
-            name: self.name,
-            role,
-            kind: self.kind,
-            closures: self.closures,
-            options: self.options,
-        }
-    }
+impl<H, G> core::ops::Deref for AktorStarted<H, G> {
+    type Target = H;
 
-    pub fn execution(&self) -> AktorExecution {
-        Kind::EXECUTION
+    fn deref(&self) -> &H {
+        &self.handles
     }
 }
 
-impl<Handles, Group: AktorSetupGroup> AktorStarted<Handles, Group> {
-    pub fn killswitch(&self) -> Group::KillSwitch {
-        self.group.killswitch()
-    }
+type Opened<P, H, O, E> = fn(GroupCreation, P) -> Result<(H, O), StartFailure<E>>;
 
-    pub fn completion(&self) -> Group::Completion {
-        self.group.completion()
-    }
+enum StartStage<H, G: AktorSetupGroup, E: 'static> {
+    Starting(H, G::Ready<E>),
+    Rollback(StartFailure<E>, G::Completion),
+    Done,
+}
 
-    pub fn shutdown(&self) -> Group::Closing {
-        Group::stop(&self.group.killswitch());
-        self.group.closing()
+/// Initialization is already running. Dropping a pending start initiates shutdown.
+#[must_use]
+pub struct StartReceipt<H, G: AktorSetupGroup, E: 'static, O = (), P = H> {
+    group: G,
+    stage: StartStage<P, G, E>,
+    opened: Opened<P, H, O, E>,
+}
+
+impl<H, G: AktorSetupGroup, E, O, P> Unpin for StartReceipt<H, G, E, O, P> {}
+
+impl<H, G: AktorSetupGroup, E, O, P> StartReceipt<H, G, E, O, P> {
+    fn rollback(&mut self, error: StartFailure<E>) {
+        G::stop(&self.group.killswitch(GroupCreation));
+        let completion = self.group.wait_rollback();
+        self.stage = StartStage::Rollback(error, completion);
+    }
+}
+
+impl<H, G: AktorSetupGroup, E, O, P> Drop for StartReceipt<H, G, E, O, P> {
+    fn drop(&mut self) {
+        match self.stage {
+            StartStage::Starting(..) | StartStage::Rollback(..) => {
+                self.group.abandon_start(GroupCreation);
+                G::stop(&self.group.killswitch(GroupCreation));
+            }
+            StartStage::Done => {}
+        }
+    }
+}
+
+impl<H, G: AktorSetupGroup, E, O, P> Future for StartReceipt<H, G, E, O, P> {
+    type Output = Result<(AktorStarted<H, G>, O), (AktorStartError<E>, String)>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        poll_launch(&mut self, cx).map(|result| {
+            result.map(|(actors, opened)| {
+                let registration = self.group.registration();
+                let group = core::mem::replace(&mut self.group, registration);
+                (
+                    AktorStarted {
+                        handles: actors,
+                        group,
+                    },
+                    opened,
+                )
+            })
+        })
+    }
+}
+
+type Launched<H, O, E> = Result<(H, O), (AktorStartError<E>, String)>;
+
+pub fn poll_launch<H, G: AktorSetupGroup, E, O, P>(
+    receipt: &mut StartReceipt<H, G, E, O, P>,
+    cx: &mut core::task::Context<'_>,
+) -> core::task::Poll<Launched<H, O, E>> {
+    use core::task::Poll;
+
+    loop {
+        match core::mem::replace(&mut receipt.stage, StartStage::Done) {
+            StartStage::Starting(actors, mut ready) => match Pin::new(&mut ready).poll(cx) {
+                Poll::Pending => {
+                    receipt.stage = StartStage::Starting(actors, ready);
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => {
+                    match result.and_then(|()| (receipt.opened)(GroupCreation, actors)) {
+                        Ok(opened) => {
+                            if receipt.group.commit_start() {
+                                return Poll::Ready(Ok(opened));
+                            }
+
+                            receipt.rollback(er_new!(LaunchError::new(AktorStartReason::Stopping)));
+                        }
+                        Err(error) => receipt.rollback(error),
+                    }
+                }
+            },
+
+            StartStage::Rollback(error, mut report) => match Pin::new(&mut report).poll(cx) {
+                Poll::Pending => {
+                    receipt.stage = StartStage::Rollback(error, report);
+                    return Poll::Pending;
+                }
+                Poll::Ready(report) => {
+                    let report = receipt.group.accept_failure(report);
+                    return Poll::Ready(Err(receipt::failed(error, report)));
+                }
+            },
+
+            StartStage::Done => panic!("startup future polled after completion"),
+        }
     }
 }
 
@@ -187,277 +240,201 @@ impl<Group: AktorSetupGroup> Clone for AktorStartContext<Group> {
     fn clone(&self) -> Self {
         Self {
             group: self.group.registration(),
+            prerequisites: self.prerequisites.clone(),
         }
     }
 }
 
-pub fn aktor_start<Setups, Shutdown, ShutdownOutput, ShutdownMode, StartMode>(
-    setup: AktorSetup<Setups, Shutdown, ShutdownOutput>,
-) -> AktorStartup<Setups, StartMode>
+impl<G: AktorSetupGroup> Future for AktorClosed<G> {
+    type Output = crate::AktorShutdownReport;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        Pin::new(&mut self.future).poll(cx)
+    }
+}
+
+impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
+    pub fn close_now(&self) {
+        G::stop(&self.group.killswitch(GroupCreation));
+    }
+
+    pub fn wait_until_closed(&self) -> AktorClosed<G> {
+        AktorClosed {
+            future: self.group.wait_until_closed(),
+        }
+    }
+}
+
+/// Start an actor app. Await it to get the handles and any opened values.
+pub fn aktor_start<T, Path>(setup: T) -> AktorStarting<T::Actors>
 where
-    Setups: AktorStart<StartMode>,
-    Setups::Group: shutdown::AktorShutdown<Shutdown, ShutdownOutput, ShutdownMode>,
-    Shutdown: FnOnce(crate::ShutdownReport) -> ShutdownOutput + 'static,
+    T: AktorMainSetup<Path>,
 {
-    let mut group = Setups::Group::new(setup.options.shutdown_grace);
-
-    group.track_startup();
-    let registered = shutdown::AktorShutdown::on_shutdown(&group, setup.shutdown);
-    let mut startup = AktorStartup {
-        mode: core::marker::PhantomData,
-        killswitch: group.killswitch(),
-        completion: group.completion(),
-        begin: true,
-        group: Some(group),
-        setup: Some(Box::new(setup.actors)),
-        starting: None,
-        failure: None,
-        shutdown: None,
-    };
-
-    if let Err(error) = registered {
-        startup.setup = None;
-        startup.failure = Some(Box::new(error.into()));
-
-        if let Some(group) = &startup.group {
-            Setups::Group::stop(&startup.killswitch);
-            startup.shutdown = Some(Box::pin(group.closing()));
-        }
-    }
-
-    startup
+    setup.launch_group(GroupCreation)
 }
 
-/// Add prepared actors to a group whose shutdown listener is already running.
-/// Failure or cancellation after startup begins stops the whole group, including existing actors.
-pub async fn aktor_start_in<Setup: AktorStart<Mode>, Mode>(
-    group: &Setup::Group,
-    setup: Setup,
-) -> Result<Setup::Handles, AktorStartupError> {
-    if let Err(error) = group.check_started() {
-        let error = AktorStartError::from(error);
-        let diagnostics = Setup::diagnostics(&error);
+pub trait AktorMainSetup<M> {
+    type Actors: Member;
 
-        return Err(AktorStartupError::from_failure(
-            error,
-            diagnostics,
-            None,
-            false,
+    fn launch_group(self, token: GroupCreation) -> AktorStarting<Self::Actors>;
+}
+
+impl<S, F, O, M, Path> AktorMainSetup<(M, Path)> for AktorSetup<S, F, O>
+where
+    S: AktorActors<Path>,
+    S::Group: shutdown::AktorShutdown<F, O, M>,
+    F: FnOnce(crate::AktorShutdownReport) -> O + 'static,
+{
+    type Actors = S;
+
+    fn launch_group(self, token: GroupCreation) -> AktorStarting<S> {
+        let group = S::Group::create(
+            token,
+            #[cfg(aktor_host_producer)]
+            self.producer,
+            self.grace,
+        );
+
+        start_group::<Path, _, _, _, _>(group, self.actors, self.on_close, |_| true)
+    }
+}
+
+pub fn start_group<Path, Setups, Shutdown, ShutdownOutput, ShutdownMode>(
+    mut group: Setups::Group,
+    actors: Setups,
+    shutdown: Shutdown,
+    register: impl FnOnce(&Setups::Group) -> bool,
+) -> AktorStarting<Setups>
+where
+    Setups: Member<Inputs = ()> + Launch<Path>,
+    Setups::Group: shutdown::AktorShutdown<Shutdown, ShutdownOutput, ShutdownMode>,
+    Shutdown: FnOnce(crate::AktorShutdownReport) -> ShutdownOutput + 'static,
+{
+    group.begin_start(GroupCreation);
+    let kill = group.killswitch(GroupCreation);
+    let name = String::from(actors.actor_name(GroupCreation));
+    let launched = (|| {
+        shutdown::AktorShutdown::on_shutdown(&group, shutdown)
+            .er_with(|error| LaunchError::new(error.start_reason()))?;
+        if let Err(cause) = Setups::begin(&actors, GroupCreation, &mut group) {
+            let reason = cause.top;
+            let id = Setups::Group::startup_id(&kill).unwrap_or_else(|| {
+                let source = crate::AktorFailureSource::GroupDriver;
+                Setups::Group::fail_startup(
+                    &kill,
+                    source.er_save("startup", cause.er_snapshot()).into(),
+                )
+            });
+            let mut failure = LaunchError::new(reason);
+            failure.failure_id = Some(id);
+            return Err(er_new!(failure, cause));
+        }
+        if !register(&group) {
+            return Err(er_new!(LaunchError::new(AktorStartReason::Stopping)));
+        }
+        validate::<Path, _>(&actors, &group)?;
+        Setups::launch(
+            actors,
+            AktorStartContext {
+                group: group.registration(),
+                prerequisites: Vec::new(),
+            },
+            (),
+        )
+    })();
+
+    starting::<Path, Setups>(group, launched, name)
+}
+
+/// Startup future returned by [`aktor_start`].
+pub type AktorStarting<S> = StartReceipt<
+    <S as Member>::Handles,
+    <S as Member>::Group,
+    <S as Member>::Error,
+    <S as Member>::Opened,
+    <S as Member>::Pending,
+>;
+
+pub fn validate<Path, S: Launch<Path>>(
+    setup: &S,
+    group: &S::Group,
+) -> Result<(), StartFailure<S::Error>> {
+    if let Err(invalid) = setup.validate(GroupCreation) {
+        let reason = AktorStartReason::InvalidSetup(invalid.error);
+        return Err(validation_error(
+            group,
+            invalid.name,
+            invalid.kind,
+            er_new!(reason),
         ));
     }
+    Ok(())
+}
 
-    let mut group = group.registration();
+pub fn starting<Path, S: Launch<Path>>(
+    group: S::Group,
+    launched: AktorLaunch<S>,
+    name: String,
+) -> AktorStarting<S> {
+    let kill = group.killswitch(GroupCreation);
+    let stage = match launched {
+        Ok((handles, ready, _)) => {
+            StartStage::Starting(handles, S::Group::observe_ready(ready, kill, name))
+        }
+        Err(mut error) => {
+            group::identify::<S::Group, _>(&kill, name, &mut error);
 
-    group.track_startup();
-
-    let startup = AktorStartup {
-        mode: core::marker::PhantomData,
-        begin: false,
-        killswitch: group.killswitch(),
-        completion: group.completion(),
-        group: Some(group),
-        setup: Some(Box::new(setup)),
-        starting: None,
-        failure: None,
-        shutdown: None,
+            S::Group::stop(&kill);
+            let completion = group.wait_rollback();
+            StartStage::Rollback(error, completion)
+        }
     };
 
-    startup.await.map(|started| started.handles)
-}
-
-impl<E: 'static> AktorStartError<E> {
-    #[doc(hidden)]
-    pub fn source_is_setup(&self) -> bool {
-        match self {
-            Self::Init(_) | Self::Setup(_) => true,
-            #[cfg(all(
-                any(feature = "tokio", feature = "std_thread"),
-                not(target_family = "wasm")
-            ))]
-            Self::Thread(
-                crate::listener::DedicatedStartError::Panicked { .. }
-                | crate::listener::DedicatedStartError::InvalidCapacity,
-            ) => true,
-            #[cfg(all(
-                any(feature = "tokio", feature = "std_thread"),
-                not(target_family = "wasm")
-            ))]
-            Self::Startup(error) => match error.error.primary() {
-                crate::listener::DedicatedStartError::Init(_)
-                | crate::listener::DedicatedStartError::Panicked { .. }
-                | crate::listener::DedicatedStartError::InvalidCapacity => true,
-                crate::listener::DedicatedStartError::Startup { .. }
-                | crate::listener::DedicatedStartError::Observer { .. }
-                | crate::listener::DedicatedStartError::NotStarted
-                | crate::listener::DedicatedStartError::Closed
-                | crate::listener::DedicatedStartError::NoRuntime
-                | crate::listener::DedicatedStartError::ThreadNotCreated(_)
-                | crate::listener::DedicatedStartError::Thread(_) => false,
-            },
-            #[cfg(feature = "local")]
-            Self::Local(crate::local::OwnerError {
-                error:
-                    crate::local::OwnerFailure::Setup(_) | crate::local::OwnerFailure::SetupPanic(_),
-                ..
-            }) => true,
-            _ => false,
-        }
+    StartReceipt {
+        group,
+        stage,
+        opened: S::opened,
     }
 }
 
-impl<E: 'static> From<AktorSetupError> for AktorStartError<E> {
-    fn from(error: AktorSetupError) -> Self {
-        Self::Setup(error)
-    }
-}
-
-pub fn start_diagnostics(error: &AktorStartError) -> String {
-    match error {
-        AktorStartError::Init(error) => error.diagnostics.clone(),
-        AktorStartError::Setup(error) => error.diagnostics.clone(),
-        #[cfg(feature = "local")]
-        AktorStartError::Local(error) => alloc::format!("{error:#}"),
-        #[cfg(all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ))]
-        AktorStartError::Thread(_) => diagnostics(error),
-        #[cfg(all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ))]
-        AktorStartError::Startup(error) => alloc::format!("{error:#}"),
-    }
-}
-
-pub fn validation_error<Group: AktorSetupGroup>(
+pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
     group: &Group,
     actor: &str,
     kind: AktorExecution,
-    error: AktorStartError,
-) -> AktorStartError {
-    Group::fail_startup(
-        &group.killswitch(),
-        crate::AktorFailureReport {
-            actor: actor.into(),
-            kind: Some(kind),
-            phase: "setup".into(),
-            message: start_diagnostics(&error),
-        },
-    );
-    error
+    cause: ErTree<AktorStartReason>,
+) -> StartFailure<E> {
+    group.validate_attempt(actor, kind);
+    let mut failure = LaunchError::new(cause.top);
+    let source = crate::AktorFailureSource::Actor {
+        id: (),
+        name: actor.into(),
+        kind,
+        phase: crate::AktorPhase::Start,
+    };
+    let evidence = source.er_save("startup", cause.er_snapshot());
+    failure.failure_id = Some(Group::fail_startup(
+        &group.killswitch(GroupCreation),
+        evidence.into(),
+    ));
+    er_new!(failure, cause)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::error::Error;
-    use core::fmt::Write;
-
-    #[derive(Debug)]
-    struct Cause {
-        source: Option<Box<Cause>>,
-        cycle: bool,
-        panic: bool,
-    }
-    impl fmt::Display for Cause {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("initialization cause")
-        }
-    }
-    impl Error for Cause {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            if self.panic {
-                panic!("source panic sentinel");
-            }
-
-            if self.cycle {
-                Some(self)
-            } else {
-                self.source.as_deref().map(|source| source as &dyn Error)
-            }
-        }
-    }
-
-    struct Output(String);
-    impl Write for Output {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            if self.0.len() + text.len() > 4096 {
-                return Err(fmt::Error);
-            }
-
-            self.0.push_str(text);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn sources() {
-        let public = |cause| {
-            let captured = crate::AktorFailure::from(AktorSetupError::new(diagnostics(&cause), ()));
-            let error = AktorStartError::Init(captured);
-
-            let diagnostics = start_diagnostics(&error);
-
-            AktorStartupError::from_failure(error, diagnostics, None, false)
-        };
-        let finite = public(Cause {
-            source: Some(Box::new(Cause {
-                source: None,
-                cycle: false,
-                panic: false,
-            })),
-            cycle: false,
-            panic: false,
-        });
-
-        assert_eq!(
-            alloc::format!("{finite:#}")
-                .matches("initialization cause")
-                .count(),
-            2
-        );
-
-        #[cfg(feature = "std")]
-        {
-            let hostile = public(Cause {
-                source: None,
-                cycle: false,
-                panic: true,
-            });
-            let output = alloc::format!("{hostile:#}");
-
-            assert!(output.contains("actor startup failed"));
-            assert!(output.contains("error formatter panicked: source panic sentinel"));
-            assert_eq!(alloc::format!("{hostile:?}"), "actor startup failed");
-        }
-
-        let captured = crate::AktorFailure::from(AktorSetupError::new(
-            diagnostics(&Cause {
-                source: None,
-                cycle: true,
-                panic: false,
-            }),
-            (),
-        ));
-        let mut output = Output(String::new());
-
-        output
-            .write_str(&captured.diagnostics)
-            .expect("captured source walk exceeded its output budget");
-        assert!(output.0.ends_with("(source chain truncated)"));
-        assert!(captured.diagnostics.contains("source chain truncated"));
-        assert!(!alloc::format!("{captured:?}").contains("source chain truncated"));
-
-        let cyclic = public(Cause {
-            source: None,
-            cycle: true,
-            panic: false,
-        });
-        let mut output = Output(String::new());
-
-        write!(output, "{cyclic:#}").expect("source walk exceeded its output budget");
-        assert!(output.0.ends_with("(source chain truncated)"));
-        assert_eq!(alloc::format!("{cyclic:?}"), "actor startup failed");
+#[cfg(any(
+    all(
+        any(feature = "tokio", feature = "std_thread"),
+        not(target_family = "wasm")
+    ),
+    all(
+        feature = "wasm_browser_workers",
+        target_family = "wasm",
+        target_os = "unknown"
+    )
+))]
+impl<A> crate::start_context::Application for AktorStarted<A, crate::AktorGroup> {
+    fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
+        self.group.killswitch()
     }
 }

@@ -1,6 +1,11 @@
+#[path = "../../../cli.rs"]
+mod cli;
+
 use aktor::*;
+use cli::Report;
 use std::{
     cell::{Cell, RefCell},
+    process::ExitCode,
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -18,77 +23,62 @@ struct Signal {
     wake: RefCell<Option<Waker>>,
 }
 
-#[aktor]
+#[aktor(latest)]
 async fn add(counter: &mut Counter, by: u32) -> Rc<Cell<u32>> {
     counter.0.set(counter.0.get() + by);
     counter.0.clone()
 }
 
-pub fn check() -> Result<(), String> {
+fn check() -> Result<(), Report> {
     let pool = bevy_tasks::TaskPool::new();
-    let local: Result<(), String> = pool.with_local_executor(|executor| {
+    let local: Result<(), Report> = pool.with_local_executor(|executor| {
         aktor::executor::block_on(executor.run(async {
             let ended = Rc::new(Cell::new(false));
             let end = ended.clone();
             let local_setup = AktorNew {
-                name: AktorName::new("Bevy counter"),
-                role: AktorNoRole,
+                name: "Bevy counter".into(),
                 kind: AktorKind::BevyLocal(&pool),
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-
-                    end: async move |counter: Counter| {
-                        assert_eq!(counter.0.get(), 7);
-                        end.set(true);
-                        Ok::<_, AktorCleanupError>(())
-                    },
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
+                start: AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                end: async move |counter: Counter| {
+                    assert_eq!(counter.0.get(), 7);
+                    end.set(true);
                 },
-                options: AktorNewOptions { capacity: 32 },
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             };
 
             let task_setup = AktorNew {
-                name: AktorName::new("Bevy task alongside local"),
-                role: AktorNoRole,
-                kind: AktorKind::BevyTask(&pool),
-                closures: AktorClosures {
-                    start: async || Ok::<_, AktorSetupError>(Movable(Cell::new(0))),
-
-                    end: (),
-                    intervals: vec![],
-                    before_each: None,
-                    after_each: None,
-                },
-                options: AktorNewOptions { capacity: 32 },
+                name: "Bevy task alongside local".into(),
+                kind: AktorKind::BevyTask(&pool, AktorStuck::Kill),
+                start: AktorStart::Ready(async || Movable(Cell::new(0))),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 32,
             };
 
             let actors = aktor_start(AktorSetup {
-                actors: aktor_setups! {
-                    local: local_setup,
-                    task: task_setup,
+                actors: (local_setup, task_setup),
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    stuck: AktorGroupStuck::KeepRunning,
                 },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_secs(5),
-                },
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+            });
+            let (actors, _) = actors.await?;
 
-            assert_eq!(add(&actors.handles.local, 3).await.get(), 3);
+            assert_eq!(add(&actors.0, 3).await.unwrap().get(), 3);
 
-            let (input, mut output) = add::latest(&actors.handles.local);
+            let (input, mut output) = add::latest(&actors.0);
 
             input.send(4);
-            assert_eq!(increment(&actors.handles.task, 5).await, 5);
+            assert_eq!(increment(&actors.1, 5).await, 5);
 
-            let report = actors.shutdown().await;
+            actors.close_now();
+            let report = actors.wait_until_closed().await;
 
             assert!(!report.failed(), "{report}");
             assert!(ended.get());
-            assert_eq!(output.next().await.unwrap().get(), 7);
+            assert_eq!(output.next().await.unwrap().unwrap().get(), 7);
             assert!(output.next().await.is_none());
             drop(input);
 
@@ -96,36 +86,33 @@ pub fn check() -> Result<(), String> {
             let notify = signal.clone();
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
-                    name: AktorName::new("Bevy interval"),
-                    role: AktorNoRole,
+                    name: "Bevy interval".into(),
                     kind: AktorKind::BevyLocal(&pool),
-                    closures: AktorClosures {
-                        start: async || Ok::<_, AktorSetupError>(Counter(Rc::new(Cell::new(0)))),
-
-                        end: (),
-                        intervals: vec![AktorInterval {
-                            every: Duration::from_millis(1),
-                            run: (async move |_: &mut Counter| {
+                    start: AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                    end: (),
+                    hooks: AktorHooks {
+                        intervals: vec![AktorInterval::new(
+                            Duration::from_millis(1),
+                            async move |_: &mut Counter| {
                                 notify.ready.set(true);
                                 if let Some(wake) = notify.wake.take() {
                                     wake.wake();
                                 }
                                 core::future::pending::<()>().await;
-                            })
-                            .into(),
-                        }],
-                        before_each: None,
-                        after_each: None,
+                            },
+                        )],
+                        before_each: (),
+                        after_each: (),
                     },
-                    options: AktorNewOptions { capacity: 32 },
+                    capacity: 32,
                 },
-                shutdown: |_| {},
-                options: AktorOptions {
-                    shutdown_grace: Duration::from_millis(200),
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_millis(200),
+                    stuck: AktorGroupStuck::KeepRunning,
                 },
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+            });
+            let (actors, _) = actors.await?;
 
             std::future::poll_fn(|cx| {
                 if signal.ready.get() {
@@ -137,9 +124,11 @@ pub fn check() -> Result<(), String> {
             })
             .await;
 
-            let report = actors.shutdown().await;
+            let start = std::time::Instant::now();
+            actors.close_now();
+            let report = actors.wait_until_closed().await;
 
-            assert!(report.timed_out, "{report}");
+            assert!(start.elapsed() >= Duration::from_millis(190), "{report}");
             Ok(())
         }))
     });
@@ -158,7 +147,7 @@ struct Busy {
 #[aktor]
 async fn tick(_: &mut Busy) {}
 
-fn cooperative() -> Result<(), String> {
+fn cooperative() -> Result<(), Report> {
     let pool = bevy_tasks::TaskPoolBuilder::new().num_threads(1).build();
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
@@ -173,52 +162,46 @@ fn cooperative() -> Result<(), String> {
     aktor::executor::block_on(async {
         let actors = aktor_start(AktorSetup {
             actors: AktorNew {
-                name: AktorName::new("Bevy busy owner"),
-                role: AktorNoRole,
-                kind: AktorKind::BevyTask(&pool),
-                closures: AktorClosures {
-                    start: async move || {
-                        Ok::<_, AktorSetupError>(Busy {
-                            count: counted,
-                            heartbeat: Some(heartbeat),
-                            done: Some(done),
-                        })
-                    },
-                    before_each: Some(
-                        (|state: &mut Busy, _: operation::Operation| {
-                            let count = state.count.fetch_add(1, Ordering::Relaxed) + 1;
-
-                            if count == 1 {
-                                state.heartbeat.take().unwrap().send(()).unwrap();
-                            }
-
-                            if count == 256 {
-                                state.done.take().unwrap().send(()).unwrap();
-                            }
-                        })
-                        .into(),
-                    ),
-
-                    end: (),
+                name: "Bevy busy owner".into(),
+                kind: AktorKind::BevyTask(&pool, AktorStuck::Kill),
+                start: AktorStart::Ready(async move || Busy {
+                    count: counted,
+                    heartbeat: Some(heartbeat),
+                    done: Some(done),
+                }),
+                end: (),
+                hooks: AktorHooks {
                     intervals: vec![],
-                    after_each: None,
+                    before_each: |state: &mut Busy, _: operation::Operation| {
+                        let count = state.count.fetch_add(1, Ordering::Relaxed) + 1;
+
+                        if count == 1 {
+                            state.heartbeat.take().unwrap().send(()).unwrap();
+                        }
+
+                        if count == 256 {
+                            state.done.take().unwrap().send(()).unwrap();
+                        }
+                    },
+                    after_each: (),
                 },
-                options: AktorNewOptions { capacity: 1 },
+                capacity: 1,
             },
-            shutdown: |_| {},
-            options: AktorOptions {
-                shutdown_grace: Duration::from_secs(5),
+            on_close: |_| {},
+            grace: aktor::AktorGrace {
+                duration: Duration::from_secs(5),
+                stuck: AktorGroupStuck::KeepRunning,
             },
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+        });
+        let (actors, _) = actors.await?;
 
         for _ in 0..256 {
-            tick(&actors.handles).cast().await;
+            tick(&actors).cast().await;
         }
         finished.await.unwrap();
         let progress = sibling.await;
-        let report = actors.shutdown().await;
+        actors.close_now();
+        let report = actors.wait_until_closed().await;
 
         assert!(!report.failed(), "{report}");
         assert_eq!(count.load(Ordering::Relaxed), 256);
@@ -232,7 +215,7 @@ fn cooperative() -> Result<(), String> {
 
 struct Movable(Cell<u32>);
 
-#[aktor]
+#[aktor(latest)]
 async fn increment(counter: &mut Movable, by: u32) -> u32 {
     counter.0.set(counter.0.get() + by);
     counter.0.get()
@@ -243,62 +226,56 @@ async fn delayed(
     counter: &mut Movable,
     started: std::sync::mpsc::Sender<()>,
     gate: tokio::sync::oneshot::Receiver<()>,
-) -> u32 {
-    let _sent = started.send(());
-    let _released = gate.await;
+) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+    started.send(())?;
+    gate.await?;
 
     counter.0.set(counter.0.get() + 1);
-    counter.0.get()
+    Ok(counter.0.get())
 }
 
-async fn task(pool: &bevy_tasks::TaskPool) -> Result<(), String> {
+async fn task(pool: &bevy_tasks::TaskPool) -> Result<(), Report> {
     let ended = Arc::new(Mutex::new(None));
     let end = ended.clone();
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("Bevy movable counter"),
-            role: AktorNoRole,
-            kind: AktorKind::BevyTask(pool),
-            closures: AktorClosures {
-                start: async || Ok::<_, AktorSetupError>(Movable(Cell::new(0))),
-
-                end: async move |counter: Movable| {
-                    *end.lock().unwrap() = Some(counter.0.get());
-                    Ok::<_, AktorCleanupError>(())
-                },
-                intervals: vec![],
-                before_each: None,
-                after_each: None,
+            name: "Bevy movable counter".into(),
+            kind: AktorKind::BevyTask(pool, AktorStuck::Kill),
+            start: AktorStart::Ready(async || Movable(Cell::new(0))),
+            end: async move |counter: Movable| {
+                *end.lock().unwrap() = Some(counter.0.get());
             },
-            options: AktorNewOptions { capacity: 32 },
+            hooks: AktorHooks::NONE,
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_millis(300),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_millis(300),
+            stuck: AktorGroupStuck::KeepRunning,
         },
-    })
-    .await
-    .map_err(|error| error.to_string())?;
+    });
+    let (actors, _) = actors.await?;
 
-    assert_eq!(increment(&actors.handles, 2).await, 2);
+    assert_eq!(increment(&actors, 2).await, 2);
 
     let (notify, started) = std::sync::mpsc::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
-    let mut reply = delayed(&actors.handles, notify, gate).send().await;
+    let mut reply = delayed(&actors, notify, gate).send().await;
 
     started.recv_timeout(Duration::from_secs(1)).unwrap();
 
     let error = reply.timeout(Duration::from_millis(1)).await.unwrap_err();
 
-    assert!(error.admitted);
+    assert_eq!(error.duration, Duration::from_millis(1));
     drop(reply);
     release.send(()).unwrap();
 
-    let (input, mut output) = increment::latest(&actors.handles);
+    let (input, mut output) = increment::latest(&actors);
 
     input.send(4);
 
-    let report = actors.shutdown().await;
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
     assert!(!report.failed(), "{report}");
     assert_eq!(*ended.lock().unwrap(), Some(7));
@@ -309,50 +286,52 @@ async fn task(pool: &bevy_tasks::TaskPool) -> Result<(), String> {
     let (notify, started) = std::sync::mpsc::channel();
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
-            name: AktorName::new("Bevy movable interval"),
-            role: AktorNoRole,
-            kind: AktorKind::BevyTask(pool),
-            closures: AktorClosures {
-                start: async || Ok::<_, AktorSetupError>(Movable(Cell::new(0))),
-
-                end: (),
-                intervals: vec![AktorInterval {
-                    every: Duration::from_millis(1),
-                    run: (move |_counter: AktorTaskState<Movable>| {
-                        let _sent = notify.send(());
+            name: "Bevy movable interval".into(),
+            kind: AktorKind::BevyTask(pool, AktorStuck::Kill),
+            start: AktorStart::Ready(async || Movable(Cell::new(0))),
+            end: (),
+            hooks: AktorHooks {
+                intervals: vec![AktorInterval::new(
+                    Duration::from_millis(1),
+                    move |_counter: AktorTaskState<Movable>| {
+                        // The test only waits for the first tick.
+                        let _ = notify.send(());
                         async move { core::future::pending::<()>().await }
-                    })
-                    .into(),
-                }],
-                before_each: None,
-                after_each: None,
+                    },
+                )],
+                before_each: (),
+                after_each: (),
             },
-            options: AktorNewOptions { capacity: 32 },
+            capacity: 32,
         },
-        shutdown: |_| {},
-        options: AktorOptions {
-            shutdown_grace: Duration::from_millis(200),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_millis(200),
+            stuck: AktorGroupStuck::KeepRunning,
         },
-    })
-    .await
-    .map_err(|error| error.to_string())?;
+    });
+    let (actors, _) = actors.await?;
 
     started.recv_timeout(Duration::from_secs(1)).unwrap();
 
-    let report = actors.shutdown().await;
+    let start = std::time::Instant::now();
+    actors.close_now();
+    let report = actors.wait_until_closed().await;
 
-    assert!(report.timed_out, "{report}");
+    assert!(start.elapsed() >= Duration::from_millis(190), "{report}");
     Ok(())
 }
 
-fn main() -> Result<(), String> {
-    check()
+fn main() -> ExitCode {
+    cli::exit(check())
 }
 
 #[cfg(test)]
 mod tests {
+    use er::*;
+
     #[test]
-    fn counter() {
-        super::check().unwrap();
+    fn counter() -> ErTest {
+        super::check().map_err(|error| error.0).er_test()
     }
 }

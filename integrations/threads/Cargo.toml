@@ -16,6 +16,7 @@ wasm-bindgen-futures.workspace = true
 gloo-timers.workspace = true
 js-sys.workspace = true
 futures-util.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

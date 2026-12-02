@@ -1,14 +1,16 @@
 use super::StorageError;
 use aktor::*;
+use er::*;
 use rusqlite::{Connection, OptionalExtension};
 
-#[aktor]
-pub async fn read(db: &Connection, key: String) -> Result<String, StorageError> {
+#[aktor(latest)]
+pub async fn read(db: &Connection, key: String) -> Result<String, (StorageError, String)> {
     db.query_row(
         "SELECT value FROM preferences WHERE key = ?1",
         [&key],
         |row| row.get(0),
     )
-    .optional()?
-    .ok_or(StorageError::Missing(key))
+    .optional()
+    .er(StorageError::sql)?
+    .er(|| StorageError::missing(key))
 }

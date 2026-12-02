@@ -5,7 +5,7 @@ use core::{
     task::{Context, Poll},
 };
 
-#[doc(hidden)]
+/// State owned by a transport call while resolving its return type.
 pub struct OwnedState<S>(pub S);
 impl<S> Deref for OwnedState<S> {
     type Target = S;
@@ -20,15 +20,16 @@ impl<S> DerefMut for OwnedState<S> {
     }
 }
 
-#[doc(hidden)]
-pub struct Direct<F> {
-    future: Pin<Box<F>>,
+pin_project_lite::pin_project! {
+    /// A direct call borrows state until its operation returns.
+    pub struct Direct<F> {
+        #[pin]
+        future: F,
+    }
 }
 impl<F> Direct<F> {
     pub fn new(future: F) -> Self {
-        Self {
-            future: Box::pin(future),
-        }
+        Self { future }
     }
 }
 impl<F, L, O> Future for Direct<F>
@@ -37,23 +38,25 @@ where
 {
     type Output = O;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
-        self.future.as_mut().poll(cx).map(|(_, output)| output)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+        self.project().future.poll(cx).map(|(_, output)| output)
     }
 }
 
 #[doc(hidden)]
-pub trait ReadState<S: 'static, Role = ()> {
+pub trait ReadState<S: 'static, Role = (), Mode = ()> {
     type Lease: Deref<Target = S>;
 }
 
 #[doc(hidden)]
-pub trait WriteState<S: 'static, Role = ()> {
+pub trait WriteState<S: 'static, Role = (), Mode = ()> {
     type Lease: DerefMut<Target = S>;
 }
 
 #[doc(hidden)]
-pub trait ReadCall<S: 'static, I, O: 'static, Role = ()>: ReadState<S, Role> {
+pub trait ReadCall<S: 'static, I, O: 'static, Role = (), Mode = ()>:
+    ReadState<S, Role, Mode>
+{
     type Request<Fut>;
 
     fn dispatch<F, Fut>(
@@ -69,7 +72,9 @@ pub trait ReadCall<S: 'static, I, O: 'static, Role = ()>: ReadState<S, Role> {
 }
 
 #[doc(hidden)]
-pub trait WriteCall<S: 'static, I, O: 'static, Role = ()>: WriteState<S, Role> {
+pub trait WriteCall<S: 'static, I, O: 'static, Role = (), Mode = ()>:
+    WriteState<S, Role, Mode>
+{
     type Request<Fut>;
 
     fn dispatch<F, Fut>(
@@ -94,17 +99,11 @@ impl<'a, S: 'static, Role> WriteState<S, Role> for &'a mut S {
     type Lease = &'a mut S;
 }
 
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(aktor_dedicated)]
 impl<S: 'static, Role> ReadState<S, Role> for &Handle<S, Role> {
     type Lease = OwnedState<S>;
 }
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(aktor_dedicated)]
 impl<S: 'static, Role> WriteState<S, Role> for &Handle<S, Role> {
     type Lease = OwnedState<S>;
 }
@@ -161,14 +160,11 @@ impl<S: 'static, I, O: 'static, Role> WriteCall<S, I, O, Role> for &mut S {
     }
 }
 
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
-    for &'a Handle<S, Role>
+#[cfg(aktor_dedicated)]
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
+    for &Handle<S, Role>
 {
-    type Request<Fut> = Request<'a, S, O>;
+    type Request<Fut> = Request<S, O>;
 
     fn dispatch<F, Fut>(
         self,
@@ -181,17 +177,19 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, 
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Read::dispatch(self, operation, function, input)
+        call_async(
+            self,
+            operation,
+            async move |state: &mut S, input| function(state, input).await,
+            input,
+        )
     }
 }
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
-    for &'a Handle<S, Role>
+#[cfg(aktor_dedicated)]
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
+    for &Handle<S, Role>
 {
-    type Request<Fut> = Request<'a, S, O>;
+    type Request<Fut> = Request<S, O>;
 
     fn dispatch<F, Fut>(
         self,
@@ -204,7 +202,7 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I,
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Write::dispatch(self, operation, function, input)
+        call_async(self, operation, function, input)
     }
 }
 

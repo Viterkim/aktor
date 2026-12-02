@@ -1,9 +1,12 @@
 use super::*;
+use alloc::vec::Vec;
+use er::*;
 
 #[test]
-fn cancelled() {
-    let (handle, _owner) = crate::local::channel::<(), 1, ()>().unwrap();
+fn cancelled() -> ErTest {
+    let (handle, _owner) = crate::local::channel::<(), (), ()>(1).unwrap();
 
+    let mut sessions = Vec::new();
     for _ in 0..1000 {
         let (sender, results) = (&handle).session(
             crate::operation::Operation {
@@ -13,8 +16,13 @@ fn cancelled() {
             async |_, input: u32| input,
         );
         sender.send(9);
-        drop((sender, results));
+        sessions.push((sender, results));
+    }
+    while let Some(session) = sessions.pop() {
+        drop(session);
     }
 
     assert!(handle.inner.services.borrow().is_empty());
+
+    Ok(())
 }
