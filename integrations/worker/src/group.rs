@@ -256,20 +256,20 @@ async fn operation(_: &u32, mode: u32) -> Result<u32, InvalidMode> {
 
 #[aktor::aktor(latest)]
 async fn stranded(_: &u32, url: String, break_post: bool) -> u32 {
-    let (child, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<RoleWorker>("child", &url),
+    let (role_app, _) = aktor::aktor_start(aktor::AktorSetup {
+        actors: group_setup::<RoleWorker>("role-app", &url),
         on_close: |_| {},
         grace: Duration::from_secs(1),
     })
     .await
     .unwrap();
-    child.close_now();
-    child.wait_until_closed().await.into_result().unwrap();
+    role_app.close_now();
+    role_app.wait_until_closed().await.into_result().unwrap();
 
     if break_post {
         break_worker_posts(1);
     }
-    other_operation(&*child).await
+    other_operation(&*role_app).await
 }
 
 #[derive(Debug, Clone, PartialEq, AktorData)]

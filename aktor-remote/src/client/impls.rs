@@ -440,9 +440,22 @@ impl Inner {
                         wire::write(&mut active.stream, Message::Detach { id }, limit)
                             .await
                             .er(AttemptErr::send)?;
-                        // The server closes this stream once it has taken responsibility for the cast.
-                        drop(tokio::io::copy(&mut active.stream, &mut tokio::io::sink()).await);
-                        return Ok(Default::default());
+                        loop {
+                            match self
+                                .frames
+                                .read(&mut active.stream, self.options.max_frame)
+                                .await
+                                .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?
+                            {
+                                Message::Detach { id: answer } if answer == id => {
+                                    return Ok(Default::default());
+                                }
+                                Message::Answer { id: answer, .. } if answer == id => {}
+                                _ => {
+                                    er_bail!(AttemptErr::read_reply(Cause::Protocol));
+                                }
+                            }
+                        }
                     }
                     reply = reading => reply,
                 }

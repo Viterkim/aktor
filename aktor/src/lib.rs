@@ -16,14 +16,7 @@ mod impls;
     )
 ))]
 mod js;
-#[cfg(all(
-    feature = "std",
-    any(
-        feature = "local",
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm"))
-    )
-))]
+#[cfg(all(feature = "std", any(aktor_shared_group, feature = "local")))]
 mod panic;
 mod report;
 #[cfg(any(aktor_shared_group, feature = "local"))]

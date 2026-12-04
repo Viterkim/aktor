@@ -6,7 +6,7 @@ use crate::setup::{Member, group::Launch};
 pub type AktorGroup = local::AktorGroup<local::clock::Embassy>;
 
 /// Return a sensor or other Embassy actor setup from a helper.
-pub trait AktorDefinition<Handle, E = core::convert::Infallible, O = (), Args = (), Path = ()>:
+pub trait AktorDefinition<Handle, E = core::convert::Infallible, Args = (), O = (), Path = ()>:
     Member<
         Inputs = Args,
         Membership: crate::setup::MainMembers,
@@ -18,7 +18,7 @@ pub trait AktorDefinition<Handle, E = core::convert::Infallible, O = (), Args = 
     > + Launch<Path>
 {
 }
-impl<T, Handle, E, O, Args, Path> AktorDefinition<Handle, E, O, Args, Path> for T where
+impl<T, Handle, E, Args, O, Path> AktorDefinition<Handle, E, Args, O, Path> for T where
     T: Member<
             Inputs = Args,
             Membership: crate::setup::MainMembers,

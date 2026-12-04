@@ -12,11 +12,7 @@ use core::{
 };
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use er::*;
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 use {
     crate::{ActorId, AktorOutcome, FailureId, OwnerExit},
     alloc::vec::Vec,
@@ -64,11 +60,7 @@ impl AktorFailure {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl From<ErTree<AktorFailureSource<()>>> for AktorFailureInput {
     fn from(cause: ErTree<AktorFailureSource<()>>) -> Self {
         Self {
@@ -93,12 +85,7 @@ impl AktorFailureInput {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    feature = "wasm_browser_workers",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl crate::InitState {
     pub(crate) fn observed(self, evidence: Self) -> Self {
         use crate::InitState::*;
@@ -111,12 +98,7 @@ impl crate::InitState {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    feature = "wasm_browser_workers",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl AktorOutcome {
     pub(crate) fn owner_outcome(&mut self, outcome: crate::OwnerOutcome) {
         self.init = self.init.observed(outcome.init);
@@ -127,11 +109,7 @@ impl AktorOutcome {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl AktorOutcome {
     fn incomplete_cleanup(&self) -> Option<&'static str> {
         match self.retirement()? {
@@ -160,11 +138,7 @@ impl AktorOutcome {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl ActorId {
     pub(crate) fn next() -> Self {
         use portable_atomic::{AtomicUsize, Ordering};
@@ -176,11 +150,7 @@ impl ActorId {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[cfg(not(aktor_host_producer))]
 impl Default for crate::Recorder {
     fn default() -> Self {
@@ -188,11 +158,7 @@ impl Default for crate::Recorder {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl crate::Recorder {
     pub fn new(#[cfg(aktor_host_producer)] producer: core::num::NonZeroU128) -> Self {
         Self {
@@ -352,11 +318,7 @@ impl AktorShutdownReport {
 
     /// True when work failed or an owner could not finish cleanup.
     pub fn failed(&self) -> bool {
-        #[cfg(any(
-            feature = "local",
-            feature = "tokio",
-            all(feature = "std_thread", not(target_family = "wasm"))
-        ))]
+        #[cfg(any(aktor_shared_group, feature = "local"))]
         if self
             .actors
             .iter()
@@ -385,11 +347,7 @@ impl fmt::Display for AktorShutdownReport {
             let report = crate::report::failure_report(failure);
             write!(f, "\n{report}")?;
         }
-        #[cfg(any(
-            feature = "local",
-            feature = "tokio",
-            all(feature = "std_thread", not(target_family = "wasm"))
-        ))]
+        #[cfg(any(aktor_shared_group, feature = "local"))]
         for actor in &self.actors {
             if actor.ran_past_grace() {
                 write!(f, "\n{} exceeded its shutdown grace", actor.name)?;

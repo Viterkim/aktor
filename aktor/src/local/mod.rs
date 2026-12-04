@@ -19,17 +19,6 @@ mod request;
 pub(crate) mod services;
 mod signal;
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
 pub use crate::setup::definition::LocalDefinition as AktorDefinition;
 pub use group::AktorGroup;
 pub(crate) use group::AktorKillSwitch;

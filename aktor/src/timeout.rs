@@ -31,7 +31,11 @@ impl<F> AktorTimeout<F> {
         Self::new(future, duration, standard_clock)
     }
 
-    #[cfg(any(aktor_dedicated, feature = "tokio", feature = "bevy"))]
+    #[cfg(any(
+        aktor_dedicated,
+        feature = "bevy",
+        all(feature = "tokio", feature = "local")
+    ))]
     pub(crate) fn queued(future: F, duration: Duration) -> Self {
         #[cfg(target_family = "wasm")]
         {
@@ -45,7 +49,7 @@ impl<F> AktorTimeout<F> {
 
     #[cfg(all(
         any(
-            feature = "tokio",
+            all(feature = "tokio", feature = "local"),
             feature = "wasm_browser_workers",
             feature = "browser_local"
         ),
@@ -69,12 +73,18 @@ impl<F> AktorTimeout<F> {
     }
 
     #[cfg(any(
-        any(
-            feature = "tokio",
-            all(feature = "std_thread", not(target_family = "wasm"))
-        ),
+        aktor_dedicated,
         feature = "embassy",
-        all(target_family = "wasm", target_os = "unknown")
+        feature = "bevy",
+        all(
+            target_family = "wasm",
+            target_os = "unknown",
+            any(
+                all(feature = "tokio", feature = "local"),
+                feature = "wasm_browser_workers",
+                feature = "browser_local"
+            )
+        )
     ))]
     fn new(future: F, duration: Duration, clock: fn(Duration) -> Timer) -> Self {
         Self {
@@ -122,7 +132,7 @@ fn standard_clock(duration: Duration) -> Timer {
         target_family = "wasm",
         target_os = "unknown",
         any(
-            feature = "tokio",
+            all(feature = "tokio", feature = "local"),
             feature = "wasm_browser_workers",
             feature = "browser_local"
         )
@@ -139,7 +149,7 @@ pub(crate) fn browser_millis(duration: Duration) -> u32 {
         target_family = "wasm",
         target_os = "unknown",
         any(
-            feature = "tokio",
+            all(feature = "tokio", feature = "local"),
             feature = "wasm_browser_workers",
             feature = "browser_local"
         )
@@ -248,7 +258,7 @@ mod embassy_tests {
     target_family = "wasm",
     target_os = "unknown",
     any(
-        feature = "tokio",
+        all(feature = "tokio", feature = "local"),
         feature = "wasm_browser_workers",
         feature = "browser_local"
     )

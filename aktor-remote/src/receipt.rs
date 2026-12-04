@@ -93,7 +93,7 @@ pub async fn listen(
             }
             Ok(Message::Detach { id }) if id == call_id => {
                 detached();
-                return Ok(());
+                return wire::write(&mut stream, Message::Detach { id }, limit).await;
             }
             Ok(Message::Update { .. }) => continue,
             _ => return Ok(()),

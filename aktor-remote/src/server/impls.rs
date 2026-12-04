@@ -578,7 +578,11 @@ async fn session<S: 'static, Role: 'static>(
         if let Some(answer) = last_answer.take()
             && matches!(message, Message::Detach { id } if id == answer.id)
         {
+            let id = answer.id;
             answer.detached(&errors);
+            reply(&mut stream, Message::Detach { id }, output_limit, &options)
+                .await
+                .er_with(|err| (err.cause, "acknowledge cast conversion"))?;
             return Ok(());
         }
 
@@ -769,6 +773,9 @@ async fn session<S: 'static, Role: 'static>(
                         match message {
                             Some(Message::Detach { id: detached }) if detached == id => {
                                 observe_cast(&casts, &errors, name, answer);
+                                reply(&mut stream, Message::Detach { id }, output_limit, &options)
+                                    .await
+                                    .er_with(|err| (err.cause, "acknowledge cast conversion"))?;
                                 return Ok(());
                             }
                             None => return Ok(()),

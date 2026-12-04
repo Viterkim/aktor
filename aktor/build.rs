@@ -9,10 +9,10 @@ fn main() -> Result<(), env::VarError> {
     let feature = |name| env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
 
     println!("cargo::rustc-check-cfg=cfg(aktor_shared_group)");
-    if feature("TOKIO")
-        || (!wasm && feature("STD_THREAD"))
-        || (wasm && feature("WASM_BROWSER_WORKERS"))
-        || (wasm && feature("BROWSER_LOCAL"))
+    if (!wasm && (feature("TOKIO") || feature("STD_THREAD")))
+        || (wasm
+            && os == "unknown"
+            && (feature("WASM_BROWSER_WORKERS") || feature("BROWSER_LOCAL")))
     {
         println!("cargo::rustc-cfg=aktor_shared_group");
     }
@@ -23,9 +23,8 @@ fn main() -> Result<(), env::VarError> {
     }
 
     println!("cargo::rustc-check-cfg=cfg(aktor_main_turn)");
-    if feature("TOKIO")
+    if (!wasm && (feature("TOKIO") || feature("STD_THREAD")))
         || feature("BEVY")
-        || (!wasm && feature("STD_THREAD"))
         || (wasm && os == "unknown" && feature("WASM_BROWSER_WORKERS"))
     {
         println!("cargo::rustc-cfg=aktor_main_turn");

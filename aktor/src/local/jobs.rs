@@ -58,8 +58,9 @@ impl<T: 'static, E: 'static> IntoFuture for LocalJob<T, E> {
 }
 
 impl<S: 'static, Role, Clock, End, Member> Handle<S, Role, Clock, End, Member> {
-    /// Run a job beside this actor's calls. During close, the job is dropped and its receipt
-    /// resolves to `AktorJobError::Dropped`.
+    /// Run a job beside this actor's calls. `DropAtStop` jobs are dropped during close
+    /// (`AktorJobError::Dropped`); `FinishBeforeEnd` jobs keep running until they finish or
+    /// shutdown runs out of grace.
     #[track_caller]
     pub fn spawn<O: AktorJobOutput<E> + 'static, E: 'static>(
         &self,

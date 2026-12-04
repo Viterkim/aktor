@@ -4,8 +4,8 @@ use std::convert::Infallible;
 fn actors() -> impl AktorDefinition<
     (Aktor<u32>, Aktor<u32>),
     AktorBranch<Infallible, Infallible>,
-    ((), ()),
     (),
+    ((), ()),
     ((), ((), ())),
 > {
     (

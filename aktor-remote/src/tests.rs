@@ -637,6 +637,62 @@ async fn cast_after_failed_answer() -> ErTest {
 }
 
 #[tokio::test]
+async fn cast_conversion_lost_without_ack() -> ErTest {
+    use aktor::call::CastRequest;
+
+    let (actors, actor) = actor().await?;
+    let (entered, release) = gates(&actor).await;
+    let directory = tempfile::tempdir().er_test()?;
+    let socket = directory.path().join("power.sock");
+    let proxy = directory.path().join("proxy.sock");
+    let server = Server::listen(
+        listen_address(Address::from(&socket)),
+        &actor,
+        server_options(),
+    )
+    .await
+    .er_test()?;
+    let listener = UnixListener::bind(&proxy).er_test()?;
+    let client = Client::<State>::new(Address::from(&proxy), client_options()).er_test()?;
+
+    let admitted = async {
+        let (mut front, mut back) = proxy_pair(&listener, &socket).await.er(())?;
+        let request = wire::read(&mut front, wire::MAX_FRAME).await.er(())?;
+        wire::write(&mut back, request, wire::MAX_FRAME)
+            .await
+            .er(())?;
+        let ack = wire::read(&mut back, wire::MAX_FRAME).await.er(())?;
+        wire::write(&mut front, ack, wire::MAX_FRAME).await.er(())?;
+        ErOk::<_, ForwardErr>((front, back))
+    };
+    let mut call = slow_unit(&client).into_future();
+    let (mut front, back) = tokio::select! {
+        result = &mut call => panic!("call finished before detach: {result:?}"),
+        result = admitted => result?,
+    };
+    entered.notified().await;
+
+    let mut cast = call.cast();
+    let detach = tokio::select! {
+        biased;
+        result = &mut cast => panic!("cast finished before detach frame: {result:?}"),
+        result = wire::read(&mut front, wire::MAX_FRAME) => result?,
+    };
+    assert!(matches!(detach, wire::Message::Detach { .. }));
+    drop(front);
+    drop(back);
+
+    let (error, _) = er_assert_err!(cast.await);
+    assert_eq!(error.outcome, AktorDeliveryOutcome::OutcomeUnknown);
+
+    release.notify_one();
+    server.shutdown().await.er_test()?;
+    actors.close_now();
+    actors.wait_until_closed().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unfinished_cast_at_shutdown() -> ErTest {
     use aktor::call::CastRequest;
 

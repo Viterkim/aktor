@@ -236,15 +236,15 @@ fn recursive_default_argument() -> ErTest {
     #[derive(AktorData)]
     struct Node<M: Value, T = u8> {
         value: T,
-        children: Vec<Node<M>>,
+        branches: Vec<Node<M>>,
         marker: M::Item,
     }
 
     let node = Node::<Marker, u16> {
         value: 512,
-        children: vec![Node {
+        branches: vec![Node {
             value: 7,
-            children: Vec::new(),
+            branches: Vec::new(),
             marker: 3,
         }],
         marker: 4,
@@ -253,7 +253,7 @@ fn recursive_default_argument() -> ErTest {
     assert_eq!(
         data::decode::<Node<Marker, u16>>(&bytes)
             .er_test()?
-            .children[0]
+            .branches[0]
             .value,
         7
     );
@@ -749,5 +749,38 @@ fn shadowed_usize_alias() -> ErTest {
     let encoded = data::encode(&Item { value: 7 }).er_test()?;
     let decoded: Item = data::decode(&encoded).er_test()?;
     assert_eq!(decoded, Item { value: 7 });
+    Ok(())
+}
+
+#[test]
+fn shadowed_stringify_macro() -> ErTest {
+    #[derive(AktorData)]
+    enum Clean {
+        First { value: u8 },
+    }
+
+    mod shadowed {
+        use aktor::AktorData;
+
+        #[allow(unused_macros)]
+        macro_rules! stringify {
+            ($($tokens:tt)*) => {
+                "wrong"
+            };
+        }
+
+        #[derive(AktorData)]
+        pub enum Shadowed {
+            First { value: u8 },
+        }
+    }
+
+    fn shape<T: AktorData>() -> u64 {
+        let mut shape = data::WireShape::default();
+        T::wire_shape(&mut shape);
+        shape.hash
+    }
+
+    assert_eq!(shape::<Clean>(), shape::<shadowed::Shadowed>());
     Ok(())
 }
