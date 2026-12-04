@@ -1,3 +1,9 @@
+#[cfg(any(
+    aktor_dedicated,
+    feature = "bevy",
+    feature = "local",
+    all(feature = "remote", unix, not(target_family = "wasm"))
+))]
 use er::*;
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]

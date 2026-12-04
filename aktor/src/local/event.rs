@@ -3,7 +3,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     task::{Context, Waker},
 };
 
@@ -21,17 +21,29 @@ pub(crate) fn wake(waker: Waker) {
     waker.wake();
 }
 
+struct Waiter {
+    waker: RefCell<Option<Waker>>,
+    index: Cell<usize>,
+}
+
 #[derive(Default)]
 pub struct Event {
-    waiters: RefCell<Vec<Weak<RefCell<Option<Waker>>>>>,
+    waiters: RefCell<Vec<Weak<Waiter>>>,
 }
 impl Event {
     pub fn listen(&self) -> Listener<'_> {
-        let waker = Rc::new(RefCell::new(None));
+        let mut waiters = self.waiters.borrow_mut();
+        let waiter = Rc::new(Waiter {
+            waker: RefCell::new(None),
+            index: Cell::new(waiters.len()),
+        });
 
-        self.waiters.borrow_mut().push(Rc::downgrade(&waker));
+        waiters.push(Rc::downgrade(&waiter));
 
-        Listener { event: self, waker }
+        Listener {
+            event: self,
+            waiter,
+        }
     }
 
     pub fn notify(&self) {
@@ -40,7 +52,7 @@ impl Event {
             let mut ready = waiters
                 .iter()
                 .filter_map(Weak::upgrade)
-                .filter_map(|waiter| waiter.borrow_mut().take());
+                .filter_map(|waiter| waiter.waker.borrow_mut().take());
 
             (ready.next(), ready.collect::<Vec<_>>())
         };
@@ -64,21 +76,23 @@ impl Event {
 
 pub struct Listener<'a> {
     event: &'a Event,
-    waker: Rc<RefCell<Option<Waker>>>,
+    waiter: Rc<Waiter>,
 }
 impl Listener<'_> {
     pub fn register(&self, context: &Context<'_>) {
-        register(&self.waker, context.waker());
+        register(&self.waiter.waker, context.waker());
     }
 }
 impl Drop for Listener<'_> {
     fn drop(&mut self) {
-        let weak = Rc::downgrade(&self.waker);
+        let mut waiters = self.event.waiters.borrow_mut();
+        let index = self.waiter.index.get();
+        debug_assert!(waiters[index].as_ptr() == Rc::as_ptr(&self.waiter));
 
-        self.event
-            .waiters
-            .borrow_mut()
-            .retain(|waiter| !waiter.ptr_eq(&weak));
+        waiters.swap_remove(index);
+        if let Some(moved) = waiters.get(index).and_then(Weak::upgrade) {
+            moved.index.set(index);
+        }
     }
 }
 
@@ -94,4 +108,52 @@ pub fn register(slot: &RefCell<Option<Waker>>, wake: &Waker) -> bool {
     let old = slot.replace(Some(wake.clone()));
     drop(old);
     true
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::Wake;
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn swap_remove_keeps_waiter_indices() {
+        let event = Event::default();
+        let counts: Vec<_> = (0..5)
+            .map(|_| Arc::new(Count(AtomicUsize::new(0))))
+            .collect();
+        let mut listeners: Vec<_> = counts
+            .iter()
+            .map(|count| {
+                let listener = event.listen();
+                let waker = Waker::from(count.clone());
+                listener.register(&Context::from_waker(&waker));
+                listener
+            })
+            .collect();
+
+        listeners.remove(0);
+        listeners.remove(1);
+        listeners.pop();
+
+        event.notify();
+
+        assert_eq!(counts[0].0.load(Ordering::Relaxed), 0);
+        assert_eq!(counts[1].0.load(Ordering::Relaxed), 1);
+        assert_eq!(counts[2].0.load(Ordering::Relaxed), 0);
+        assert_eq!(counts[3].0.load(Ordering::Relaxed), 1);
+        assert_eq!(counts[4].0.load(Ordering::Relaxed), 0);
+        drop(listeners);
+        assert!(event.waiters.borrow().is_empty());
+    }
 }

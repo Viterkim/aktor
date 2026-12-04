@@ -33,12 +33,7 @@ pub struct Operation {
     pub caller: &'static Location<'static>,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "wasm_browser_workers", target_family = "wasm"),
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl Operation {
     pub(crate) const INTERVAL: Self = Self {
         name: "interval",

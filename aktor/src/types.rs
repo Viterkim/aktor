@@ -1,10 +1,4 @@
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "wasm_browser_workers",
-    all(feature = "browser_local", target_family = "wasm")
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) mod group;
 /// Callback output types for the setup and background job bounds.
 pub mod output;
@@ -125,19 +119,11 @@ pub enum AktorGroupStuck {
 #[derive(Clone)]
 pub struct AktorShutdownReport {
     pub(crate) failures: Vec<AktorFailure>,
-    #[cfg(any(
-        feature = "local",
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm"))
-    ))]
+    #[cfg(any(aktor_shared_group, feature = "local"))]
     pub(crate) actors: Vec<AktorOutcome>,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) struct Recorder {
     pub root: ActorId,
     #[cfg(aktor_shared_group)]
@@ -182,19 +168,11 @@ impl crate::data::AktorData for FailureId {
     }
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[cfg(not(aktor_host_producer))]
 static PRODUCER: portable_atomic::AtomicU128 = portable_atomic::AtomicU128::new(0);
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl FailureId {
     #[cfg(not(aktor_host_producer))]
     fn producer() -> u128 {
@@ -262,11 +240,7 @@ pub enum AktorJobError<E = ()> {
     Dropped,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopCause {
     Requested,
@@ -366,11 +340,7 @@ impl From<ErTree<AktorPhase>> for Recorded {
 }
 
 impl Delivery {
-    #[cfg(any(
-        feature = "local",
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm"))
-    ))]
+    #[cfg(any(aktor_shared_group, feature = "local"))]
     pub(crate) fn new(id: FailureId, failure: Recorded) -> Self {
         Self(id, portable_atomic_util::Arc::new(failure))
     }
@@ -482,11 +452,7 @@ pub(crate) enum AktorWorkerPhase {
     Cleanup,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InitState {
     NeverEntered,
@@ -495,11 +461,7 @@ pub(crate) enum InitState {
     Unknown,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, ErFormat, PartialEq, Eq)]
 pub(crate) enum OwnerExit {
     Released,
@@ -516,11 +478,7 @@ pub enum AktorStuck {
     Leave,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone)]
 pub(crate) struct OwnerOutcome {
     pub retirement: OwnerExit,
@@ -528,11 +486,7 @@ pub(crate) struct OwnerOutcome {
     pub ran_past_grace: bool,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Debug)]
 pub(crate) struct AktorOutcome {
     pub id: ActorId,
@@ -542,11 +496,7 @@ pub(crate) struct AktorOutcome {
     pub init: InitState,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AktorOwnerOutcome {
     pub retirement: OwnerExit,

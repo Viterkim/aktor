@@ -281,12 +281,7 @@ pub fn callback_budget(grace: core::time::Duration) -> core::time::Duration {
     grace.saturating_sub(reserve(grace))
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    feature = "std_thread",
-    feature = "wasm_browser_workers"
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub fn shutdown_budget(grace: core::time::Duration, owners: u32) -> core::time::Duration {
     let reserve = reserve(grace);
     grace
@@ -294,11 +289,7 @@ pub fn shutdown_budget(grace: core::time::Duration, owners: u32) -> core::time::
         .saturating_add(reserve.saturating_mul(owners))
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub const LOST_REPORT: &str = "Shutdown failed because its final report was unavailable";
 
 pub fn summary(
@@ -321,11 +312,7 @@ pub fn summary(
         report = report.er_add(cause.below(failure.source.clone()));
     }
 
-    #[cfg(any(
-        feature = "local",
-        feature = "tokio",
-        all(feature = "std_thread", not(target_family = "wasm"))
-    ))]
+    #[cfg(any(aktor_shared_group, feature = "local"))]
     for actor in &shutdown.actors {
         if let Some(retirement) = actor
             .retirement()
@@ -351,22 +338,14 @@ pub fn summary(
 #[derive(Er)]
 pub struct Shutdown;
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Er)]
 struct ActorNotReleased {
     actor: String,
     retirement: crate::OwnerExit,
 }
 
-#[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm"))
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Er)]
 struct ActorPastGrace {
     actor: String,

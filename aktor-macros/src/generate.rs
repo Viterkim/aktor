@@ -615,7 +615,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             #latest
 
             #[doc(hidden)]
-            pub const NAME: &str = #wire_name;
+            pub const NAME: &::core::primitive::str = #wire_name;
         }
     })
 }

@@ -82,10 +82,10 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         match &field.max_len {
             Some(max) => {
                 let ty = &field.ty;
-                quote_spanned!(field.ty.span()=> #data::write_max::<#ty>(#writer, #value, #max).map_err(|#error| #error.field(::core::any::type_name::<Self>(), stringify!(#member)))?;)
+                quote_spanned!(field.ty.span()=> #data::write_max::<#ty>(#writer, #value, #max).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?;)
             }
             None => {
-                quote!(#data::Writer::write(#writer, #value).map_err(|#error| #error.field(::core::any::type_name::<Self>(), stringify!(#member)))?;)
+                quote!(#data::Writer::write(#writer, #value).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?;)
             }
         }
     };
@@ -94,10 +94,10 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         match &field.max_len {
             Some(max) => {
                 let ty = &field.ty;
-                quote_spanned!(field.ty.span()=> #data::read_max::<#ty>(#reader, #max).map_err(|#error| #error.field(::core::any::type_name::<Self>(), stringify!(#member)))?)
+                quote_spanned!(field.ty.span()=> #data::read_max::<#ty>(#reader, #max).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?)
             }
             None => {
-                quote!(#data::Reader::read(#reader).map_err(|#error| #error.field(::core::any::type_name::<Self>(), stringify!(#member)))?)
+                quote!(#data::Reader::read(#reader).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?)
             }
         }
     };
@@ -126,7 +126,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 let limit = max_len.as_ref().map(|max| quote!(#wire.usize(#max);));
 
                 quote! {
-                    #wire.name(stringify!(#name));
+                    #wire.name(::core::stringify!(#name));
                     #wire.ty::<#ty>();
                     #limit
                 }
@@ -147,7 +147,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 let fields = fields(shape);
                 quote! {
                     #wire.name("variant");
-                    #wire.name(stringify!(#variant));
+                    #wire.name(::core::stringify!(#variant));
                     #fields
                     #wire.name("");
                 }
@@ -200,7 +200,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
                 match packed {
                     true => {
-                        quote_spanned!(field.ty.span()=> #data::write_packed(#writer, self.#member).map_err(|#error| #error.field(::core::any::type_name::<Self>(), stringify!(#member)))?;)
+                        quote_spanned!(field.ty.span()=> #data::write_packed(#writer, self.#member).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?;)
                     }
                     false => write(field, quote!(&self.#member)),
                 }

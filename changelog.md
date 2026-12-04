@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.14
+
+Swapped `Args` before `O` on `AktorDefinition`, `local::AktorDefinition`, and `embassy::AktorDefinition`, so helpers taking sibling handles can write `impl AktorDefinition<Handle, StartErr, (Dep,)>` without a placeholder `()`. Callers that passed a custom opened value now write `AktorDefinition<Handle, StartErr, (), Opened>` (or `local::AktorDefinition<Handle, StartErr, Group, (), Opened>`). `local::AktorDefinition` is now also exposed with just the `local` feature.
+
+Fixed `aktor-remote` `.cast()` conversion on an admitted call to wait for the server's detach acknowledgement instead of treating a lost connection or EOF as success, and fixed `aktor` compiling with `--features tokio` on `wasm32-unknown-unknown`.
+
+Fixed `AktorData` and `#[aktor]` macro hygiene for shadowed `stringify!`, `str`, and `bool`, and made local mailbox waiter cancellation and remote latest-session cleanup faster.
+
 ## 0.0.13
 
 Lifecycle redesign. Main actors start once with `aktor_start` and return your function's result directly, while things that come and go run as runners with `aktor_run` (returning `Result<_, AktorRunnerEnded>`, closed on drop).

@@ -15,7 +15,7 @@ testing = ["aktor/testing"]
 udp = ["dep:utp", "dep:tokio-util"]
 
 [target.'cfg(unix)'.dependencies]
-aktor = { version = "=0.0.13", path = "../aktor", default-features = false, features = ["macros", "tokio", "remote"] }
+aktor = { version = "=0.0.14", path = "../aktor", default-features = false, features = ["macros", "tokio", "remote"] }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
 er.workspace = true
 lz4_flex.workspace = true

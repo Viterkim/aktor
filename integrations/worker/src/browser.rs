@@ -111,11 +111,19 @@ pub enum CloseErr {
     Storage,
 }
 fn close_database(db: Connection, pool: &OpfsSAHPoolUtil) -> ErResult<(), CloseErr> {
-    if let Err((db, error)) = db.close() {
-        drop(db);
-        er_bail!(CloseErr::database(), error);
+    let close = match db.close() {
+        Ok(()) => Ok(()),
+        Err((db, error)) => {
+            drop(db);
+            Err(er_new!(CloseErr::Database, error))
+        }
+    };
+    let pause = pool.pause().er(CloseErr::storage);
+    match (close, pause) {
+        (Ok(()), result) => result,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(pause)) => Err(error.er_add(pause)),
     }
-    pool.pause_vfs().er(CloseErr::storage)
 }
 
 #[derive(Er)]
@@ -139,7 +147,7 @@ async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), Open
     let pool = match pool {
         Ok(pool) => pool,
         Err(error) => {
-            if let OpfsSAHError::CreateSyncAccessHandle(value) = &error {
+            if let OpfsSAHError::Opfs { value, .. } = &error {
                 match js_sys::Reflect::get(value, &JsValue::from_str("name")) {
                     Ok(name)
                         if name.as_string().as_deref() == Some("NoModificationAllowedError") =>
@@ -160,23 +168,32 @@ async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), Open
         }
     };
 
-    let db = Connection::open("preferences.sqlite").er(OpenErr::database)?;
+    let setup = (|| -> ErResult<(Connection, Opened), OpenErr> {
+        let db = Connection::open("preferences.sqlite").er(OpenErr::database)?;
 
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-        [],
-    )
-    .er(OpenErr::schema)?;
-
-    let volume = db
-        .query_row(
-            "SELECT value FROM preferences WHERE key = 'volume'",
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             [],
-            |row| row.get(0),
         )
-        .optional()
-        .er(OpenErr::database)?;
-    Ok((db, pool, Opened { volume }))
+        .er(OpenErr::schema)?;
+
+        let volume = db
+            .query_row(
+                "SELECT value FROM preferences WHERE key = 'volume'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .er(OpenErr::database)?;
+        Ok((db, Opened { volume }))
+    })();
+    match setup {
+        Ok((db, opened)) => Ok((db, pool, opened)),
+        Err(error) => match pool.pause().er(OpenErr::storage) {
+            Ok(()) => Err(error),
+            Err(pause) => Err(error.er_add(pause)),
+        },
+    }
 }
 
 #[derive(Er, AktorData, serde::Serialize)]

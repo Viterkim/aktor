@@ -8,12 +8,27 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, watch};
 
 #[derive(Default)]
 pub struct Sessions {
-    entries: Mutex<HashMap<[u8; 16], Weak<Session>>>,
+    entries: Arc<Mutex<HashMap<[u8; 16], Weak<Session>>>>,
 }
 
 struct Session {
+    identity: [u8; 16],
+    entries: Weak<Mutex<HashMap<[u8; 16], Weak<Session>>>>,
     generation: AsyncMutex<Generation>,
     _slot: OwnedSemaphorePermit,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let Some(entries) = self.entries.upgrade() else {
+            return;
+        };
+        let mut entries = entries.lock().unwrap_or_else(|error| error.into_inner());
+        if let std::collections::hash_map::Entry::Occupied(entry) = entries.entry(self.identity)
+            && entry.get().strong_count() == 0
+        {
+            entry.remove();
+        }
+    }
 }
 
 struct Generation {
@@ -60,37 +75,38 @@ impl Sessions {
         number: u64,
         slot: &mut Option<OwnedSemaphorePermit>,
     ) -> ErResult<Option<Claim>, ClaimSessionErr> {
-        let (identity, record) = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            entries.retain(|_, record| record.strong_count() != 0);
+        let (identity, record) = match identity {
+            Some(identity) => {
+                let entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let Some(record) = entries.get(&identity).and_then(Weak::upgrade) else {
+                    return Ok(None);
+                };
+                (identity, record)
+            }
+            None => {
+                let slot = slot.take().er(ClaimSessionErr::capacity)?;
+                let mut identity = [0; 16];
+                getrandom::fill(&mut identity).er(ClaimSessionErr::identity)?;
 
-            match identity {
-                Some(identity) => {
-                    let Some(record) = entries.get(&identity).and_then(Weak::upgrade) else {
-                        return Ok(None);
-                    };
-                    (identity, record)
-                }
-                None => {
-                    let slot = slot.take().er(ClaimSessionErr::capacity)?;
-                    let mut identity = [0; 16];
-
-                    getrandom::fill(&mut identity).er(ClaimSessionErr::identity)?;
-
-                    let record = Arc::new(Session {
-                        generation: AsyncMutex::new(Generation {
-                            number: 0,
-                            cancel: watch::channel(false).0,
-                            finished: watch::channel(()).1,
-                        }),
-                        _slot: slot,
-                    });
-                    entries.insert(identity, Arc::downgrade(&record));
-                    (identity, record)
-                }
+                let record = Arc::new(Session {
+                    identity,
+                    entries: Arc::downgrade(&self.entries),
+                    generation: AsyncMutex::new(Generation {
+                        number: 0,
+                        cancel: watch::channel(false).0,
+                        finished: watch::channel(()).1,
+                    }),
+                    _slot: slot,
+                });
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                entries.insert(identity, Arc::downgrade(&record));
+                (identity, record)
             }
         };
         drop(slot.take());
@@ -133,6 +149,7 @@ mod tests {
         let session = claim.session;
         drop(claim);
 
+        assert!(sessions.entries.lock().unwrap().is_empty());
         assert!(sessions.claim(Some(session), 2, &mut None).await?.is_none());
 
         Ok(())

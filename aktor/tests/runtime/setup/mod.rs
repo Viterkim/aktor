@@ -506,3 +506,51 @@ async fn held_add(counter: &mut Counter, gate: Arc<Notify>) -> u32 {
     gate.notified().await;
     counter.0.get()
 }
+
+#[tokio::test]
+async fn definition_inputs_and_opened() -> ErTest {
+    fn first() -> impl AktorDefinition<Aktor<Counter>, std::io::Error, (), u32> {
+        AktorNew {
+            name: "first".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::TryOpened(async || {
+                Ok::<_, (std::io::Error, String)>((Counter(Rc::new(Cell::new(5))), 42_u32))
+            }),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 4,
+        }
+    }
+
+    fn second() -> impl AktorDefinition<Aktor<u32>, std::io::Error, (Aktor<Counter>,)> {
+        AktorNew {
+            name: "second".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Try(async |counter: Aktor<Counter>| {
+                let value = add(&counter, 2).await.unwrap();
+                Ok::<_, (std::io::Error, String)>(value)
+            }),
+            end: (),
+            hooks: AktorHooks::NONE,
+            capacity: 4,
+        }
+    }
+
+    let (app, (opened, ())) = aktor_start(AktorSetup {
+        actors: (first(), second()),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(5),
+            stuck: AktorGroupStuck::KeepRunning,
+        },
+    })
+    .await
+    .map_err(|(_, report)| report)
+    .er_test()?;
+
+    assert_eq!(opened, 42);
+    assert_eq!(add(&app.0, 1).await, Ok(8));
+    app.close_now();
+    assert!(!app.wait_until_closed().await.failed());
+    Ok(())
+}

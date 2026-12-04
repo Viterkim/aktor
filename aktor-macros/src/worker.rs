@@ -571,15 +571,15 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             #local_body
 
             #[doc(hidden)]
-            pub const NAME: &str = #wire_name;
+            pub const NAME: &::core::primitive::str = #wire_name;
             #latest_items
 
             #[doc(hidden)]
             #[derive(::core::default::Default)]
             struct #adapter;
             impl #aktor::dispatch::Export<#wire> for #adapter {
-                const REMOTE: bool = #remote;
-                const NAME: &'static str = NAME;
+                const REMOTE: ::core::primitive::bool = #remote;
+                const NAME: &'static ::core::primitive::str = NAME;
 
                 type State = #state_type;
                 type Input = #input_type;

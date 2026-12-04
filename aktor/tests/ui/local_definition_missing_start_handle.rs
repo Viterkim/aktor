@@ -10,8 +10,8 @@ where
             (Aktor<u32>, Handle<()>),
             AktorBranch<Infallible, Infallible>,
             AktorGroup,
-            ((), ()),
             (),
+            ((), ()),
             Path,
         >,
 {

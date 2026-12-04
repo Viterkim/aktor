@@ -465,7 +465,7 @@ impl AktorGroup {
     }
 
     #[cfg(any(
-        feature = "tokio",
+        all(feature = "tokio", not(target_family = "wasm")),
         all(
             target_family = "wasm",
             any(feature = "wasm_browser_workers", feature = "browser_local")

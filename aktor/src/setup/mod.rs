@@ -48,6 +48,7 @@ mod cross_core;
 #[cfg(feature = "local")]
 mod custom;
 #[cfg(any(
+    feature = "local",
     all(
         any(feature = "tokio", feature = "std_thread"),
         not(target_family = "wasm")
