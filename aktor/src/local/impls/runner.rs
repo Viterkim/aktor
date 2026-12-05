@@ -689,7 +689,6 @@ impl<S, E> Owner<S, E> {
             && !matches!(**error, OwnerError::Runner)
         {
             let id = self.inner.fail(error, report);
-            self.inner.remember(id);
 
             if let Some(OwnerError::CleanupFailure { id: stored }) = Rc::get_mut(error) {
                 *stored = id;

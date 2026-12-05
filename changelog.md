@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Short lived page work runs as a runner now. `AktorKind::BrowserLocal` members start under `aktor_run` (also next to `BrowserWebWorker` members in one tuple), take `AktorWork::run`, and their runner handle takes `spawn`, all without `Send`, so a capture returning a `JsValue` reads like a native runner. Calls through the runner give `Result<_, AktorRunnerEnded>` like everywhere else.
+
+An interval closure in the wrong shape for its kind now says which shape the kind takes, a TokioTask interval wants `|mut state: AktorTaskState<S>| async move { .. }`.
+
 ## 0.0.14
 
 Swapped `Args` before `O` on `AktorDefinition`, `local::AktorDefinition`, and `embassy::AktorDefinition`, so helpers taking sibling handles can write `impl AktorDefinition<Handle, StartErr, (Dep,)>` without a placeholder `()`. Callers that passed a custom opened value now write `AktorDefinition<Handle, StartErr, (), Opened>` (or `local::AktorDefinition<Handle, StartErr, Group, (), Opened>`). `local::AktorDefinition` is now also exposed with just the `local` feature.

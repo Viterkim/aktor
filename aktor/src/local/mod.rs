@@ -110,14 +110,25 @@ pub struct Request<'a, S, O, Role = (), Clock = (), End = core::convert::Infalli
     reply: Option<Reply<O, Clock>>,
     space: Option<event::Listener<'a>>,
     submitted: bool,
+    dead: Dead,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct Reply<O, Clock = ()> {
     clock: PhantomData<fn() -> Clock>,
     taken: bool,
+    lost: bool,
     answer: Rc<Answer<O>>,
+    dead: Dead,
 }
+
+// A call nobody will answer waits like a native main call does. Noticing that inside a runner's
+// answer needs the turn, which needs std.
+#[cfg(feature = "std")]
+type Dead = crate::turn::DeadCall;
+#[cfg(not(feature = "std"))]
+#[derive(Default)]
+struct Dead;
 
 /// A standalone local mailbox and the owner its host drives.
 pub type Channel<S, E = core::convert::Infallible, Clock = ()> =
@@ -194,9 +205,8 @@ struct Completed {
     #[cfg(aktor_host_producer)]
     producer: core::num::NonZeroU128,
     group: RefCell<Option<(Rc<str>, crate::AktorExecution, StopSignal)>>,
-    lost: core::cell::OnceCell<crate::Delivery>,
-    refused: core::cell::OnceCell<crate::Delivery>,
-    returned: RefCell<alloc::vec::Vec<crate::Delivery>>,
+    /// A failure already cut the calls, a later cancel adds nothing to the report.
+    lost: Cell<bool>,
     init: Cell<crate::InitState>,
     cleanup_completed: Cell<bool>,
     ready: RefCell<Option<Result<(), Observed<()>>>>,
@@ -244,7 +254,7 @@ struct Answer<O> {
 
 enum AnswerState<O> {
     Waiting(Option<Waker>),
-    Ready(Result<O, Option<crate::Delivery>>),
+    Ready(Option<O>),
     Abandoned,
     Consumed,
 }

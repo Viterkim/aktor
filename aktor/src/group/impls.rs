@@ -703,18 +703,10 @@ impl AktorKillSwitch {
         super::shutdown::published(self.control.completed.subscribe())
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        all(feature = "wasm_browser_workers", target_family = "wasm")
-    ))]
     pub fn is_runner(&self) -> bool {
         self.control.lock().parent.is_some()
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        all(feature = "wasm_browser_workers", target_family = "wasm")
-    ))]
     pub fn completion(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let mut completed = self.control.completed.subscribe();
 
@@ -788,7 +780,12 @@ impl AktorKillSwitch {
             any(feature = "tokio", feature = "std_thread"),
             not(target_family = "wasm")
         ),
-        feature = "bevy"
+        feature = "bevy",
+        all(
+            feature = "browser_local",
+            target_family = "wasm",
+            target_os = "unknown"
+        )
     ))]
     pub(crate) fn retire_self(&self) {
         self.stop_with(StopCause::Retired(self.actor_id()));
@@ -957,7 +954,7 @@ impl AktorKillSwitch {
     }
 
     #[cfg(all(
-        feature = "local",
+        aktor_cross_core,
         any(
             all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
             all(feature = "browser_local", target_family = "wasm")
@@ -991,7 +988,14 @@ impl AktorKillSwitch {
 
     /// Runs `keep` only while the close report isn't final. The report freezes under the same
     /// lock, so whatever `keep` stores is decided together with it.
-    #[cfg(aktor_dedicated)]
+    #[cfg(any(
+        aktor_dedicated,
+        all(
+            feature = "browser_local",
+            target_family = "wasm",
+            target_os = "unknown"
+        )
+    ))]
     pub(crate) fn before_report(&self, keep: impl FnOnce()) {
         let state = self.control.lock();
         if state.final_report.is_none() {

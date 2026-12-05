@@ -17,17 +17,17 @@ fn main() -> Result<(), env::VarError> {
         println!("cargo::rustc-cfg=aktor_shared_group");
     }
 
+    // Cross core calls still answer with a delivery error, they look failures up by id.
+    println!("cargo::rustc-check-cfg=cfg(aktor_cross_core)");
+    let atomics = env::var("CARGO_CFG_TARGET_FEATURE")
+        .is_ok_and(|features| features.split(',').any(|feature| feature == "atomics"));
+    if feature("EMBASSY_CROSS_CORE") || (wasm && atomics && feature("WASM_THREADS")) {
+        println!("cargo::rustc-cfg=aktor_cross_core");
+    }
+
     println!("cargo::rustc-check-cfg=cfg(aktor_dedicated)");
     if !wasm && (feature("TOKIO") || feature("STD_THREAD")) {
         println!("cargo::rustc-cfg=aktor_dedicated");
-    }
-
-    println!("cargo::rustc-check-cfg=cfg(aktor_main_turn)");
-    if (!wasm && (feature("TOKIO") || feature("STD_THREAD")))
-        || feature("BEVY")
-        || (wasm && os == "unknown" && feature("WASM_BROWSER_WORKERS"))
-    {
-        println!("cargo::rustc-cfg=aktor_main_turn");
     }
 
     let standalone = wasm

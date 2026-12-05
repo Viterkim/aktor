@@ -11,6 +11,7 @@ pub(crate) enum StopSignal {
     Native(crate::AktorKillSwitch),
 }
 impl StopSignal {
+    #[cfg(aktor_cross_core)]
     pub(crate) fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery> {
         match self {
             Self::Local(kill) => kill.delivery(id),
@@ -115,6 +116,7 @@ pub async fn within<F: Future>(
 }
 
 pub(crate) trait LocalStop {
+    #[cfg(aktor_cross_core)]
     fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery>;
     fn driver_failure(&self) -> Option<crate::FailureId>;
     fn init_evidence(&self, init: crate::InitState);
@@ -126,6 +128,7 @@ pub(crate) trait LocalStop {
     fn record_failure(&self, failure: AktorFailureInput, startup: bool) -> crate::Delivery;
 }
 impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKillSwitch<Clock> {
+    #[cfg(aktor_cross_core)]
     fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery> {
         self.delivery(id)
     }

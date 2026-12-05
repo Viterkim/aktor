@@ -57,8 +57,7 @@ impl<S> Inner<S> {
             .await
         {
             Ok(value) => Ok(value),
-            Err(Reported(payload, id)) => {
-                self.remember(id);
+            Err(Reported(payload, _)) => {
                 let error = panic_tree(&payload);
 
                 if primary.is_none() {
@@ -112,8 +111,6 @@ impl<S> Inner<S> {
                             | crate::AktorPhase::Interval
                     ) {
                         self.lost(recorded);
-                    } else {
-                        self.remember(recorded);
                     }
                     id.set(recorded);
                 }

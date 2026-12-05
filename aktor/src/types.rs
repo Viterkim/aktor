@@ -249,7 +249,12 @@ pub(crate) enum StopCause {
             any(feature = "tokio", feature = "std_thread"),
             not(target_family = "wasm")
         ),
-        feature = "bevy"
+        feature = "bevy",
+        all(
+            feature = "browser_local",
+            target_family = "wasm",
+            target_os = "unknown"
+        )
     ))]
     Retired(ActorId),
     Failure(FailureId),
@@ -354,7 +359,7 @@ impl Delivery {
         &self.1
     }
 
-    #[cfg(feature = "local")]
+    #[cfg(aktor_cross_core)]
     pub(crate) fn reported(
         receipt: Option<&Self>,
     ) -> (crate::delivery::AktorDeliveryError, alloc::string::String) {

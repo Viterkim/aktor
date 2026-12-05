@@ -35,7 +35,7 @@ where
     }
 }
 impl<'a, S: 'static, Role, Clock, End> CastRequest for Request<'a, S, (), Role, Clock, End> {
-    type Output = Result<(), (crate::delivery::AktorDeliveryError, alloc::string::String)>;
+    type Output = ();
     type Cast = RequestCast<'a, S, Role, Clock, End>;
 
     fn cast(self) -> Self::Cast {

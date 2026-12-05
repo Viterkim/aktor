@@ -74,3 +74,33 @@ impl<S, Role> AktorRunnerHandle<crate::AktorTask<S, Role>> {
             .spawn(work, policy, crate::queue::JobFrom::Runner)
     }
 }
+
+#[cfg(all(
+    feature = "browser_local",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+impl<S: 'static, Role, End>
+    AktorRunnerHandle<crate::local::Handle<S, Role, crate::local::clock::Browser, End>>
+{
+    /// Run a job beside this actor's calls. Once the runner is closing, the job is dropped and
+    /// its receipt resolves to `AktorJobError::Dropped`.
+    #[track_caller]
+    pub fn spawn<O, E>(
+        &self,
+        work: impl Future<Output = O> + 'static,
+        policy: crate::AktorJob,
+    ) -> crate::local::LocalJob<O::Value, E>
+    where
+        O: crate::AktorJobOutput<E> + 'static,
+        E: 'static,
+        O::Value: 'static,
+    {
+        self.handle.admit_job(
+            work,
+            policy,
+            core::panic::Location::caller(),
+            self.handle.group_stopping(),
+        )
+    }
+}

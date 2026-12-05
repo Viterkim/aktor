@@ -7,13 +7,13 @@ exclude = ["integrations"]
 license = "MIT-0"
 readme = "README.md"
 repository = "https://github.com/Viterkim/aktor"
-version = "0.0.14"
+version = "0.0.15"
 edition = "2024"
 rust-version = "1.95"
 publish = true
 
 [workspace.dependencies]
-aktor-macros = { version = "=0.0.14", path = "aktor-macros" }
+aktor-macros = { version = "=0.0.15", path = "aktor-macros" }
 er = { version = "0.10", default-features = false, features = ["macros", "src_locations"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1.0"

@@ -50,17 +50,7 @@ impl<T: Default> Registration<T> {
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 pub trait Application {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch;
 }

@@ -52,8 +52,6 @@ fn build<S, E, Clock>(
             producer,
             group: RefCell::new(None),
             lost: Default::default(),
-            refused: Default::default(),
-            returned: Default::default(),
             cleanup_completed: Cell::new(false),
             init: Cell::new(crate::InitState::NeverEntered),
             ready: RefCell::new(None),

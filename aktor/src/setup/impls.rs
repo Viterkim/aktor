@@ -52,10 +52,10 @@ where
 }
 
 impl<S: 'static, Kind: AktorMode> AktorInterval<S, Kind> {
-    pub fn new(every: Duration, run: impl Into<Box<Kind::Interval<S>>>) -> Self {
+    pub fn new<Shape>(every: Duration, run: impl AktorIntervalShape<Kind, S, Shape>) -> Self {
         Self {
             every,
-            run: run.into(),
+            run: run.boxed(),
         }
     }
 }
@@ -422,17 +422,7 @@ pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
     er_new!(failure, cause)
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl<A> crate::start_context::Application for AktorStarted<A, crate::AktorGroup> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.group.killswitch()

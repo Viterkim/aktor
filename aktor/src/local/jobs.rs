@@ -70,13 +70,28 @@ impl<S: 'static, Role, Clock, End, Member> Handle<S, Role, Clock, End, Member> {
     where
         O::Value: 'static,
     {
+        self.admit_job(job, policy, core::panic::Location::caller(), false)
+    }
+
+    /// `spawn` for aktor's own callers. `refuse` drops the job like a closed actor would, a
+    /// runner hands it in once it's closing.
+    pub(crate) fn admit_job<O: AktorJobOutput<E> + 'static, E: 'static>(
+        &self,
+        job: impl Future<Output = O> + 'static,
+        policy: AktorJob,
+        caller: &'static core::panic::Location<'static>,
+        refuse: bool,
+    ) -> LocalJob<O::Value, E>
+    where
+        O::Value: 'static,
+    {
         let inner = &self.inner;
         let receipt = Rc::new(JobState {
             changed: Event::default(),
             result: RefCell::new(None),
             delivery: RefCell::new(None),
         });
-        if !inner.open.get() {
+        if refuse || !inner.open.get() {
             drop(job);
             receipt.finish(Err(AktorJobError::Dropped), None);
             return LocalJob(receipt);
@@ -144,7 +159,7 @@ impl<S: 'static, Role, Clock, End, Member> Handle<S, Role, Clock, End, Member> {
             policy,
             future,
             cut: Some(cut),
-            caller: core::panic::Location::caller(),
+            caller,
         });
         inner.closed.notify();
         LocalJob(receipt)

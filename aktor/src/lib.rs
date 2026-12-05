@@ -48,7 +48,7 @@ pub use group::AktorGroup;
 #[cfg(aktor_shared_group)]
 pub(crate) use group::AktorKillSwitch;
 
-#[cfg(aktor_main_turn)]
+#[cfg(feature = "std")]
 #[path = "call/turn.rs"]
 mod turn;
 
@@ -76,22 +76,16 @@ pub mod executor;
 pub mod threads;
 
 pub mod latest;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
-pub use setup::AktorWork;
 #[cfg(any(
+    aktor_dedicated,
     all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
+        feature = "browser_local",
         target_family = "wasm",
         target_os = "unknown"
     )
 ))]
+pub use setup::AktorWork;
+#[cfg(aktor_shared_group)]
 pub use setup::runner::{
     AktorApp, AktorRunner, AktorRunnerActors, AktorRunnerEnded, AktorRunnerHandle,
     AktorRunnerOwner, AktorRunnerResult, AktorRunnerSetup, AktorRunnerStarting, aktor_run,

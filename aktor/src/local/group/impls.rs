@@ -606,6 +606,7 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         })
     }
 
+    #[cfg(aktor_cross_core)]
     pub(crate) fn delivery(&self, id: FailureId) -> Option<crate::Delivery> {
         self.control
             .report

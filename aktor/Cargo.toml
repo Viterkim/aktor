@@ -33,7 +33,7 @@ local = ["dep:futures-core", "dep:rustix"]
 embassy = ["local", "dep:embassy-time"]
 embassy_cross_core = ["embassy", "dep:embassy-sync"]
 browser_local = [
-    "dep:getrandom", "std", "local", "dep:tokio", "dep:futures-util", "dep:rustix",
+    "dep:getrandom", "std", "local", "dep:tokio", "dep:parking_lot", "dep:futures-util", "dep:rustix",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:gloo-timers",
 ]
 wasm_threads = ["browser_local", "dep:js-sys"]

@@ -12,9 +12,6 @@ impl<S> Inner<S> {
 
     pub fn close(&self) {
         if self.open.replace(false) {
-            if let Some(cause) = self.completion.lost.get() {
-                self.completion.refused.get_or_init(|| cause.clone());
-            }
             let owner = || self.wake_owner();
             let space = || self.space.notify();
             let closed = || self.closed.notify();
@@ -123,36 +120,14 @@ impl<S> Inner<S> {
         }
     }
 
-    pub(in crate::local) fn remember(&self, id: Option<crate::FailureId>) {
-        if let Some(id) = id
-            && let Some((_, _, group)) = &*self.completion.group.borrow()
-            && !self
-                .completion
-                .returned
-                .borrow()
-                .iter()
-                .any(|delivery| delivery.0 == id)
-            && let Some(delivery) = group.delivery(id)
-        {
-            self.completion.returned.borrow_mut().push(delivery);
-        }
-    }
-
     pub(in crate::local) fn lost(&self, id: Option<crate::FailureId>) {
-        self.remember(id);
-        if let Some(delivery) = self
-            .completion
-            .returned
-            .borrow()
-            .iter()
-            .find(|d| Some(d.0) == id)
-        {
-            self.completion.lost.get_or_init(|| delivery.clone());
+        if id.is_some() {
+            self.completion.lost.set(true);
         }
     }
 
     pub(in crate::local) fn cancelled(&self) {
-        if self.completion.lost.get().is_none() {
+        if !self.completion.lost.get() {
             let (error, report) = OwnerError::<()>::Cancelled.observed();
             self.lost(self.fail(&error, &report));
         }
@@ -302,6 +277,44 @@ impl<S, E> Drop for CompletionGuard<'_, S, E> {
 }
 
 impl Completed {
+    /// A call that will never answer stays pending, like a call into a closed native main.
+    /// Inside a runner's own answer the turn sees it, a leaked sibling panics once its runner
+    /// closed.
+    pub fn lost<T>(&self, dead: &mut Dead, cx: &mut core::task::Context<'_>) -> Poll<T> {
+        #[cfg(aktor_shared_group)]
+        {
+            let runner = self.runner();
+            dead.pending_in_group(cx, runner.as_ref().map(|(group, name)| (group, &**name)))
+        }
+        #[cfg(not(aktor_shared_group))]
+        {
+            dead.pending(cx)
+        }
+    }
+
+    /// A reply still on its way. Once its runner closed, a leaked sibling's wait turns into
+    /// `lost`.
+    #[cfg(aktor_shared_group)]
+    pub fn waiting<T>(&self, dead: &mut Dead, cx: &mut core::task::Context<'_>) -> Poll<T> {
+        let runner = self.runner();
+        dead.waiting_in_group(cx, runner.as_ref().map(|(group, name)| (group, &**name)))
+    }
+
+    /// The runner this actor runs in, `None` for a main actor.
+    #[cfg(aktor_shared_group)]
+    fn runner(&self) -> Option<(crate::AktorKillSwitch, Rc<str>)> {
+        match self.group.borrow().as_ref()? {
+            #[cfg(any(
+                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+                all(feature = "browser_local", target_family = "wasm")
+            ))]
+            (name, _, StopSignal::Native(group)) if group.is_runner() => {
+                Some((group.clone(), name.clone()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn set_group(
         &self,
         name: impl Into<Rc<str>>,
@@ -321,9 +334,7 @@ impl Completed {
                 #[cfg(aktor_host_producer)]
                 self.producer,
             );
-            let receipt = crate::Delivery::new(id, cause);
-            self.returned.borrow_mut().push(receipt.clone());
-            return receipt;
+            return crate::Delivery::new(id, cause);
         };
 
         let startup = self.ready.borrow().is_none();

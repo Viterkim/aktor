@@ -4,7 +4,7 @@ Write normal functions, call them with a handle and `.await`. Go to definition t
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.14", features = ["tokio"] }
+aktor = { version = "0.0.15", features = ["tokio"] }
 ```
 
 [Full examples / usage patterns](aktor/docs/examples.md)

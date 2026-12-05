@@ -32,3 +32,11 @@ impl<E> Completion<E> {
         .await
     }
 }
+
+#[cfg(not(feature = "std"))]
+impl Dead {
+    /// Without the turn a call into a closed actor just never wakes.
+    fn pending<T>(&mut self, _: &mut core::task::Context<'_>) -> Poll<T> {
+        Poll::Pending
+    }
+}

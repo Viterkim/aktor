@@ -34,6 +34,21 @@ impl<S, Role, Clock, End, Member: Copy> Handle<S, Role, Clock, End, Member> {
         self.with_membership(id)
     }
 
+    /// The group this actor started in is closing, a runner refuses new jobs from then on.
+    #[cfg(all(
+        feature = "browser_local",
+        target_family = "wasm",
+        target_os = "unknown"
+    ))]
+    pub(crate) fn group_stopping(&self) -> bool {
+        self.inner
+            .completion
+            .group
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, _, stop)| stop.is_stopping())
+    }
+
     pub fn downgrade(&self) -> WeakHandle<S, Role, Clock, End, Member> {
         WeakHandle {
             inner: Rc::downgrade(&self.inner),

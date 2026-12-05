@@ -41,6 +41,7 @@ impl<'a, S: 'static, O: 'static, Role, Clock, End> Request<'a, S, O, Role, Clock
             reply: None,
             space: None,
             submitted: false,
+            dead: Default::default(),
         }
     }
 
@@ -76,11 +77,9 @@ impl<'a, S: 'static, O: 'static, Role, Clock, End> Request<'a, S, O, Role, Clock
             clock: PhantomData,
             answer,
             taken: false,
+            lost: false,
+            dead: Default::default(),
         });
-    }
-
-    fn refused(&self) -> (crate::delivery::AktorDeliveryError, String) {
-        crate::Delivery::reported(self.inner.completion.refused.get())
     }
 
     fn poll_admit(&mut self, context: &mut Context<'_>) -> Poll<bool> {
@@ -124,14 +123,14 @@ impl<'a, S: 'static, O: 'static, Role, Clock, End> Request<'a, S, O, Role, Clock
     }
 }
 impl<S: 'static, O: 'static, Role, Clock, End> Future for Request<'_, S, O, Role, Clock, End> {
-    type Output = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
+    type Output = O;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
 
         this.prepare_reply();
         if !ready!(this.poll_admit(context)) {
-            return Poll::Ready(Err(this.refused()));
+            return this.inner.completion.lost(&mut this.dead, context);
         }
         let output = Pin::new(this.reply.as_mut().unwrap_or_else(|| consumed())).poll(context);
 
@@ -145,8 +144,12 @@ impl<S: 'static, O: 'static, Role, Clock, End> Future for Request<'_, S, O, Role
 impl<'a, S: 'static, Role, Clock, End> Request<'a, S, (), Role, Clock, End> {
     pub(crate) async fn run_interval(mut self) -> bool {
         self.prepare_reply();
-        poll_fn(|cx| self.poll_admit(cx)).await
-            && self.reply.unwrap_or_else(|| consumed()).await.is_ok()
+        if !poll_fn(|cx| self.poll_admit(cx)).await {
+            return false;
+        }
+
+        let reply = self.reply.take().unwrap_or_else(|| consumed());
+        poll_fn(|cx| reply.answer.poll(cx)).await.is_some()
     }
 
     pub fn cast(self) -> RequestCast<'a, S, Role, Clock, End> {
@@ -160,26 +163,23 @@ pub struct RequestSend<'a, S, O, Role = (), Clock = (), End = core::convert::Inf
 );
 impl<S, O, Role, Clock, End> Unpin for RequestSend<'_, S, O, Role, Clock, End> {}
 impl<S: 'static, O: 'static, Role, Clock, End> Future for RequestSend<'_, S, O, Role, Clock, End> {
-    type Output =
-        Result<Reply<O, Clock>, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
+    type Output = Reply<O, Clock>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Reply<O, Clock>> {
         let this = self.get_mut();
         let Some(request) = &mut this.0 else {
             consumed();
         };
 
         request.prepare_reply();
-        let admitted = ready!(request.poll_admit(context));
+        if !ready!(request.poll_admit(context)) {
+            return request.inner.completion.lost(&mut request.dead, context);
+        }
+
         let Some(request) = this.0.take() else {
             consumed();
         };
-
-        if admitted {
-            Poll::Ready(Ok(request.reply.unwrap_or_else(|| consumed())))
-        } else {
-            Poll::Ready(Err(request.refused()))
-        }
+        Poll::Ready(request.reply.unwrap_or_else(|| consumed()))
     }
 }
 
@@ -189,24 +189,23 @@ pub struct RequestCast<'a, S, Role = (), Clock = (), End = core::convert::Infall
 );
 impl<S, Role, Clock, End> Unpin for RequestCast<'_, S, Role, Clock, End> {}
 impl<S: 'static, Role, Clock, End> Future for RequestCast<'_, S, Role, Clock, End> {
-    type Output = Result<(), (crate::delivery::AktorDeliveryError, alloc::string::String)>;
+    type Output = ();
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let request = &mut self.get_mut().0;
         let pending = request.as_mut().unwrap_or_else(|| consumed());
-        let admitted = ready!(pending.poll_admit(context));
-        let result = if admitted {
-            Ok(())
-        } else {
-            Err(pending.refused())
-        };
+        if !ready!(pending.poll_admit(context)) {
+            return pending.inner.completion.lost(&mut pending.dead, context);
+        }
+
         request.take();
-        Poll::Ready(result)
+        Poll::Ready(())
     }
 }
 
 impl<O> Answer<O> {
-    fn try_take(&self) -> Option<Result<O, Option<crate::Delivery>>> {
+    /// `Some(None)` when the call was dropped without an answer.
+    fn try_take(&self) -> Option<Option<O>> {
         let mut result = self.result.borrow_mut();
 
         match *result {
@@ -224,7 +223,7 @@ impl<O> Answer<O> {
         }
     }
 
-    fn finish(&self, output: Result<O, Option<crate::Delivery>>) {
+    fn finish(&self, output: Option<O>) {
         let previous = {
             let mut result = self.result.borrow_mut();
 
@@ -245,7 +244,7 @@ impl<O> Answer<O> {
         }
     }
 
-    fn poll(&self, context: &mut Context<'_>) -> Poll<Result<O, Option<crate::Delivery>>> {
+    fn poll(&self, context: &mut Context<'_>) -> Poll<Option<O>> {
         if let Some(output) = self.try_take() {
             return Poll::Ready(output);
         }
@@ -284,7 +283,7 @@ where
 
                 let output = hooks.after_call(state, operation, output);
                 if let Some(answer) = self.answer.take() {
-                    answer.finish(Ok(output));
+                    answer.finish(Some(output));
                 }
             }
         })
@@ -293,26 +292,12 @@ where
 impl<F, I, O> Drop for Call<F, I, O> {
     fn drop(&mut self) {
         if let Some(answer) = self.answer.take() {
-            answer.finish(Err(answer.completion.lost.get().cloned()));
+            answer.finish(None);
         }
     }
 }
 
 impl<O, Clock> Reply<O, Clock> {
-    pub fn try_take(
-        &mut self,
-    ) -> Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>> {
-        if self.taken {
-            return None;
-        }
-        let output = self.answer.try_take()?;
-        self.taken = true;
-        Some(match output {
-            Ok(value) => Ok(value),
-            Err(outcome) => Err(crate::Delivery::reported(outcome.as_ref())),
-        })
-    }
-
     #[cfg(any(
         feature = "tokio",
         all(feature = "std_thread", not(target_family = "wasm")),
@@ -327,20 +312,32 @@ impl<O, Clock> Reply<O, Clock> {
     }
 }
 impl<O, Clock> Future for Reply<O, Clock> {
-    type Output = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
+    type Output = O;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
 
+        if this.lost {
+            return this.answer.completion.lost(&mut this.dead, context);
+        }
         if this.taken {
             consumed();
         }
-        let result = ready!(this.answer.poll(context));
-        this.taken = true;
-        Poll::Ready(match result {
-            Ok(value) => Ok(value),
-            Err(outcome) => Err(crate::Delivery::reported(outcome.as_ref())),
-        })
+
+        match this.answer.poll(context) {
+            Poll::Ready(Some(value)) => {
+                this.taken = true;
+                Poll::Ready(value)
+            }
+            Poll::Ready(None) => {
+                this.lost = true;
+                this.answer.completion.lost(&mut this.dead, context)
+            }
+            #[cfg(aktor_shared_group)]
+            Poll::Pending => this.answer.completion.waiting(&mut this.dead, context),
+            #[cfg(not(aktor_shared_group))]
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 impl<O, Clock> Drop for Reply<O, Clock> {

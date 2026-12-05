@@ -210,6 +210,81 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
     Ok(!report.failed())
 }
 
+#[aktor]
+async fn echo(_: &mut (), value: u32) -> u32 {
+    value
+}
+
+#[wasm_bindgen]
+pub async fn page_runner_check() -> Result<bool, JsValue> {
+    let (app, ()) = aktor_start(AktorSetup {
+        actors: (),
+        on_close: |_| {},
+        grace: Duration::from_secs(5),
+    })
+    .await
+    .map_err(|(_, report)| JsValue::from_str(&report))?;
+
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (capture, ()) = aktor_run(
+        &app,
+        AktorRunnerSetup {
+            actors: AktorNew {
+                name: "capture".into(),
+                kind: AktorKind::BrowserLocal,
+                start: AktorWork::run(
+                    async move |_| {
+                        released.await.unwrap();
+                        Ok::<_, ((), String)>(JsValue::from_str("captured"))
+                    },
+                    AktorJob::FinishBeforeEnd,
+                ),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 1,
+            },
+            grace: Duration::from_secs(5),
+            on_close: |_| {},
+        },
+    )
+    .await
+    .map_err(|(_, report)| JsValue::from_str(&report))?;
+
+    if echo(&capture, 7).await != Ok(7) {
+        return Err(JsValue::from_str("page runner call"));
+    }
+
+    // An Rc proves the job never needed Send.
+    let ran = Rc::new(Cell::new(false));
+    let job = ran.clone();
+    let spawned = capture
+        .spawn(async move { job.set(true) }, AktorJob::FinishBeforeEnd)
+        .await;
+
+    if spawned.is_err() || !ran.get() {
+        return Err(JsValue::from_str("page runner job"));
+    }
+
+    capture.close_now();
+    let late = capture.spawn(async {}, AktorJob::FinishBeforeEnd).await;
+
+    if !matches!(late, Err((AktorJobError::Dropped, _))) {
+        return Err(JsValue::from_str("page runner took a job while closing"));
+    }
+
+    release.send(()).unwrap();
+    let product = capture.result().await;
+
+    if !matches!(&product, Ok(Ok(value)) if value.as_string().as_deref() == Some("captured")) {
+        return Err(JsValue::from_str("page runner product"));
+    }
+
+    app.close_now();
+    app.wait_until_closed().await;
+
+    Ok(true)
+}
+
 #[aktor(latest)]
 async fn increment(counter: &mut Cell<u32>, by: u32) -> u32 {
     counter.set(counter.get() + by);

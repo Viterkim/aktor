@@ -64,38 +64,26 @@ mod dispatch;
 #[cfg(feature = "local")]
 mod driven;
 mod impls;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 mod membership;
+#[cfg(aktor_shared_group)]
+pub mod runner;
 #[cfg(any(
+    aktor_dedicated,
     all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
+        feature = "browser_local",
         target_family = "wasm",
         target_os = "unknown"
     )
-))]
-pub mod runner;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
 ))]
 mod work;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
+#[cfg(any(
+    aktor_dedicated,
+    all(
+        feature = "browser_local",
+        target_family = "wasm",
+        target_os = "unknown"
+    )
 ))]
 pub use work::AktorWork;
 #[cfg(feature = "local")]
@@ -132,7 +120,7 @@ mod tuple;
 mod worker;
 
 pub use crate::types::{AktorHooks, AktorInterval, AktorNew, AktorSetup};
-pub use closures::AktorIntervalLogic;
+pub use closures::{AktorIntervalLogic, AktorIntervalShape};
 #[cfg(any(
     all(
         any(feature = "tokio", feature = "std_thread"),

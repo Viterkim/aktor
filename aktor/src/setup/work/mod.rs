@@ -1,21 +1,32 @@
+#[cfg(all(
+    feature = "browser_local",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+mod browser;
+
+#[cfg(aktor_dedicated)]
 use super::{
-    AktorLaunch, AktorMode, InvalidMember,
-    arguments::CallStart,
-    closures::EachHook,
-    kind,
-    membership::{Membership, Product, Token},
+    AktorLaunch, AktorMode, InvalidMember, arguments::CallStart, closures::EachHook, kind,
+};
+use super::{
+    membership::{Membership, Product, RunnerSend, Token},
     runner::{AktorRunnerHandle, RunnerMember},
 };
+#[cfg(aktor_dedicated)]
 use crate::setup::{Member, group::Launch};
+#[cfg(aktor_dedicated)]
 use crate::{
-    AktorGroup, AktorJob, AktorJobOutput, AktorNew, AktorStart, AktorStartReason, aktor_retire,
+    AktorGroup, AktorNew, AktorStart, AktorStartReason, aktor_retire,
     start_context::{AktorStartContext, GroupCreation},
 };
+use crate::{AktorJob, AktorJobOutput};
 use alloc::string::String;
 use core::{
     convert::Infallible,
     future::{Future, Ready, ready},
 };
+#[cfg(aktor_dedicated)]
 use er::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -48,7 +59,7 @@ impl AktorWork<()> {
     label = "return `()`, or `Ok(value)` from a `Result` like an `aktor_spawn` job"
 )]
 pub trait WorkOutput<E>: AktorJobOutput<E> {
-    type Product: Send + 'static;
+    type Product: RunnerSend + 'static;
 
     fn product(job: Result<Self::Value, E>) -> Self::Product;
 }
@@ -62,7 +73,9 @@ impl WorkOutput<Infallible> for () {
         }
     }
 }
-impl<T: Send + 'static, E: Send + 'static, X: Into<(E, String)>> WorkOutput<E> for Result<T, X> {
+impl<T: RunnerSend + 'static, E: RunnerSend + 'static, X: Into<(E, String)>> WorkOutput<E>
+    for Result<T, X>
+{
     type Product = Result<T, E>;
 
     fn product(job: Result<T, E>) -> Self::Product {
@@ -71,7 +84,9 @@ impl<T: Send + 'static, E: Send + 'static, X: Into<(E, String)>> WorkOutput<E> f
 }
 
 /// The work's output, `None` when the runner stopped before the work started.
+#[cfg(aktor_dedicated)]
 pub struct Ran<O>(Option<O>);
+#[cfg(aktor_dedicated)]
 impl<E, O: AktorJobOutput<E>> AktorJobOutput<E> for Ran<O> {
     type Value = Option<O::Value>;
 
@@ -87,7 +102,7 @@ impl<E, O: AktorJobOutput<E>> AktorJobOutput<E> for Ran<O> {
 pub struct WorkProduct<P> {
     product: Arc<Mutex<Option<P>>>,
 }
-impl<P: Send + 'static> Product for WorkProduct<P> {
+impl<P: RunnerSend + 'static> Product for WorkProduct<P> {
     type Output = P;
 
     fn take(self, _: Token) -> Option<P> {
@@ -119,6 +134,7 @@ impl<H, F: FnOnce(H) -> Fut, Fut: Future> WorkInit<H> for F {
     }
 }
 
+#[cfg(aktor_dedicated)]
 impl<H, I, Args, Fut, S, X, Run> WorkInit<H> for AktorStart<I, Args>
 where
     I: CallStart<Args, Future = Fut>,
@@ -138,6 +154,7 @@ where
     }
 }
 
+#[cfg(aktor_dedicated)]
 impl<H, I, Args, Fut, S, R, X, Run> WorkInit<H> for super::initial::OpenedInit<I, Args>
 where
     I: FnOnce(Args) -> Fut,
@@ -175,13 +192,13 @@ impl<H: super::role::Bind<R>, P, R> super::role::Bind<R> for Working<H, P> {
     }
 }
 
-impl<H: Clone, P: Send + 'static, Bound> RunnerMember for Working<H, P, Bound>
+impl<H: Clone, P: RunnerSend + 'static, Bound> RunnerMember for Working<H, P, Bound>
 where
     Bound: RunnerMember<Actor = Bound, Calls = AktorRunnerHandle<Bound>, Product = ()>,
 {
     type Actor = Bound;
 }
-impl<H: Clone, P: Send + 'static, Bound> Membership for Working<H, P, Bound>
+impl<H: Clone, P: RunnerSend + 'static, Bound> Membership for Working<H, P, Bound>
 where
     Bound: RunnerMember<Actor = Bound, Calls = AktorRunnerHandle<Bound>, Product = ()>,
 {
@@ -195,6 +212,7 @@ where
     }
 }
 
+#[cfg(aktor_dedicated)]
 macro_rules! working {
     ($kind:ident, $handle:ident, $spawn:ident, $begin:ident, $tokio:literal, $end:path, $closed:expr $(, $send:ident)?) => {
         impl<S, Init, R, Run, Fut, O, IE, X, E, End, EM, Before, After> Member
@@ -346,19 +364,19 @@ macro_rules! working {
         }
     };
 }
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", aktor_dedicated))]
 working!(
     TokioThread, Aktor, spawn_local, start, true,
     crate::setup::closures::AktorEndCall<S, EM, Error: Send + Sync + 'static>,
     |g: &AktorGroup, name| crate::Aktor::closed_handle(name, g.killswitch())
 );
-#[cfg(feature = "std_thread")]
+#[cfg(all(feature = "std_thread", aktor_dedicated))]
 working!(
     StdThread, Aktor, spawn_local, start_standard, false,
     crate::setup::closures::AktorEndCall<S, EM, Error: Send + Sync + 'static>,
     |g: &AktorGroup, name| crate::Aktor::closed_handle(name, g.killswitch())
 );
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", aktor_dedicated))]
 working!(
     TokioTask, AktorTask, spawn, start, true,
     crate::setup::closures::AktorSendEnd<S, EM>,
