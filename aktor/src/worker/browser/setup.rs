@@ -23,99 +23,12 @@ pub struct AktorReady<S, P> {
     pub ready: P,
 }
 
-/// Use `Pending` while a failed callback still owns resources. The page receives its
-/// report immediately. Move those resources into `finish` and resolve it after release.
-pub enum ServeFailure<E, EndError> {
-    Returned(E, String),
-    Pending {
-        error: E,
-        report: String,
-        finish: LocalFuture<'static, Result<(), (EndError, String)>>,
-    },
-}
+/// A failed start or end: its typed error, and its report under the worker's cause.
+type CallbackFailure<E> = (E, ErTree<WorkerError>);
 
-impl<E, EndError> From<(E, String)> for ServeFailure<E, EndError> {
-    fn from((error, report): (E, String)) -> Self {
-        Self::Returned(error, report)
-    }
-}
-
-struct CallbackFailure<E> {
-    original: (E, ErTree<WorkerError>),
-    undelivered_release: Option<WireFailure>,
-}
-
-trait WorkerFailure<T, E, EndError, Mode> {
-    async fn resolve(self, cause: WorkerCause) -> Result<T, CallbackFailure<E>>;
-}
-
-pub struct Returned;
-impl<T, E, EndError, X: Into<(E, String)>> WorkerFailure<T, E, EndError, Returned> for X {
-    async fn resolve(self, cause: WorkerCause) -> Result<T, CallbackFailure<E>> {
-        let (data, report) = self.into();
-        Err(CallbackFailure {
-            original: (data, WorkerError::new(cause).er_save("report", report)),
-            undelivered_release: None,
-        })
-    }
-}
-
-pub struct Pending;
-impl<T, E: AktorData, EndError: AktorData> WorkerFailure<T, E, EndError, Pending>
-    for ServeFailure<E, EndError>
-{
-    async fn resolve(self, cause: WorkerCause) -> Result<T, CallbackFailure<E>> {
-        let (error, report, finish) = match self {
-            Self::Returned(error, report) => {
-                return Err(CallbackFailure {
-                    original: (error, WorkerError::new(cause).er_save("report", report)),
-                    undelivered_release: None,
-                });
-            }
-            Self::Pending {
-                error,
-                report,
-                finish,
-            } => (error, report, finish),
-        };
-        let setup = cause == WorkerCause::Setup;
-        let original = WorkerError::<()>::new(cause.clone()).er_save("report", &report);
-        let failure = server::lifecycle_error(original.into(), &error);
-        let pending = server::pending(if setup {
-            Outgoing::SetupPending(failure)
-        } else {
-            Outgoing::Unconfirmed(failure)
-        });
-
-        let mut details = WorkerCause::Cleanup.er_save("callback", &report);
-        let pending_failed = pending.is_err();
-        details = details.er_add(pending.err());
-        let mut undelivered_release = None;
-        if let Err((release, detail)) = finish.await {
-            let mut failure = server::lifecycle_error(WireFailure::cleanup(detail), &release);
-            details = details.er_save("release", &failure.report);
-
-            if let Err(post) = server::pending(Outgoing::ReleaseFailed(failure.clone())) {
-                failure.report = crate::report::user_report(
-                    WorkerCause::Cleanup
-                        .er_save("release", &failure.report)
-                        .er_add(post)
-                        .er_snapshot(),
-                );
-                undelivered_release = Some(failure);
-            }
-        } else if !pending_failed {
-            return Err(CallbackFailure {
-                original: (error, WorkerError::new(cause).er_save("report", report)),
-                undelivered_release: None,
-            });
-        }
-
-        Err(CallbackFailure {
-            original: (error, WorkerError::new(cause).er_add(details)),
-            undelivered_release,
-        })
-    }
+fn callback_failure<E>(failure: impl Into<(E, String)>, cause: WorkerCause) -> CallbackFailure<E> {
+    let (data, report) = failure.into();
+    (data, WorkerError::new(cause).er_save("report", report))
 }
 
 trait Receipt<C: AktorWorkerContract, Mode> {
@@ -151,16 +64,12 @@ impl Drop for Initialize {
 struct ConfigureErr {
     cause: WorkerCause,
 }
-async fn configuration<C: AktorWorkerContract>(
-    options: Options,
-) -> ErResult<(C::Config, ServerSetup), ConfigureErr> {
-    let setup = ServerSetup::new::<C>(options).er_with(|error| match error {
-        server::PrepareServerErr::Options(cause) => ConfigureErr::new(cause.clone()),
-        server::PrepareServerErr::Scope | server::PrepareServerErr::Registry => {
-            ConfigureErr::new(WorkerCause::Setup)
-        }
-    })?;
-    let scope = &setup.scope;
+async fn configuration<C: AktorWorkerContract>() -> ErResult<(C::Config, ServerSetup), ConfigureErr>
+{
+    let setup_failed = || ConfigureErr::new(WorkerCause::Setup);
+    let scope = scope().er(setup_failed)?;
+    let registry = crate::worker::registry::Registry::for_worker::<C>().er(setup_failed)?;
+    let build = registry.worker_build::<C>();
 
     let (sender, config) = oneshot::channel();
     let sender = Rc::new(RefCell::new(Some(sender)));
@@ -168,14 +77,18 @@ async fn configuration<C: AktorWorkerContract>(
         let Some(sender) = sender.borrow_mut().take() else {
             return;
         };
-        let result = (|| {
+        let result: ErResult<(crate::worker::Options, C::Config), ConfigureErr> = (|| {
             let (input, bytes, _) = read_frame(event, Incoming::payload)
                 .er_with(|err| ConfigureErr::new(err.cause()))?;
             match input {
-                Incoming::Initialize { .. } => {
-                    crate::worker::wire::codec(decode_value(&bytes), || {
+                Incoming::Initialize { options, .. } => {
+                    options
+                        .validate()
+                        .er_with(|error| ConfigureErr::new(WorkerCause::InvalidSetup(*error)))?;
+                    let config = crate::worker::wire::codec(decode_value(&bytes), || {
                         ConfigureErr::new(WorkerCause::Codec)
-                    })
+                    })?;
+                    Ok((options, config))
                 }
                 Incoming::Shutdown { .. } => er_bail!(ConfigureErr::new(WorkerCause::Closed)),
                 Incoming::Call { .. } | Incoming::Closing => {
@@ -196,18 +109,25 @@ async fn configuration<C: AktorWorkerContract>(
     };
 
     respond(
-        scope,
+        &scope,
         Outgoing::Configure {
             version: VERSION,
-            build: setup.build.clone(),
-            options: setup.options.clone(),
+            build: build.clone(),
         },
     )
     .er_with(|err| ConfigureErr::new(err.cause.clone()))?;
     let configured = config.await.er(|| ConfigureErr::new(WorkerCause::Closed))?;
-    let config = configured?;
+    let (options, config) = configured?;
 
-    Ok((config, setup))
+    Ok((
+        config,
+        ServerSetup {
+            scope,
+            options,
+            build,
+            registry,
+        },
+    ))
 }
 
 fn init_not_run(error: WireFailure, release: impl FnOnce()) -> WireFailure {
@@ -231,9 +151,10 @@ fn report_start_failure(
 
     match sent {
         Ok(()) => failure,
-        Err(post) => er_new!(WorkerError::<()>::new(failure.error.cause), post)
-            .er_save("worker", failure.report)
-            .into(),
+        Err(post) => WireFailure::from_tree(
+            er_new!(WorkerError::<()>::new(failure.error.cause), post)
+                .er_save("worker", failure.report),
+        ),
     }
 }
 
@@ -257,7 +178,6 @@ pub trait WorkerInit<C: AktorWorkerContract, Signature> {
 /// The bootstrap gets the final result. Startup and cleanup errors travel back to the
 /// page with the contract's error data.
 pub async fn serve_setup<C: AktorWorkerContract>(
-    options: Options,
     logic: impl SetupFn<C::Config, Init: WorkerInit<C, impl Sized>>,
 ) -> Result<(), String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
@@ -273,18 +193,18 @@ pub async fn serve_setup<C: AktorWorkerContract>(
                 },
             }) {
                 let error = error.er_save("worker panic", panic.to_string());
-                server::log_error(&crate::report::user_report(error.er_snapshot()));
+                server::log_error(&error.er_report());
             }
             previous(panic);
         }));
     });
-    let (config, setup) = match configuration::<C>(options)
+    let (config, setup) = match configuration::<C>()
         .await
         .er_with(|err| WorkerError::new(err.cause.clone()))
     {
         Ok(config) => config,
         Err(error) => {
-            return Err(init_not_run(error.into(), || drop(logic)).report);
+            return Err(init_not_run(WireFailure::from_tree(error), || drop(logic)).report);
         }
     };
 
@@ -307,7 +227,7 @@ async fn until_shutdown<F: Future>(
             Ok(_) => WireFailure::new(WorkerCause::Protocol),
             Err(error) => {
                 let cause = error.top.cause();
-                WireFailure::from(error.er(|| WorkerError::<()>::new(cause)))
+                WireFailure::from_tree(error.er(|| WorkerError::<()>::new(cause)))
             }
         };
         // The initializer may have completed while the page was posting shutdown.
@@ -322,23 +242,23 @@ async fn until_shutdown<F: Future>(
     tokio::select! {
         biased;
         stopped = stopping => {
-            let failure = stopped.er(|| WorkerError::<()>::new(
-                WorkerCause::Transport
-            ))?;
+            let failure = match stopped.er(|| WorkerError::new(WorkerCause::Transport)) {
+                Ok(failure) => failure,
+                Err(error) => return Err(WireFailure::from_tree(error)),
+            };
             Err(failure)
         },
         value = init => Ok(value),
     }
 }
 
-trait InitializeWorker<T, E, EndError, Mode> {
+trait InitializeWorker<T, E, Mode> {
     async fn initialize(
         self,
         scope: &web_sys::DedicatedWorkerGlobalScope,
     ) -> Result<Result<T, CallbackFailure<E>>, WireFailure>;
 }
-impl<F, Fut, E, EndError> InitializeWorker<Fut::Output, E, EndError, ()>
-    for crate::setup::ReadyInit<F>
+impl<F, Fut, E> InitializeWorker<Fut::Output, E, ()> for crate::setup::ReadyInit<F>
 where
     F: FnOnce() -> Fut,
     Fut: Future,
@@ -351,11 +271,12 @@ where
     }
 }
 
-impl<F, Fut, T, E, EndError, X, M> InitializeWorker<T, E, EndError, M> for F
+pub struct Fallible;
+impl<F, Fut, T, E, X> InitializeWorker<T, E, Fallible> for F
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, X>>,
-    X: WorkerFailure<T, E, EndError, M>,
+    X: Into<(E, String)>,
 {
     async fn initialize(
         self,
@@ -363,7 +284,7 @@ where
     ) -> Result<Result<T, CallbackFailure<E>>, WireFailure> {
         Ok(match until_shutdown(scope, self()).await? {
             Ok(output) => Ok(output),
-            Err(error) => error.resolve(WorkerCause::Setup).await,
+            Err(error) => Err(callback_failure(error, WorkerCause::Setup)),
         })
     }
 }
@@ -374,7 +295,7 @@ where
     C: AktorWorkerContract,
     Before: crate::setup::closures::EachHook<dyn FnMut(&mut C::State, Operation)>,
     After: crate::setup::closures::EachHook<dyn FnMut(&mut C::State, Operation)>,
-    Start: InitializeWorker<Output, C::StartError, C::EndError, M>,
+    Start: InitializeWorker<Output, C::StartError, M>,
     Output: Receipt<C, R>,
     End: WorkerEnd<C, EndMode> + 'static,
 {
@@ -398,25 +319,25 @@ where
         let AktorReady { state, ready } = match start.0.initialize(&setup.scope).await {
             Err(error) if error.error.cause == WorkerCause::Closed => {
                 drop((end, intervals, before_each, after_each));
-                server::setup_retired(&setup.scope)
-                    .er_with(|error| WorkerError::new(error.cause.clone()))?;
-                return Ok(());
+                return match server::setup_retired(&setup.scope) {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(server::response_failure(error)),
+                };
             }
             Err(error) => {
                 return Err(report_start_failure(
                     error,
                     || drop((end, intervals, before_each, after_each)),
-                    |failure| Outgoing::SetupFailed(failure, None),
+                    Outgoing::SetupFailed,
                 ));
             }
             Ok(Ok(output)) => output.receipt(),
-            Ok(Err(error)) => {
-                let (data, report) = error.original;
-                let failure = server::lifecycle_error(report.into(), &data);
+            Ok(Err((data, report))) => {
+                let failure = server::lifecycle_error(WireFailure::from_tree(report), &data);
                 return Err(report_start_failure(
                     failure,
                     || drop((data, end, intervals, before_each, after_each)),
-                    |failure| Outgoing::SetupFailed(failure, error.undelivered_release),
+                    Outgoing::SetupFailed,
                 ));
             }
         };
@@ -425,7 +346,7 @@ where
             WorkerError::new(WorkerCause::Codec)
         }) {
             Ok(bytes) => Ok(bytes),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(WireFailure::from_tree(error)),
         };
 
         server::serve_logic(
@@ -433,12 +354,11 @@ where
             payload,
             async move |state| match end.finish(state).await {
                 Ok(()) => Ok(()),
-                Err(error) => {
-                    let (data, report) = error.original;
-                    let failure = server::EndFailure::post(
-                        server::lifecycle_error(report.into(), &data),
-                        error.undelivered_release,
-                    );
+                Err((data, report)) => {
+                    let failure = server::EndFailure::post(server::lifecycle_error(
+                        WireFailure::from_tree(report),
+                        &data,
+                    ));
                     drop(data);
                     Err(failure)
                 }
@@ -484,31 +404,31 @@ where
 }
 
 pub struct AsyncEnd;
-impl<C, F, X, M> WorkerEnd<C, (AsyncEnd, M)> for F
+impl<C, F, X> WorkerEnd<C, AsyncEnd> for F
 where
     C: AktorWorkerContract,
     F: AsyncFnOnce(C::State) -> Result<(), X>,
-    X: WorkerFailure<(), C::EndError, C::EndError, M>,
+    X: Into<(C::EndError, String)>,
 {
     async fn finish(self, state: C::State) -> Result<(), CallbackFailure<C::EndError>> {
         match self(state).await {
             Ok(()) => Ok(()),
-            Err(error) => error.resolve(WorkerCause::Cleanup).await,
+            Err(error) => Err(callback_failure(error, WorkerCause::Cleanup)),
         }
     }
 }
 
 pub struct SyncEnd;
-impl<C, F, X, M> WorkerEnd<C, (SyncEnd, M)> for F
+impl<C, F, X> WorkerEnd<C, SyncEnd> for F
 where
     C: AktorWorkerContract,
     F: FnOnce(C::State) -> Result<(), X>,
-    X: WorkerFailure<(), C::EndError, C::EndError, M>,
+    X: Into<(C::EndError, String)>,
 {
     async fn finish(self, state: C::State) -> Result<(), CallbackFailure<C::EndError>> {
         match self(state) {
             Ok(()) => Ok(()),
-            Err(error) => error.resolve(WorkerCause::Cleanup).await,
+            Err(error) => Err(callback_failure(error, WorkerCause::Cleanup)),
         }
     }
 }

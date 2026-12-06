@@ -12,7 +12,7 @@ pub use impls::{WorkerRequestCast, WorkerRequestSend};
 pub(crate) use impls::{opened, retirement_signal};
 pub use latest::{LatestResults, LatestSender, runner_results};
 #[cfg(feature = "wasm_browser_worker_server")]
-pub use setup::{AktorReady, AktorServe, ServeFailure, serve_setup};
+pub use setup::{AktorReady, AktorServe, serve_setup};
 
 use super::*;
 use crate::{
@@ -44,9 +44,10 @@ type Encoder<T> = fn(&T) -> Result<Vec<u8>, crate::data::DataError>;
 type Decoder<T> = fn(&[u8]) -> Result<T, WireFailure>;
 
 fn decode_output<C: Codec<T>, T>(bytes: &[u8]) -> Result<T, WireFailure> {
-    Ok(crate::worker::wire::codec(C::decode(bytes), || {
-        WorkerError::new(WorkerCause::Codec)
-    })?)
+    match crate::worker::wire::codec(C::decode(bytes), || WorkerError::new(WorkerCause::Codec)) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(WireFailure::from_tree(error)),
+    }
 }
 
 type Answer = Box<
@@ -111,7 +112,6 @@ struct Work {
 enum End {
     Waiting,
     Returned(Result<(), WireFailure>),
-    Unconfirmed,
 }
 
 struct Inner {
@@ -132,9 +132,7 @@ struct Inner {
     stuck: crate::AktorStuck,
     uncertain: RefCell<Vec<Work>>,
     failure: RefCell<Option<WireFailure>>,
-    cleanup_pending: Cell<Option<crate::FailureId>>,
     init_entered: Cell<bool>,
-    setup_failure_pending: Cell<bool>,
     panic_posted: Cell<bool>,
     options: Options,
     buffers: Buffers,
@@ -166,7 +164,7 @@ enum ReadFrameErr {
 impl<P> Incoming<P> {
     fn payload(&self) -> Option<&P> {
         match self {
-            Self::Call { input, .. } | Self::Initialize { config: input } => Some(input),
+            Self::Call { input, .. } | Self::Initialize { config: input, .. } => Some(input),
             Self::Closing | Self::Shutdown { .. } => None,
         }
     }

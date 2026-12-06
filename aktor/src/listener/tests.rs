@@ -1,7 +1,9 @@
 use super::*;
 use crate::latest::{SendLatest, Session};
 use crate::message::{LatestSender, call_async};
+use crate::operation::hooks::CallHooks;
 use crate::queue;
+use crate::serve::Mail;
 use er::*;
 use futures_util::FutureExt;
 use std::{
@@ -69,9 +71,15 @@ async fn reentrant_wake() -> ErTest {
     drop(receiver);
 
     let mut state = 0;
+    let mut hooks = CallHooks::NONE;
 
     for _ in 0..2 {
-        mailbox.receiver.try_recv().er_test()?.run(&mut state).await;
+        mailbox
+            .receiver
+            .try_recv()
+            .er_test()?
+            .run(&mut state, &mut hooks)
+            .await;
     }
 
     assert_eq!(state, 2);
@@ -140,8 +148,14 @@ async fn latest_wake() -> ErTest {
     drop(receiver);
 
     let mut state = 0;
+    let mut hooks = CallHooks::NONE;
 
-    mailbox.receiver.try_recv().er_test()?.run(&mut state).await;
+    mailbox
+        .receiver
+        .try_recv()
+        .er_test()?
+        .run(&mut state, &mut hooks)
+        .await;
     assert_eq!(output.next().await, Some(2));
     er_assert_err!(
         mailbox.receiver.try_recv(),

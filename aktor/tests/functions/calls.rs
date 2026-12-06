@@ -67,8 +67,7 @@ async fn typed() -> ErTest {
 
     drop(db);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     let (db, app) = thread_actor(Db {
         rows: vec!["BingoManden".into(), "BingoKvinde".into()],
@@ -98,8 +97,7 @@ async fn typed() -> ErTest {
     drop(other);
     assert_eq!(other_results.next().await, None);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }

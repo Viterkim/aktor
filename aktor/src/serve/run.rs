@@ -19,6 +19,13 @@ enum Ran {
     Forced,
 }
 
+enum Ending<T> {
+    Ended(T),
+    NotStarted,
+    PastGrace,
+    DependencyStopped,
+}
+
 /// Everything the actor holds. When a runtime drops the actor mid-way, each piece drops on its
 /// own with its panic contained, one bad drop can't take the process down with the next.
 struct Parts<S, M: Mail<S>, W: Work, End> {
@@ -95,6 +102,7 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
         finished,
     } = mailbox;
 
+    #[cfg(aktor_dedicated)]
     let retire = {
         let queue = receiver.retirer();
         let admission = admission.clone();
@@ -106,7 +114,13 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
         })
     };
     let owner = jobs.owner.get().expect("registered actor").clone();
-    let spawned = Spawned::<W>::new(admission.clone(), jobs, owner.clone(), retire);
+    let spawned = Spawned::<W>::new(
+        admission.clone(),
+        jobs,
+        owner.clone(),
+        #[cfg(aktor_dedicated)]
+        retire,
+    );
     let context = spawned.context();
 
     let mut parts = Parts {
@@ -233,7 +247,7 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
         };
         report.capture(AktorPhase::Start, || tell(&mut ready, started));
 
-        let force_now = force;
+        let mut force_now = force;
         let mut draining = false;
         let mut forced = false;
         let mut budget = 32_u8;
@@ -242,6 +256,8 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
             let Some(spawned) = parts.spawned.as_mut() else {
                 return;
             };
+
+            let mut stopping = pin!(async { kill.wait_stopping().await }.fuse());
 
             for interval in parts.intervals.drain(..) {
                 spawned.start(W::boxed(super::intervals::tick(
@@ -252,7 +268,7 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
             }
 
             loop {
-                if *force_now.borrow() {
+                if forced_now(&mut force_now) {
                     forced = true;
                     break;
                 }
@@ -294,8 +310,9 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
                             };
                         },
                         payload = spawned.serve() => break Ran::Spawned(payload),
+                        () = &mut stopping => {}
                         () = poll_fn(|cx| parts.receiver.poll_nudge(cx)) => {
-                            if *force_now.borrow() {
+                            if forced_now(&mut force_now) {
                                 break Ran::Forced;
                             }
 
@@ -374,21 +391,32 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
         let mut ending = Box::pin(AssertUnwindSafe(async move { end(state).await }).catch_unwind());
         let until = kill.cleanup_turn(&mut force).await;
         let ended = match until {
-            Some(until) => tokio::select! {
-                biased;
-                _ = force.wait_for(|cut| *cut) => None,
-                ended = crate::group::shutdown::end_within(until, stuck, &mut ending) => ended,
-            },
-            None => None,
+            Some(until) => {
+                // `end` waiting on an actor that's gone lets go right away like a call does,
+                // instead of sitting out its grace. Waiting on a live one still waits.
+                let mut within = pin!(crate::group::shutdown::end_within(until, stuck, &mut ending));
+                let mut turn = crate::turn::Turn::default();
+
+                tokio::select! {
+                    biased;
+                    _ = force.wait_for(|cut| *cut) => Ending::PastGrace,
+                    ended = poll_fn(|cx| crate::turn::poll_turn(cx, within.as_mut(), &mut turn, || admission.is_closed())) => match ended {
+                        Some(Some(ended)) => Ending::Ended(ended),
+                        Some(None) => Ending::PastGrace,
+                        None => Ending::DependencyStopped,
+                    },
+                }
+            }
+            None => Ending::NotStarted,
         };
 
         report.dispose(ending);
 
         match ended {
-            Some(Ok(Ok(()))) => {
+            Ending::Ended(Ok(Ok(()))) => {
                 report.outcome.retirement = OwnerExit::Released;
             }
-            Some(Ok(Err(failure))) => {
+            Ending::Ended(Ok(Err(failure))) => {
                 let saved = AktorCleanupError
                     .er_save("cleanup", failure.report)
                     .er_share();
@@ -400,13 +428,23 @@ pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
                     report.failed(report.source(AktorPhase::Drop).er_add(panic));
                 }
             }
-            Some(Err(payload)) => {
+            Ending::Ended(Err(payload)) => {
                 report.panicked(AktorPhase::End, payload);
             }
-            None if until.is_none() => {
+            Ending::DependencyStopped => {
+                report.outcome.retirement = OwnerExit::Released;
+
+                let failure = er_new!(
+                    report.source(AktorPhase::End),
+                    crate::report::DEPENDENCY_STOPPED
+                );
+                let delivery = report.failed(failure);
+                report.first_failure.get_or_insert(delivery);
+            }
+            Ending::NotStarted => {
                 report.outcome.retirement = OwnerExit::EndNotStarted;
             }
-            None => {
+            Ending::PastGrace => {
                 report.outcome.ran_past_grace = true;
                 report.failed(er_new!(report.source(AktorPhase::End), EndTimeout));
             }
@@ -443,6 +481,16 @@ fn gone(report: &mut Report, admission: &Admission, finished: watch::Sender<bool
 
         drop(finished);
     });
+}
+
+/// Checked before every message. The version is one atomic load and the bool sits under the
+/// watch's lock, so only a change pays for the lock. `wait_for` and `cleanup_turn` read the value
+/// themselves, marking it seen here takes nothing from them.
+fn forced_now(force: &mut watch::Receiver<bool>) -> bool {
+    match force.has_changed() {
+        Ok(false) => false,
+        Ok(true) | Err(_) => *force.borrow_and_update(),
+    }
 }
 
 fn tell<E, Ready: FnOnce(Started<E>)>(ready: &mut Option<Ready>, started: Started<E>) {

@@ -27,7 +27,7 @@ where
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
 
@@ -64,7 +64,7 @@ async fn startup_context() {
             },
             grace: AktorGrace {
                 duration: core::time::Duration::from_secs(1),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
             on_close: |_| {},
         });

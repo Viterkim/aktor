@@ -113,7 +113,7 @@ impl Spawner {
     pub async fn join<S: Send + 'static>(
         &self,
         thread: crate::listener::Dedicated<S>,
-    ) -> Result<S, crate::listener::DedicatedJoinError> {
+    ) -> ErResult<S, crate::listener::DedicatedJoinError> {
         match self {
             #[cfg(feature = "tokio")]
             Self::Tokio(_) => thread.join_async().await,
@@ -127,11 +127,11 @@ impl Spawner {
                 std::thread::Builder::new()
                     .name("aktor thread reaper".into())
                     .spawn(move || drop(done.send(thread.join())))
-                    .map_err(crate::listener::DedicatedJoinError::Reaper)?;
+                    .er(crate::listener::DedicatedJoinError::reaper)?;
 
                 joined
                     .await
-                    .map_err(crate::listener::DedicatedJoinError::ReaperGone)?
+                    .er(crate::listener::DedicatedJoinError::reaper_gone)?
             }
         }
     }

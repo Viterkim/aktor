@@ -29,9 +29,7 @@ async fn blocked_start() -> ErTest {
             );
 
             entered.await.unwrap();
-            parent.close_now();
-            let report =
-                tokio::time::timeout(Duration::from_secs(2), parent.wait_until_closed()).await?;
+            let report = tokio::time::timeout(Duration::from_secs(2), parent.close_now()).await?;
             drop(startup);
             assert!(
                 closing
@@ -129,7 +127,9 @@ async fn stopping() -> ErTest {
                         aktor_start(AktorSetup {
                             actors: AktorNew {
                                 name: "spawned startup".into(),
-                                kind: AktorKind::TokioLocal(&executor),
+                                kind: AktorKind::TokioLocal {
+                                    executor: &executor,
+                                },
                                 start: aktor::AktorStart::Try(setup),
                                 end: cleanup,
                                 hooks: AktorHooks::NONE,
@@ -138,7 +138,7 @@ async fn stopping() -> ErTest {
                             on_close: move |report| closed.send(report).unwrap(),
                             grace: aktor::AktorGrace {
                                 duration: Duration::from_secs(5),
-                                stuck: aktor::AktorGroupStuck::KeepRunning,
+                                process: aktor::AktorProcess::KeepRunning,
                             },
                         }),
                         entered,
@@ -175,7 +175,7 @@ async fn existing() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(200),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -205,8 +205,7 @@ async fn existing() -> ErTest {
     assert_eq!(user_count(&started).await, 17);
     assert_eq!(user_count(&second).await.er_test()?, 23);
 
-    started.close_now();
-    let report = started.wait_until_closed().await;
+    let report = started.close_now().await;
 
     assert!(!report.failed(), "{report}");
 
@@ -243,11 +242,9 @@ async fn existing_local() -> ErTest {
             .await
             .er_test()?;
 
-            assert_eq!(user_count(&group).await, Ok(17));
+            assert_eq!(user_count(&group).await, 17);
 
-            let closed = group.wait_until_closed();
-            group.close_now();
-            let report = closed.await;
+            let report = group.close_now().await;
 
             assert!(!report.failed(), "{report}");
 
@@ -330,7 +327,7 @@ async fn origin() -> ErTest {
             },
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (actors, _) = actors.await.er_test()?;
@@ -393,8 +390,7 @@ async fn origin() -> ErTest {
                 _ => unreachable!(),
             }
             assert!(futures_util::FutureExt::now_or_never(actors.wait_until_closed()).is_none());
-            actors.close_now();
-            let parent = actors.wait_until_closed().await;
+            let parent = actors.close_now().await;
             assert!(!parent.failed());
             assert!(report.contains(if mode == 1 {
                 "initialization failed"
@@ -422,7 +418,7 @@ async fn overlapping() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await
@@ -486,11 +482,9 @@ async fn overlapping() -> ErTest {
     assert!(matches!(failure, AktorStartError::Initializer { .. }));
     assert_eq!(text.matches("first initialization refused").count(), 1);
     let (second, _) = second.er_test()?;
-    second.close_now();
-    assert!(!second.wait_until_closed().await.failed());
+    assert!(!second.close_now().await.failed());
     assert!(futures_util::FutureExt::now_or_never(main.wait_until_closed()).is_none());
-    main.close_now();
-    assert!(!main.wait_until_closed().await.failed());
+    assert!(!main.close_now().await.failed());
 
     Ok(())
 }
@@ -505,14 +499,13 @@ async fn definition_in_spawn() -> ErTest {
             on_close: |_| {},
             grace: AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         })
         .await
         .er_test()?;
 
-        app.close_now();
-        app.wait_until_closed().await.into_result().er_test()
+        app.close_now().await.into_result().er_test()
     })
     .await?
 }
@@ -567,8 +560,7 @@ async fn boxed_runner_start() -> ErTest {
         .await
         .er_test()?;
 
-        runner.close_now();
-        runner.wait_until_closed().await.into_result().er_test()
+        runner.close_now().await.into_result().er_test()
     }
 
     let app = crate::support::runner_app().await;
@@ -576,6 +568,5 @@ async fn boxed_runner_start() -> ErTest {
     let running: Pin<Box<dyn Future<Output = ErTest> + Send>> = Box::pin(start(&app, &name, &1));
     running.await?;
 
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()
+    app.close_now().await.into_result().er_test()
 }

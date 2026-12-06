@@ -97,8 +97,8 @@ impl<S: 'static, R> Bind<R> for crate::AktorTask<S> {
 }
 
 #[cfg(feature = "local")]
-impl<S, Clock, R, End> Bind<R> for crate::local::Handle<S, (), Clock, End> {
-    type Handle = crate::local::Handle<S, R, Clock, End>;
+impl<S, Clock, R> Bind<R> for crate::local::Handle<S, (), Clock> {
+    type Handle = crate::local::Handle<S, R, Clock>;
 
     fn bind(self) -> Self::Handle {
         self.bind_role()

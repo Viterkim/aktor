@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::{message::consumed, queue, serve::Mail};
 use core::ops::{Deref, DerefMut};
 use er::*;
@@ -36,7 +37,7 @@ impl<S, Role> AktorTask<S, Role> {
     }
 
     /// Run a job beside this actor's calls. During close, the job is dropped and its receipt
-    /// resolves to `AktorJobError::Dropped`.
+    /// resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,
@@ -45,7 +46,7 @@ impl<S, Role> AktorTask<S, Role> {
     ) -> crate::AktorOwnerTask<O::Value, E>
     where
         O: crate::AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         self.inner
@@ -294,14 +295,11 @@ impl TaskOwner {
         if let Some(future) = self.future.as_mut()
             && let Err(payload) = AssertUnwindSafe(future).catch_unwind().await
         {
-            self.kill.fail(
-                er_new!(
-                    self.source(crate::AktorPhase::Join),
-                    crate::panic::panic_tree(&payload)
-                )
-                .into(),
-            );
-            crate::group::shutdown::contain_drop(
+            self.kill.fail(AktorFailureInput::from_tree(er_new!(
+                self.source(crate::AktorPhase::Join),
+                crate::panic::panic_tree(&payload)
+            )));
+            crate::group::shutdown::drop_panic(
                 payload,
                 &self.kill,
                 self.source(crate::AktorPhase::Drop),

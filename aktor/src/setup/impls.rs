@@ -1,4 +1,9 @@
 use super::*;
+use crate::AktorFailureInput;
+
+impl<End, Signature> EndCallback<End, Signature> for () {
+    type Function = End;
+}
 
 // A start function can keep its own error type. Only its Err turns into the pair used at launch.
 pub(crate) fn pair_start<S, Start, X, E>(
@@ -52,10 +57,10 @@ where
 }
 
 impl<S: 'static, Kind: AktorMode> AktorInterval<S, Kind> {
-    pub fn new(every: Duration, run: impl Into<Box<Kind::Interval<S>>>) -> Self {
+    pub fn new<Shape>(every: Duration, run: impl AktorIntervalShape<Kind, S, Shape>) -> Self {
         Self {
             every,
-            run: run.into(),
+            run: run.boxed(super::seal::Token),
         }
     }
 }
@@ -94,20 +99,8 @@ pub fn validate_fields<'a, S: 'static, K: AktorMode>(
 #[must_use]
 pub struct AktorStarted<
     H,
-    #[cfg(any(
-        aktor_dedicated,
-        all(
-            target_family = "wasm",
-            any(feature = "browser_local", feature = "wasm_browser_workers")
-        )
-    ))] G = crate::AktorGroup,
-    #[cfg(not(any(
-        aktor_dedicated,
-        all(
-            target_family = "wasm",
-            any(feature = "browser_local", feature = "wasm_browser_workers")
-        )
-    )))] G,
+    #[cfg(aktor_shared_group)] G = crate::AktorGroup,
+    #[cfg(not(aktor_shared_group))] G,
 > {
     handles: H,
     group: G,
@@ -256,14 +249,43 @@ impl<G: AktorSetupGroup> Future for AktorClosed<G> {
     }
 }
 
+impl<F> Exclusive<F> {
+    pub fn new(future: F) -> Self {
+        #[cfg(feature = "std")]
+        return Self(std::sync::Mutex::new(future));
+        #[cfg(not(feature = "std"))]
+        Self(future)
+    }
+}
+
+impl<F: Future + Unpin> Future for Exclusive<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<F::Output> {
+        // Nothing ever locks it, so it can't be poisoned.
+        #[cfg(feature = "std")]
+        let future = self
+            .get_mut()
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(feature = "std"))]
+        let future = &mut self.get_mut().0;
+
+        Pin::new(future).poll(cx)
+    }
+}
+
 impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
-    pub fn close_now(&self) {
+    /// Starts closing now and returns the wait, which stays pending with `AktorProcess::End` because the process exits after `on_close`.
+    pub fn close_now(&self) -> AktorClosed<G> {
         G::stop(&self.group.killswitch(GroupCreation));
+        self.wait_until_closed()
     }
 
     pub fn wait_until_closed(&self) -> AktorClosed<G> {
         AktorClosed {
-            future: self.group.wait_until_closed(),
+            future: Exclusive::new(self.group.wait_until_closed()),
         }
     }
 }
@@ -325,7 +347,7 @@ where
                 let source = crate::AktorFailureSource::GroupDriver;
                 Setups::Group::fail_startup(
                     &kill,
-                    source.er_save("startup", cause.er_snapshot()).into(),
+                    AktorFailureInput::from_tree(source.er_save("startup", cause.er_snapshot())),
                 )
             });
             let mut failure = LaunchError::new(reason);
@@ -417,22 +439,12 @@ pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
     let evidence = source.er_save("startup", cause.er_snapshot());
     failure.failure_id = Some(Group::fail_startup(
         &group.killswitch(GroupCreation),
-        evidence.into(),
+        AktorFailureInput::from_tree(evidence),
     ));
     er_new!(failure, cause)
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl<A> crate::start_context::Application for AktorStarted<A, crate::AktorGroup> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.group.killswitch()

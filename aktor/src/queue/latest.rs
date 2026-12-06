@@ -419,14 +419,10 @@ where
             return Poll::Ready(Some(Ok(output)));
         }
 
+        let in_flight = slot.pending.is_some() || slot.running || slot.scheduled;
         let runner_ended = runner_closed.is_some_and(|closed| closed || slot.finished);
-        if runner_closed.is_some() && slot.senders == 0 && (runner_ended || slot.failed.is_some()) {
-            slot.receiver = false;
-            return Poll::Ready(None);
-        }
-
         let lost = slot.failed.take().or_else(|| {
-            (runner_ended
+            ((runner_ended && (slot.senders != 0 || in_flight))
                 || (slot.finished && (*self.handle.finished.borrow() || !slot.phase.is_closing())))
             .then(|| {
                 (
@@ -441,11 +437,7 @@ where
             return Poll::Ready(Some(Err(outcome)));
         }
 
-        if (slot.senders == 0 || slot.finished)
-            && slot.pending.is_none()
-            && !slot.running
-            && !slot.scheduled
-        {
+        if (slot.senders == 0 || slot.finished) && !in_flight {
             slot.receiver = false;
             return Poll::Ready(None);
         }

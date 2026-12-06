@@ -27,12 +27,6 @@ pub(super) struct RespondErr {
     #[er(default)]
     exception: Option<JsData>,
 }
-impl From<ErTree<RespondErr>> for WireFailure {
-    fn from(tree: ErTree<RespondErr>) -> Self {
-        tree.er_with(|err| WorkerError::new(err.cause.clone()))
-            .into()
-    }
-}
 pub(super) fn respond(
     scope: &DedicatedWorkerGlobalScope,
     output: Outgoing,
@@ -62,6 +56,10 @@ fn respond_with(
     })
 }
 
+pub(super) fn response_failure(tree: ErTree<RespondErr>) -> WireFailure {
+    WireFailure::from_tree(tree.er_with(|err| WorkerError::new(err.cause.clone())))
+}
+
 fn answer(
     scope: &DedicatedWorkerGlobalScope,
     id: u64,
@@ -77,7 +75,7 @@ fn answer(
             } => post.er_save("worker", failure.report),
             _ => post,
         };
-        return Err(post.into());
+        return Err(response_failure(post));
     }
     Ok(())
 }
@@ -129,18 +127,6 @@ pub(super) fn log_error(report: &str) {
 }
 
 #[derive(Er)]
-pub(super) struct NoticeErr;
-pub(super) fn pending(notice: Outgoing) -> ErResult<(), NoticeErr> {
-    if let Err(post) = report_to_page(notice.clone())
-        && let Err(retry) = report_to_page(notice)
-    {
-        er_bail!(NoticeErr, [post, retry]);
-    }
-
-    Ok(())
-}
-
-#[derive(Er)]
 pub(super) enum ReportErr {
     Scope,
     Send(WorkerCause),
@@ -165,66 +151,32 @@ pub struct WorkerInterval<S> {
     pub run: Box<dyn AktorIntervalLogic<S>>,
 }
 
+/// What the worker serves with. The options come from the page in the handshake.
 pub struct ServerSetup {
     pub(super) scope: DedicatedWorkerGlobalScope,
     pub(super) options: Options,
     pub(super) build: String,
-    registry: registry::Registry,
-}
-#[derive(Er)]
-pub(super) enum PrepareServerErr {
-    Scope,
-    Options(WorkerCause),
-    Registry,
-}
-impl ServerSetup {
-    pub(super) fn new<C: AktorWorkerContract>(
-        options: Options,
-    ) -> ErResult<Self, PrepareServerErr> {
-        options
-            .validate()
-            .er_with(|error| PrepareServerErr::options(WorkerCause::InvalidSetup(*error)))?;
-        let scope = scope().er(PrepareServerErr::scope)?;
-        let registry = registry::Registry::for_worker::<C>().er(PrepareServerErr::registry)?;
-        let build = registry.worker_build::<C>();
-
-        Ok(Self {
-            scope,
-            options,
-            build,
-            registry,
-        })
-    }
+    pub(super) registry: registry::Registry,
 }
 
 pub(super) struct EndFailure {
     error: WireFailure,
-    undelivered_release: Option<WireFailure>,
     sent: bool,
 }
 
 impl EndFailure {
-    pub fn post(mut error: WireFailure, undelivered_release: Option<WireFailure>) -> Self {
-        let sent = match report_to_page(Outgoing::EndReturned(
-            error.clone(),
-            undelivered_release.clone(),
-        )) {
+    pub fn post(mut error: WireFailure) -> Self {
+        let sent = match report_to_page(Outgoing::EndReturned(error.clone())) {
             Ok(()) => true,
             Err(post) => {
-                error.report = crate::report::user_report(
-                    crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
-                        .er_save("worker", &error.report)
-                        .er_add(post)
-                        .er_snapshot(),
-                );
+                error.report = crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
+                    .er_save("worker", &error.report)
+                    .er_add(post)
+                    .er_report();
                 false
             }
         };
-        Self {
-            error,
-            sent,
-            undelivered_release,
-        }
+        Self { error, sent }
     }
 }
 
@@ -311,7 +263,9 @@ where
             Ok(frame) => frame,
             Err(error) => {
                 let cause = error.top.cause();
-                fatal(error.er(|| WorkerError::<()>::new(cause)).into())
+                fatal(WireFailure::from_tree(
+                    error.er(|| WorkerError::<()>::new(cause)),
+                ))
             }
         };
 
@@ -358,7 +312,6 @@ where
                 payload,
                 version: VERSION,
                 build,
-                options,
             },
             None,
         ),
@@ -371,7 +324,7 @@ where
                 Some(error) => post.er_save("worker", error.report),
                 None => post,
             };
-            failure = Some(post.into());
+            failure = Some(response_failure(post));
             false
         }
     };
@@ -410,7 +363,8 @@ where
             changed = stopped.changed(), if !closing => {
                 if let Err(error) = changed {
                     closing = true;
-                    failure = Some(error.er(|| WorkerError::<()>::new(WorkerCause::Transport)).into());
+                    let error = error.er(|| WorkerError::new(WorkerCause::Transport));
+                    failure = Some(WireFailure::from_tree(error));
                     break;
                 }
                 closing = true;
@@ -428,7 +382,7 @@ where
                 } else if deadline_passed(&stopped) {
                     break;
                 } else if let Err(post) = respond(&replies, Outgoing::IntervalCut) {
-                    failure = Some(post.er_add(er_new!(crate::AktorPhase::Interval, crate::report::DEPENDENCY_STOPPED)).into());
+                    failure = Some(response_failure(post.er_add(er_new!(crate::AktorPhase::Interval, crate::report::DEPENDENCY_STOPPED))));
                     break;
                 }
                 next[index] = crate::group::shutdown_deadline(crate::group::Instant::now(), intervals[index].every);
@@ -442,7 +396,7 @@ where
         };
 
         if let Err(error) = respond(&replies, Outgoing::Started { id }) {
-            let error = WireFailure::from(error);
+            let error = response_failure(error);
             failure = Some(error);
             break;
         }
@@ -467,20 +421,17 @@ where
                 .await
                 {
                     Some(Ok(output)) => Ok(output),
-                    Some(Err(error)) => Err(error.into()),
+                    Some(Err(error)) => Err(WireFailure::from_tree(error)),
                     None if deadline_passed(&stopped) => break,
                     None => {
                         if let Err(post) = respond(&replies, Outgoing::TurnLost { id }) {
-                            failure = Some(
-                                post.er_add(er_new!(
-                                    crate::AktorPhase::Call {
-                                        name: operation.name().into(),
-                                        caller: None
-                                    },
-                                    crate::report::DEPENDENCY_STOPPED
-                                ))
-                                .into(),
-                            );
+                            failure = Some(response_failure(post.er_add(er_new!(
+                                crate::AktorPhase::Call {
+                                    name: operation.name().into(),
+                                    caller: None
+                                },
+                                crate::report::DEPENDENCY_STOPPED
+                            ))));
                             break;
                         }
                         continue;
@@ -514,7 +465,7 @@ where
                     true
                 }
                 Err(post) => {
-                    failure = Some(post.er_save("worker", error.report).into());
+                    failure = Some(response_failure(post.er_save("worker", error.report)));
                     false
                 }
             }
@@ -528,14 +479,13 @@ where
             if let Some(previous) = failure.take() {
                 lost = lost.er_save("worker", previous.report);
             }
-            failure = Some(lost.into());
+            failure = Some(WireFailure::from_tree(lost));
         }
     }
     // The page can post shutdown on time and the worker can receive it too late to start end.
     let cleanup_expired = |message| EndFailure {
-        error: er_new!(WorkerError::new(WorkerCause::Cleanup), message).into(),
+        error: WireFailure::from_tree(er_new!(WorkerError::new(WorkerCause::Cleanup), message)),
         sent: false,
-        undelivered_release: None,
     };
     let (cleaned, cut) = if deadline_passed(&stopped) {
         drop((cleanup, state));
@@ -552,13 +502,9 @@ where
             output = cleanup(state) => (output, false),
         }
     };
-    let (result, sent_end, undelivered_release) = match cleaned {
-        Ok(()) => (Ok(()), false, None),
-        Err(failure) => (
-            Err(failure.error),
-            failure.sent,
-            failure.undelivered_release,
-        ),
+    let (result, sent_end) = match cleaned {
+        Ok(()) => (Ok(()), false),
+        Err(failure) => (Err(failure.error), failure.sent),
     };
 
     drop((hooks, intervals));
@@ -567,7 +513,7 @@ where
     let retired = if sent_end {
         Outgoing::Retired
     } else {
-        Outgoing::Finished(result.clone(), undelivered_release)
+        Outgoing::Finished(result.clone())
     };
 
     let reported_cut = cut && failure.is_none();
@@ -575,12 +521,10 @@ where
         (None, result) => result,
         (Some(failure), Ok(())) => Err(failure),
         (Some(failure), Err(mut cleanup)) => {
-            cleanup.report = crate::report::user_report(
-                crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
-                    .er_save("worker", failure.report)
-                    .er_save("cleanup", &cleanup.report)
-                    .er_snapshot(),
-            );
+            cleanup.report = crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
+                .er_save("worker", failure.report)
+                .er_save("cleanup", &cleanup.report)
+                .er_report();
             Err(cleanup)
         }
     };
@@ -591,7 +535,7 @@ where
             Ok(()) => er_new!(error, post),
             Err(failure) => er_new!(error, post).er_save("worker", failure.report),
         };
-        return Err(failure.into());
+        return Err(WireFailure::from_tree(failure));
     }
 
     close_after_bootstrap(replies);
@@ -608,12 +552,10 @@ pub fn lifecycle_error<E: AktorData>(mut error: WireFailure, data: &E) -> WireFa
         Ok(bytes) => error.error.data = Some(bytes),
         Err(codec) => {
             error.error.cause = WorkerCause::Codec;
-            error.report = crate::report::user_report(
-                WorkerError::<()>::new(WorkerCause::Codec)
-                    .er_save("worker failure before encoding", error.report)
-                    .er_add(crate::report::codec_error(codec))
-                    .er_snapshot(),
-            );
+            error.report = WorkerError::<()>::new(WorkerCause::Codec)
+                .er_save("worker failure before encoding", error.report)
+                .er_add(crate::report::codec_error(codec))
+                .er_report();
         }
     }
 

@@ -8,10 +8,8 @@ use crate::local::{Request, RequestCast, RequestSend};
 ))]
 use core::time::Duration;
 
-impl<'a, S: 'static, O: 'static, Role, Clock, End> SendRequest
-    for Request<'a, S, O, Role, Clock, End>
-{
-    type Send = RequestSend<'a, S, O, Role, Clock, End>;
+impl<'a, S: 'static, O: 'static, Role, Clock> SendRequest for Request<'a, S, O, Role, Clock> {
+    type Send = RequestSend<'a, S, O, Role, Clock>;
 
     fn send(self) -> Self::Send {
         self.send()
@@ -23,8 +21,7 @@ impl<'a, S: 'static, O: 'static, Role, Clock, End> SendRequest
     feature = "embassy",
     feature = "browser_local"
 ))]
-impl<'a, S: 'static, O: 'static, Role, Clock, End> TimeoutRequest
-    for Request<'a, S, O, Role, Clock, End>
+impl<'a, S: 'static, O: 'static, Role, Clock> TimeoutRequest for Request<'a, S, O, Role, Clock>
 where
     Clock: crate::local::clock::AktorClock,
 {
@@ -34,9 +31,9 @@ where
         self.timeout(duration)
     }
 }
-impl<'a, S: 'static, Role, Clock, End> CastRequest for Request<'a, S, (), Role, Clock, End> {
-    type Output = Result<(), (crate::delivery::AktorDeliveryError, alloc::string::String)>;
-    type Cast = RequestCast<'a, S, Role, Clock, End>;
+impl<'a, S: 'static, Role, Clock> CastRequest for Request<'a, S, (), Role, Clock> {
+    type Output = ();
+    type Cast = RequestCast<'a, S, Role, Clock>;
 
     fn cast(self) -> Self::Cast {
         self.cast()

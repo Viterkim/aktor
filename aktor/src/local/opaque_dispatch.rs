@@ -2,11 +2,11 @@ use super::*;
 use crate::dispatch::{CallOutput, ReadOpaque, WriteOpaque};
 use core::ops::AsyncFnOnce;
 
-impl<'a, S: 'static, I: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static>
-    ReadOpaque<S, I, Role> for &'a Handle<S, Role, Clock, End, Member>
+impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
+    ReadOpaque<S, I, Role> for &'a Handle<S, Role, Clock, Member>
 {
     type Output<Fut: Future>
-        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock, End>
+        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
     where
         Fut::Output: CallOutput;
 
@@ -31,11 +31,11 @@ impl<'a, S: 'static, I: 'static, Role, Clock, End, Member: Copy + Send + Sync + 
     }
 }
 
-impl<'a, S: 'static, I: 'static, Role, Clock, End, Member: Copy + Send + Sync + 'static>
-    WriteOpaque<S, I, Role> for &'a Handle<S, Role, Clock, End, Member>
+impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
+    WriteOpaque<S, I, Role> for &'a Handle<S, Role, Clock, Member>
 {
     type Output<Fut: Future>
-        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock, End>
+        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
     where
         Fut::Output: CallOutput;
 

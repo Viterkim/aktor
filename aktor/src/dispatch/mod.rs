@@ -1,7 +1,7 @@
-pub mod call;
-pub mod opaque;
+mod call;
+mod opaque;
 #[cfg(aktor_dedicated)]
-pub mod request;
+mod request;
 
 mod transport;
 
@@ -20,9 +20,11 @@ use crate::{
 use core::{future::Future, ops::AsyncFnOnce};
 
 /// Dispatch through the local operation body.
+#[doc(hidden)]
 pub struct Native<Mode = ()>(core::marker::PhantomData<Mode>);
 
 /// Dispatch through the transport implementation for the handle.
+#[doc(hidden)]
 pub struct Remote;
 
 #[doc(hidden)]

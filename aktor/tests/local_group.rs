@@ -23,19 +23,48 @@ impl Drop for DropFailure {
 
 #[tokio::test]
 async fn local_job_receipts() -> ErTest {
-    let (handle, owner) = local::channel::<(), (), ()>(1).er_test()?;
-    let first = handle.spawn(async {}, AktorJob::FinishBeforeEnd);
-    let second = handle.spawn(async {}, AktorJob::FinishBeforeEnd);
+    let executor = tokio::task::LocalSet::new();
+    executor
+        .run_until(async {
+            let (sent, received) = tokio::sync::oneshot::channel();
+            let (app, _) = aktor_start(AktorSetup {
+                actors: AktorNew {
+                    name: "jobs".into(),
+                    kind: AktorKind::TokioLocal {
+                        executor: &executor,
+                    },
+                    start: aktor::AktorStart::Ready(async move || {
+                        aktor::aktor_spawn(
+                            async move { sent.send(()).expect("job receiver is alive") },
+                            AktorJob::FinishBeforeEnd,
+                        );
+                    }),
+                    end: (),
+                    hooks: AktorHooks::NONE,
+                    capacity: 1,
+                },
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(5),
+                    process: aktor::AktorProcess::KeepRunning,
+                },
+            })
+            .await
+            .er_test()?;
 
-    drop(handle.shutdown());
-    let failure = er_assert_err!(handle.spawn(async {}, AktorJob::FinishBeforeEnd).await);
-    assert_eq!(failure.0, AktorJobError::Dropped);
+            let first = app.spawn(async {}, AktorJob::FinishBeforeEnd);
+            let second = app.spawn(async {}, AktorJob::FinishBeforeEnd);
 
-    owner.run((), async |_| Ok(())).await.er_test()?;
-    first.await.er_test()?;
-    second.await.er_test()?;
+            app.close_now().await;
+            let failure = er_assert_err!(app.spawn(async {}, AktorJob::FinishBeforeEnd).await);
+            assert_eq!(failure.0, AktorJobError::Unfinished);
 
-    Ok(())
+            first.await.er_test()?;
+            second.await.er_test()?;
+            received.await?;
+            ErTest::Ok(())
+        })
+        .await
 }
 
 #[tokio::test]
@@ -128,7 +157,7 @@ async fn shutdown() -> ErTest {
                 )
                 .await;
 
-                assert_eq!(domain, Ok(Err("query refused")));
+                assert_eq!(domain, Err("query refused"));
                 assert!(
                     futures_util::FutureExt::now_or_never(actors.wait_until_closed()).is_none()
                 );
@@ -142,19 +171,17 @@ async fn shutdown() -> ErTest {
                     );
 
                     if fault == 1 {
-                        drop(request.send().await.er_test()?);
+                        drop(request.send().await);
                     } else {
-                        request.cast().await.er_test()?;
+                        request.cast().await;
                     }
 
                     assert!(actors.wait_until_closed().await.failed());
                 }
 
-                actors.close_now();
-                let report =
-                    tokio::time::timeout(Duration::from_secs(2), actors.wait_until_closed())
-                        .await
-                        .expect("shutdown hook stalled");
+                let report = tokio::time::timeout(Duration::from_secs(2), actors.close_now())
+                    .await
+                    .expect("shutdown hook stalled");
 
                 assert_eq!(hooks.get(), 1);
 
@@ -166,27 +193,13 @@ async fn shutdown() -> ErTest {
                         report.to_string().matches("local cleanup sentinel").count(),
                         1
                     );
-                    let completion = (*actors).completion();
-                    let (error, diagnostic) = er_assert_err!((&completion).await);
-                    assert_eq!(diagnostic.matches("local cleanup sentinel").count(), 1);
-
-                    if fault == 4 {
-                        assert!(matches!(*error.cause, local::OwnerError::Cleanup(())));
-
-                        let (_, detail) = er_assert_err!((&completion).await);
-                        assert!(detail.contains("local cleanup sentinel"));
-                    }
                 }
 
                 if fault == 1 || fault == 2 || fault == 5 {
                     assert!(report.to_string().contains("local owner failed"));
                 }
 
-                actors.close_now();
-                assert_eq!(
-                    actors.wait_until_closed().await.to_string(),
-                    report.to_string()
-                );
+                assert_eq!(actors.close_now().await.to_string(), report.to_string());
                 assert_eq!(hooks.get(), 1);
             }
 
@@ -237,8 +250,7 @@ async fn drop_before_next_end() -> ErTest {
                 grace: Duration::from_secs(1),
             });
             let (actors, _) = actors.await.er_test()?;
-            actors.close_now();
-            let report = actors.wait_until_closed().await;
+            let report = actors.close_now().await;
 
             assert!(report.failed());
 

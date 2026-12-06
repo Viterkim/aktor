@@ -48,17 +48,9 @@ impl AktorClock for Embassy {
     }
 }
 
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_local)]
 pub struct Browser;
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_local)]
 impl AktorClock for Browser {
     fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
         AktorTimeout::browser(future, duration)
@@ -103,11 +95,7 @@ impl AktorGroupClock for Tokio {
     }
 }
 
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_local)]
 impl AktorGroupClock for Browser {
     type Deadline = crate::group::Instant;
     const EXECUTION: crate::AktorExecution = crate::AktorExecution::BrowserLocal;

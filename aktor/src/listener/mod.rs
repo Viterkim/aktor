@@ -2,6 +2,8 @@ mod impls;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use impls::dedicated::DedicatedJoinError;
+
 use crate::message::Message;
 use crate::queue::HandleInner;
 use core::marker::PhantomData;
@@ -31,16 +33,4 @@ struct OwnerThread<T> {
     thread: Option<thread::JoinHandle<T>>,
     life: Option<ThreadLife>,
     reap: fn(thread::JoinHandle<T>, ThreadLife),
-}
-
-#[derive(Er)]
-pub(crate) enum DedicatedJoinError {
-    Panic(String),
-    MissingState,
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-    Reaper(std::io::Error),
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-    ReaperGone(tokio::sync::oneshot::error::RecvError),
-    #[cfg(feature = "tokio")]
-    Join(tokio::task::JoinError),
 }

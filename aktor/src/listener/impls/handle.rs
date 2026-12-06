@@ -35,18 +35,16 @@ impl<S, Role> Handle<S, Role> {
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     /// The remote listener stops admitting sessions when the actor closes.
     pub async fn wait_closing(&self) {
-        let mut changed = self.inner.admission.watch();
         let mut finished = self.inner.finished.clone();
 
-        loop {
-            if self.inner.admission.phase().is_closing() || self.inner.sender.is_closed() {
-                return;
-            }
+        if self.inner.sender.is_closed() {
+            return;
+        }
 
-            tokio::select! {
-                _ = changed.changed() => {},
-                _ = finished.changed() => return,
-            }
+        // The stop flag closes together with the admission's phase.
+        tokio::select! {
+            () = self.inner.admission.stop.stopped() => {}
+            _ = finished.changed() => {}
         }
     }
 }

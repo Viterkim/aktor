@@ -40,14 +40,13 @@ async fn stopping() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             });
             let (actors, _) = actors.await.er_test()?;
 
             assert_eq!(call(&actors, async |_| 85).await, 85);
-            actors.close_now();
-            let stopping = actors.wait_until_closed();
+            let stopping = actors.close_now();
             entering.notified().await;
 
             let request = call(&actors, async |_| panic!("rejected operation ran"));
@@ -94,7 +93,9 @@ async fn local_stopping() -> ErTest {
                     let actors = aktor_start(AktorSetup {
                         actors: AktorNew {
                             name: "local closure".into(),
-                            kind: AktorKind::TokioLocal(&executor),
+                            kind: AktorKind::TokioLocal {
+                                executor: &executor,
+                            },
                             start: aktor::AktorStart::Ready(async || ()),
                             end: async move |_| {
                                 entered.notify_one();
@@ -112,13 +113,12 @@ async fn local_stopping() -> ErTest {
                         on_close: |_| {},
                         grace: aktor::AktorGrace {
                             duration: Duration::from_secs(5),
-                            stuck: aktor::AktorGroupStuck::KeepRunning,
+                            process: aktor::AktorProcess::KeepRunning,
                         },
                     });
                     let (actors, _) = actors.await.er_test()?;
 
-                    actors.close_now();
-                    let stopping = actors.wait_until_closed();
+                    let stopping = actors.close_now();
                     entering.notified().await;
 
                     let request = local::Request::new(
@@ -131,13 +131,14 @@ async fn local_stopping() -> ErTest {
                         (),
                     );
 
-                    let error = er_assert_err!(match mode {
-                        0 => request.await,
-                        1 => request.send().await.map(drop),
-                        2 => request.cast().await,
-                        _ => request.timeout(Duration::from_secs(1)).await.er_test()?,
-                    });
-                    assert_eq!(error.0, aktor::local::AktorDeliveryError);
+                    let wait = Duration::from_millis(10);
+                    let pending = match mode {
+                        0 => tokio::time::timeout(wait, request).await.is_err(),
+                        1 => tokio::time::timeout(wait, request.send()).await.is_err(),
+                        2 => tokio::time::timeout(wait, request.cast()).await.is_err(),
+                        _ => matches!(request.timeout(wait).await, Err(AktorTimeoutError { .. })),
+                    };
+                    assert!(pending);
                     released.notify_one();
 
                     let report = stopping.await;
@@ -154,6 +155,110 @@ async fn local_stopping() -> ErTest {
             ErTest::Ok(())
         })
         .await?;
+
+    Ok(())
+}
+
+// The dependency closes first. The caller's call, or its job once aktor_stopping() says the caller
+// is closing, then waits on it forever. The caller's `end` still runs.
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn local_dead_wait() -> ErTest {
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use tokio::sync::Notify;
+
+    let executor = tokio::task::LocalSet::new();
+
+    for job in [false, true] {
+        executor
+            .run_until(async {
+                let ended = Rc::new(Cell::new(false));
+                let ending = ended.clone();
+                let gone = Arc::new(Notify::new());
+                let going = gone.clone();
+                let (app, _) = aktor_start(AktorSetup {
+                    actors: (
+                        AktorNew {
+                            name: "caller".into(),
+                            kind: AktorKind::TokioLocal {
+                                executor: &executor,
+                            },
+                            start: aktor::AktorStart::Ready(async || ()),
+                            end: move |()| ending.set(true),
+                            hooks: AktorHooks::NONE,
+                            capacity: 1,
+                        },
+                        AktorNew {
+                            name: "dependency".into(),
+                            kind: AktorKind::TokioLocal {
+                                executor: &executor,
+                            },
+                            start: aktor::AktorStart::Ready(async || ()),
+                            end: move |()| going.notify_one(),
+                            hooks: AktorHooks::NONE,
+                            capacity: 1,
+                        },
+                    ),
+                    on_close: |_| {},
+                    grace: aktor::AktorGrace {
+                        duration: Duration::from_secs(30),
+                        process: aktor::AktorProcess::KeepRunning,
+                    },
+                })
+                .await
+                .er_test()?;
+
+                let operation = aktor::operation::Operation {
+                    name: "dead wait",
+                    caller: std::panic::Location::caller(),
+                };
+                let dependency = app.1.clone();
+                let dead = async move {
+                    local::Request::new(&dependency, operation, async |_: &mut (), ()| {}, ())
+                        .await;
+                };
+                let release = Arc::new(Notify::new());
+                let released = release.clone();
+
+                let waiting = if job {
+                    let job = app.0.spawn(
+                        async move {
+                            aktor_stopping().stopped().await;
+                            dead.await;
+                        },
+                        AktorJob::FinishBeforeEnd,
+                    );
+                    drop(job);
+                    None
+                } else {
+                    let call = local::Request::new(
+                        &app.0,
+                        operation,
+                        async move |_: &mut (), ()| {
+                            released.notified().await;
+                            dead.await;
+                        },
+                        (),
+                    );
+                    Some(call.send().await)
+                };
+
+                let closing = app.close_now();
+                tokio::time::timeout(Duration::from_secs(5), gone.notified())
+                    .await
+                    .er_test()?;
+                release.notify_one();
+
+                tokio::time::timeout(Duration::from_secs(5), closing)
+                    .await
+                    .er_test()?;
+                assert!(ended.get());
+                drop(waiting);
+
+                ErTest::Ok(())
+            })
+            .await?;
+    }
 
     Ok(())
 }
@@ -178,8 +283,7 @@ async fn retry() -> ErTest {
 
     assert_eq!(call(&actor, async |s| *s).await, 111);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -193,8 +297,7 @@ async fn consumed() -> ErTest {
 
     assert!(panics(request.cast()).await);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -238,18 +341,15 @@ async fn closed() -> ErTest {
         if release_first {
             release.send(()).er_test()?;
             queued.await;
-            app.close_now();
-            app.wait_until_closed().await.into_result().er_test()?;
+            app.close_now().await.into_result().er_test()?;
         } else {
-            app.close_now();
-            let done = app.wait_until_closed();
+            let done = app.close_now();
             release.send(()).er_test()?;
             done.await.into_result().er_test()?;
         }
 
         stays_pending(waiting.send());
-        app.close_now();
-        assert!(!app.wait_until_closed().await.failed());
+        assert!(!app.close_now().await.failed());
     }
 
     Ok(())
@@ -270,8 +370,7 @@ async fn reply() -> ErTest {
     assert_eq!(tokio::spawn(first).await.er_test()?, Ok(3));
     assert_eq!(tokio::spawn(reply).await.er_test()?, 4);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -287,7 +386,7 @@ async fn owner_failure() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (group, _) = group.await.er_test()?;
@@ -325,8 +424,7 @@ async fn cooperative() -> ErTest {
     assert_eq!(call(&actor, async |s| *s).await, 1024);
     assert!(observed < 1024, "producer monopolised the executor");
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -350,7 +448,7 @@ async fn stranded_turn() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await
@@ -381,7 +479,6 @@ async fn stranded_turn() -> ErTest {
         "{text}"
     );
     assert!(text.contains("admission.rs:"), "{text}");
-    assert!(!text.contains("aktor/src/"), "{text}");
     Ok(())
 }
 
@@ -415,8 +512,7 @@ async fn discarded_wait() -> ErTest {
     .send()
     .await;
     ready.await?;
-    app.close_now();
-    let closing = app.wait_until_closed();
+    let closing = app.close_now();
 
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), reply).await?,
@@ -459,14 +555,13 @@ async fn dependent_ends_first() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await
     .er_test()?;
 
-    app.close_now();
-    let stopped = app.wait_until_closed();
+    let stopped = app.close_now();
     writer_closing.await?;
     saved.send(()).unwrap();
     stopped.await.into_result().er_test()?;

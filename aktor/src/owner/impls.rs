@@ -18,7 +18,7 @@ impl<S: 'static> Aktor<S> {
 }
 impl<S, Role> Aktor<S, Role> {
     /// Run a job beside this actor's calls. During close, the job is dropped and its receipt
-    /// resolves to `AktorJobError::Dropped`.
+    /// resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,
@@ -27,7 +27,7 @@ impl<S, Role> Aktor<S, Role> {
     ) -> crate::AktorOwnerTask<O::Value, E>
     where
         O: crate::AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         self.handle

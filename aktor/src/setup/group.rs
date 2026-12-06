@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::AktorShutdownReport;
 use core::task::Poll;
 
@@ -104,7 +105,10 @@ pub(super) fn identify<G: AktorSetupGroup, E: 'static>(
             crate::AktorPhase::Start,
         );
         let evidence = source.er_save("startup", failure.er_snapshot());
-        failure.top.failure_id = Some(G::fail_startup(kill, evidence.into()));
+        failure.top.failure_id = Some(G::fail_startup(
+            kill,
+            AktorFailureInput::from_tree(evidence),
+        ));
     }
 }
 
@@ -191,17 +195,7 @@ pub async fn both<A, B>(
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl Member for () {
     type Inputs = ();
 
@@ -214,17 +208,7 @@ impl Member for () {
     type Error = core::convert::Infallible;
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl Launch for () {
     fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
         Ok(())
@@ -339,17 +323,7 @@ impl<Clock: crate::local::clock::AktorGroupClock> Launch for kind::Local<Clock> 
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl AktorSetupGroup for crate::AktorGroup {
     type AktorKillSwitch = crate::AktorKillSwitch;
     type Completion = AktorThreadFuture<AktorShutdownReport>;
@@ -371,7 +345,7 @@ impl AktorSetupGroup for crate::AktorGroup {
     ) -> Self {
         #[cfg(not(target_family = "wasm"))]
         {
-            Self::new_group(grace.duration, grace.stuck)
+            Self::new_group(grace.duration, grace.process)
         }
         #[cfg(target_family = "wasm")]
         {

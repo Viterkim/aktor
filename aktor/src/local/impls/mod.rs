@@ -12,8 +12,8 @@ pub(crate) use channel::closed_channel;
 
 use super::*;
 
-impl<E> Completion<E> {
-    async fn observe_startup(&self) -> Result<(), (SharedOwnerError<()>, ErSnapshot)> {
+impl Completion {
+    async fn observe_startup(&self) -> Result<(), (SharedOwnerError, ErSnapshot)> {
         let changed = self.inner.changed.listen();
 
         core::future::poll_fn(|context| {
@@ -30,5 +30,13 @@ impl<E> Completion<E> {
             }
         })
         .await
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl Dead {
+    /// Without the turn a call into a closed actor just never wakes.
+    fn pending<T>(&mut self, _: &mut core::task::Context<'_>) -> Poll<T> {
+        Poll::Pending
     }
 }

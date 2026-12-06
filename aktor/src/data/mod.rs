@@ -39,7 +39,7 @@ pub use encode::encode;
 pub(crate) use encode::encode_value;
 #[doc(hidden)]
 pub use impls::WireShape;
-pub use types::{AktorData, DataError, DataReason, Reader, Writer};
+pub use types::{AktorData, AktorMsg, DataError, DataReason, Reader, Writer};
 
 #[cfg(feature = "transport")]
 use core::cell::Cell;

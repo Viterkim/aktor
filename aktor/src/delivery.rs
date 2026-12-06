@@ -1,7 +1,7 @@
 #[cfg(any(
     aktor_dedicated,
     feature = "bevy",
-    feature = "local",
+    aktor_cross_core,
     all(feature = "remote", unix, not(target_family = "wasm"))
 ))]
 use er::*;
@@ -68,7 +68,7 @@ pub struct RemoteDeliveryError {
 }
 
 #[cfg(any(
-    feature = "local",
+    aktor_cross_core,
     all(feature = "remote", unix, not(target_family = "wasm"))
 ))]
 /// The call could not be delivered or its reply was lost.

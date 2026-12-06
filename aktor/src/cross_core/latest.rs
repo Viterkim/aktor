@@ -164,7 +164,7 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
         }
 
         drop(discarded);
-        self.shared.changed.notify();
+        self.shared.handle.inner.status.wake(&self.shared.changed);
     }
 }
 
@@ -202,12 +202,12 @@ where
 
     fn publish(&self, committed: Scheduled<S, I>) {
         match committed {
-            Some(Ok(Some(wake))) => crate::local::wake(wake),
+            Some(Ok(Some(wake))) => self.handle.inner.status.wake_one(wake),
             Some(Err(refused)) => drop(refused),
             Some(Ok(None)) | None => {}
         }
 
-        self.changed.notify();
+        self.handle.inner.status.wake(&self.changed);
     }
 }
 
@@ -252,7 +252,7 @@ where
 
     fn close_sender(&self) {
         self.slot.lock(|slot| slot.borrow_mut().senders -= 1);
-        self.changed.notify();
+        self.handle.inner.status.wake(&self.changed);
     }
 }
 impl<S, I: Send, O: Send, F: Send, Role> Output<O> for Arc<Shared<S, I, O, F, Role>> {

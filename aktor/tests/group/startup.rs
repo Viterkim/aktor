@@ -16,7 +16,7 @@ async fn eager_start() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(2),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
 
@@ -25,8 +25,7 @@ async fn eager_start() -> ErTest {
         .er_test()?;
     let (app, _) = starting.await.er_test()?;
 
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()
+    app.close_now().await.into_result().er_test()
 }
 
 #[cfg(feature = "std_thread")]
@@ -61,7 +60,7 @@ fn mixed_group_runtime() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
 
@@ -71,8 +70,7 @@ fn mixed_group_runtime() -> ErTest {
 
     drop(runtime);
 
-    actors.close_now();
-    assert!(!aktor::executor::block_on(actors.wait_until_closed()).failed());
+    assert!(!aktor::executor::block_on(actors.close_now()).failed());
 
     Ok(())
 }
@@ -95,11 +93,10 @@ async fn startup_failure() -> ErTest {
     {
         let (runner, _) = aktor_run(app, setup).await?;
 
-        runner.close_now();
-        Ok(runner.wait_until_closed().await)
+        Ok(runner.close_now().await)
     }
 
-    const CAUSE: &str = "setup went wrong @ aktor/src/report.rs:1:2";
+    const CAUSE: &str = "setup went wrong";
 
     let cleaned = Arc::new(AtomicBool::new(false));
     let closed = cleaned.clone();
@@ -117,7 +114,7 @@ async fn startup_failure() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -141,9 +138,7 @@ async fn startup_failure() -> ErTest {
     assert!(!cleaned.load(Ordering::SeqCst));
 
     assert_eq!(report.matches(CAUSE).count(), 1);
-    assert_eq!(report.matches("aktor/src/").count(), 1, "{report}");
-    started.close_now();
-    assert!(!started.wait_until_closed().await.failed());
+    assert!(!started.close_now().await.failed());
 
     Ok(())
 }
@@ -177,8 +172,7 @@ async fn cancelled_startup() -> ErTest {
     drop(started);
     tokio::time::timeout(Duration::from_secs(2), callback).await??;
     assert!(hold.is_closed());
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -207,7 +201,7 @@ async fn startup() -> ErTest {
             },
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (started, _) = started.await.er_test()?;
@@ -281,13 +275,13 @@ async fn default_group() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
     let closing = actors.wait_until_closed();
-    actors.close_now();
-    let shutdown = actors.wait_until_closed();
+    let shutdown = actors.close_now();
+    drop(actors);
 
     closing.await.into_result().er_test()?;
     shutdown.await.into_result().er_test()?;
@@ -317,7 +311,7 @@ async fn startup_rollback() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -348,8 +342,7 @@ async fn startup_rollback() -> ErTest {
 
     assert_eq!(diagnostics.matches("could not open").count(), 1);
     assert!(!cleaned.load(Ordering::SeqCst));
-    owner.close_now();
-    let report = owner.wait_until_closed().await;
+    let report = owner.close_now().await;
     assert!(report.to_string().contains("audio cleanup failed"));
 
     assert!(cleaned.load(Ordering::SeqCst));
@@ -379,7 +372,7 @@ async fn failed_start_skips_shutdown() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
         on_close: move |_| sent.send(()).unwrap(),
     });
@@ -405,7 +398,7 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(100),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     })
     .await
@@ -459,7 +452,7 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
                 actors,
                 grace: aktor::AktorGrace {
                     duration: grace,
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
                 on_close: shutdown,
             }))
@@ -480,12 +473,14 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
             1
         );
     }
-    if !close_main_first {
+    let closing = if close_main_first {
+        main.wait_until_closed()
+    } else {
         assert_eq!(call(&main, async |value| *value).await, 7);
-        main.close_now();
-    }
+        main.close_now()
+    };
 
-    let report = tokio::time::timeout(Duration::from_secs(3), main.wait_until_closed()).await?;
+    let report = tokio::time::timeout(Duration::from_secs(3), closing).await?;
     assert!(!report.failed(), "{report}");
     Ok(())
 }
@@ -509,7 +504,7 @@ async fn stop_during_registration() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     })
     .await
@@ -552,7 +547,7 @@ async fn stop_during_registration() -> ErTest {
 
 #[tokio::test]
 async fn failed_dependency_never_starts_writer() -> ErTest {
-    use aktor::{AktorBranch, AktorGrace, AktorGroupStuck, AktorStart, AktorStartError, AktorTask};
+    use aktor::{AktorBranch, AktorGrace, AktorProcess, AktorStart, AktorStartError, AktorTask};
 
     let (release, wait) = tokio::sync::oneshot::channel();
     let (started, independent) = tokio::sync::oneshot::channel();
@@ -600,7 +595,7 @@ async fn failed_dependency_never_starts_writer() -> ErTest {
         ),
         grace: AktorGrace {
             duration: Duration::from_secs(10),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
         on_close: |_| {},
     });

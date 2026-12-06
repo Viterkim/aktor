@@ -1,6 +1,6 @@
 use super::options;
 use aktor::{
-    AktorData, AktorHooks, AktorReady, AktorServe, AktorWorkerContract,
+    AktorData, AktorHooks, AktorServe, AktorWorkerContract,
     data::{DataError, Reader, Writer},
     dispatch::DataCodec,
     worker::{self, Options},
@@ -67,15 +67,6 @@ export function fail_transport() {
     globalThis.proofWorkers.at(-1).dispatchEvent(new ErrorEvent('error', { message: 'transport probe' }));
 }
 
-export function retained_owner() {
-    const worker = globalThis.proofWorkers.at(-1);
-    return worker.proofTerminated !== true && !worker.proofEvents.includes('retained_drop');
-}
-
-export function note_retained_drop() {
-    postMessage({ proof: 'retained_drop' });
-}
-
 export function transport_released() {
     const worker = globalThis.proofWorkers.at(-1);
     return worker.onmessage === null && worker.onerror === null;
@@ -125,13 +116,40 @@ extern "C" {
     pub fn proof_event(name: &str) -> js_sys::Promise;
     pub fn fail_transport();
     fn release_worker();
-    fn retained_owner() -> bool;
-    fn note_retained_drop();
     fn transport_released() -> bool;
     pub fn shutdown_started() -> bool;
     fn break_post();
     fn restore_post();
     fn break_worker_posts(count: u32);
+}
+
+// A JsValue isn't Send so it can't sit below other errors, keep what the throw said as text
+#[derive(ErFormat)]
+pub struct JsThrown {
+    pub message: Option<String>,
+}
+impl From<JsValue> for JsThrown {
+    fn from(thrown: JsValue) -> Self {
+        let message = match thrown.dyn_into::<js_sys::Error>() {
+            Ok(error) => Some(error.to_string().into()),
+            Err(thrown) => thrown.as_string(),
+        };
+
+        Self { message }
+    }
+}
+
+#[derive(Er)]
+pub struct ProofEventErr {
+    pub name: &'static str,
+    pub thrown: JsThrown,
+}
+pub async fn wait_for_proof(name: &'static str) -> ErResult<(), ProofEventErr> {
+    wasm_bindgen_futures::JsFuture::from(proof_event(name))
+        .await
+        .er_val(|thrown| (name, thrown))?;
+
+    Ok(())
 }
 
 struct ClosingInput;
@@ -150,15 +168,23 @@ impl AktorData for ClosingInput {
 
 #[wasm_bindgen]
 pub async fn serialization_shutdown_check(url: String) -> Result<bool, JsValue> {
+    Ok(serialization_shutdown(&url).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct SerializationShutdownErr {
+    pub msg: &'static str,
+}
+async fn serialization_shutdown(url: &str) -> ErResult<bool, SerializationShutdownErr> {
     use aktor::{dispatch::Transport, operation::Operation};
 
     let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("serialization shutdown", &url, (), options()),
+        actors: crate::worker_setup::<GroupWorker>("serialization shutdown", url, (), options()),
         grace: std::time::Duration::from_secs(5),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("start serialization shutdown")?;
     let worker = actors.clone();
 
     assert_eq!(worker.outstanding(), (0, 0));
@@ -186,17 +212,16 @@ pub async fn serialization_shutdown_check(url: String) -> Result<bool, JsValue> 
     }
     actors.wait_until_closed().await.into_result().unwrap();
     assert_eq!(worker.outstanding(), (0, 0));
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
     assert!(!report.failed());
 
     let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("posting failure", &url, (), options()),
+        actors: crate::worker_setup::<GroupWorker>("posting failure", url, (), options()),
         grace: std::time::Duration::from_secs(5),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("start posting failure")?;
     let worker = actors.clone();
 
     break_post();
@@ -207,12 +232,12 @@ pub async fn serialization_shutdown_check(url: String) -> Result<bool, JsValue> 
     assert!(actors.wait_until_closed().await.failed());
 
     let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("explicit termination", &url, (), options()),
+        actors: crate::worker_setup::<GroupWorker>("explicit termination", url, (), options()),
         grace: std::time::Duration::from_secs(5),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("start explicit termination")?;
     fail_transport();
 
     let report = actors.wait_until_closed().await;
@@ -263,8 +288,7 @@ async fn stranded(_: &u32, url: String, break_post: bool) -> u32 {
     })
     .await
     .unwrap();
-    role_app.close_now();
-    role_app.wait_until_closed().await.into_result().unwrap();
+    role_app.close_now().await.into_result().unwrap();
 
     if break_post {
         break_worker_posts(1);
@@ -357,10 +381,30 @@ pub async fn closure_check(
     cleanup: bool,
     crash: bool,
 ) -> Result<bool, JsValue> {
+    Ok(gated_closure(&url, bytes, cleanup, crash)
+        .await
+        .er_report()?)
+}
+
+#[derive(Er)]
+pub enum GatedClosureErr {
+    AdmissionTerminated,
+    UnexpectedClose {
+        bytes: bool,
+        cleanup: bool,
+        crash: bool,
+    },
+}
+async fn gated_closure(
+    url: &str,
+    bytes: bool,
+    cleanup: bool,
+    crash: bool,
+) -> ErResult<bool, GatedClosureErr> {
     let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
         actors: crate::worker_setup::<GroupWorker>(
             "gated",
-            &url,
+            url,
             (),
             Options {
                 capacity: if bytes { 2 } else { 1 },
@@ -409,8 +453,7 @@ pub async fn closure_check(
 
     let closing = actors.wait_until_closed();
 
-    actors.close_now();
-    let stopping = actors.wait_until_closed();
+    let stopping = actors.close_now();
     if cleanup {
         while !shutdown_started() {
             gloo_timers::future::TimeoutFuture::new(0).await;
@@ -434,13 +477,14 @@ pub async fn closure_check(
     let report = stopping.await;
 
     if prematurely_finished {
-        return Err(JsValue::from_str("blocked admission terminated the worker"));
+        er_bail!(GatedClosureErr::AdmissionTerminated);
     }
 
     if result.failed() != crash {
-        return Err(JsValue::from_str(&format!(
-            "closure bytes={bytes} cleanup={cleanup} crash={crash}: {result:?}\n{report}"
-        )));
+        let error = GatedClosureErr::unexpected_close(bytes, cleanup, crash)
+            .er_save("closing", result.to_string())
+            .er_save("stopping", report.to_string());
+        er_bail!(error);
     }
     assert_eq!(report.failed(), crash, "{report}");
     Ok(true)
@@ -484,7 +528,7 @@ impl Drop for PendingInit {
 
 #[wasm_bindgen]
 pub async fn start_unready_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<GatedWorker>(options(), |state| {
+    worker::serve_setup::<GatedWorker>(|state| {
         let start = async move || {
             let _pending = PendingInit;
             note_configured();
@@ -504,26 +548,35 @@ pub async fn start_unready_worker() -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub async fn cancel_configured_check(url: String) -> Result<bool, JsValue> {
+    Ok(cancel_configured(&url).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct CancelConfiguredErr {
+    pub msg: &'static str,
+}
+async fn cancel_configured(url: &str) -> ErResult<bool, CancelConfiguredErr> {
     let (parent, _) = aktor::aktor_start(aktor::AktorSetup {
         actors: (),
         grace: Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("start parent")?;
     let (done, report) = tokio::sync::oneshot::channel();
     let starting = aktor::aktor_run(
         &parent,
         aktor::AktorRunnerSetup {
-            actors: crate::worker_setup::<GatedWorker>("gated", &url, 7, options()),
+            actors: crate::worker_setup::<GatedWorker>("gated", url, 7, options()),
             grace: Duration::from_secs(1),
             on_close: move |r| done.send(r).unwrap(),
         },
     );
 
-    wasm_bindgen_futures::JsFuture::from(proof_event("configured")).await?;
-    parent.close_now();
-    let stopped = parent.wait_until_closed().await;
+    wait_for_proof("configured")
+        .await
+        .er("wait for configured worker")?;
+    let stopped = parent.close_now().await;
     assert!(!stopped.failed(), "{stopped}");
     let (error, _) = starting
         .await
@@ -537,6 +590,14 @@ pub async fn cancel_configured_check(url: String) -> Result<bool, JsValue> {
 
 #[wasm_bindgen]
 pub async fn live_sessions_check(url: String) -> Result<bool, JsValue> {
+    Ok(live_sessions(&url).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct LiveSessionsErr {
+    pub msg: &'static str,
+}
+async fn live_sessions(url: &str) -> ErResult<bool, LiveSessionsErr> {
     use futures_util::Stream;
     use std::{
         pin::Pin,
@@ -554,12 +615,12 @@ pub async fn live_sessions_check(url: String) -> Result<bool, JsValue> {
     }
 
     let (group, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<GroupWorker>("sessions", &url),
+        actors: group_setup::<GroupWorker>("sessions", url),
         grace: std::time::Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("start sessions")?;
     let worker = group.clone();
 
     let wake = Arc::new(CountWake(AtomicUsize::new(0)));
@@ -579,14 +640,8 @@ pub async fn live_sessions_check(url: String) -> Result<bool, JsValue> {
     }
 
     assert_eq!(wake.0.load(Ordering::Relaxed), 0);
-    group.close_now();
-    group
-        .wait_until_closed()
-        .await
-        .into_result()
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
-    group.close_now();
-    assert!(!group.wait_until_closed().await.failed());
+    group.close_now().await.into_result().er("close sessions")?;
+    assert!(!group.close_now().await.failed());
     Ok(wake.0.load(Ordering::Relaxed) > 0)
 }
 
@@ -626,15 +681,31 @@ pub async fn start_group_worker(
     wrong_data: bool,
     fail_data: bool,
 ) -> Result<(), JsValue> {
-    let result = if fail_data {
-        worker::serve_setup::<BrokenWorker>(options(), |()| AktorServe {
+    Ok(group_worker(fail_cleanup, wrong_data, fail_data)
+        .await
+        .er_report()?)
+}
+
+#[derive(Er)]
+pub struct GroupWorkerErr {
+    pub fail_cleanup: bool,
+    pub wrong_data: bool,
+    pub fail_data: bool,
+}
+async fn group_worker(
+    fail_cleanup: bool,
+    wrong_data: bool,
+    fail_data: bool,
+) -> ErResult<(), GroupWorkerErr> {
+    let served = if fail_data {
+        worker::serve_setup::<BrokenWorker>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: async |_| Err((BrokenData, String::from("backup folder is read only"))),
             hooks: AktorHooks::NONE,
         })
         .await
     } else if wrong_data {
-        worker::serve_setup::<WrongDataWorker>(options(), |()| AktorServe {
+        worker::serve_setup::<WrongDataWorker>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: async |_| {
                 Err((
@@ -646,7 +717,7 @@ pub async fn start_group_worker(
         })
         .await
     } else {
-        worker::serve_setup::<GroupWorker>(options(), |()| AktorServe {
+        worker::serve_setup::<GroupWorker>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: async move |_| {
                 note_cleanup();
@@ -669,14 +740,19 @@ pub async fn start_group_worker(
         })
         .await
     };
-    result?;
+
+    if let Err(report) = served {
+        er_bail!(
+            GroupWorkerErr::new(fail_cleanup, wrong_data, fail_data).er_save("report", report)
+        );
+    }
 
     Ok(())
 }
 
 #[wasm_bindgen]
 pub async fn start_role_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<RoleWorker>(options(), |()| AktorServe {
+    worker::serve_setup::<RoleWorker>(|()| AktorServe {
         start: aktor::AktorStart::Ready(async || 17u32),
         end: (),
         hooks: AktorHooks::NONE,
@@ -688,46 +764,46 @@ pub async fn start_role_worker() -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub async fn registration_check(url: String, other: bool) -> Result<String, JsValue> {
+    Ok(registration(&url, other).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct RegistrationErr {
+    pub msg: &'static str,
+}
+async fn registration(url: &str, other: bool) -> ErResult<String, RegistrationErr> {
     if other {
         let (group, _) = aktor::aktor_start(aktor::AktorSetup {
-            actors: crate::worker_setup::<RoleWorker>("other", &url, (), options()),
+            actors: crate::worker_setup::<RoleWorker>("other", url, (), options()),
             grace: std::time::Duration::from_secs(1),
             on_close: |_| {},
         })
         .await
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
+        .er("start other")?;
         let actor = group.clone();
 
         let output = other_operation(&actor).await;
 
-        group.close_now();
-        group
-            .wait_until_closed()
-            .await
-            .into_result()
-            .map_err(|(_, report)| JsValue::from_str(&report))?;
-        group.close_now();
-        assert!(!group.wait_until_closed().await.failed());
-        return serde_json::to_string(&output)
-            .map_err(|error| JsValue::from_str(&error.to_string()));
+        group.close_now().await.into_result().er("close other")?;
+        assert!(!group.close_now().await.failed());
+        return serde_json::to_string(&output).er("encode output");
     }
 
     let opened = match aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<GroupWorker>("registration", &url),
+        actors: group_setup::<GroupWorker>("registration", url),
         grace: std::time::Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
     {
         Ok((group, opened)) => {
-            group.close_now();
-            assert!(!group.wait_until_closed().await.failed());
+            assert!(!group.close_now().await.failed());
             Ok(opened)
         }
         Err(error) => Err(error),
     };
     let result = crate::browser::startup(opened, |error| serde_json::json!(error));
-    serde_json::to_string(&result).map_err(|error| JsValue::from_str(&error.to_string()))
+    serde_json::to_string(&result).er("encode startup")
 }
 
 #[derive(Serialize)]
@@ -743,14 +819,20 @@ struct Check {
 
 #[wasm_bindgen]
 pub async fn group_check(url: String, mode: u32) -> Result<String, JsValue> {
-    if mode == 7 {
+    let check = if mode == 7 {
         group_check_with::<BrokenWorker>(url, mode).await
     } else {
         group_check_with::<GroupWorker>(url, mode).await
-    }
+    };
+
+    Ok(check.er_report()?)
 }
 
-async fn group_check_with<C>(url: String, mode: u32) -> Result<String, JsValue>
+#[derive(Er)]
+pub struct GroupCheckErr {
+    pub msg: &'static str,
+}
+async fn group_check_with<C>(url: String, mode: u32) -> ErResult<String, GroupCheckErr>
 where
     C: AktorWorkerContract<State = u32, Role = (), Ready = (), Config = ()>,
 {
@@ -786,9 +868,13 @@ where
                 ordinary_error: None,
                 deferred_reply_safe: None,
             })
-            .map_err(|error| JsValue::from_str(&error.to_string()));
+            .er("encode build failure");
         }
-        Err((_, report)) => return Err(JsValue::from_str(&report)),
+        // C's start error has no Send bound to go below ours, the report carries it
+        Err((_, report)) => {
+            let error = GroupCheckErr::new("start group");
+            er_bail!(error.er_save("report", report))
+        }
     };
     let (storage, audio) = (group.0.clone(), group.1.clone());
     let control = &group;
@@ -868,8 +954,7 @@ where
     };
     let report = tokio::select! {
         _ = work => {
-            group.close_now();
-            group.wait_until_closed().await
+            group.close_now().await
         },
         report = group.wait_until_closed() => report,
     };
@@ -897,17 +982,23 @@ where
         ordinary_error: Some(ordinary_error.get()),
         deferred_reply_safe: Some(deferred_reply_safe),
     })
-    .map_err(|error| JsValue::from_str(&error.to_string()))
+    .er("encode check")
 }
 
 #[wasm_bindgen]
 pub async fn group_listener_check(url: String) -> Result<bool, JsValue> {
+    Ok(group_listener(&url).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct GroupListenerErr;
+async fn group_listener(url: &str) -> ErResult<bool, GroupListenerErr> {
     let (notified, callback) = tokio::sync::oneshot::channel();
     let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
         actors: (
             crate::worker_setup::<GroupWorker>(
                 "storage",
-                &url,
+                url,
                 (),
                 Options {
                     capacity: 1,
@@ -979,14 +1070,14 @@ pub async fn group_listener_check(url: String) -> Result<bool, JsValue> {
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
 
     assert!(sending.as_mut().poll(&mut context).is_pending());
-    actors.close_now();
+    let closing = actors.close_now();
 
     assert!(sending.as_mut().now_or_never().is_none());
 
     drop(sending);
     drop(occupied);
 
-    let report = actors.wait_until_closed().await;
+    let report = closing.await;
     callback.await.unwrap();
     assert_eq!(
         actors.wait_until_closed().await.to_string(),
@@ -999,11 +1090,10 @@ pub async fn group_listener_check(url: String) -> Result<bool, JsValue> {
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er(())?;
     let _audio = plain.clone();
     let closing = plain.wait_until_closed();
-    plain.close_now();
-    let shutdown = plain.wait_until_closed();
+    let shutdown = plain.close_now();
 
     assert!(!closing.await.failed());
     assert!(!shutdown.await.failed());
@@ -1013,6 +1103,12 @@ pub async fn group_listener_check(url: String) -> Result<bool, JsValue> {
 
 #[wasm_bindgen]
 pub async fn group_startup_check(url: String, mode: u32) -> Result<bool, JsValue> {
+    Ok(group_startup(url, mode).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct GroupStartupErr;
+async fn group_startup(url: String, mode: u32) -> ErResult<bool, GroupStartupErr> {
     let (notified, mut callback) = tokio::sync::oneshot::channel();
 
     let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
@@ -1023,7 +1119,7 @@ pub async fn group_startup_check(url: String, mode: u32) -> Result<bool, JsValue
         },
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er(())?;
     let audio = actors.clone();
 
     let mut storage_options = options();
@@ -1057,8 +1153,7 @@ pub async fn group_startup_check(url: String, mode: u32) -> Result<bool, JsValue
 
     let typed_data = mode != 1
         || matches!(&failed, aktor::AktorStartError::Initializer { error: data, .. } if data.code == 23);
-    actors.close_now();
-    let stopped = actors.wait_until_closed().await;
+    let stopped = actors.close_now().await;
     callback.await.unwrap();
 
     let incompatible = mode != 2 || report.contains("WorkerCause::Build");
@@ -1107,7 +1202,7 @@ pub async fn start_registration_worker(signature: bool) -> Result<(), JsValue> {
             >,
         R,
     >() -> Result<(), String> {
-        worker::serve_setup::<C>(options(), |()| AktorServe {
+        worker::serve_setup::<C>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: (),
             hooks: AktorHooks::NONE,
@@ -1126,7 +1221,7 @@ pub async fn start_registration_worker(signature: bool) -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub async fn typed_setup_failed() -> Result<(), JsValue> {
-    worker::serve_setup::<GroupWorker>(options(), |()| AktorServe {
+    worker::serve_setup::<GroupWorker>(|()| AktorServe {
         start: aktor::AktorStart::Try(async || {
             Err::<u32, _>((
                 CleanupData {
@@ -1181,11 +1276,6 @@ impl AktorWorkerContract for GroupWorker {
 
 #[wasm_bindgen]
 pub async fn start_group_setup_worker(mode: String) -> Result<(), JsValue> {
-    let mut transport = options();
-    if mode == "limits" {
-        transport.capacity = usize::MAX;
-    }
-
     let mut hooks = aktor::AktorHooks::NONE;
     if mode == "interval" {
         hooks.intervals.push(aktor::AktorInterval::new(
@@ -1193,7 +1283,7 @@ pub async fn start_group_setup_worker(mode: String) -> Result<(), JsValue> {
             async |_: &mut u32| {},
         ));
     }
-    worker::serve_setup::<GroupWorker>(transport, move |()| AktorServe {
+    worker::serve_setup::<GroupWorker>(move |()| AktorServe {
         start: aktor::AktorStart::Try(async move || {
             if mode == "crash" {
                 crash_initializer();
@@ -1232,7 +1322,21 @@ pub async fn worker_failure_check(
     prepared: bool,
     same_worker: bool,
 ) -> Result<bool, JsValue> {
-    let primary = managed_worker("primary", &url, prepared);
+    Ok(worker_failure(&url, prepared, same_worker)
+        .await
+        .er_report()?)
+}
+
+#[derive(Er)]
+pub struct WorkerFailureErr {
+    pub same_worker: bool,
+}
+async fn worker_failure(
+    url: &str,
+    prepared: bool,
+    same_worker: bool,
+) -> ErResult<bool, WorkerFailureErr> {
+    let primary = managed_worker("primary", url, prepared);
     if same_worker {
         let (app, _) = aktor::aktor_start(aktor::AktorSetup {
             actors: primary,
@@ -1240,25 +1344,27 @@ pub async fn worker_failure_check(
             on_close: |_| {},
         })
         .await
-        .unwrap();
-        return failed_call(&app, &app, &app).await;
+        .er(same_worker)?;
+        failed_call(&app, &app, &app).await;
+        return Ok(true);
     }
 
     let (app, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: (primary, managed_worker("secondary", &url, prepared)),
+        actors: (primary, managed_worker("secondary", url, prepared)),
         grace: Duration::from_millis(100),
         on_close: |_| {},
     })
     .await
-    .unwrap();
-    failed_call(&app, &app.0, &app.1).await
+    .er(same_worker)?;
+    failed_call(&app, &app.0, &app.1).await;
+    Ok(true)
 }
 
 async fn failed_call<H>(
     group: &aktor::AktorStarted<H, aktor::AktorGroup>,
     primary: &worker::Worker<GroupWorker>,
     draining: &worker::Worker<GroupWorker>,
-) -> Result<bool, JsValue> {
+) {
     let mut reply = operation(draining, 10).send().await;
 
     while !draining.executing() {
@@ -1276,8 +1382,7 @@ async fn failed_call<H>(
     assert!(rejection.now_or_never().is_none());
     release_gate();
 
-    group.close_now();
-    let report = group.wait_until_closed().await;
+    let report = group.close_now().await;
 
     assert_eq!(
         report
@@ -1307,7 +1412,6 @@ async fn failed_call<H>(
         report.to_string()
     );
     drop(reply);
-    Ok(true)
 }
 
 thread_local! {
@@ -1375,8 +1479,7 @@ pub async fn deferred_reply_check(url: String, drop_worker: bool) -> Result<bool
     };
     drop(worker);
 
-    group.close_now();
-    let published = group.wait_until_closed().await;
+    let published = group.close_now().await;
     assert!(published.failed(), "{published}");
 
     assert!(reply.try_take().is_none());
@@ -1392,23 +1495,31 @@ pub async fn deferred_reply_check(url: String, drop_worker: bool) -> Result<bool
 
 #[wasm_bindgen]
 pub async fn optional_worker_check(url: String, crash: bool) -> Result<bool, JsValue> {
+    Ok(optional_worker(&url, crash).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct OptionalWorkerErr {
+    pub msg: &'static str,
+}
+async fn optional_worker(url: &str, crash: bool) -> ErResult<bool, OptionalWorkerErr> {
     let (parent, _) = aktor::aktor_start(aktor::AktorSetup {
         actors: (),
         grace: Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("start parent")?;
     let (app, _) = aktor::aktor_run(
         &parent,
         aktor::AktorRunnerSetup {
-            actors: runner_worker("archive", &url, options()),
+            actors: runner_worker("archive", url, options()),
             grace: Duration::from_secs(1),
             on_close: |_| {},
         },
     )
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er("run archive")?;
     let owner = app;
     if crash {
         assert!(matches!(
@@ -1419,183 +1530,14 @@ pub async fn optional_worker_check(url: String, crash: bool) -> Result<bool, JsV
         assert_eq!(operation(&owner, 0).await.unwrap(), Err(InvalidMode(0)));
     }
 
-    owner.close_now();
-    let report = owner.wait_until_closed().await;
+    let report = owner.close_now().await;
     assert_eq!(
         report.failed(),
         crash || url.contains("fail_cleanup=true"),
         "{report}"
     );
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().unwrap();
+    parent.close_now().await.into_result().unwrap();
     Ok(true)
-}
-
-#[derive(AktorData)]
-struct TrapOnDrop;
-struct TrapWorker;
-impl AktorWorkerContract for TrapWorker {
-    type State = u32;
-    type Role = ();
-    type Config = ();
-    type Ready = ();
-    type StartError = TrapOnDrop;
-    type EndError = TrapOnDrop;
-}
-
-impl Drop for TrapOnDrop {
-    fn drop(&mut self) {
-        panic!("cleanup error destructor");
-    }
-}
-
-struct RetainedGuard;
-impl Drop for RetainedGuard {
-    fn drop(&mut self) {
-        note_retained_drop();
-    }
-}
-
-const ROLLBACK_REPORT: &str = "Setup rollback finished\n`- storage rollback diagnostic";
-
-struct BrokenReadyWorker;
-impl AktorWorkerContract for BrokenReadyWorker {
-    type State = u32;
-    type Role = ();
-    type Config = ();
-    type Ready = BrokenData;
-    type StartError = core::convert::Infallible;
-    type EndError = core::convert::Infallible;
-}
-
-struct UnconfirmedWorker;
-impl AktorWorkerContract for UnconfirmedWorker {
-    type State = u32;
-    type Role = ();
-    type Config = ();
-    type Ready = ();
-    type StartError = u32;
-    type EndError = String;
-}
-
-#[wasm_bindgen]
-pub async fn start_unconfirmed_worker(mode: u8) -> Result<(), JsValue> {
-    if mode == 7 {
-        worker::serve_setup::<TrapWorker>(options(), |()| AktorServe {
-            start: aktor::AktorStart::Ready(async || 0u32),
-            end: async |_| Err((TrapOnDrop, String::from("database flush failed"))),
-            hooks: AktorHooks::NONE,
-        })
-        .await?;
-
-        return Ok(());
-    }
-    if mode == 6 {
-        worker::serve_setup::<BrokenReadyWorker>(options(), |()| AktorServe {
-            start: aktor::AktorStart::Ready(async || AktorReady {
-                state: 0u32,
-                ready: BrokenData,
-            }),
-            end: async |_: u32| {
-                wasm_bindgen_futures::JsFuture::from(gate()).await.unwrap();
-            },
-            hooks: AktorHooks::NONE,
-        })
-        .await?;
-
-        return Ok(());
-    }
-
-    worker::serve_setup::<UnconfirmedWorker>(options(), move |()| AktorServe {
-        start: aktor::AktorStart::Try(async move || {
-            if matches!(mode, 0 | 1 | 5) {
-                let guard = RetainedGuard;
-                return Err(worker::ServeFailure::Pending {
-                    error: u32::from(mode),
-                    report: String::from(if mode == 5 {
-                        "rollback pending"
-                    } else {
-                        "setup still owns work"
-                    }),
-                    finish: Box::pin(async move {
-                        let _guard = guard;
-                        if mode != 5 {
-                            core::future::pending::<()>().await;
-                        }
-                        wasm_bindgen_futures::JsFuture::from(gate()).await.unwrap();
-                        break_worker_posts(2);
-                        Err((String::from("storage close"), ROLLBACK_REPORT.to_owned()))
-                    }),
-                });
-            }
-            Ok(0_u32)
-        }),
-        end: async move |_: u32| {
-            if mode == 8 {
-                return Err(worker::ServeFailure::Pending {
-                    error: String::from("flush failed"),
-                    report: String::from("flush failed"),
-                    finish: Box::pin(async {
-                        break_worker_posts(2);
-                        Err((String::from("storage close"), ROLLBACK_REPORT.to_owned()))
-                    }),
-                });
-            }
-            if mode == 4 || mode < 3 {
-                if mode == 4 {
-                    break_worker_posts(1);
-                }
-                let guard = RetainedGuard;
-                return Err(worker::ServeFailure::Pending {
-                    error: format!("cleanup {mode}"),
-                    report: String::from("cleanup still owns work"),
-                    finish: Box::pin(async move {
-                        let _guard = guard;
-                        if mode < 3 {
-                            core::future::pending::<()>().await;
-                        }
-                        wasm_bindgen_futures::JsFuture::from(cleanup_gate())
-                            .await
-                            .unwrap();
-                        Ok(())
-                    }),
-                });
-            }
-            wasm_bindgen_futures::JsFuture::from(cleanup_gate())
-                .await
-                .unwrap();
-            Ok(())
-        },
-        hooks: AktorHooks::NONE,
-    })
-    .await?;
-
-    Ok(())
-}
-
-#[wasm_bindgen]
-pub async fn release_notifications_check(url: String) {
-    let worker = group_setup::<UnconfirmedWorker>("writer", &format!("{url}?unconfirmed=8"));
-    let (app, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: worker,
-        grace: Duration::from_secs(2),
-        on_close: |_| {},
-    })
-    .await
-    .unwrap();
-    app.close_now();
-    let report = app.wait_until_closed().await;
-    let text = report.to_string();
-    assert_eq!(
-        text.matches("storage rollback diagnostic").count(),
-        1,
-        "{text}"
-    );
-    assert!(
-        text.contains("cleanup notification failed at post 1")
-            && text.contains("cleanup notification failed at post 2"),
-        "{text}"
-    );
 }
 
 async fn leave_unready(url: &str) {
@@ -1652,8 +1594,7 @@ async fn leave_queued(url: &str, fail_output: bool) {
     };
     let queued = operation(&worker, 7).send().await;
 
-    group.close_now();
-    let stopping = group.wait_until_closed();
+    let stopping = group.close_now();
     assert!(group.wait_until_closed().now_or_never().is_none());
     release_worker();
 
@@ -1690,13 +1631,19 @@ where
 
 #[wasm_bindgen]
 pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
+    Ok(optional_group(&url).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct OptionalGroupErr;
+async fn optional_group(url: &str) -> ErResult<bool, OptionalGroupErr> {
     let (parent, _) = aktor::aktor_start(aktor::AktorSetup {
         actors: (),
         grace: Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| JsValue::from_str(&report))?;
+    .er(())?;
     use aktor::*;
 
     let setup = group_setup::<GroupWorker>;
@@ -1729,8 +1676,7 @@ pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
         } else {
             fail_transport();
         }
-        started.close_now();
-        assert!(started.wait_until_closed().await.failed());
+        assert!(started.close_now().await.failed());
     }
 
     let [earlier, later] = ["earlier", "later"].map(|name| {
@@ -1750,14 +1696,13 @@ pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
     )
     .await
     .unwrap();
-    let admitted = operation(&started.0, 2).send().await.unwrap();
-    let later = operation(&started.1, 2).send().await.unwrap();
+    let admitted = operation(&started.0, 2).send().await;
+    let later = operation(&started.1, 2).send().await;
     let mut waiting = core::pin::pin!(async { operation(&started.0, 9).await });
     assert!(waiting.as_mut().now_or_never().is_none());
 
-    started.close_now();
     let (admitted, waiting, _, report) =
-        futures_util::join!(admitted, waiting, later, started.wait_until_closed());
+        futures_util::join!(admitted, waiting, later, started.close_now());
     assert_eq!(admitted, Err(AktorRunnerEnded));
     assert_eq!(waiting, Err(AktorRunnerEnded));
     assert!(
@@ -1767,7 +1712,6 @@ pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
     );
 
     for (query, expected) in [
-        ("limits", "InvalidCapacity"),
         ("interval", "ZeroInterval"),
         ("crash", "entered worker initializer"),
     ] {
@@ -1843,9 +1787,7 @@ pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
     )
     .await
     .unwrap();
-    replacement.close_now();
-    assert!(!replacement.wait_until_closed().await.failed());
-    release_notifications_check(url.clone()).await;
+    assert!(!replacement.close_now().await.failed());
 
     let typed_program = format!("{configured}&mode=typed_error");
     let mut turso = setup("turso", &typed_program);
@@ -1866,27 +1808,37 @@ pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
     );
     assert!(report.contains("wrong storage key"));
 
-    leave_unready(&url).await;
-    leave_queued(&url, false).await;
-    leave_queued(&url, true).await;
+    leave_unready(url).await;
+    leave_queued(url, false).await;
+    leave_queued(url, true).await;
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().unwrap();
+    parent.close_now().await.into_result().unwrap();
     Ok(true)
 }
 
 #[wasm_bindgen]
 pub async fn incompatible_owner_check(url: String, startup: bool) -> Result<bool, JsValue> {
+    Ok(incompatible_owner(&url, startup).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct IncompatibleOwnerErr {
+    pub msg: &'static str,
+}
+async fn incompatible_owner(url: &str, startup: bool) -> ErResult<bool, IncompatibleOwnerErr> {
     let opening = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<WrongDataWorker>("preflight", &url),
+        actors: group_setup::<WrongDataWorker>("preflight", url),
         grace: Duration::from_secs(1),
         on_close: |_| {},
     });
     if startup {
-        wasm_bindgen_futures::JsFuture::from(proof_event("configured")).await?;
+        wait_for_proof("configured").await.er("configured event")?;
         release_worker();
     }
-    let (error, report) = opening.await.err().unwrap();
+
+    let Err((error, report)) = opening.await else {
+        er_bail!("a worker with the wrong build started");
+    };
     Ok(matches!(error, aktor::AktorStartError::Failed) && report.contains("WorkerCause::Build"))
 }
 
@@ -1902,7 +1854,7 @@ impl AktorWorkerContract for RejectedWorker {
 
 #[wasm_bindgen]
 pub async fn start_rejected_worker() -> Result<(), JsValue> {
-    let rejected = worker::serve_setup::<RejectedWorker>(options(), |()| AktorServe {
+    let rejected = worker::serve_setup::<RejectedWorker>(|()| AktorServe {
         start: aktor::AktorStart::Try(async || {
             Err::<u32, _>((
                 (),
@@ -1916,14 +1868,29 @@ pub async fn start_rejected_worker() -> Result<(), JsValue> {
     .expect_err("initializer rejected");
 
     if rejected.matches("storage rollback diagnostic").count() != 1 {
-        return Err(JsValue::from_str(&rejected));
+        return Err(rejected.into());
     }
     Ok(())
 }
 
 #[wasm_bindgen]
 pub async fn start_raw_unready_worker() -> Result<(), JsValue> {
+    Ok(raw_unready_worker().await.er_report()?)
+}
+
+#[derive(Er)]
+pub enum RawUnreadyErr {
+    Gate(JsThrown),
+    Serve,
+}
+async fn raw_unready_worker() -> ErResult<(), RawUnreadyErr> {
     note_configured();
-    wasm_bindgen_futures::JsFuture::from(gate()).await?;
-    start_group_worker(false, false, false).await
+    wasm_bindgen_futures::JsFuture::from(gate())
+        .await
+        .er_val(|thrown| RawUnreadyErr::Gate(thrown.into()))?;
+
+    group_worker(false, false, false)
+        .await
+        .er(|| RawUnreadyErr::Serve)?;
+    Ok(())
 }

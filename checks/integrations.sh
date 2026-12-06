@@ -2,6 +2,9 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+# rustc hits an incremental ICE on these builds, a full build every time is the cheap fix.
+export CARGO_INCREMENTAL=0
+
 cargo +1.95.0 test --manifest-path integrations/Cargo.toml
 cargo test --manifest-path integrations/Cargo.toml
 

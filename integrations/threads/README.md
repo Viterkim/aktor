@@ -11,7 +11,7 @@ async fn process(state: &mut Processor, bytes: Vec<u8>) -> Vec<u8> {
 let bytes = process(&processor, bytes).await.er(())?;
 ```
 
-Calling `process` returns a delivery result around `Vec<u8>`. With the `wasm_threads` feature, point `AktorKind::BrowserThread("/pkg/app.js", AktorStuck::Kill)` at your `wasm-bindgen` module. Args, results and setup closures need `Send`, while the actor's state can still hold `Rc` and JS objects created on that worker.
+Calling `process` returns a delivery result around `Vec<u8>`. With the `wasm_threads` feature, point `AktorKind::BrowserThread { stuck: AktorStuck::Kill, program: "/pkg/app.js".into() }` at your `wasm-bindgen` module. Args, results and setup closures need `Send`, while the actor's state can still hold `Rc` and JS objects created on that worker.
 
 Because workers share globals too, single threaded SQLite will break here even with one connection per actor (use `BrowserWebWorker` when a worker needs its own memory).
 

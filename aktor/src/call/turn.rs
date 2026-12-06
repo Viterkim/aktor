@@ -4,6 +4,7 @@ use core::{
 };
 use std::sync::{Arc, Weak};
 
+#[cfg(aktor_main_turn)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReplyStatus {
     Waiting,
@@ -14,17 +15,11 @@ pub enum ReplyStatus {
 #[derive(Default)]
 pub struct DeadCall {
     wake: Option<Arc<Waker>>,
-    #[cfg(any(
-        aktor_dedicated,
-        all(target_family = "wasm", feature = "wasm_browser_workers")
-    ))]
+    #[cfg(aktor_shared_group)]
     closing: Closing,
 }
 
-#[cfg(any(
-    aktor_dedicated,
-    all(target_family = "wasm", feature = "wasm_browser_workers")
-))]
+#[cfg(aktor_shared_group)]
 #[derive(Default)]
 enum Closing {
     #[default]
@@ -36,17 +31,11 @@ enum Closing {
 #[derive(Default)]
 pub struct Turn {
     waits: Vec<Weak<Waker>>,
-    #[cfg(any(
-        aktor_dedicated,
-        all(target_family = "wasm", feature = "wasm_browser_workers")
-    ))]
+    #[cfg(aktor_shared_group)]
     loss: Loss,
 }
 
-#[cfg(any(
-    aktor_dedicated,
-    all(target_family = "wasm", feature = "wasm_browser_workers")
-))]
+#[cfg(aktor_shared_group)]
 #[derive(Default)]
 enum Loss {
     #[default]
@@ -79,10 +68,7 @@ impl DeadCall {
         });
         Poll::Pending
     }
-    #[cfg(any(
-        aktor_dedicated,
-        all(target_family = "wasm", feature = "wasm_browser_workers")
-    ))]
+    #[cfg(aktor_shared_group)]
     pub fn pending_in_group<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -108,10 +94,7 @@ impl DeadCall {
         self.pending(cx)
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        all(target_family = "wasm", feature = "wasm_browser_workers")
-    ))]
+    #[cfg(aktor_shared_group)]
     pub fn waiting_in_group<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -124,10 +107,7 @@ impl DeadCall {
         Poll::Pending
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        all(target_family = "wasm", feature = "wasm_browser_workers")
-    ))]
+    #[cfg(aktor_shared_group)]
     pub fn runner_closed(&mut self, cx: &mut Context<'_>, group: &crate::AktorKillSwitch) -> bool {
         if let Closing::Unchecked = self.closing {
             self.closing = Closing::Waiting(Box::pin(group.completion()));
@@ -147,6 +127,7 @@ impl DeadCall {
 }
 
 impl Turn {
+    #[cfg(any(aktor_main_turn, aktor_shared_group, feature = "local"))]
     fn poll<T>(&mut self, call: impl FnOnce() -> Poll<T>) -> Poll<T> {
         struct Restore<'a>(&'a mut Turn, Option<Turn>);
         impl Drop for Restore<'_> {
@@ -169,6 +150,7 @@ impl Turn {
         not(target_family = "wasm")
     ),
     feature = "bevy",
+    feature = "local",
     all(
         feature = "wasm_browser_worker_server",
         target_family = "wasm",
@@ -204,13 +186,7 @@ pub fn poll_turn<F: core::future::Future>(
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(target_family = "wasm", feature = "wasm_browser_workers")
-))]
+#[cfg(aktor_shared_group)]
 pub fn poll_answer<T>(poll: impl FnOnce() -> Poll<T>) -> Poll<Option<T>> {
     let mut turn = Turn {
         waits: Vec::new(),

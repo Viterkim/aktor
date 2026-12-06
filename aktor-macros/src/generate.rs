@@ -223,7 +223,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
     // Docs instead of an allow, so `forbid(missing_docs)` crates can use `pub` functions too.
     let module_docs = format!(
-        "More ways to call `{}`, like `.latest()` and test handlers.",
+        "Call helpers for `{}`.",
         function
             .signature
             .ident

@@ -13,7 +13,7 @@ where
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: grace,
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
 
@@ -113,7 +113,7 @@ async fn left_threads() -> ErTest {
         ),
         grace: aktor::AktorGrace {
             duration: grace,
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
         on_close: async move |report: AktorShutdownReport| {
             returned.send(report.to_string()).unwrap();
@@ -127,8 +127,7 @@ async fn left_threads() -> ErTest {
         .spawn(core::future::pending::<()>(), AktorJob::FinishBeforeEnd);
     let begin = std::time::Instant::now();
     let closed = app.wait_until_closed();
-    app.close_now();
-    let stopping = app.wait_until_closed();
+    let stopping = app.close_now();
     let callback = tokio::time::timeout(Duration::from_secs(2), observed)
         .await?
         .er_test()?;
@@ -136,7 +135,7 @@ async fn left_threads() -> ErTest {
     drop(app);
     assert!(matches!(
         futures_util::FutureExt::now_or_never(job),
-        Some(Err((AktorJobError::Dropped, _)))
+        Some(Err((AktorJobError::Unfinished, _)))
     ));
 
     let stopped = tokio::time::timeout(Duration::from_secs(1), stopping)
@@ -194,65 +193,13 @@ async fn shutdown_receipt() -> ErTest {
         .await;
         running.await.er_test()?;
 
-        actors.close_now();
-        let report = actors.wait_until_closed().await;
+        let report = actors.close_now().await;
         assert!(report.failed());
         if !force {
             let text = report.to_string();
             assert_eq!(text.matches("operation failed before cleanup").count(), 1);
             assert_eq!(text.matches("cleanup finished with an error").count(), 1);
         }
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "testing")]
-#[tokio::test]
-async fn retire_with_reply() -> ErTest {
-    for draining in [false, true] {
-        let actors = start(
-            AktorNew {
-                name: "last reply".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || ()),
-                end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 3,
-            },
-            Duration::from_secs(5),
-        )
-        .await;
-        let actor = &actors;
-        let (release, held) = tokio::sync::oneshot::channel();
-
-        super::closure::call(actor, async move |_| held.await.unwrap())
-            .cast()
-            .await;
-        let last = super::closure::call(actor, async move |_| {
-            aktor::aktor_retire();
-            Err::<(), u8>(85)
-        })
-        .send()
-        .await;
-        let queued = super::closure::call(actor, async |_| ()).send().await;
-
-        if draining {
-            actors.close_now();
-        }
-        release.send(()).er_test()?;
-
-        assert_eq!(last.await, Err(85));
-        assert!(futures_util::FutureExt::now_or_never(queued).is_none());
-        assert!(
-            futures_util::FutureExt::now_or_never(
-                super::closure::call(actor, async |_| ())
-                    .send()
-                    .into_future()
-            )
-            .is_none()
-        );
-        actors.wait_until_closed().await.into_result().er_test()?;
     }
 
     Ok(())

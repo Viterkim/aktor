@@ -11,12 +11,15 @@ use core::future::Future;
 use er::*;
 use tokio::sync::oneshot;
 
+/// No receipt means the member never launched. Its owner is as gone as one that dropped the
+/// value, so both say `OwnerGone`.
 pub fn opened<H, R, E: 'static>(
-    (handle, mut receipt): (H, oneshot::Receiver<R>),
+    (handle, receipt): (H, Option<oneshot::Receiver<R>>),
 ) -> Result<(H, R), StartFailure<E>> {
-    let value = receipt
-        .try_recv()
-        .er(|| crate::setup::LaunchError::new(AktorStartReason::OwnerGone))?;
+    let gone = || crate::setup::LaunchError::new(AktorStartReason::OwnerGone);
+    let mut receipt = receipt.er(gone)?;
+    let value = receipt.try_recv().er(gone)?;
+
     Ok((handle, value))
 }
 
@@ -42,7 +45,7 @@ macro_rules! initializer {
             type Membership = AktorGroupMember;
             type Group = AktorGroup;
             type Handles = crate::$handle<S>;
-            type Pending = (Self::Handles, oneshot::Receiver<R>);
+            type Pending = (Self::Handles, Option<oneshot::Receiver<R>>);
             type Opened = R;
             type Error = IE;
         }
@@ -86,7 +89,7 @@ macro_rules! initializer {
             }
 
             fn closed(_: GroupCreation, name: &str, group: &AktorGroup) -> <Self as Member>::Pending {
-                (($closed)(group, name), oneshot::channel().1)
+                (($closed)(group, name), None)
             }
 
             fn launch(self, context: AktorStartContext<AktorGroup>, inputs: Args) -> AktorLaunch<Self> {
@@ -105,7 +108,7 @@ macro_rules! initializer {
                     capacity: self.capacity,
                 };
                 let (handle, ready, owners) = Launch::launch(setup, context, ())?;
-                Ok(((handle, receipt), ready, owners))
+                Ok(((handle, Some(receipt)), ready, owners))
             }
         }
     };

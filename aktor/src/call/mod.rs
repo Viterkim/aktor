@@ -19,15 +19,34 @@ mod local;
 #[cfg(aktor_dedicated)]
 mod native;
 mod request;
+#[cfg(feature = "remote")]
 mod retry;
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 mod task;
 
-pub use request::{CastRequest, RetryRequest, SendRequest, TimeoutRequest};
+#[cfg(feature = "remote")]
+pub use request::RetryRequest;
+pub use request::{CastRequest, SendRequest, TimeoutRequest};
+#[cfg(feature = "remote")]
 pub use retry::Retried;
 
+// Resolve the feature on aktor, where generated code gets the retry trait.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(feature = "remote")]
+macro_rules! __aktor_remote {
+    ($($item:item)*) => { $($item)* };
+}
+
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(feature = "remote"))]
+macro_rules! __aktor_remote {
+    ($($item:item)*) => {};
+}
+
 use crate::{latest::Factory, operation::Operation};
-use core::future::{Future, IntoFuture};
+use core::future::IntoFuture;
 
 /// The call returned by an #[aktor] function. Use `.into_future()` to pin or poll it yourself.
 #[must_use = "await the call, send it, or make a latest session"]

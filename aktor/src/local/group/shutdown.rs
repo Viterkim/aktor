@@ -14,6 +14,7 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
         .control
         .deadline
         .get()
+        .map(|deadlines| deadlines.close)
         .unwrap_or_else(|| Clock::deadline(Duration::ZERO));
     let changed = kill.control.changed.listen();
 
@@ -156,7 +157,7 @@ fn record_drop<Clock: AktorGroupClock>(
 ) {
     kill.owner_failure(
         actor,
-        er_new!(
+        AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::Actor {
                 id: (),
                 name: name.into(),
@@ -164,8 +165,7 @@ fn record_drop<Clock: AktorGroupClock>(
                 phase: crate::AktorPhase::Drop,
             },
             error
-        )
-        .into(),
+        )),
     );
 }
 

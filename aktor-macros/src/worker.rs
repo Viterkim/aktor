@@ -211,7 +211,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
     // Docs instead of an allow, so `forbid(missing_docs)` crates can use `pub` functions too.
     let module_docs = format!(
-        "More ways to call `{}`, like `.latest()` and test handlers.",
+        "Call helpers for `{}`.",
         function
             .signature
             .ident
@@ -445,6 +445,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             },
             quote! {
 
+                        #[doc(hidden)]
                         #factory_visibility struct #latest_factory;
 
                         impl<#target> #aktor::latest::Factory<#target, #input_type> for #latest_factory
@@ -473,6 +474,17 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
             },
         )
+    });
+    let retry = (options.latest && remote).then(|| quote! {
+        #aktor::__aktor_remote! {
+            impl<#latest_inner: #aktor::call::RetryRequest> #aktor::call::RetryRequest for Sender<#latest_inner> {
+                type Options = #latest_inner::Options;
+
+                fn retry(self, options: Self::Options) -> Self {
+                    Self { inner: #aktor::call::RetryRequest::retry(self.inner, options) }
+                }
+            }
+        }
     });
     let latest_items = match options.latest {
         false => quote! {
@@ -505,14 +517,8 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     #aktor::latest::SendLatest::send(&self.inner, #input_name);
                 }
             }
-            impl<#latest_inner: #aktor::call::RetryRequest> #aktor::call::RetryRequest for Sender<#latest_inner> {
-                type Options = #latest_inner::Options;
 
-                fn retry(self, options: Self::Options) -> Self {
-                    Self { inner: #aktor::call::RetryRequest::retry(self.inner, options) }
-                }
-            }
-
+            #retry
             #latest_methods
         },
     };

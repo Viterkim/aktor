@@ -116,7 +116,7 @@ impl DataError {
     #[track_caller]
     pub(super) fn reported(self) -> (Self, String) {
         let tree = crate::report::codec_error(self);
-        let text = crate::report::user_report(tree.er_snapshot());
+        let text = tree.er_report();
         (tree.top, text)
     }
 }
@@ -736,7 +736,7 @@ impl<E: AktorData + core::error::Error + 'static> AktorData for ErTree<E> {
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
         writer.write(&self.top)?;
-        writer.write(&crate::report::user_report(self.er_snapshot()))
+        writer.write(&self.er_report())
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {

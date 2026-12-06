@@ -59,15 +59,14 @@ async fn main() -> ErMain {
         on_close: async |_| println!("application cleanup finished"),
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er(())?;
 
     tokio::select! {
         logged = log_until_stop(&started) => {
-            started.close_now();
-            let closed = started.wait_until_closed().await;
+            let closed = started.close_now().await;
             er_all!((), [logged, closed.into_result()])?;
         }
         report = started.wait_until_closed() => report.into_result().er(())?,

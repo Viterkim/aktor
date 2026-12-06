@@ -1,11 +1,13 @@
 use super::*;
 use crate::{
-    AktorCleanupFailure, AktorExecution, AktorGroup, AktorKillSwitch, AktorSetupError,
-    AktorStartReason, AktorStuck, OwnerExit, OwnerOutcome,
+    AktorCleanupFailure, AktorExecution, AktorFailureInput, AktorGroup, AktorKillSwitch,
+    AktorPhase, AktorSetupError, AktorStartReason, AktorStuck, OwnerExit, OwnerOutcome,
     executor::Driver,
+    group::shutdown::drop_panic,
     message::Message,
     operation::hooks::CallHooks,
     owner_tasks::LocalWork,
+    panic::panic_tree,
     serve::{self, Interval, Registered, Serve, Served, Started},
 };
 use core::future::Future;
@@ -76,13 +78,10 @@ where
         Err(cause) => {
             let reason = cause.top.start_reason();
             let failure = cause.er_share();
-            kill.fail_startup(
-                er_new!(
-                    crate::AktorFailureSource::actor((), name, kind, crate::AktorPhase::Start),
-                    failure.clone()
-                )
-                .into(),
-            );
+            kill.fail_startup(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::actor((), name, kind, crate::AktorPhase::Start),
+                failure.clone()
+            )));
             er_bail!(LaunchErr::new(reason), failure);
         }
     };
@@ -105,20 +104,39 @@ where
     let observer_served = served.clone();
 
     // Joins the thread as soon as the actor is done, so its completion doesn't wait for the
-    // group to stop. The group gets the outcome after the join.
+    // group to stop. The group gets the outcome after the join. The executor would drop a panic
+    // from here unseen, so it goes in the report before the sender drops and the group finds the
+    // outcome missing.
     let observing = spawner.spawn_named("aktor observer", async move {
-        let Some(outcome) = thread_served.recv().await else {
-            return;
-        };
-        let Ok(thread) = thread.await else {
-            // The group can finish before this thread joins.
-            let _ = observer_served.send(outcome);
-            return;
-        };
-        let served = ThreadJoin::wait(thread, &observer_kill, observer_name, kind, outcome).await;
+        use futures_util::FutureExt;
 
-        // The group can finish before this thread joins.
-        let _ = observer_served.send(served);
+        let observe = async {
+            let outcome = thread_served.recv().await?;
+            let Ok(thread) = thread.await else {
+                return Some(outcome);
+            };
+
+            Some(ThreadJoin::wait(thread, &observer_kill, &observer_name, kind, outcome).await)
+        };
+
+        match std::panic::AssertUnwindSafe(observe).catch_unwind().await {
+            Ok(Some(served)) => {
+                // The group can finish before this thread joins.
+                let _ = observer_served.send(served);
+            }
+            Ok(None) => {}
+            Err(payload) => {
+                let source = |phase| {
+                    crate::AktorFailureSource::actor((), observer_name.clone(), kind, phase)
+                };
+
+                observer_kill.fail(AktorFailureInput::from_tree(er_new!(
+                    source(AktorPhase::Join),
+                    panic_tree(&payload)
+                )));
+                drop_panic(payload, &observer_kill, source(AktorPhase::Drop));
+            }
+        }
     });
 
     if let Err(error) = observing {
@@ -208,13 +226,10 @@ fn never_ran<E: core::error::Error + Send + Sync + 'static>(
     kill: &AktorKillSwitch,
     error: ErSharedTree<E>,
 ) {
-    kill.fail_startup(
-        er_new!(
-            crate::AktorFailureSource::actor((), actor, kind, crate::AktorPhase::Start),
-            error
-        )
-        .into(),
-    );
+    kill.fail_startup(AktorFailureInput::from_tree(er_new!(
+        crate::AktorFailureSource::actor((), actor, kind, crate::AktorPhase::Start),
+        error
+    )));
 
     // The startup failure is already in the group report.
     let _ = served.send(Served {
@@ -232,20 +247,23 @@ impl ThreadJoin {
     async fn wait(
         self,
         kill: &AktorKillSwitch,
-        name: String,
+        name: &str,
         kind: AktorExecution,
         mut served: Served,
     ) -> Served {
         let joined = self.spawner.join(self.thread).await;
-        let escaped = joined.err().map(Arc::new);
         served.outcome.after_thread_join(kill);
 
-        if let Some(cause) = &escaped {
-            let failure = er_new!(
-                crate::AktorFailureSource::actor((), name, kind, crate::AktorPhase::Join),
-                cause.clone()
-            )
-            .into();
+        if let Err(cause) = joined {
+            let failure = AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::actor(
+                    (),
+                    String::from(name),
+                    kind,
+                    crate::AktorPhase::Join
+                ),
+                cause
+            ));
             kill.record_failure(failure, false, |_| {});
         }
 

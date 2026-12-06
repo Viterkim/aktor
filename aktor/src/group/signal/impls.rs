@@ -1,7 +1,8 @@
 use super::*;
 use core::{future::poll_fn, ops::Deref, task::Poll};
 
-pub fn channel<T>(value: T) -> (Sender<T>, Receiver<T>) {
+/// tokio's watch plus `record`, the page's signals keep a panicking waker in their group's report.
+pub fn channel<T>(value: T, record: Record) -> (Sender<T>, Receiver<T>) {
     let sender = Sender {
         shared: Arc::new(Shared {
             state: Mutex::new(State {
@@ -10,10 +11,16 @@ pub fn channel<T>(value: T) -> (Sender<T>, Receiver<T>) {
                 closed: false,
             }),
             changed: Arc::new(Event::default()),
+            record,
         }),
     };
     let receiver = sender.subscribe();
     (sender, receiver)
+}
+impl<T> Shared<T> {
+    fn wake(&self) {
+        self.changed.notify(|payload| (self.record)(payload));
+    }
 }
 impl<T> Sender<T> {
     pub fn borrow(&self) -> Ref<'_, T> {
@@ -36,14 +43,14 @@ impl<T> Sender<T> {
             state.revision = state.revision.wrapping_add(1);
             core::mem::replace(&mut state.value, value)
         };
-        self.shared.changed.notify();
+        self.shared.wake();
         previous
     }
 }
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         self.shared.state.guard().closed = true;
-        self.shared.changed.notify();
+        self.shared.wake();
     }
 }
 impl<T> Clone for Receiver<T> {

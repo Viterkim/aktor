@@ -28,14 +28,6 @@ pub enum WorkerCause {
         expected: String,
         actual: String,
     },
-    Capacity {
-        required: usize,
-        available: usize,
-    },
-    ByteBudget {
-        required: usize,
-        available: usize,
-    },
     InvalidSetup(crate::AktorSetupError),
 }
 

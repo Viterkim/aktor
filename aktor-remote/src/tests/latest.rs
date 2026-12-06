@@ -61,8 +61,7 @@ async fn encoding() -> ErTest {
 
     drop((updates, results));
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -105,8 +104,7 @@ async fn queued() -> ErTest {
     assert_eq!(history(&actor).await, [4]);
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -147,8 +145,7 @@ async fn running() -> ErTest {
 
     drop((updates, results));
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -191,8 +188,7 @@ async fn independent() -> ErTest {
 
     drop((first, second, a, b));
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -241,8 +237,7 @@ async fn receiver() -> ErTest {
 
     drop(updates);
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -285,8 +280,7 @@ async fn budget() -> ErTest {
 
     drop((updates, results));
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -320,8 +314,7 @@ async fn invalid_retry_after_connect() -> ErTest {
 
     drop((updates, results));
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -462,8 +455,7 @@ async fn generation(address: Address) -> ErResult<(), GenerationErr> {
     drop(old);
     connection::finish(replacement, Duration::from_secs(1));
     server.shutdown().await.er(())?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
     Ok(())
 }
 
@@ -514,8 +506,7 @@ async fn lost() -> ErTest {
 
         stop_forwarding(forwarding).await?;
         server.shutdown().await.er_test()?;
-        actors.close_now();
-        actors.wait_until_closed().await;
+        actors.close_now().await;
     }
 
     Ok(())
@@ -580,8 +571,7 @@ async fn uncertain_retry() -> ErTest {
 
     stop_forwarding(forwarding).await?;
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -625,8 +615,7 @@ async fn backoff() -> ErTest {
     drop((updates, results));
     forwarding.await??;
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -708,8 +697,7 @@ async fn obsolete() -> ErTest {
     drop((updates, results));
     server.shutdown().await.er_test()?;
     stop_forwarding(forwarding).await?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -739,8 +727,7 @@ async fn actor_shutdown() -> ErTest {
         .await
         .er_test()?;
 
-    actors.close_now();
-    let closing = actors.wait_until_closed();
+    let closing = actors.close_now();
     let handle = aktor::listener::Handle::from(actor.clone());
     timeout(Duration::from_secs(2), handle.wait_closing())
         .await
@@ -808,8 +795,7 @@ async fn shutdown() -> ErTest {
         }
 
         drop((updates, results));
-        actors.close_now();
-        actors.wait_until_closed().await;
+        actors.close_now().await;
     }
 
     Ok(())
@@ -867,8 +853,7 @@ async fn runtime() -> ErTest {
     drop(updates);
     server.shutdown().await.er_test()?;
     drop(unblock);
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -935,8 +920,7 @@ async fn rejected() -> ErTest {
         failures(error),
         vec![ServerFailure::session(Cause::Closed); 2]
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }

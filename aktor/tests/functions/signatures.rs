@@ -114,8 +114,19 @@ mod named_parameters {
     }
 }
 
+#[aktor]
+async fn boxed(_: &usize, early: bool) -> Box<dyn std::fmt::Display + Send> {
+    if early {
+        return Box::new(1u32);
+    }
+
+    Box::new(0u32)
+}
+
 #[tokio::test]
 async fn signatures() -> ErTest {
+    assert_eq!(boxed(&0, true).await.to_string(), "1");
+    assert_eq!(boxed(&0, false).await.to_string(), "0");
     assert_eq!(
         patterns(&0, (1, 2), "a".into(), "b".into(), ()).await,
         "1:2:ab"
@@ -156,16 +167,14 @@ async fn signatures() -> ErTest {
     assert_eq!(state_borrows::length(&state).await, 3);
     assert_eq!(state_borrows::append(&mut state).await, 4);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     let (handle, app) = thread_actor(state);
 
     assert_eq!(state_borrows::length(&handle).await, 4);
     assert_eq!(state_borrows::append(&handle).await, 5);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -299,8 +308,7 @@ async fn names() -> ErTest {
 
     assert_eq!(shadowed::length(&handle, [0; shadowed::NAME]).await, 4);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -355,8 +363,7 @@ async fn inputs() -> ErTest {
     drop(handle);
     assert_eq!(tokio::spawn(reply).await.er_test()?, "name");
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -388,8 +395,7 @@ async fn state() -> ErTest {
 
     assert_eq!(state_length::<std::rc::Rc<str>, _, _>(&handle).await, 11);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -410,8 +416,7 @@ async fn anonymous() -> ErTest {
 
     assert_eq!(length(&handle, Cow::Owned(text)).await, 15);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -531,8 +536,7 @@ async fn latest_names() -> ErTest {
     drop(results);
     drop(handle);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }

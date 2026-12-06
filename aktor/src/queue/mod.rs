@@ -30,7 +30,7 @@ pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::Fo
         Some(receipt) => (error, receipt.report()),
         None => {
             let tree = er_new!(error);
-            let text = crate::report::user_report(tree.er_snapshot());
+            let text = tree.er_report();
             (tree.top, text)
         }
     };
@@ -60,7 +60,9 @@ pub struct Admission {
     actor: std::sync::OnceLock<Actor>,
     permits: Arc<tokio::sync::Semaphore>,
     state: ReentrantMutex<RefCell<AdmissionState>>,
-    changed: watch::Sender<()>,
+    /// The actor's phase, closed once by `close`. It's what `aktor_stopping()` reads and what a
+    /// call checks right next to its push.
+    pub stop: crate::stopping::StopFlag,
 }
 
 #[cfg(aktor_dedicated)]
@@ -72,12 +74,9 @@ pub struct Actor {
 
 struct AdmissionState {
     refused: Option<crate::Delivery>,
-    phase: Phase,
     jobs: BTreeMap<usize, Arc<crate::owner_tasks::Shared>>,
     sessions: Vec<Weak<dyn Fn(Phase) -> bool + Send + Sync>>,
     prune_at: usize,
-    callbacks: std::collections::BTreeMap<usize, Box<dyn FnOnce() + Send>>,
-    next_callback: usize,
     #[cfg(not(target_family = "wasm"))]
     stopping_callbacks: Option<tokio::sync::mpsc::Receiver<std::io::Error>>,
 }

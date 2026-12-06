@@ -1,5 +1,76 @@
 # Changelog
 
+## Unreleased
+
+Native apps can end their process after the close now. `AktorGroupStuck` is `AktorProcess` and the `AktorGrace` field `stuck` is `process`. `AbortProcess` became `AktorProcess::End`, it still kills a process stuck past grace and now also exits after `on_close`, 0 for a clean close and 1 if anything failed, even when `main` is stuck in a call to an actor that crashed. So `main` can call your actors directly, the spawned work task and `wait_until_closed()` can go. `KeepRunning` didn't change, and tests that read the report after the close want it, `End` takes the test binary down with it.
+
+`close_now()` returns the same wait as `wait_until_closed()`, so closing and waiting is one line. A plain `close_now();` still works in a `Drop` or a sync handler.
+
+```rust
+// before
+stuck: AktorGroupStuck::AbortProcess,
+runner.close_now();
+let report = runner.wait_until_closed().await;
+
+// after
+process: AktorProcess::End,
+let report = runner.close_now().await;
+```
+
+Local calls answer like main calls now. A call returns exactly what the function declares, and a call into a local actor that closed stays pending, same as a native main. `aktor::local::AktorDeliveryError` is gone, so drop the `.unwrap()` or the extra `?` layer.
+
+```rust
+// before
+let count = add(&sensor, 3).await.unwrap()?;
+let reply = add(&sensor, 3).send().await.unwrap();
+add(&sensor, 3).cast().await.unwrap();
+
+// after
+let count = add(&sensor, 3).await?;
+let reply = add(&sensor, 3).send().await;
+add(&sensor, 3).cast().await;
+```
+
+`latest` results on a local actor give the output itself too, `results.next().await` is `Option<O>`.
+
+`completion()` and `shutdown()` on local handles are gone. A local actor closes with its group or runner, so close and wait on that, `runner.close_now().await`.
+
+Short lived page work runs as a runner. `AktorKind::BrowserLocal` members start under `aktor_run`, take `AktorWork::run`, and their runner handle takes `spawn`. A call through the runner gives `Result<_, AktorRunnerEnded>` like every other runner, and a sibling handle leaked out of a closed runner panics with the actor's name instead of hanging.
+
+```rust
+// before, a main page actor and its delivery result
+let value = capture(&page, input).await.unwrap();
+
+// after, a runner, AktorRunnerEnded once it closed
+let value = capture(&runner, input).await?;
+```
+
+Nothing on the page needs `Send`. On wasm a runner's `result()` and its work's product drop the `Send` bound, a worker runner's result included, so a capture can hand back an `Rc` or a `JsValue`. Native runners still want `Send`.
+
+`aktor_stopping()` works inside local actors with `std` and their jobs too, the page included. It flips when the actor's mailbox closes, so page work can notice its runner closing and finish its own cleanup. With `std`, a local call, job or `end` stuck on an actor that's gone lets go once its own actor stops, so the close goes on. Embassy without `std` still waits there until the grace runs out. On the page `on_stop` takes a callback without `Send`, an `Rc` capture is fine.
+
+On native, `AktorClosed` and `AktorRunnerResult` are `Sync`, so a struct holding an `AktorClosed` can be borrowed across an await in a `Send` future.
+
+Intervals go through `AktorInterval::new` and nothing else. The `From` impls into boxed interval closures are gone, pass the closure straight in. A closure in the wrong shape for its kind now says which shape the kind takes, a TokioTask interval wants `move |mut state: AktorTaskState<S>| async move { .. }` with a `Send` future.
+
+`AktorJobError::Failed` and `Dropped` are both `Unfinished` now, so a job receipt is `Application(E)` or `Unfinished`. `AktorOwnerTask`, `LocalJob` and `AktorJobError` default `E` to `Infallible` (was `()`), so a `handle.spawn(async {})` receipt is just `AktorOwnerTask<()>`.
+
+A `FinishBeforeEnd` job spawned while its actor is closing still doesn't run, but the close report names it now, with where it was spawned.
+
+`AktorKind::TokioLocal(&set)` is `AktorKind::TokioLocal { executor: &set }` now. `BevyTask`, `BevyLocal` and `BrowserThread` lost their fns the same way, write the fields out.
+
+On the page with threads, a worker error closes the app the moment the page sees it, even when nobody was calling that actor.
+
+A runner's `latest()` gives `Err(AktorRunnerEnded)` when the runner dies with work in flight, even after you dropped the sender. It used to end with a clean `None`, as if everything went fine.
+
+`aktor_spawn` works inside `TokioLocal` and `Local` actors. It used to compile and then panic.
+
+An actor waiting on a call into something that's gone lets go as soon as the app starts closing, instead of sitting out its whole grace and getting blamed in the report.
+
+`#[aktor]` fns take normal return coercions, `-> Box<dyn Display + Send> { Box::new(1u32) }` compiles now.
+
+A local actor still runs `end` when a job's destructor panics while the jobs drain.
+
 ## 0.0.14
 
 Swapped `Args` before `O` on `AktorDefinition`, `local::AktorDefinition`, and `embassy::AktorDefinition`, so helpers taking sibling handles can write `impl AktorDefinition<Handle, StartErr, (Dep,)>` without a placeholder `()`. Callers that passed a custom opened value now write `AktorDefinition<Handle, StartErr, (), Opened>` (or `local::AktorDefinition<Handle, StartErr, Group, (), Opened>`). `local::AktorDefinition` is now also exposed with just the `local` feature.

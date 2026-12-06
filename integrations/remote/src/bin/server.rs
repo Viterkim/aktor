@@ -34,7 +34,7 @@ async fn run() -> Result<(), Report> {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await?;
@@ -64,8 +64,7 @@ async fn run() -> Result<(), Report> {
         together(result, closed.map_err(Report::from))
     }
     .await;
-    started.close_now();
-    let shutdown = started.wait_until_closed().await.into_result();
+    let shutdown = started.close_now().await.into_result();
 
     together(result, shutdown.map_err(Report::from))
 }

@@ -8,7 +8,8 @@ use core::convert::Infallible;
         feature = "wasm_threads",
         target_family = "wasm",
         target_feature = "atomics"
-    )
+    ),
+    aktor_browser_local
 ))]
 use er::*;
 
@@ -60,7 +61,7 @@ pub trait AktorShutdownOutput<Mode> {
     fn into_shutdown(self) -> Self::Future;
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
 #[derive(Er)]
 pub(crate) struct JobFailed {
     pub error_type: &'static str,

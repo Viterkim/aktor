@@ -23,8 +23,8 @@ use syn::parse_macro_input;
 /// For a return type of `Result<T, (E, String)>`, the body can return any error that converts
 /// into the pair, including the error from an `ErResult`.
 ///
-/// Options include `role = Type`, `latest` (for `.latest()` sessions), `remote` (for
-/// `aktor-remote`), `name = "..."`, and `crate = path`.
+/// Options include `role = Type`, `latest` (for `.latest()` sessions), `worker` (to compile the
+/// body only in the worker build), `remote` (for `aktor-remote`), `name = "..."`, and `crate = path`.
 #[proc_macro_attribute]
 pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(options as input::Options);

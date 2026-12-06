@@ -148,7 +148,7 @@ pub struct Registry(Vec<Registered>);
 impl Registry {
     #[cfg(any(test, all(feature = "remote", unix, not(target_family = "wasm"))))]
     fn reported(tree: ErTree<WorkerError>) -> (WorkerError, String) {
-        let report = crate::report::user_report(tree.er_snapshot());
+        let report = tree.er_report();
         (tree.top, report)
     }
 

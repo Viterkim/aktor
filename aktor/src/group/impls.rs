@@ -1,20 +1,20 @@
+#[cfg(all(test, feature = "tokio", not(target_family = "wasm")))]
+#[path = "../../tests/support/process.rs"]
+mod test_process;
+
 use super::shutdown::OwnerRegistration;
 use super::shutdown::bounded;
 use super::*;
 use crate::AktorGroupError;
 #[cfg(not(target_family = "wasm"))]
-use crate::AktorGroupStuck;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "wasm_browser_workers", feature = "browser_local"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
+use crate::AktorProcess;
+#[cfg(all(
+    feature = "wasm_threads",
+    target_family = "wasm",
+    target_feature = "atomics"
 ))]
+use crate::panic::panic_tree;
+#[cfg(aktor_shared_group)]
 use crate::types::group::RegisterOwnerErr;
 use crate::types::group::{ClaimListenerErr, RegistrationErr};
 use er::*;
@@ -57,6 +57,10 @@ impl State {
             return (self.report.record_for(actor, input), None);
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.late_failure = true;
+        }
         let failure = self.report.failure_record(actor, input);
         (failure.delivery.clone(), Some(failure))
     }
@@ -219,17 +223,7 @@ impl AktorGroup {
         Ok(())
     }
 
-    #[cfg(any(
-        all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ),
-        all(
-            any(feature = "wasm_browser_workers", feature = "browser_local"),
-            target_family = "wasm",
-            target_os = "unknown"
-        )
-    ))]
+    #[cfg(aktor_shared_group)]
     pub(crate) fn register_owner(
         &mut self,
         OwnerRegistration { name, kind, stuck }: OwnerRegistration,
@@ -315,13 +309,13 @@ impl AktorGroup {
         Self::new_group(
             grace,
             #[cfg(not(target_family = "wasm"))]
-            AktorGroupStuck::KeepRunning,
+            AktorProcess::KeepRunning,
         )
     }
 
     pub(crate) fn new_group(
         grace: Duration,
-        #[cfg(not(target_family = "wasm"))] shutdown_policy: AktorGroupStuck,
+        #[cfg(not(target_family = "wasm"))] process: AktorProcess,
     ) -> Self {
         let state = State {
             runners: Runners::default(),
@@ -329,10 +323,14 @@ impl AktorGroup {
             report: crate::Recorder::default(),
             observer: Observer::Shutdown,
             final_report: None,
+            #[cfg(not(target_family = "wasm"))]
+            late_failure: false,
             listening: false,
             deadline: None,
             #[cfg(not(target_family = "wasm"))]
             hard_deadline: None,
+            #[cfg(not(target_family = "wasm"))]
+            aborting: false,
             finished: false,
             #[cfg(not(target_family = "wasm"))]
             callback_running: false,
@@ -345,6 +343,27 @@ impl AktorGroup {
             running: Vec::new(),
         };
         let root = state.report.root;
+
+        // The page's signals keep a panicking waker in this group's report. tokio's watch has no
+        // room for a recorder, a panic there unwinds out of the send.
+        #[cfg(all(
+            feature = "wasm_threads",
+            target_family = "wasm",
+            target_feature = "atomics"
+        ))]
+        let control = Arc::new_cyclic(|control| Control {
+            stopping: AtomicBool::new(false),
+            state: Mutex::new(state),
+            changed: watch::channel(None, signal_recorder(control, root)).0,
+            completed: watch::channel(None, signal_recorder(control, root)).0,
+            grace,
+            application_changed: watch::channel((), signal_recorder(control, root)).0,
+        });
+        #[cfg(not(all(
+            feature = "wasm_threads",
+            target_family = "wasm",
+            target_feature = "atomics"
+        )))]
         let control = Arc::new(Control {
             stopping: AtomicBool::new(false),
             state: Mutex::new(state),
@@ -352,7 +371,7 @@ impl AktorGroup {
             completed: watch::channel(None).0,
             grace,
             #[cfg(not(target_family = "wasm"))]
-            shutdown_policy,
+            process,
             application_changed: watch::channel(()).0,
         });
 
@@ -414,6 +433,32 @@ impl crate::owner::ThreadBackend {
     }
 }
 
+/// Records a waker panic from one of the page's group signals. `record_for` only takes the state
+/// lock and sends nothing, so it can't run back into the send that's waking.
+#[cfg(all(
+    feature = "wasm_threads",
+    target_family = "wasm",
+    target_feature = "atomics"
+))]
+fn signal_recorder(control: &std::sync::Weak<Control>, root: crate::ActorId) -> watch::Record {
+    let control = control.clone();
+
+    Box::new(move |payload| {
+        // Only the group's own drop outlives it, and its report went with it.
+        let Some(control) = control.upgrade() else {
+            return;
+        };
+        let failure = er_new!(crate::AktorFailureSource::GroupDriver, panic_tree(payload));
+        let (_, late) = control
+            .lock()
+            .record_for(root, AktorFailureInput::from_tree(failure));
+
+        if let Some(failure) = late {
+            crate::report::report_after_callback(&failure);
+        }
+    })
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[derive(Er)]
 struct GroupThreadErr;
@@ -425,7 +470,7 @@ impl AktorGroup {
 
         if let Err(error) = crate::executor::Spawner::Std
             .spawn_named("aktor group", async move {
-                drop(closing.await);
+                closing.await;
             })
             .er::<GroupThreadErr>(())
         {
@@ -464,13 +509,7 @@ impl AktorGroup {
         }
     }
 
-    #[cfg(any(
-        all(feature = "tokio", not(target_family = "wasm")),
-        all(
-            target_family = "wasm",
-            any(feature = "wasm_browser_workers", feature = "browser_local")
-        )
-    ))]
+    #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), aktor_browser))]
     /// Start shutdown handling with defaults.
     pub(crate) fn start(&mut self) -> ErResult<(), AktorGroupError> {
         #[cfg(target_family = "wasm")]
@@ -510,7 +549,7 @@ impl AktorGroup {
             let runtime = super::shared::runtime().er(())?;
 
             runtime.spawn(async move {
-                drop(closing.await);
+                closing.await;
             });
             #[cfg(feature = "tokio")]
             {
@@ -528,11 +567,7 @@ impl AktorGroup {
         }
     }
 
-    #[cfg(all(
-        any(feature = "wasm_browser_workers", feature = "browser_local"),
-        target_family = "wasm",
-        target_os = "unknown"
-    ))]
+    #[cfg(aktor_browser)]
     /// Start shutdown handling on the browser executor.
     fn start_browser(&mut self) -> ErResult<(), AktorGroupError> {
         let (closing, _launch_guard) = self.listen().er_with(ClaimListenerErr::public)?;
@@ -540,36 +575,23 @@ impl AktorGroup {
         self.stop_on_drop = true;
 
         wasm_bindgen_futures::spawn_local(async move {
-            drop(closing.await);
+            closing.await;
         });
         Ok(())
     }
 
-    #[cfg(any(
-        not(target_family = "wasm"),
-        all(
-            any(feature = "wasm_browser_workers", feature = "browser_local"),
-            target_family = "wasm",
-            target_os = "unknown"
-        )
-    ))]
+    #[cfg(any(not(target_family = "wasm"), aktor_browser))]
     fn listen(
         &self,
-    ) -> ErResult<
-        (
-            impl Future<Output = AktorShutdownReport> + use<>,
-            DriverRef<Driver>,
-        ),
-        ClaimListenerErr,
-    > {
+    ) -> ErResult<(impl Future<Output = ()> + use<>, DriverRef<Driver>), ClaimListenerErr> {
         self.control.lock().claim_listener()?;
 
         let group = self.new_registration();
         let kill = self.killswitch();
         let launch_guard = DriverRef::new(Driver(self.new_registration()));
         let driving = launch_guard.clone();
+        let recording = self.killswitch();
         let closing = async move {
-            let _driver = driving;
             use futures_util::{StreamExt, stream::FuturesUnordered};
 
             let mut changed = kill.control.application_changed.subscribe();
@@ -595,20 +617,21 @@ impl AktorGroup {
             drop(pending);
             shutdown::finish(group).await
         };
+
+        // The executor would drop a panic from here unseen. The guard lives out here so the panic
+        // is in the report before the driver's drop calls the report lost, like `finish` does it.
+        let closing = async move {
+            use futures_util::FutureExt;
+
+            let _driver = driving;
+            if let Err(payload) = std::panic::AssertUnwindSafe(closing).catch_unwind().await {
+                recording.driver_panicked(payload);
+            }
+        };
         Ok((closing, launch_guard))
     }
 }
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl AktorGroup {
     pub(crate) fn track_member(&mut self) -> crate::ActorId {
         let id = crate::ActorId::next();
@@ -703,18 +726,10 @@ impl AktorKillSwitch {
         super::shutdown::published(self.control.completed.subscribe())
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        all(feature = "wasm_browser_workers", target_family = "wasm")
-    ))]
     pub fn is_runner(&self) -> bool {
         self.control.lock().parent.is_some()
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        all(feature = "wasm_browser_workers", target_family = "wasm")
-    ))]
     pub fn completion(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let mut completed = self.control.completed.subscribe();
 
@@ -736,17 +751,7 @@ impl AktorKillSwitch {
         self.startup_failure.member.0
     }
 
-    #[cfg(any(
-        all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ),
-        all(
-            any(feature = "browser_local", feature = "wasm_browser_workers"),
-            target_family = "wasm",
-            target_os = "unknown"
-        )
-    ))]
+    #[cfg(aktor_shared_group)]
     pub(crate) fn validate_attempt(&self, name: &str, kind: crate::AktorExecution) {
         {
             let id = self.actor_id();
@@ -757,17 +762,7 @@ impl AktorKillSwitch {
         }
     }
 
-    #[cfg(any(
-        all(
-            not(target_family = "wasm"),
-            any(feature = "tokio", feature = "std_thread")
-        ),
-        feature = "bevy",
-        all(
-            target_family = "wasm",
-            any(feature = "browser_local", feature = "wasm_browser_workers")
-        )
-    ))]
+    #[cfg(any(aktor_shared_group, feature = "bevy"))]
     pub(crate) fn retirement_publisher_lost(&self) {
         self.control.lock().owner_report_lost = true;
     }
@@ -788,7 +783,8 @@ impl AktorKillSwitch {
             any(feature = "tokio", feature = "std_thread"),
             not(target_family = "wasm")
         ),
-        feature = "bevy"
+        feature = "bevy",
+        aktor_browser_local
     ))]
     pub(crate) fn retire_self(&self) {
         self.stop_with(StopCause::Retired(self.actor_id()));
@@ -796,17 +792,7 @@ impl AktorKillSwitch {
 
     /// Stopped from outside or failed while a `start` was still running. An actor retiring itself
     /// from its own `start` doesn't count.
-    #[cfg(any(
-        all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ),
-        all(
-            any(feature = "browser_local", feature = "wasm_browser_workers"),
-            target_family = "wasm",
-            target_os = "unknown"
-        )
-    ))]
+    #[cfg(aktor_shared_group)]
     pub(crate) fn is_startup_aborted(&self) -> bool {
         let state = self.control.lock();
         matches!(
@@ -830,21 +816,23 @@ impl AktorKillSwitch {
         state.report.stop_cause = Some(cause);
 
         // The watchdog also covers a shutdown callback that blocks its executor.
-        let grace = self.control.grace;
+        // Grace is per actor, a runner's members each get one like main's do. Main waits for its
+        // runners first, so it adds the longest of their budgets.
+        let budget = crate::report::shutdown_budget(
+            self.control.grace,
+            u32::try_from(state.registered).unwrap_or(u32::MAX),
+        );
         let budget = if state.parent.is_some() {
-            grace
+            budget
         } else {
             let runners = state
                 .runners
                 .0
                 .values()
-                .map(|runner| runner.control.grace)
+                .map(AktorKillSwitch::runner_budget)
                 .max()
                 .unwrap_or_default();
-            runners.saturating_add(crate::report::shutdown_budget(
-                grace,
-                u32::try_from(state.registered).unwrap_or(u32::MAX),
-            ))
+            runners.saturating_add(budget)
         };
         let deadline = shutdown_deadline(Instant::now(), budget);
 
@@ -870,9 +858,10 @@ impl AktorKillSwitch {
             let mut state = self.control.lock();
 
             state.listening = false;
-            let id = state
-                .report
-                .record(er_new!(crate::AktorFailureSource::GroupDriver, error).into());
+            let id = state.report.record(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::GroupDriver,
+                error
+            )));
             state
                 .report
                 .stop_cause
@@ -950,6 +939,13 @@ impl AktorKillSwitch {
     }
 
     pub(super) fn publish_stopped(&self) {
+        // Someone waiting for main's close may exit right away, the late lines go out first.
+        // Runners skip it, a server can close a thousand of them.
+        #[cfg(not(target_family = "wasm"))]
+        if !self.is_runner() {
+            crate::report::flush_late(crate::report::reserve(self.control.grace));
+        }
+
         self.control.publish(false);
 
         #[cfg(not(target_family = "wasm"))]
@@ -957,10 +953,10 @@ impl AktorKillSwitch {
     }
 
     #[cfg(all(
-        feature = "local",
+        aktor_cross_core,
         any(
             all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-            all(feature = "browser_local", target_family = "wasm")
+            aktor_browser_local
         )
     ))]
     pub(crate) fn delivery(&self, id: FailureId) -> Option<crate::Delivery> {
@@ -991,7 +987,7 @@ impl AktorKillSwitch {
 
     /// Runs `keep` only while the close report isn't final. The report freezes under the same
     /// lock, so whatever `keep` stores is decided together with it.
-    #[cfg(aktor_dedicated)]
+    #[cfg(any(aktor_dedicated, aktor_browser_local))]
     pub(crate) fn before_report(&self, keep: impl FnOnce()) {
         let state = self.control.lock();
         if state.final_report.is_none() {
@@ -1029,11 +1025,7 @@ impl AktorKillSwitch {
         feature = "local",
         any(
             all(not(target_family = "wasm"), any(feature = "tokio", feature = "bevy")),
-            all(
-                feature = "browser_local",
-                target_family = "wasm",
-                target_os = "unknown"
-            )
+            aktor_browser_local
         )
     ))]
     pub(crate) fn startup_error(
@@ -1050,7 +1042,7 @@ impl AktorKillSwitch {
             feature = "local",
             any(
                 all(not(target_family = "wasm"), any(feature = "tokio", feature = "bevy")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             )
         ),
         all(
@@ -1160,7 +1152,7 @@ impl AktorKillSwitch {
 
         before_stop(receipt.0);
         if let Some(failure) = late {
-            crate::report::report_after_callback(&failure);
+            self.report_late(&failure);
         }
         if let Some((deadline, action)) = stop {
             self.finish_stop(deadline, action, true);
@@ -1177,8 +1169,51 @@ impl AktorKillSwitch {
         }
     }
 
+    /// A failure after the report went out. An aborting close kills the process right after
+    /// `on_close`, the late writer is a thread the kill would beat, so it prints right here.
+    fn report_late(&self, failure: &crate::AktorFailure) {
+        #[cfg(not(target_family = "wasm"))]
+        if self.control.lock().aborting {
+            crate::report::report_before_kill(failure);
+            return;
+        }
+
+        crate::report::report_after_callback(failure);
+    }
+
     pub(crate) fn deadline(&self) -> Instant {
         self.control.lock().deadline.unwrap_or_else(Instant::now)
+    }
+
+    /// The deadline set when the stop began, before anything shortened it. The page keeps no
+    /// separate one, its deadline only gets shorter once nothing is left running.
+    pub(crate) fn hard_deadline(&self) -> Instant {
+        let state = self.control.lock();
+        #[cfg(not(target_family = "wasm"))]
+        let deadline = state.hard_deadline.or(state.deadline);
+        #[cfg(target_family = "wasm")]
+        let deadline = state.deadline;
+
+        deadline.unwrap_or_else(Instant::now)
+    }
+
+    /// A runner's whole close, each member with its own grace, plus its `on_close` window. Called
+    /// under the app's lock, which `attach_runner` also takes before a runner's.
+    fn runner_budget(&self) -> Duration {
+        let members = self.control.lock().registered;
+        let grace = self.control.grace;
+
+        crate::report::shutdown_budget(grace, u32::try_from(members).unwrap_or(u32::MAX))
+            .saturating_add(crate::report::callback_budget(grace))
+    }
+
+    /// Where `on_close` has to be done when the close ran past its deadline, counted from the hard
+    /// deadline. An aborting group's watchdog kills here, a runner's parent waits until here.
+    pub(crate) fn callback_window_end(&self) -> Instant {
+        shutdown_deadline(
+            self.hard_deadline(),
+            crate::report::callback_budget(self.control.grace),
+        )
     }
 
     /// Every actor is done, what's left only gets one more grace.
@@ -1247,13 +1282,10 @@ impl Drop for Driver {
             }
         };
         if published {
-            kill.fail(
-                er_new!(
-                    crate::AktorFailureSource::GroupDriver,
-                    crate::report::LOST_REPORT
-                )
-                .into(),
-            );
+            kill.fail(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::GroupDriver,
+                crate::report::LOST_REPORT
+            )));
         }
         kill.stop_with(StopCause::Requested);
         #[cfg(target_family = "wasm")]
@@ -1404,6 +1436,34 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
+    async fn dropped_driver_ends_process() -> ErTest {
+        if std::env::var_os("AKTOR_TEST_CASE").is_none() {
+            let output = test_process::run_process(
+                "group::impls::tests::dropped_driver_ends_process",
+                "dropped driver",
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stdout.contains(crate::report::LOST_REPORT), "{stdout}");
+            assert!(!stderr.contains("ShutdownDeadlineReached"), "{stderr}");
+
+            return Ok(());
+        }
+
+        let group = AktorGroup::new_group(Duration::from_secs(2), AktorProcess::End);
+        group.on_shutdown(|report| println!("{report}")).er_test()?;
+        let (driver, launching) = group.listen().er_test()?;
+        drop(launching);
+        drop(driver);
+
+        group.killswitch().wait_until_closed().await;
+        panic!("the dropped driver published instead of exiting");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
     async fn thread_failure() -> ErTest {
         type StartGroup = fn(&mut AktorGroup) -> ErResult<(), AktorGroupError>;
 
@@ -1465,17 +1525,7 @@ mod tests {
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl crate::start_context::AktorStartContext<AktorGroup> {
     pub fn wait_prerequisites(&mut self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let ids = core::mem::take(&mut self.prerequisites);

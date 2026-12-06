@@ -79,7 +79,7 @@ struct Control {
     completed: watch::Sender<Option<Arc<AktorShutdownReport>>>,
     grace: Duration,
     #[cfg(not(target_family = "wasm"))]
-    shutdown_policy: crate::AktorGroupStuck,
+    process: crate::AktorProcess,
     application_changed: watch::Sender<()>,
 }
 
@@ -89,10 +89,16 @@ struct State {
     report: crate::Recorder,
     observer: Observer,
     final_report: Option<Arc<AktorShutdownReport>>,
+    #[cfg(not(target_family = "wasm"))]
+    late_failure: bool,
     listening: bool,
     deadline: Option<Instant>,
     #[cfg(not(target_family = "wasm"))]
     hard_deadline: Option<Instant>,
+    /// An End close past its hard deadline. It ends the process after `on_close`, so
+    /// a late failure prints right away instead of queueing for a writer the kill would beat.
+    #[cfg(not(target_family = "wasm"))]
+    aborting: bool,
     finished: bool,
     #[cfg(not(target_family = "wasm"))]
     callback_running: bool,

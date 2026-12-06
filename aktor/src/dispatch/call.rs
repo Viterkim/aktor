@@ -6,6 +6,7 @@ use core::{
 };
 
 /// State owned by a transport call while resolving its return type.
+#[doc(hidden)]
 pub struct OwnedState<S>(pub S);
 impl<S> Deref for OwnedState<S> {
     type Target = S;
@@ -22,6 +23,7 @@ impl<S> DerefMut for OwnedState<S> {
 
 pin_project_lite::pin_project! {
     /// A direct call borrows state until its operation returns.
+    #[doc(hidden)]
     pub struct Direct<F> {
         #[pin]
         future: F,

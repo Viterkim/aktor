@@ -7,7 +7,7 @@ fn start(app: &impl AktorApp) {
         AktorRunnerSetup {
             actors: (),
             grace: Duration::from_secs(1),
-            stuck: AktorGroupStuck::AbortProcess,
+            process: AktorProcess::End,
             on_close: |_| {},
         },
     ));

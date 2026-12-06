@@ -152,7 +152,7 @@ enum CounterErr {
 
 #[wasm_bindgen]
 pub async fn start_setup_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<Counter>(crate::options(), |config| {
+    worker::serve_setup::<Counter>(|config| {
         note_setup();
         let start = async move || -> ErResult<_, CounterErr> {
             if config.setup_delay != 0 {
@@ -213,6 +213,14 @@ pub async fn start_setup_worker() -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub async fn remote_preflight_check(program: String) -> Result<bool, JsValue> {
+    Ok(remote_preflight(&program).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct RemotePreflightErr {
+    pub msg: &'static str,
+}
+async fn remote_preflight(program: &str) -> ErResult<bool, RemotePreflightErr> {
     struct WrongConfig;
     impl AktorWorkerContract for WrongConfig {
         type State = Counter;
@@ -233,12 +241,17 @@ pub async fn remote_preflight_check(program: String) -> Result<bool, JsValue> {
         type EndError = CounterErr;
     }
 
+    #[derive(Er)]
+    pub enum RejectedErr {
+        Passed,
+        MissingDiagnostic { diagnostic: String },
+    }
     async fn rejected<C: AktorWorkerContract>(
         program: &str,
         config: C::Config,
         options: worker::Options,
         diagnostic: &str,
-    ) -> Result<(), JsValue> {
+    ) -> ErResult<(), RejectedErr> {
         let client = aktor_start(AktorSetup {
             actors: crate::worker_setup::<C>("preflight", program, config, options),
             grace: Duration::from_secs(1),
@@ -247,8 +260,12 @@ pub async fn remote_preflight_check(program: String) -> Result<bool, JsValue> {
 
         match client.await {
             Err((_, report)) if report.contains(diagnostic) => Ok(()),
-            Err((_, report)) => Err(error(report)),
-            Ok(_) => Err(error("mismatched worker passed preflight")),
+            // C's start error has no Send bound to go below ours, the report carries it
+            Err((_, report)) => {
+                let error = RejectedErr::missing_diagnostic(diagnostic);
+                er_bail!(error.er_save("report", report))
+            }
+            Ok(_) => er_bail!(RejectedErr::Passed),
         }
     }
 
@@ -260,38 +277,26 @@ pub async fn remote_preflight_check(program: String) -> Result<bool, JsValue> {
     };
 
     let build = "WorkerCause::Build { expected:";
-    rejected::<WrongConfig>(&program, config.initial, crate::options(), build).await?;
+    rejected::<WrongConfig>(program, config.initial, crate::options(), build)
+        .await
+        .er("wrong config")?;
 
-    let mut capacity = crate::options();
-    capacity.capacity += 1;
-    rejected::<Counter>(&program, config.clone(), capacity, "WorkerCause::Capacity").await?;
-
-    let mut bytes = crate::options();
-    bytes.max_outstanding_bytes += 1;
-    rejected::<Counter>(&program, config.clone(), bytes, "WorkerCause::ByteBudget").await?;
-    rejected::<WrongState>(&program, config.clone(), crate::options(), build).await?;
+    rejected::<WrongState>(program, config.clone(), crate::options(), build)
+        .await
+        .er("wrong state")?;
 
     let (group, _) = aktor_start(AktorSetup {
-        actors: setup(&program, config),
+        actors: setup(program, config),
         grace: std::time::Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
-    .map_err(|(_, report)| error(report))?;
+    .er("start counter")?;
     let client = group.clone();
 
     assert_eq!(add(&client, 1).await, Ok(8));
-    group.close_now();
-    group
-        .wait_until_closed()
-        .await
-        .into_result()
-        .map_err(|(_, report)| error(report))?;
+    group.close_now().await.into_result().er("close counter")?;
     Ok(true)
-}
-
-fn error(error: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&format!("{error:#}"))
 }
 
 fn setup(program: &str, config: Config) -> AktorWorkerNew<Counter> {
@@ -305,10 +310,18 @@ fn setup(program: &str, config: Config) -> AktorWorkerNew<Counter> {
 
 #[wasm_bindgen]
 pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
+    Ok(remote_setup(&program).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct RemoteSetupErr {
+    pub msg: &'static str,
+}
+async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
     let spawned = aktor::aktor_start(aktor::AktorSetup {
         actors: (
             setup(
-                &program,
+                program,
                 Config {
                     initial: 17,
                     fail_start: false,
@@ -317,7 +330,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
                 },
             ),
             setup(
-                &program,
+                program,
                 Config {
                     initial: 23,
                     fail_start: false,
@@ -329,7 +342,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         grace: std::time::Duration::from_secs(5),
         on_close: |_| {},
     });
-    let (group, opened) = spawned.await.map_err(|(_, report)| error(report))?;
+    let (group, opened) = spawned.await.er("start counters")?;
 
     assert!(futures_util::FutureExt::now_or_never(group.wait_until_closed()).is_none());
     assert_eq!(opened, (17, 23));
@@ -337,8 +350,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
     assert_eq!(add(&handles.0, 3).await, Ok(20));
     assert_eq!(add(&handles.1, 4).await, Ok(27));
 
-    group.close_now();
-    let report = group.wait_until_closed().await;
+    let report = group.close_now().await;
 
     assert!(!report.failed(), "{report}");
 
@@ -349,7 +361,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
 
     let terminated = aktor_start(AktorSetup {
         actors: setup(
-            &program,
+            program,
             Config {
                 initial: 0,
                 fail_start: false,
@@ -360,7 +372,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         on_close: |_| {},
         grace: Duration::from_secs(5),
     });
-    let (terminated, _) = terminated.await.map_err(|(_, report)| error(report))?;
+    let (terminated, _) = terminated.await.er("start terminated counter")?;
     crate::group::fail_transport();
     let report = terminated.wait_until_closed().await;
 
@@ -371,7 +383,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
             for fail_end in [false, true] {
                 let rejected = aktor_start(AktorSetup {
                     actors: setup(
-                        &program,
+                        program,
                         Config {
                             initial: 0,
                             fail_start: false,
@@ -382,7 +394,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
                     on_close: |_| {},
                     grace: Duration::from_secs(5),
                 });
-                let (rejected, _) = rejected.await.map_err(|(_, report)| error(report))?;
+                let (rejected, _) = rejected.await.er("start rejected counter")?;
                 let mut running = wait(&*rejected, 20).send().await;
                 let mut queued = add(&*rejected, 3).send().await;
                 let request = async {
@@ -439,7 +451,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
 
     let actors = aktor_start(AktorSetup {
         actors: setup(
-            &program,
+            program,
             Config {
                 initial: 2,
                 fail_start: false,
@@ -450,22 +462,22 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         on_close: |_| {},
         grace: Duration::from_millis(300),
     });
-    let (actors, _) = actors.await.map_err(|(_, report)| error(report))?;
+    let (actors, _) = actors.await.er("start counter")?;
 
     if add(&actors, 3).await != Ok(5) || add(&actors, 0).await != Err(false) {
-        return Err(error("remote calls changed their domain results"));
+        er_bail!("remote calls changed their domain results");
     }
 
     let timed = wait(&actors, 20).timeout(Duration::from_millis(1)).await;
 
     if !matches!(timed, Err(AktorTimeoutError { .. })) {
-        return Err(error("remote timeout did not expire after admission"));
+        er_bail!("remote timeout did not expire after admission");
     }
 
     let (value, before, after, interval) = inspect(&actors).await;
 
     if value != 6 || before != after + 1 || !interval {
-        return Err(error("remote state, hooks or interval did not run"));
+        er_bail!("remote state, hooks or interval did not run");
     }
 
     assert_eq!(bytes(&actors, 256 * 1024).await, vec![6; 256 * 1024]);
@@ -494,7 +506,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
     };
 
     if packed(&actors, input.clone()).await != input {
-        return Err(error("packed data changed during the worker call"));
+        er_bail!("packed data changed during the worker call");
     }
 
     let input = DataBuffer {
@@ -580,21 +592,21 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
 
     input.send(4);
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     if report.failed()
         || output.next().await.transpose().unwrap() != Some(10)
         || output.next().await.is_some()
     {
-        return Err(error(format!("remote shutdown failed: {report}")));
+        let error = RemoteSetupErr::new("remote shutdown failed");
+        er_bail!(error.er_save("report", report.to_string()));
     }
 
     drop(input);
 
     let actors = aktor_start(AktorSetup {
         actors: setup(
-            &program,
+            program,
             Config {
                 initial: 0,
                 fail_start: false,
@@ -605,20 +617,17 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         on_close: |_| {},
         grace: Duration::from_millis(300),
     });
-    let (actors, _) = actors.await.map_err(|(_, report)| error(report))?;
+    let (actors, _) = actors.await.er("start failing cleanup counter")?;
 
     let completion = actors.wait_until_closed();
     let (input, mut output) = add::latest(&actors);
 
     input.send(3);
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     if output.next().now_or_never() != Some(Some(Ok(3))) {
-        return Err(error(
-            "remote cleanup failure hid a completed latest result",
-        ));
+        er_bail!("remote cleanup failure hid a completed latest result");
     }
 
     drop(input);
@@ -627,7 +636,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         || !format!("{report}").contains("CloseErr")
         || format!("{}", completion.await) != format!("{report}")
     {
-        return Err(error("remote cleanup report was lost"));
+        er_bail!("remote cleanup report was lost");
     }
     assert_eq!(report.to_string().matches("CloseErr").count(), 1);
 
@@ -635,7 +644,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
     let attempt = aktor_start(AktorSetup {
         actors: (
             setup(
-                &program,
+                program,
                 Config {
                     initial: 0,
                     fail_start: false,
@@ -644,7 +653,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
                 },
             ),
             setup(
-                &program,
+                program,
                 Config {
                     initial: 0,
                     fail_start: true,
@@ -656,10 +665,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         on_close: move |report| closed.send(report).unwrap(),
         grace: Duration::from_millis(300),
     });
-    let failed = attempt
-        .await
-        .err()
-        .ok_or_else(|| error("remote setup failure was lost"))?;
+    let failed = attempt.await.err().er("remote setup failure was lost")?;
 
     if !matches!(
         failed.0,
@@ -668,7 +674,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
             ..
         }
     ) {
-        return Err(error("the second worker's startup error was lost"));
+        er_bail!("the second worker's startup error was lost");
     }
 
     assert_eq!(failed.1.matches("SetupErr").count(), 1);
@@ -678,7 +684,7 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
     let (closed, received) = tokio::sync::oneshot::channel();
     let starting = aktor_start(AktorSetup {
         actors: setup(
-            &program,
+            program,
             Config {
                 initial: 17,
                 fail_start: true,
@@ -690,9 +696,11 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
         grace: Duration::from_millis(300),
     });
     // The worker has crossed its await and is returning the error in this turn.
-    wasm_bindgen_futures::JsFuture::from(crate::group::proof_event("failing init")).await?;
+    crate::group::wait_for_proof("failing init")
+        .await
+        .er("wait for failing init")?;
     drop(starting);
-    let report = received.await.map_err(error)?.to_string();
+    let report = received.await.er("close notification")?.to_string();
     assert_eq!(report.matches("SetupErr").count(), 1, "{report}");
     assert!(report.contains("count: 17"), "{report}");
 
@@ -713,12 +721,8 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
     });
     match attempt.await {
         Err((_, report)) if report.contains("WorkerCause::Protocol") => {}
-        Err((_, report)) => return Err(error(report)),
-        Ok(_) => {
-            return Err(error(
-                "configuration was silently ignored by a legacy worker",
-            ));
-        }
+        Err(error) => er_bail!("legacy worker refused for another reason", error),
+        Ok(_) => er_bail!("configuration was silently ignored by a legacy worker"),
     }
 
     Ok(true)
@@ -726,10 +730,18 @@ pub async fn remote_setup_check(program: String) -> Result<bool, JsValue> {
 
 #[wasm_bindgen]
 pub async fn remote_cancel_check(program: String) -> Result<bool, JsValue> {
+    Ok(remote_cancel(&program).await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct RemoteCancelErr {
+    pub msg: &'static str,
+}
+async fn remote_cancel(program: &str) -> ErResult<bool, RemoteCancelErr> {
     let (done, report) = tokio::sync::oneshot::channel();
     let started = aktor::aktor_start(aktor::AktorSetup {
         actors: setup(
-            &program,
+            program,
             Config {
                 initial: 0,
                 fail_start: false,
@@ -744,7 +756,7 @@ pub async fn remote_cancel_check(program: String) -> Result<bool, JsValue> {
     let mut ready = Box::pin(started);
 
     if ready.as_mut().now_or_never().is_some() {
-        return Err(error("remote setup finished before its delay"));
+        er_bail!("remote setup finished before its delay");
     }
 
     drop(ready);
@@ -753,7 +765,7 @@ pub async fn remote_cancel_check(program: String) -> Result<bool, JsValue> {
     let (closed, finished) = tokio::sync::oneshot::channel();
     let started = aktor_start(AktorSetup {
         actors: setup(
-            &program,
+            program,
             Config {
                 initial: 0,
                 fail_start: false,
@@ -765,7 +777,9 @@ pub async fn remote_cancel_check(program: String) -> Result<bool, JsValue> {
         grace: Duration::from_millis(300),
     });
 
-    wasm_bindgen_futures::JsFuture::from(crate::group::proof_event("configured")).await?;
+    crate::group::wait_for_proof("configured")
+        .await
+        .er("wait for configured worker")?;
     drop(started);
 
     assert!(!finished.await.unwrap().failed());

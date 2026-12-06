@@ -38,7 +38,7 @@ async fn main() -> ErMain {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er(())?;
@@ -53,8 +53,7 @@ async fn main() -> ErMain {
     assert_eq!(row.as_deref(), Some("BingoManden"));
     assert_eq!(rows, 1);
 
-    started.close_now();
-    started.wait_until_closed().await.into_result().er(())?;
+    started.close_now().await.into_result().er(())?;
 
     Ok(())
 }

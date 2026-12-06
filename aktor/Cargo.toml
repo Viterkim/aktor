@@ -23,9 +23,8 @@ macros = ["dep:aktor-macros"]
 std = []
 testing = []
 tokio = [
-    "dep:getrandom", "std", "dep:tokio", "dep:parking_lot", "dep:futures-util", "dep:rustix",
+    "std", "dep:tokio", "dep:parking_lot", "dep:futures-util", "dep:rustix",
     "tokio?/rt", "tokio?/time", "dep:futures-timer",
-    "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:gloo-timers",
 ]
 std_thread = ["std", "dep:tokio", "dep:parking_lot", "dep:futures-util", "dep:rustix", "dep:futures-timer"]
 bevy = ["browser_local", "std_thread", "dep:bevy-tasks", "dep:bevy-platform"]
@@ -33,7 +32,7 @@ local = ["dep:futures-core", "dep:rustix"]
 embassy = ["local", "dep:embassy-time"]
 embassy_cross_core = ["embassy", "dep:embassy-sync"]
 browser_local = [
-    "dep:getrandom", "std", "local", "dep:tokio", "dep:futures-util", "dep:rustix",
+    "dep:getrandom", "std", "local", "dep:tokio", "dep:parking_lot", "dep:futures-util", "dep:rustix",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:gloo-timers",
 ]
 wasm_threads = ["browser_local", "dep:js-sys"]

@@ -16,14 +16,3 @@ where
         Box::pin(self(state))
     }
 }
-
-impl<S, F, Fut> From<F> for Box<dyn AktorTaskInterval<S> + Send>
-where
-    S: 'static,
-    F: FnMut(AktorTaskState<S>) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    fn from(function: F) -> Self {
-        Box::new(function)
-    }
-}

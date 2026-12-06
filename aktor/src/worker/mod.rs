@@ -13,7 +13,7 @@ mod wire;
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use browser::{AktorReady, AktorServe, ServeFailure, serve_setup};
+pub use browser::{AktorReady, AktorServe, serve_setup};
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
@@ -88,7 +88,9 @@ enum Incoming<P = Vec<u8>> {
     Shutdown {
         deadline_ns: u128,
     },
+    /// The page decides the options, the worker serves with them.
     Initialize {
+        options: Options,
         config: P,
     },
     Closing,
@@ -115,15 +117,13 @@ enum Outgoing<P = Vec<u8>> {
     Configure {
         version: u32,
         build: String,
-        options: Options,
     },
     Ready {
         payload: P,
         version: u32,
         build: String,
-        options: Options,
     },
-    SetupFailed(WireFailure, Option<WireFailure>),
+    SetupFailed(WireFailure),
     Started {
         id: u64,
     },
@@ -131,18 +131,15 @@ enum Outgoing<P = Vec<u8>> {
         id: u64,
         output: Result<P, WireFailure>,
     },
-    Finished(Result<(), WireFailure>, Option<WireFailure>),
+    Finished(Result<(), WireFailure>),
     SetupRetired,
-    Unconfirmed(WireFailure),
     InitNotRun {
         version: u32,
         error: WireFailure,
     },
-    SetupPending(WireFailure),
     ReadyFailed(WireFailure),
-    EndReturned(WireFailure, Option<WireFailure>),
+    EndReturned(WireFailure),
     Retired,
-    ReleaseFailed(WireFailure),
     Panic {
         report: String,
         exit: ScriptExit,

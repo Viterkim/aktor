@@ -76,7 +76,7 @@ fn cancelled_before_first_poll() -> ErTest {
             },
             grace: aktor::AktorGrace {
                 duration: Duration::from_millis(100),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         })
     };
@@ -109,7 +109,7 @@ async fn cooperative() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -126,8 +126,7 @@ async fn cooperative() -> ErTest {
 
     assert_eq!(task_add(&actors, 1).await, Ok(1025));
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(!report.failed(), "{report}");
     assert!(observed < 1024, "submission monopolised the executor");
@@ -174,7 +173,7 @@ async fn returned_lease() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -198,8 +197,7 @@ async fn returned_lease() -> ErTest {
         (Ok(1), Ok(11))
     );
 
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }
@@ -229,7 +227,7 @@ async fn shutdown_with_detached_lease() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(50),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -244,8 +242,7 @@ async fn shutdown_with_detached_lease() -> ErTest {
         .await;
     let lease = received.await.er_test()?;
 
-    actors.close_now();
-    let stopping = actors.wait_until_closed();
+    let stopping = actors.close_now();
     assert!(actors.wait_until_closed().now_or_never().is_none());
 
     drop(lease);
@@ -278,7 +275,7 @@ fn end_without_tokio_time() -> ErTest {
                 on_close: |_| {},
                 grace: AktorGrace {
                     duration: Duration::from_secs(1),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             })
             .await
@@ -297,8 +294,7 @@ fn end_without_tokio_time() -> ErTest {
             assert!(start.elapsed() >= error.duration);
 
             release.notify_one();
-            app.close_now();
-            app.wait_until_closed().await.into_result().er_test()?;
+            app.close_now().await.into_result().er_test()?;
             cleanup.await?;
             Ok(())
         })
@@ -321,14 +317,13 @@ async fn paused_end_grace() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(30),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
 
     let start = tokio::time::Instant::now();
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
     assert!(report.failed());
     assert!(start.elapsed() >= Duration::from_secs(29));
     Ok(())
@@ -374,7 +369,7 @@ async fn lease_recovery_and_end_share_grace() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(40),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -392,8 +387,7 @@ async fn lease_recovery_and_end_share_grace() -> ErTest {
     actors.close_now();
     cancelled.notified().await;
     drop(lease);
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(entered_end.notified().now_or_never().is_none());
     assert_eq!(closing.await.to_string(), report.to_string());
@@ -435,7 +429,7 @@ async fn calls() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -499,8 +493,7 @@ async fn calls() -> ErTest {
     input.send(4);
     input.send(5);
 
-    actors.close_now();
-    let shutdown = actors.wait_until_closed();
+    let shutdown = actors.close_now();
 
     tokio::pin!(shutdown);
     assert!(shutdown.as_mut().now_or_never().is_none());
@@ -551,7 +544,7 @@ async fn intervals() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -573,8 +566,7 @@ async fn intervals() -> ErTest {
     .await
     .er_test()?;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(!report.failed(), "{report}");
 
@@ -635,7 +627,7 @@ async fn cleanup() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -689,13 +681,12 @@ async fn cleanup() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let (actors, _) = actors.await.er_test()?;
 
-        actors.close_now();
-        let report = actors.wait_until_closed().await;
+        let report = actors.close_now().await;
         let message = if mode == 2 {
             "panic payload drop failed"
         } else {
@@ -729,7 +720,10 @@ async fn mixed_cleanup() -> ErTest {
 
         let bevy = AktorNew {
             name: "Bevy counter".into(),
-            kind: AktorKind::BevyTask(&pool, AktorStuck::Kill),
+            kind: AktorKind::BevyTask {
+                stuck: AktorStuck::Kill,
+                executor: &pool,
+            },
             start: AktorStart::Ready(async || 0_u32),
             end: async move |_: u32| {
                 let mut yielded = false;
@@ -756,26 +750,24 @@ async fn mixed_cleanup() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             });
 
             let (actors, _) = actors.await.er_test()?;
-            actors.close_now();
-            actors.wait_until_closed().await
+            actors.close_now().await
         } else {
             let actors = aktor_start(AktorSetup {
                 actors: (tokio, bevy),
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             });
 
             let (actors, _) = actors.await.er_test()?;
-            actors.close_now();
-            actors.wait_until_closed().await
+            actors.close_now().await
         };
 
         assert!(!report.failed(), "{report}");
@@ -810,7 +802,10 @@ async fn admission_wait() -> ErTest {
                 aktor_start(AktorSetup {
                     actors: AktorNew {
                         name: setup.name,
-                        kind: AktorKind::BevyTask(&pool, AktorStuck::Kill),
+                        kind: AktorKind::BevyTask {
+                            stuck: AktorStuck::Kill,
+                            executor: &pool,
+                        },
                         start: setup.start,
                         end: (),
                         hooks: AktorHooks::NONE,
@@ -819,7 +814,7 @@ async fn admission_wait() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: AktorGroupStuck::KeepRunning,
+                        process: AktorProcess::KeepRunning,
                     },
                 })
             } else {
@@ -828,7 +823,7 @@ async fn admission_wait() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: AktorGroupStuck::KeepRunning,
+                        process: AktorProcess::KeepRunning,
                     },
                 })
             };
@@ -840,7 +835,7 @@ async fn admission_wait() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: AktorGroupStuck::KeepRunning,
+                        process: AktorProcess::KeepRunning,
                     },
                 })
             };
@@ -921,8 +916,7 @@ async fn admission_wait() -> ErTest {
             first_gate.notify_one();
             assert_eq!(held.await, 7);
             assert_eq!(queued.await, Ok(8));
-            actors.close_now();
-            assert!(!actors.wait_until_closed().await.failed());
+            assert!(!actors.close_now().await.failed());
         }
 
         ErTest::Ok(())
@@ -954,7 +948,7 @@ async fn close_full_queue() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             });
             let (actors, _) = actors.await.er_test()?;
@@ -993,7 +987,7 @@ async fn close_full_queue() -> ErTest {
                 entered.notified().await;
             }
 
-            actors.close_now();
+            let closing = actors.close_now();
 
             if !assigned {
                 release.notify_one();
@@ -1002,7 +996,7 @@ async fn close_full_queue() -> ErTest {
 
             release.notify_one();
 
-            let report = tokio::time::timeout(Duration::from_secs(1), actors.wait_until_closed())
+            let report = tokio::time::timeout(Duration::from_secs(1), closing)
                 .await
                 .expect("unadmitted waiter kept shutdown alive");
 
@@ -1033,7 +1027,7 @@ async fn consumed() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -1049,8 +1043,7 @@ async fn consumed() -> ErTest {
 
     assert!(reused.is_err(), "consumed task returned another reply");
 
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }
@@ -1077,7 +1070,7 @@ async fn send_futures_for_task_calls() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -1093,8 +1086,7 @@ async fn send_futures_for_task_calls() -> ErTest {
     .er_test()?;
 
     assert_eq!(task_add(&actors, 1).await, Ok(7));
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }
@@ -1116,7 +1108,7 @@ async fn admit_and_settle_on_task() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -1137,8 +1129,7 @@ async fn admit_and_settle_on_task() -> ErTest {
     .er_test()?;
 
     let handle = actors.clone();
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
     assert!(
         futures_util::FutureExt::now_or_never(task_add(&handle, 1).send().into_future()).is_none()
     );
@@ -1183,7 +1174,7 @@ async fn spawned_work_on_task() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -1195,8 +1186,7 @@ async fn spawned_work_on_task() -> ErTest {
         .await
         .er_test()?;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
     assert!(!report.failed(), "{report}");
     let mut finished = finished.lock().unwrap();
     finished.sort_unstable();
@@ -1205,89 +1195,8 @@ async fn spawned_work_on_task() -> ErTest {
     Ok(())
 }
 
-#[aktor]
-async fn task_retire_self(
-    counter: &mut Counter,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-) -> Result<u32, u32> {
-    *counter.0.get_mut() += 1;
-    entered.notify_one();
-    release.notified().await;
-    aktor::aktor_retire();
-    Err(85)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retire() -> ErTest {
-    let ended = Arc::new(Mutex::new(Vec::new()));
-    let first_end = ended.clone();
-    let second_end = ended.clone();
-    let actors = aktor_start(AktorSetup {
-        actors: (
-            AktorNew {
-                name: "first".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: AktorStuck::Kill,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
-                end: async move |_: Counter| {
-                    first_end.lock().unwrap().push("first");
-                },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
-            },
-            AktorNew {
-                name: "second".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: AktorStuck::Kill,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
-                end: async move |_: Counter| {
-                    second_end.lock().unwrap().push("second");
-                },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
-            },
-        ),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.er_test()?;
-
-    let first = &actors.0;
-
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let retiring = task_retire_self(first, entered.clone(), release.clone())
-        .send()
-        .await;
-    entered.notified().await;
-
-    let queued = task_add(first, 1).send().await;
-    release.notify_one();
-
-    assert_eq!(retiring.await, Err(85));
-    assert!(futures_util::FutureExt::now_or_never(queued).is_none());
-    assert!(
-        futures_util::FutureExt::now_or_never(task_add(first, 1).send().into_future()).is_none()
-    );
-
-    let report = actors.wait_until_closed().await;
-    assert!(!report.failed(), "{report}");
-
-    assert_eq!(ended.lock().unwrap().len(), 2);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spawned_work_can_retire_task_actor() -> ErTest {
+async fn spawned_work_sees_close() -> ErTest {
     let (trigger, wait_trigger) = oneshot::channel::<()>();
     let (done, mut finished) = oneshot::channel();
     let stopped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1312,7 +1221,6 @@ async fn spawned_work_can_retire_task_actor() -> ErTest {
                 aktor_spawn(
                     async move {
                         wait_trigger.await.unwrap();
-                        aktor_retire();
                         tokio::task::yield_now().await;
                         done.send(()).unwrap();
                     },
@@ -1326,15 +1234,16 @@ async fn spawned_work_can_retire_task_actor() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
 
+    let closing = started.close_now();
     trigger.send(()).er_test()?;
-    let report = tokio::time::timeout(Duration::from_secs(2), started.wait_until_closed())
+    let report = tokio::time::timeout(Duration::from_secs(2), closing)
         .await
-        .expect("aktor_retire did not stop the task actor");
+        .expect("close_now did not stop the task actor");
     assert!(!report.failed(), "{report}");
     assert!(stopped_out.load(std::sync::atomic::Ordering::Acquire));
 

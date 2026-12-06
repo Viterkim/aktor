@@ -33,6 +33,7 @@ impl<M> Queue<M> {
         Ready(watching).wake();
     }
 
+    #[cfg(aktor_dedicated)]
     pub fn retire(&self) {
         let waiting = {
             let mut entries = self.entries.lock();
@@ -111,8 +112,15 @@ impl<M> Messages<M> {
 }
 
 impl Permit<'_> {
-    pub fn commit<M>(self, sender: &Sender<M>, message: M) -> Result<Ready, (Self, M)> {
-        let ready = match sender.commit(message, Slot::Call, false) {
+    /// `stop` is the actor's phase, read under the queue lock next to the push.
+    pub fn commit<M>(
+        self,
+        sender: &Sender<M>,
+        message: M,
+        stop: &StopFlag,
+    ) -> Result<Ready, (Self, M)> {
+        let closed = || sender.0.permits.is_closed() || stop.is_stopping();
+        let ready = match sender.commit(message, Slot::Call, closed) {
             Ok(ready) => ready,
             Err(message) => return Err((self, message)),
         };
@@ -132,19 +140,25 @@ impl<M> Sender<M> {
         drop(message);
     }
 
+    /// The owner can reschedule a service while draining after admission closed.
     pub fn commit_service(&self, message: M, draining: bool) -> Result<Ready, M> {
-        self.commit(message, Slot::Interval, draining)
+        self.commit(message, Slot::Interval, || {
+            !draining && self.0.permits.is_closed()
+        })
     }
 
     pub fn commit_latest(&self, message: M, id: usize, draining: bool) -> Result<Ready, M> {
-        self.commit(message, Slot::Latest(id), draining)
+        self.commit(message, Slot::Latest(id), || {
+            !draining && self.0.permits.is_closed()
+        })
     }
 
-    /// The owner can reschedule a service while draining after admission closed.
-    fn commit(&self, message: M, slot: Slot, draining: bool) -> Result<Ready, M> {
+    /// `closed` runs under the queue lock. A close can still flip right after it, but whatever saw
+    /// the close takes this lock before it looks at the queue, so the push counts as before the close.
+    fn commit(&self, message: M, slot: Slot, closed: impl FnOnce() -> bool) -> Result<Ready, M> {
         let mut entries = self.0.entries.lock();
 
-        if !entries.receiving || (!draining && self.0.permits.is_closed()) {
+        if !entries.receiving || closed() {
             return Err(message);
         }
 
@@ -183,6 +197,7 @@ impl<M> Drop for Sender<M> {
 }
 
 impl<M> Receiver<M> {
+    #[cfg(aktor_dedicated)]
     pub(crate) fn retirer(&self) -> impl Fn() + 'static
     where
         M: 'static,
@@ -433,7 +448,8 @@ mod tests {
         EMPTY.with(|empty| {
             *empty.borrow_mut() = Some(Box::new(move || {
                 let permit = super::Permit::Borrowed(sender.try_reserve().unwrap());
-                let Ok(ready) = permit.commit(&sender, 85) else {
+                let stop = crate::stopping::StopFlag::default();
+                let Ok(ready) = permit.commit(&sender, 85, &stop) else {
                     panic!("queue closed");
                 };
                 ready.wake();

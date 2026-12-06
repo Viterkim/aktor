@@ -14,7 +14,7 @@ fn group_work_from_sync_code() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = aktor::executor::block_on(started).er_test()?;
@@ -28,7 +28,6 @@ fn group_work_from_sync_code() -> ErTest {
     ran.recv_timeout(std::time::Duration::from_secs(1))
         .er_test()?;
 
-    started.close_now();
-    assert!(!aktor::executor::block_on(started.wait_until_closed()).failed());
+    assert!(!aktor::executor::block_on(started.close_now()).failed());
     Ok(())
 }

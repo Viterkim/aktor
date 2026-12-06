@@ -37,13 +37,21 @@ struct Control<Clock: AktorGroupClock> {
     shutdown_hook: RefCell<Option<ShutdownHook>>,
     polling_final: Cell<bool>,
     grace: Duration,
-    deadline: Cell<Option<Clock::Deadline>>,
+    deadline: Cell<Option<Deadlines<Clock::Deadline>>>,
     owner_deadline: Cell<Option<(crate::ActorId, Clock::Deadline)>>,
     owners_count: Cell<u32>,
     frozen: core::cell::OnceCell<AktorShutdownReport>,
     published: Cell<bool>,
     changed: Event,
     report: RefCell<crate::Recorder>,
+}
+
+/// Both are taken when the close starts, a clock's deadline has no way to add time to it later.
+#[derive(Clone, Copy)]
+struct Deadlines<D> {
+    close: D,
+    /// Where `on_close` has to be done when the close ran past `close`.
+    callback: D,
 }
 
 type ShutdownFuture = LocalFuture<'static, ()>;

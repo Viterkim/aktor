@@ -28,7 +28,7 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
     type Error = E;
-    type Handles = Handle<S, (), local::clock::Browser, End::Error>;
+    type Handles = Handle<S, (), local::clock::Browser>;
     type Opened = ();
     type Pending = Self::Handles;
 }

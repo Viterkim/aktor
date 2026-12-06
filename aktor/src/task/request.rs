@@ -36,15 +36,15 @@ where
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    fn submit(self, reply: Option<oneshot::Sender<O>>) -> Pending<S> {
+    /// Hands back the call's one admission clone, for the reply or cast that outlives the queue.
+    fn submit(self, reply: Option<oneshot::Sender<O>>) -> (Pending<S>, Arc<Admission>) {
         let job = Call {
             state: CallState::Queued { input: self.input },
             factory: self.factory,
             reply,
         };
-
-        Pending {
-            admission: self.sender.admission.clone(),
+        let admission = self.sender.admission.clone();
+        let pending = Pending {
             submission: Submission::Unsent {
                 sender: self.sender,
                 message: Message {
@@ -53,7 +53,9 @@ where
                 },
             },
             dead: Default::default(),
-        }
+        };
+
+        (pending, admission)
     }
 }
 impl<S, I, O, Fut> IntoFuture for Prepared<S, I, Fut>
@@ -68,17 +70,16 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         let (sender, receiver) = oneshot::channel();
-        let reply = AktorTaskReply {
-            receiver,
-            #[cfg(aktor_dedicated)]
-            admission: self.sender.admission.clone(),
-            status: ReplyStatus::Waiting,
-            dead: Default::default(),
-        };
+        let (pending, admission) = self.submit(Some(sender));
 
         AktorTaskRequest {
-            pending: self.submit(Some(sender)),
-            reply,
+            pending,
+            reply: AktorTaskReply {
+                receiver,
+                admission,
+                status: ReplyStatus::Waiting,
+                dead: Default::default(),
+            },
         }
     }
 }
@@ -89,23 +90,25 @@ where
     Fut: Future<Output = (AktorTaskState<S>, ())> + Send + 'static,
 {
     pub fn cast(self) -> AktorTaskCast<S> {
-        AktorTaskCast(self.submit(None))
+        let (pending, admission) = self.submit(None);
+
+        AktorTaskCast(pending, admission)
     }
 }
 
+/// Borrows the admission from the reply or the cast next to it, a call clones it once.
 struct Pending<S> {
     submission: Submission<Message<S>>,
-    admission: Arc<Admission>,
     dead: DeadCall,
 }
 impl<S: 'static> Pending<S> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        match self.submission.poll(&self.admission, cx) {
+    fn poll(&mut self, admission: &Admission, cx: &mut Context<'_>) -> Poll<()> {
+        match self.submission.poll(admission, cx) {
             Poll::Ready(true) => Poll::Ready(()),
             Poll::Ready(false) => {
                 #[cfg(aktor_dedicated)]
                 {
-                    self.dead.pending_in_group(cx, self.admission.runner())
+                    self.dead.pending_in_group(cx, admission.runner())
                 }
                 #[cfg(not(aktor_dedicated))]
                 {
@@ -115,7 +118,7 @@ impl<S: 'static> Pending<S> {
             Poll::Pending => {
                 #[cfg(aktor_dedicated)]
                 {
-                    self.dead.waiting_in_group(cx, self.admission.runner())
+                    self.dead.waiting_in_group(cx, admission.runner())
                 }
                 #[cfg(not(aktor_dedicated))]
                 {
@@ -156,7 +159,7 @@ impl<S: 'static, O> AktorTaskRequest<S, O> {
 }
 impl<S> AktorTaskRequest<S, ()> {
     pub fn cast(self) -> AktorTaskCast<S> {
-        AktorTaskCast(self.pending)
+        AktorTaskCast(self.pending, self.reply.admission)
     }
 }
 impl<S: 'static, O> Future for AktorTaskRequest<S, O> {
@@ -164,7 +167,7 @@ impl<S: 'static, O> Future for AktorTaskRequest<S, O> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
-        ready!(this.pending.poll(cx));
+        ready!(this.pending.poll(&this.reply.admission, cx));
         let output = ready!(Pin::new(&mut this.reply).poll(cx));
 
         this.pending.submission = Submission::Consumed;
@@ -179,30 +182,27 @@ impl<S: 'static, O> Future for AktorTaskSend<S, O> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let request = &mut self.get_mut().0;
-        ready!(
-            request
-                .as_mut()
-                .unwrap_or_else(|| consumed())
-                .pending
-                .poll(cx)
-        );
+        let AktorTaskRequest { pending, reply } = request.as_mut().unwrap_or_else(|| consumed());
+
+        ready!(pending.poll(&reply.admission, cx));
         Poll::Ready(request.take().unwrap_or_else(|| consumed()).reply)
     }
 }
 
 #[must_use = "futures do nothing unless you await or poll them"]
-pub struct AktorTaskCast<S>(Pending<S>);
+pub struct AktorTaskCast<S>(Pending<S>, Arc<Admission>);
 impl<S: 'static> Future for AktorTaskCast<S> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.get_mut().0.poll(cx)
+        let Self(pending, admission) = self.get_mut();
+
+        pending.poll(admission, cx)
     }
 }
 
 pub struct AktorTaskReply<O> {
     receiver: oneshot::Receiver<O>,
-    #[cfg(aktor_dedicated)]
     admission: Arc<Admission>,
     status: ReplyStatus,
     dead: crate::turn::DeadCall,

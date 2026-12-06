@@ -1,5 +1,5 @@
 use super::*;
-use core::time::Duration;
+use core::{future::Future, time::Duration};
 
 #[must_use = "await the call, send it, or make a latest session"]
 pub struct Retried<T, I, R: RetryRequest, L> {

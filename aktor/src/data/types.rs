@@ -2,6 +2,9 @@ use super::WireShape;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use er::*;
 
+/// Error text that crosses a worker. Literals go in as they are, the far side decodes it owned.
+pub type AktorMsg = alloc::borrow::Cow<'static, str>;
+
 /// The wire representation of a worker argument or result.
 ///
 /// `#[derive(AktorData)]` writes the Rust fields and variants in order, nothing else.

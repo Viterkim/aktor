@@ -1,21 +1,28 @@
+#[cfg(aktor_browser_local)]
+mod browser;
+
+#[cfg(aktor_dedicated)]
 use super::{
-    AktorLaunch, AktorMode, InvalidMember,
-    arguments::CallStart,
-    closures::EachHook,
-    kind,
-    membership::{Membership, Product, Token},
+    AktorLaunch, AktorMode, InvalidMember, arguments::CallStart, closures::EachHook, kind,
+};
+use super::{
+    membership::{Membership, Product, RunnerSend, Token},
     runner::{AktorRunnerHandle, RunnerMember},
 };
+#[cfg(aktor_dedicated)]
 use crate::setup::{Member, group::Launch};
+#[cfg(aktor_dedicated)]
 use crate::{
-    AktorGroup, AktorJob, AktorJobOutput, AktorNew, AktorStart, AktorStartReason, aktor_retire,
+    AktorGroup, AktorNew, AktorStart, AktorStartReason,
     start_context::{AktorStartContext, GroupCreation},
 };
+use crate::{AktorJob, AktorJobOutput};
 use alloc::string::String;
 use core::{
     convert::Infallible,
     future::{Future, Ready, ready},
 };
+#[cfg(aktor_dedicated)]
 use er::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -48,7 +55,7 @@ impl AktorWork<()> {
     label = "return `()`, or `Ok(value)` from a `Result` like an `aktor_spawn` job"
 )]
 pub trait WorkOutput<E>: AktorJobOutput<E> {
-    type Product: Send + 'static;
+    type Product: RunnerSend + 'static;
 
     fn product(job: Result<Self::Value, E>) -> Self::Product;
 }
@@ -62,7 +69,9 @@ impl WorkOutput<Infallible> for () {
         }
     }
 }
-impl<T: Send + 'static, E: Send + 'static, X: Into<(E, String)>> WorkOutput<E> for Result<T, X> {
+impl<T: RunnerSend + 'static, E: RunnerSend + 'static, X: Into<(E, String)>> WorkOutput<E>
+    for Result<T, X>
+{
     type Product = Result<T, E>;
 
     fn product(job: Result<T, E>) -> Self::Product {
@@ -85,13 +94,44 @@ impl<E, O: AktorJobOutput<E>> AktorJobOutput<E> for Ran<O> {
 
 /// The work's product on its way to `result()`. Empty when the work never got that far.
 pub struct WorkProduct<P> {
-    product: Arc<Mutex<Option<P>>>,
+    product: Slot<P>,
 }
-impl<P: Send + 'static> Product for WorkProduct<P> {
+impl<P: RunnerSend + 'static> Product for WorkProduct<P> {
     type Output = P;
 
     fn take(self, _: Token) -> Option<P> {
         self.product.lock().take()
+    }
+}
+
+/// Where the work's product waits for `result()`.
+type Slot<P> = Arc<Mutex<Option<P>>>;
+
+/// Where the work's output goes. A value becomes the product and the runner
+/// retires. An error is only handed in when its failure made it into the close report, already
+/// under the report's lock, so the slot goes back out: if the runner was dropped it's the last
+/// owner of the error, and that error mustn't drop under the lock.
+fn save<V, E, P>(
+    kill: crate::AktorKillSwitch,
+    slot: Slot<P>,
+    product: fn(Result<V, E>) -> P,
+    retire: impl FnOnce(),
+) -> impl FnOnce(Result<Option<V>, E>) -> Option<Slot<P>> {
+    move |job| match job {
+        Ok(None) => None,
+        // A product that lands after the close report froze (an owner left past grace) never
+        // counts, result() says the runner ended like the report does.
+        Ok(Some(value)) => {
+            kill.before_report(|| *slot.lock() = Some(product(Ok(value))));
+            retire();
+
+            None
+        }
+        Err(error) => {
+            *slot.lock() = Some(product(Err(error)));
+
+            Some(slot)
+        }
     }
 }
 
@@ -119,6 +159,7 @@ impl<H, F: FnOnce(H) -> Fut, Fut: Future> WorkInit<H> for F {
     }
 }
 
+#[cfg(aktor_dedicated)]
 impl<H, I, Args, Fut, S, X, Run> WorkInit<H> for AktorStart<I, Args>
 where
     I: CallStart<Args, Future = Fut>,
@@ -138,6 +179,7 @@ where
     }
 }
 
+#[cfg(aktor_dedicated)]
 impl<H, I, Args, Fut, S, R, X, Run> WorkInit<H> for super::initial::OpenedInit<I, Args>
 where
     I: FnOnce(Args) -> Fut,
@@ -158,8 +200,9 @@ where
 pub struct Working<H, P, Bound = H> {
     bind: fn(H) -> Bound,
     actor: H,
-    committed: oneshot::Sender<H>,
-    product: WorkProduct<P>,
+    /// None when the runner was already closed, there's no work waiting for the handle.
+    committed: Option<oneshot::Sender<H>>,
+    product: P,
 }
 
 impl<H: super::role::Bind<R>, P, R> super::role::Bind<R> for Working<H, P> {
@@ -175,26 +218,29 @@ impl<H: super::role::Bind<R>, P, R> super::role::Bind<R> for Working<H, P> {
     }
 }
 
-impl<H: Clone, P: Send + 'static, Bound> RunnerMember for Working<H, P, Bound>
+impl<H: Clone, P: Product, Bound> RunnerMember for Working<H, P, Bound>
 where
     Bound: RunnerMember<Actor = Bound, Calls = AktorRunnerHandle<Bound>, Product = ()>,
 {
     type Actor = Bound;
 }
-impl<H: Clone, P: Send + 'static, Bound> Membership for Working<H, P, Bound>
+impl<H: Clone, P: Product, Bound> Membership for Working<H, P, Bound>
 where
     Bound: RunnerMember<Actor = Bound, Calls = AktorRunnerHandle<Bound>, Product = ()>,
 {
     type Calls = AktorRunnerHandle<Bound>;
-    type Product = WorkProduct<P>;
+    type Product = P;
 
     fn member(self, token: Token) -> (Self::Calls, Self::Product) {
-        // A concurrently stopped owner can already have dropped its work.
-        let _ = self.committed.send(self.actor.clone());
+        if let Some(committed) = self.committed {
+            // A concurrently stopped owner can already have dropped its work.
+            let _ = committed.send(self.actor.clone());
+        }
         ((self.bind)(self.actor).member(token).0, self.product)
     }
 }
 
+#[cfg(aktor_dedicated)]
 macro_rules! working {
     ($kind:ident, $handle:ident, $spawn:ident, $begin:ident, $tokio:literal, $end:path, $closed:expr $(, $send:ident)?) => {
         impl<S, Init, R, Run, Fut, O, IE, X, E, End, EM, Before, After> Member
@@ -221,8 +267,8 @@ macro_rules! working {
             type Dependency = crate::$handle<S>;
             type Membership = AktorWork<Init>;
             type Group = AktorGroup;
-            type Handles = Working<crate::$handle<S>, O::Product>;
-            type Pending = (Self::Handles, oneshot::Receiver<R>);
+            type Handles = Working<crate::$handle<S>, WorkProduct<O::Product>>;
+            type Pending = (Self::Handles, Option<oneshot::Receiver<R>>);
             type Opened = R;
             type Error = IE;
         }
@@ -272,7 +318,7 @@ macro_rules! working {
 
             fn closed(_: GroupCreation, name: &str, group: &AktorGroup) -> <Self as Member>::Pending {
                 let product = WorkProduct { product: Arc::default() };
-                (Working { bind: core::convert::identity, actor: ($closed)(group, name), committed: oneshot::channel().0, product }, oneshot::channel().1)
+                (Working { bind: core::convert::identity, actor: ($closed)(group, name), committed: None, product }, None)
             }
 
             fn launch(self, context: AktorStartContext<AktorGroup>, inputs: Init::Inputs) -> AktorLaunch<Self> {
@@ -303,33 +349,11 @@ macro_rules! working {
                             }
                         };
 
-                        // A product that lands after the close report froze (an owner left past
-                        // grace) never counts, result() says the runner ended like the report does.
-                        let save = move |job: Result<Option<O::Value>, E>| match job {
-                            Ok(None) => None,
-                            Ok(Some(value)) => {
-                                kill.before_report(|| *slot.lock() = Some(O::product(Ok(value))));
-                                aktor_retire();
-
-                                None
-                            }
-                            // Already under the report's lock, with WithReport the job only hands an
-                            // error on when its failure made it into the report. The slot goes back
-                            // out, if the runner was dropped it's the last owner of the error, and
-                            // that error mustn't drop under the lock.
-                            Err(error) => {
-                                *slot.lock() = Some(O::product(Err(error)));
-
-                                Some(slot)
-                            }
-                        };
-
                         crate::owner_tasks::$spawn(
                             work,
                             policy,
                             caller,
-                            crate::owner_tasks::local_job_error,
-                            save,
+                            save(kill, slot, O::product, crate::owner_tasks::aktor_retire),
                             crate::owner_tasks::Handover::WithReport,
                         );
 
@@ -341,24 +365,24 @@ macro_rules! working {
                 };
 
                 let ((actor, opened), started, owners) = Launch::launch(setup, context, ())?;
-                Ok(((Working { actor, committed, product, bind: core::convert::identity }, opened), started, owners))
+                Ok(((Working { actor, committed: Some(committed), product, bind: core::convert::identity }, opened), started, owners))
             }
         }
     };
 }
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", aktor_dedicated))]
 working!(
     TokioThread, Aktor, spawn_local, start, true,
     crate::setup::closures::AktorEndCall<S, EM, Error: Send + Sync + 'static>,
     |g: &AktorGroup, name| crate::Aktor::closed_handle(name, g.killswitch())
 );
-#[cfg(feature = "std_thread")]
+#[cfg(all(feature = "std_thread", aktor_dedicated))]
 working!(
     StdThread, Aktor, spawn_local, start_standard, false,
     crate::setup::closures::AktorEndCall<S, EM, Error: Send + Sync + 'static>,
     |g: &AktorGroup, name| crate::Aktor::closed_handle(name, g.killswitch())
 );
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", aktor_dedicated))]
 working!(
     TokioTask, AktorTask, spawn, start, true,
     crate::setup::closures::AktorSendEnd<S, EM>,

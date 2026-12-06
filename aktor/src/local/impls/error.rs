@@ -24,7 +24,7 @@ impl<E> OwnerError<E> {
     }
 }
 
-impl<E> Clone for SharedOwnerError<E> {
+impl Clone for SharedOwnerError {
     fn clone(&self) -> Self {
         Self {
             cause: self.cause.clone(),
@@ -32,11 +32,11 @@ impl<E> Clone for SharedOwnerError<E> {
         }
     }
 }
-impl<E> SharedOwnerError<E> {
+impl SharedOwnerError {
     pub(in crate::local) fn from_failure(
-        (error, report): Observed<E>,
+        (error, report): Observed<()>,
         secondary: &[OwnerFailure],
-        later: &[Rc<OwnerError<E>>],
+        later: &[Rc<OwnerError>],
     ) -> (Self, ErSnapshot) {
         let report = if secondary.is_empty() {
             report.er_snapshot()
@@ -60,9 +60,5 @@ impl<E> SharedOwnerError<E> {
             },
             report,
         )
-    }
-
-    pub fn without_data(self) -> OwnerError {
-        self.cause.without_data()
     }
 }

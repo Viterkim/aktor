@@ -24,7 +24,6 @@ impl<W: AktorWorkerContract> Worker<W> {
         inner
             .ready
             .send_replace(Some(Err(ReadyFailure::not_run(error.clone()))));
-        inner.end.send_replace(End::Unconfirmed);
         inner.close_with_error(error, false);
 
         Self {
@@ -60,9 +59,7 @@ impl<W: AktorWorkerContract> Worker<W> {
             stuck,
             uncertain: RefCell::new(Vec::new()),
             failure: RefCell::new(None),
-            cleanup_pending: Cell::new(None),
             init_entered: Cell::new(false),
-            setup_failure_pending: Cell::new(false),
             panic_posted: Cell::new(false),
             count: Arc::new(Semaphore::new(options.capacity)),
             bytes: Arc::new(Semaphore::new(options.max_outstanding_bytes)),
@@ -142,7 +139,9 @@ impl<W: AktorWorkerContract> Worker<W> {
                 Ok(frame) => frame,
                 Err(error) => {
                     let cause = error.top.cause();
-                    inner.fail_error(error.er(|| WorkerError::<()>::new(cause)).into());
+                    inner.fail_error(WireFailure::from_tree(
+                        error.er(|| WorkerError::<()>::new(cause)),
+                    ));
                     return;
                 }
             };
@@ -151,17 +150,12 @@ impl<W: AktorWorkerContract> Worker<W> {
             }
 
             match output {
-                Outgoing::Configure {
-                    version,
-                    build,
-                    options,
-                } => {
+                Outgoing::Configure { version, build } => {
                     if inner.closed.get() {
                         return;
                     }
 
-                    let handshake =
-                        compatible(&inner.options, &expected, version, &build, &options);
+                    let handshake = compatible(&expected, version, &build);
 
                     if let Err(cause) = handshake {
                         if version == VERSION
@@ -178,7 +172,10 @@ impl<W: AktorWorkerContract> Worker<W> {
                         if let Err(error) = impls::inner::post(
                             inner.worker.as_ref(),
                             &inner.buffers,
-                            &Incoming::Initialize { config },
+                            &Incoming::Initialize {
+                                options: inner.options.clone(),
+                                config,
+                            },
                         ) {
                             inner.fail_start(ReadyFailure::not_run(
                                 impls::inner::PostErr::failure(error),
@@ -194,19 +191,15 @@ impl<W: AktorWorkerContract> Worker<W> {
                     payload: _,
                     version,
                     build,
-                    options,
                 } => {
                     inner.accepted.set(true);
 
                     if inner.failed.get() {
-                        inner.setup_failure_pending.set(false);
                         inner.continue_shutdown(false);
                     } else if inner.ready.borrow().is_some() || inner.initialize.borrow().is_some()
                     {
                         inner.fail(WorkerCause::Protocol);
-                    } else if let Err(cause) =
-                        compatible(&inner.options, &expected, version, &build, &options)
-                    {
+                    } else if let Err(cause) = compatible(&expected, version, &build) {
                         inner.fail_error(WireFailure::new(cause));
                     } else {
                         inner.init_entered.set(true);
@@ -218,13 +211,10 @@ impl<W: AktorWorkerContract> Worker<W> {
                                 inner.ready.send_replace(Some(Ok(())));
                                 inner.pump();
                             }
-                            Err(error) => inner.fail_error(
-                                er_new!(
-                                    WorkerError::new(WorkerCause::Codec),
-                                    crate::report::codec_error(error)
-                                )
-                                .into(),
-                            ),
+                            Err(error) => inner.fail_error(WireFailure::from_tree(er_new!(
+                                WorkerError::new(WorkerCause::Codec),
+                                crate::report::codec_error(error)
+                            ))),
                         }
                     }
                 }
@@ -236,26 +226,17 @@ impl<W: AktorWorkerContract> Worker<W> {
                     error,
                 } => inner.setup_failed(ReadyFailure::not_run(error)),
                 Outgoing::InitNotRun { .. } => inner.fail(WorkerCause::Protocol),
-                Outgoing::SetupFailed(error, release) => {
-                    inner.record_release(release.as_ref());
-                    inner.setup_failed(ReadyFailure::entered(error))
-                }
+                Outgoing::SetupFailed(error) => inner.setup_failed(ReadyFailure::entered(error)),
                 Outgoing::Panic { report, exit } => {
                     inner.panic_posted.set(true);
                     inner.script_failed(exit, |error| error.er_save("worker panic", report));
                 }
-                Outgoing::ReleaseFailed(error) => {
-                    inner.record_release(Some(&error));
-                }
                 Outgoing::OperationFailed(error) => inner.fail_error(error),
-                Outgoing::SetupPending(failure) => inner.setup_pending(failure),
                 Outgoing::ReadyFailed(failure) => {
                     inner.init_evidence(crate::InitState::Entered);
                     inner.init_entered.set(true);
                     inner.fail_error(failure);
                 }
-
-                Outgoing::Unconfirmed(error) => inner.cleanup_pending(error),
 
                 Outgoing::Started { id } => {
                     if inner.active.get() == Some(id) {
@@ -325,8 +306,7 @@ impl<W: AktorWorkerContract> Worker<W> {
                     inner.pump();
                 }
 
-                Outgoing::EndReturned(error, release) if inner.shutdown_sent.get() => {
-                    inner.record_release(release.as_ref());
+                Outgoing::EndReturned(error) if inner.shutdown_sent.get() => {
                     drop(inner.end_returned(Err(error)));
                 }
                 Outgoing::Retired => {
@@ -340,13 +320,11 @@ impl<W: AktorWorkerContract> Worker<W> {
                         inner.fail(WorkerCause::Protocol);
                     }
                 }
-                Outgoing::EndReturned(error, release) => {
-                    inner.record_release(release.as_ref());
+                Outgoing::EndReturned(error) => {
                     inner.record_release(Some(&error));
                     inner.fail(WorkerCause::Protocol);
                 }
-                Outgoing::Finished(result, release) => {
-                    inner.record_release(release.as_ref());
+                Outgoing::Finished(result) => {
                     if !inner.shutdown_sent.get() || !inner.outstanding.borrow().is_empty() {
                         inner.record_release(result.as_ref().err());
                         inner.fail(WorkerCause::Protocol);
@@ -430,33 +408,13 @@ fn worker_error(event: &Event, url: &str) -> ScriptError {
     ScriptError::new(source, line, column, message)
 }
 
-fn compatible(
-    expected_options: &Options,
-    expected_build: &str,
-    version: u32,
-    build: &str,
-    options: &Options,
-) -> Result<(), WorkerCause> {
+fn compatible(expected_build: &str, version: u32, build: &str) -> Result<(), WorkerCause> {
     if version != VERSION {
         return Err(WorkerCause::version(VERSION, version));
     }
 
     if build != expected_build {
         return Err(WorkerCause::build(expected_build, build));
-    }
-
-    if expected_options.capacity > options.capacity {
-        return Err(WorkerCause::capacity(
-            expected_options.capacity,
-            options.capacity,
-        ));
-    }
-
-    if expected_options.max_outstanding_bytes > options.max_outstanding_bytes {
-        return Err(WorkerCause::byte_budget(
-            expected_options.max_outstanding_bytes,
-            options.max_outstanding_bytes,
-        ));
     }
 
     Ok(())
@@ -485,5 +443,5 @@ fn warn_server_feature() {
 
 fn cut_turn() -> WireFailure {
     let error = WorkerError::new(WorkerCause::Closed);
-    er_new!(error, crate::report::DEPENDENCY_STOPPED).into()
+    WireFailure::from_tree(er_new!(error, crate::report::DEPENDENCY_STOPPED))
 }

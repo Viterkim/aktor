@@ -2,6 +2,7 @@ mod impls;
 
 pub use impls::channel;
 
+use crate::stopping::StopFlag;
 use core::task::Waker;
 use parking_lot::Mutex;
 use std::{

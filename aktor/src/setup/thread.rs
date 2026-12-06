@@ -13,6 +13,7 @@ use std::{ops::AsyncFnOnce, sync::Arc};
 
 #[cfg(feature = "tokio")]
 use super::kind::TokioThread;
+use crate::AktorFailureInput;
 
 #[cfg(feature = "tokio")]
 impl<S, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Member
@@ -322,18 +323,15 @@ where
                 let reason = if kill.is_stopping() {
                     AktorStartReason::Stopping
                 } else {
-                    kill.fail_startup(
-                        er_new!(
-                            crate::AktorFailureSource::Actor {
-                                id: (),
-                                name,
-                                kind: Kind::EXECUTION,
-                                phase: crate::AktorPhase::Start,
-                            },
-                            error.clone()
-                        )
-                        .into(),
-                    );
+                    kill.fail_startup(AktorFailureInput::from_tree(er_new!(
+                        crate::AktorFailureSource::Actor {
+                            id: (),
+                            name,
+                            kind: Kind::EXECUTION,
+                            phase: crate::AktorPhase::Start,
+                        },
+                        error.clone()
+                    )));
                     AktorStartReason::OwnerGone
                 };
 

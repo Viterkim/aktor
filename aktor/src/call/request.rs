@@ -23,6 +23,7 @@ pub trait TimeoutRequest {
 }
 
 /// Set the retry policy on a remote request or latest sender.
+#[cfg(feature = "remote")]
 pub trait RetryRequest: Sized {
     type Options;
 

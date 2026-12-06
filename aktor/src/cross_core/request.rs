@@ -107,7 +107,7 @@ impl<O> Answer<O> {
         });
 
         if let Ok(AnswerState::Waiting(Some(waker))) = previous {
-            crate::local::wake(waker);
+            self.status.wake_one(waker);
         }
     }
 }
@@ -200,7 +200,7 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Request<'a, S, 
 
         self.submitted = ready!(admitted);
         if let Some(wake) = wake {
-            crate::local::wake(wake);
+            self.inner.status.wake_one(wake);
         }
         self.changed = None;
         Poll::Ready(self.submitted)

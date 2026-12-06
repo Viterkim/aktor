@@ -1,5 +1,5 @@
 use super::*;
-use crate::report::{SHUTDOWN_CUT, user_report};
+use crate::report::SHUTDOWN_CUT;
 use crate::{AktorExecution, AktorFailureInput, AktorPhase, FailureId};
 #[cfg(feature = "std")]
 use crate::{
@@ -100,6 +100,8 @@ fn build<S, Member>(
                 #[cfg(feature = "std")]
                 pending_drops: None,
                 #[cfg(feature = "std")]
+                saved: None,
+                #[cfg(feature = "std")]
                 phase: None,
                 cleanup_failure: None,
             })),
@@ -127,6 +129,7 @@ impl<S> Owner<S> {
             intervals: Vec::new(),
             interval_cursor: 0,
             work_cursor: 0,
+            armed: true,
         }
     }
 }
@@ -171,27 +174,27 @@ impl<S> Inner<S> {
     }
 
     fn notify(&self) {
+        // Waking consumes the owner's waker inside the catch, its last drop can panic too.
+        let owner = Cell::new(self.queue.lock(|queue| queue.borrow_mut().owner.take()));
         let owner = || {
-            let waker = self.queue.lock(|queue| queue.borrow_mut().owner.take());
-            if let Some(waker) = waker {
-                crate::local::wake(waker);
+            if let Some(owner) = owner.take() {
+                owner.wake();
             }
         };
-        let space = || self.space.notify();
-        let status = || self.status.changed.notify();
-        let actions: [&dyn Fn(); 3] = [&owner, &space, &status];
+        let space = || self.status.wake(&self.space);
+        let changed = || self.status.wake(&self.status.changed);
+        let wakes: [&dyn Fn(); 3] = [&owner, &space, &changed];
 
+        // One panicking wake can't keep the others asleep.
         #[cfg(feature = "std")]
-        if let Some(payload) = panic::capture_each(
-            actions,
-            |action| action(),
+        panic::run_each(
+            wakes,
+            |wake| wake(),
             |payload| self.status.secondary(payload),
-        ) {
-            std::panic::resume_unwind(payload);
-        }
+        );
         #[cfg(not(feature = "std"))]
-        for action in actions {
-            action();
+        for wake in wakes {
+            wake();
         }
     }
 
@@ -236,7 +239,10 @@ impl<S> Inner<S> {
         }
     }
 
-    pub fn finish(&self, result: Result<(), OwnerFailure>, delivery: Option<crate::Delivery>) {
+    /// The one teardown every owner goes through: close, drop what's queued and publish a real
+    /// failure right here, also one that only turns up while closing. A clean teardown publishes
+    /// nothing, its caller says `Ok(())` with `Completion::succeed`.
+    pub fn teardown(&self, result: Result<(), OwnerFailure>, delivery: Option<crate::Delivery>) {
         self.status
             .state
             .lock(|state| state.borrow_mut().returned.extend(delivery));
@@ -283,8 +289,18 @@ impl<S> Inner<S> {
                 .state
                 .lock(|state| state.borrow_mut().diagnostics.push(error));
         }
-        self.status.finish(result);
+        // The guard only covers what comes before publishing, a waiter's waker panicking after
+        // it is the waiter's.
+        let failed = result.is_err();
+        if let Err(error) = result {
+            self.status.publish(Err(error));
+        }
         completion.armed = false;
+
+        if failed {
+            self.status.wake_published();
+        }
+
         #[cfg(feature = "std")]
         if let Some(payload) = primary {
             std::panic::resume_unwind(payload);
@@ -323,39 +339,111 @@ impl Supervisor {
 }
 
 impl Status {
+    /// Wakes `event` with the owner's recorder behind it, a panic the caller can't take ends up
+    /// in the report.
+    pub fn wake(&self, event: &Event) {
+        #[cfg(feature = "std")]
+        event.notify(|payload| self.secondary(payload));
+        #[cfg(not(feature = "std"))]
+        event.notify();
+    }
+
+    /// Wakes everyone after a publication. A waiter's waker panicking here is the waiter's, it
+    /// goes to the recorder and nothing unwinds out, so whatever the caller does next happens.
+    pub fn wake_published(&self) {
+        #[cfg(feature = "std")]
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.wake(&self.changed)))
+        {
+            self.secondary(&payload);
+            dispose_with(payload, |nested| self.secondary(nested));
+        }
+        #[cfg(not(feature = "std"))]
+        self.wake(&self.changed);
+    }
+
+    /// Readiness as startup wrote it. Nothing written and a terminal result out means the owner
+    /// never got ready, that result answers.
+    fn readiness(&self) -> Option<Result<(), OwnerFailure>> {
+        self.state.lock(|state| {
+            let state = state.borrow();
+
+            state.ready.clone().or_else(|| {
+                state.completed.as_ref().map(|completed| match completed {
+                    Ok(()) => Err(stopped_during_start()),
+                    Err(error) => Err(error.clone()),
+                })
+            })
+        })
+    }
+
+    /// `wake` for a single waker someone handed this owner.
+    pub fn wake_one(&self, waker: Waker) {
+        #[cfg(feature = "std")]
+        panic::wake_each([waker], |payload| self.secondary(payload));
+        #[cfg(not(feature = "std"))]
+        waker.wake();
+    }
+
     #[cfg(feature = "std")]
-    fn secondary(&self, payload: &Box<dyn std::any::Any + Send>) {
+    pub fn secondary(&self, payload: &Box<dyn std::any::Any + Send>) {
         let report = er_new!(RunErr::new(None), panic_tree(payload)).into();
         self.state.lock(|state| {
             let mut state = state.borrow_mut();
+            // A group gets its owner's panics through `pending_drops`. Standalone, the completion
+            // is the only report there is, so a panic before it's published fails it.
             if let Some(pending) = &mut state.pending_drops {
                 pending.push(report);
             } else {
-                state.diagnostics.push(report);
+                match &state.completed {
+                    None if state.saved.is_none() => state.saved = Some(report),
+                    None => state.diagnostics.push(report),
+                    // A published result is final. A panic after it, like a completion waiter's
+                    // own waker panicking as it's woken to read the result, is that waiter's
+                    // executor's, not the actor's.
+                    Some(_) => state.diagnostics.push(report),
+                }
             }
         });
     }
 
     pub fn finish(&self, result: Result<(), OwnerFailure>) {
+        self.publish(result);
+        self.wake(&self.changed);
+    }
+
+    /// `finish` without waking anyone.
+    fn publish(&self, result: Result<(), OwnerFailure>) {
         self.state.lock(|state| {
             let mut state = state.borrow_mut();
+            let state = &mut *state;
 
-            if state.ready.is_none() {
-                state.ready = Some(result.clone());
-            }
+            // What failed before publishing folds into the result here, the result goes out once.
+            #[cfg(feature = "std")]
+            let result = match (result, state.saved.take()) {
+                (Ok(()), Some(saved)) => Err(saved),
+                (Err(error), Some(saved)) => {
+                    state.diagnostics.push(saved);
+                    Err(error)
+                }
+                (result, None) => result,
+            };
 
             match (&state.completed, result) {
+                (None, result) => state.completed = Some(result),
                 (Some(Err(primary)), Err(error)) => {
                     if !OwnerFailure::ptr_eq(primary, &error) {
                         state.diagnostics.push(error);
                     }
                 }
-                (Some(Err(_)), Ok(())) => {}
-                (_, result) => state.completed = Some(result),
+                // A published result is final. `Inner::teardown` disarms its guard before
+                // anyone is woken, `Owner::drop` only tears down an owner whose teardown never
+                // finished and a success only goes out after the teardown, so nothing of the
+                // actor's own gets here.
+                (Some(Ok(())), Err(error)) => state.diagnostics.push(error),
+                (Some(_), Ok(())) => {}
             }
         });
-
-        self.changed.notify();
     }
 }
 
@@ -409,8 +497,7 @@ impl<S, Role, Member: Copy> Handle<S, Role, Member> {
             changed.register(cx);
             self.inner
                 .status
-                .state
-                .lock(|state| state.borrow().ready.clone())
+                .readiness()
                 .map_or(Poll::Pending, Poll::Ready)
         })
         .await;
@@ -474,7 +561,7 @@ impl<S, Role, Member: Copy> WeakHandle<S, Role, Member> {
         inner.status.state.lock(|state| {
             state.borrow_mut().group_stopped = true;
         });
-        inner.status.changed.notify();
+        inner.status.wake(&inner.status.changed);
     }
 
     pub fn upgrade(&self) -> Option<Handle<S, Role, Member>> {
@@ -512,6 +599,14 @@ impl<S, Role, Member: Copy> Clone for WeakHandle<S, Role, Member> {
 }
 
 impl Completion {
+    /// A clean teardown's `Ok(())`, every caller publishes it here. A failure already out stays.
+    /// A waiter's waker panicking on it is the waiter's, it goes to the diagnostics and nothing
+    /// unwinds out of here, so whatever the caller does next still happens.
+    pub(crate) fn succeed(&self) {
+        self.status.publish(Ok(()));
+        self.status.wake_published();
+    }
+
     #[cfg(feature = "embassy_cross_core")]
     pub(crate) fn owner_status(&self) -> crate::local::OwnerStatus {
         self.status.state.lock(|state| {
@@ -531,9 +626,7 @@ impl Completion {
         target_feature = "atomics"
     ))]
     pub(crate) fn initialized(&self) -> bool {
-        self.status
-            .state
-            .lock(|state| state.borrow().ready.as_ref().is_some_and(Result::is_ok))
+        self.status.readiness().is_some_and(|ready| ready.is_ok())
     }
 
     #[cfg(all(
@@ -626,7 +719,7 @@ impl Completion {
 
     fn report(&self, kind: OwnerError, report: OwnerFailure) -> (OwnerError, String) {
         let tree = self.failure(kind, report);
-        let text = user_report(tree.er_snapshot());
+        let text = tree.er_report();
         (tree.top, text)
     }
 
@@ -760,7 +853,7 @@ impl<S> Owner<S> {
                     }
                 });
                 if writable {
-                    self.inner.space.notify();
+                    self.inner.status.wake(&self.inner.space);
                 }
                 message.map(Work::Message)
             };
@@ -974,7 +1067,10 @@ impl<S> Owner<S> {
         let result = running.await;
 
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                completion.succeed();
+                Ok(())
+            }
             Err((_, error)) => Err(completion.report(kind.get(), error)),
         }
     }
@@ -1048,7 +1144,7 @@ impl<S> Owner<S> {
 
                 if let Err(secondary) = panic::catch(
                     async {
-                        self.inner.finish(Err(error), None);
+                        self.inner.teardown(Err(error), None);
                     },
                     |_, secondary| {
                         self.diagnostic(
@@ -1061,6 +1157,7 @@ impl<S> Owner<S> {
                 {
                     self.dispose_panic(secondary);
                 }
+                self.armed = false;
 
                 if self.supervisor.is_some() {
                     std::panic::resume_unwind(Box::new(panic::Reported(payload, None)));
@@ -1080,10 +1177,11 @@ impl<S> Owner<S> {
                     .state
                     .lock(|state| state.borrow_mut().cleanup_completed = true);
             }
-            inner.finish(
-                Err(er_new!(RunErr::new(None), OwnerRunCause::StoppedDuringStart).into()),
-                None,
-            );
+
+            // Stopped before it got going, nothing failed. Its readiness says it never got ready
+            // once the result is out.
+            inner.teardown(Ok(()), None);
+            self.armed = false;
             return Ok(());
         };
 
@@ -1107,7 +1205,9 @@ impl<S> Owner<S> {
                 }
                 #[cfg(not(feature = "std"))]
                 self.dispose_hooks();
-                self.inner.finish(Err(failure.clone()), None);
+
+                self.inner.teardown(Err(failure.clone()), None);
+                self.armed = false;
                 return Err((id, failure));
             }
         };
@@ -1138,13 +1238,16 @@ impl<S> Owner<S> {
             let ran_out = ended.is_none();
             let result = ended
                 .unwrap_or_else(|| Err(er_new!(RunErr::new(None), OwnerRunCause::EndTimedOut)));
-            let result = result.map_err(|error| {
-                let existing = error.top.id;
-                let failure: OwnerFailure = error.into();
-                let id = existing.or_else(|| self.fail(AktorPhase::End, failure.clone()));
-                self.remember(id);
-                (id, failure)
-            });
+            let result = match result {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    let existing = error.top.id;
+                    let failure: OwnerFailure = error.into();
+                    let id = existing.or_else(|| self.fail(AktorPhase::End, failure.clone()));
+                    self.remember(id);
+                    Err((id, failure))
+                }
+            };
 
             self.inner.status.state.lock(|state| {
                 let mut state = state.borrow_mut();
@@ -1217,10 +1320,11 @@ impl<S> Owner<S> {
         } else {
             result
         };
+
         #[cfg(feature = "std")]
         if let Err(payload) = panic::catch(
             async {
-                self.inner.finish(
+                self.inner.teardown(
                     result
                         .as_ref()
                         .map(|_| ())
@@ -1244,13 +1348,15 @@ impl<S> Owner<S> {
             }
         }
         #[cfg(not(feature = "std"))]
-        self.inner.finish(
+        self.inner.teardown(
             result
                 .as_ref()
                 .map(|_| ())
                 .map_err(|(_, error)| error.clone()),
             None,
         );
+        self.armed = false;
+
         #[cfg(feature = "std")]
         if let Some(payload) = primary {
             if self.supervisor.is_some() {
@@ -1282,7 +1388,7 @@ impl<S> Owner<S> {
             .status
             .state
             .lock(|status| status.borrow_mut().ready = Some(Ok(())));
-        self.inner.status.changed.notify();
+        self.inner.status.wake(&self.inner.status.changed);
 
         if let Some(supervisor) = &self.supervisor {
             supervisor.kill.init_evidence(crate::InitState::Ready);
@@ -1431,7 +1537,7 @@ impl<S> Owner<S> {
                         #[cfg(aktor_host_producer)]
                         inner.producer,
                     ),
-                    er_new!(at, panic_tree(payload)).into(),
+                    crate::types::Recorded::owner(er_new!(at, panic_tree(payload))),
                 );
                 inner.status.state.lock(|state| {
                     let mut state = state.borrow_mut();
@@ -1551,19 +1657,14 @@ impl<S> Drop for Owner<S> {
         #[cfg(not(feature = "std"))]
         self.dispose_hooks();
 
-        if self
-            .inner
-            .status
-            .state
-            .lock(|state| state.borrow().completed.is_none())
-        {
+        if self.armed {
             let error: OwnerFailure =
                 er_new!(RunErr::new(None), OwnerRunCause::OwnerCancelled).into();
 
             record_cancelled(&self.inner, self.supervisor.as_ref(), error.clone());
             #[cfg(feature = "std")]
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.inner.finish(Err(error), None);
+                self.inner.teardown(Err(error), None);
             })) {
                 self.diagnostic(
                     AktorPhase::Drop,
@@ -1577,7 +1678,7 @@ impl<S> Drop for Owner<S> {
                 }
             }
             #[cfg(not(feature = "std"))]
-            self.inner.finish(Err(error), None);
+            self.inner.teardown(Err(error), None);
         }
         #[cfg(feature = "std")]
         for error in self
@@ -1620,6 +1721,10 @@ enum OwnerRunCause {
     EndTimedOut,
     OwnerCancelled,
     WorkDestroyed,
+}
+
+fn stopped_during_start() -> OwnerFailure {
+    er_new!(RunErr::new(None), OwnerRunCause::StoppedDuringStart).into()
 }
 
 fn work_destroyed() -> OwnerFailure {

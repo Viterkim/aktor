@@ -10,12 +10,10 @@ let (sensor, _) = aktor_start(AktorSetup {
     actors: sensor_setup(spawner),
     on_close: |report| close_application(report),
     grace: Duration::from_secs(5),
-}).await?;
+}).await.er(())?;
 
-let count = record_many(&sensor, [4, 5]).await??;
+let count = record_many(&sensor, [4, 5]).await.er(())?;
 ```
-
-The outer result is the local mailbox, and the inner one is `record_many`'s own result.
 
 With the `embassy` feature and an allocator, `EmbassyLocal` keeps the actor on your executor so its state can hold `Rc` (keep polling the driver through shutdown). Enable `embassy_cross_core` with a cross core critical section to call it from another core (see `shared_sensor_setup` in the example).
 

@@ -62,7 +62,7 @@ async fn main() -> ErMain {
         on_close: |_| (),
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er(())?;
@@ -108,8 +108,7 @@ async fn main() -> ErMain {
         Some(owner)
     );
 
-    actors.close_now();
-    actors.wait_until_closed().await.into_result().er(())?;
+    actors.close_now().await.into_result().er(())?;
 
     Ok(())
 }

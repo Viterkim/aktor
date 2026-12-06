@@ -57,6 +57,7 @@ impl<T, I, R, L> Call<T, I, R, L> {
         self.into_request().timeout(duration)
     }
 
+    #[cfg(feature = "remote")]
     pub fn retry(self, options: R::Options) -> Retried<T, I, R, L>
     where
         R: RetryRequest,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::{
     AktorFailureSource, AktorGroup, AktorStartReason, OwnerExit, group::shutdown::contain,
 };
@@ -127,18 +128,15 @@ pub(crate) fn register<M: Send + 'static>(
                     Some(served) => served,
                     None => {
                         kill.retirement_publisher_lost();
-                        kill.fail(
-                            er_new!(
-                                crate::AktorFailureSource::Actor {
-                                    id: (),
-                                    name: label.clone(),
-                                    kind,
-                                    phase: crate::AktorPhase::Join,
-                                },
-                                er_new!(ObserveErr::Stopped)
-                            )
-                            .into(),
-                        );
+                        kill.fail(AktorFailureInput::from_tree(er_new!(
+                            crate::AktorFailureSource::Actor {
+                                id: (),
+                                name: label.clone(),
+                                kind,
+                                phase: crate::AktorPhase::Join,
+                            },
+                            er_new!(ObserveErr::Stopped)
+                        )));
                         Served {
                             outcome: OwnerOutcome {
                                 retirement: OwnerExit::StillRunning,
@@ -156,7 +154,10 @@ pub(crate) fn register<M: Send + 'static>(
 
                 #[cfg(not(target_family = "wasm"))]
                 if let Err(error) = admission.wait_callbacks().await {
-                    kill.fail(er_new!(AktorFailureSource::GroupDriver, error).into());
+                    kill.fail(AktorFailureInput::from_tree(er_new!(
+                        AktorFailureSource::GroupDriver,
+                        error
+                    )));
                 }
 
                 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
@@ -242,16 +243,13 @@ fn failed(
     phase: crate::AktorPhase,
     message: ErSharedTree<ObserveErr>,
 ) {
-    kill.fail(
-        er_new!(
-            crate::AktorFailureSource::Actor {
-                id: (),
-                name: name.into(),
-                kind,
-                phase,
-            },
-            message
-        )
-        .into(),
-    );
+    kill.fail(AktorFailureInput::from_tree(er_new!(
+        crate::AktorFailureSource::Actor {
+            id: (),
+            name: name.into(),
+            kind,
+            phase,
+        },
+        message
+    )));
 }

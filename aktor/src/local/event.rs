@@ -6,14 +6,21 @@ use core::{
     cell::{Cell, RefCell},
     task::{Context, Waker},
 };
+#[cfg(feature = "std")]
+use {
+    super::panic::{Payload, wake_each},
+    crate::panic::dispose_secondary,
+};
 
+/// Only a call's answer wakes through here. It settles from the call's destructor, which holds
+/// no owner to record to, so a panic while unwinding is lost like `Message::drop`'s.
 pub(crate) fn wake(waker: Waker) {
     #[cfg(feature = "std")]
     if std::thread::panicking() {
         if let Err(payload) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
         {
-            crate::panic::dispose_secondary(payload);
+            dispose_secondary(payload);
         }
         return;
     }
@@ -46,31 +53,29 @@ impl Event {
         }
     }
 
+    /// Wakes everyone waiting, each on its own, see `wake_each`. A panicking waker goes to
+    /// `record`, so whoever wakes an event has to say whose report it lands in.
+    #[cfg(feature = "std")]
+    pub fn notify(&self, record: impl FnMut(&Payload)) {
+        wake_each(self.take(), record);
+    }
+
+    /// Without std a panic can't be caught, there's nothing to hand anyone.
+    #[cfg(not(feature = "std"))]
     pub fn notify(&self) {
-        let (first, rest) = {
-            let waiters = self.waiters.borrow();
-            let mut ready = waiters
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter_map(|waiter| waiter.waker.borrow_mut().take());
-
-            (ready.next(), ready.collect::<Vec<_>>())
-        };
-        let wakers = first.into_iter().chain(rest);
-
-        #[cfg(feature = "std")]
-        if let Some(payload) = super::panic::capture_each(wakers, Waker::wake, |_| {}) {
-            // Drop impls notify too, a second panic while unwinding would abort.
-            if std::thread::panicking() {
-                crate::panic::dispose_secondary(payload);
-            } else {
-                std::panic::resume_unwind(payload);
-            }
-        }
-        #[cfg(not(feature = "std"))]
-        for waker in wakers {
+        for waker in self.take() {
             waker.wake();
         }
+    }
+
+    fn take(&self) -> impl Iterator<Item = Waker> + use<> {
+        let waiters = self.waiters.borrow();
+        let mut ready = waiters
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|waiter| waiter.waker.borrow_mut().take());
+
+        ready.next().into_iter().chain(ready.collect::<Vec<_>>())
     }
 }
 
@@ -146,7 +151,7 @@ mod tests {
         listeners.remove(1);
         listeners.pop();
 
-        event.notify();
+        event.notify(|_| unreachable!("counting wakers don't panic"));
 
         assert_eq!(counts[0].0.load(Ordering::Relaxed), 0);
         assert_eq!(counts[1].0.load(Ordering::Relaxed), 1);

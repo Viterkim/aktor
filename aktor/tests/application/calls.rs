@@ -64,7 +64,7 @@ async fn shutdown() -> ErTest {
             },
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(2),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (actors, _) = actors.await.er_test()?;
@@ -161,7 +161,7 @@ async fn task_failure() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -199,7 +199,7 @@ async fn callers() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -214,8 +214,7 @@ async fn callers() -> ErTest {
         aktor::AktorJob::DropAtStop,
     );
     started.await.er_test()?;
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
     let report = tokio::time::timeout(Duration::from_secs(3), closing)
         .await
         .er_test()?
@@ -258,7 +257,7 @@ async fn group_task_order() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(2),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -271,8 +270,7 @@ async fn group_task_order() -> ErTest {
         AktorJob::FinishBeforeEnd,
     );
 
-    started.close_now();
-    assert!(!started.wait_until_closed().await.failed());
+    assert!(!started.close_now().await.failed());
 
     Ok(())
 }
@@ -318,7 +316,7 @@ async fn late_task_drop() -> ErTest {
             },
             grace: aktor::AktorGrace {
                 duration: Duration::from_millis(100),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let (started, _) = started.await.er_test()?;
@@ -331,8 +329,7 @@ async fn late_task_drop() -> ErTest {
             AktorJob::DropAtStop,
         );
 
-        started.close_now();
-        let report = started.wait_until_closed().await;
+        let report = started.close_now().await;
 
         assert_eq!(report.to_string(), observed.await.er_test()?);
     }
@@ -352,7 +349,7 @@ async fn closed_waits_for_observer() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await
@@ -376,7 +373,7 @@ async fn group_task_error() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (group, _) = group.await.er_test()?;

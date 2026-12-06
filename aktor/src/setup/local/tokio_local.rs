@@ -27,7 +27,7 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
     type Error = E;
-    type Handles = Handle<S, (), local::clock::Tokio, End::Error>;
+    type Handles = Handle<S, (), local::clock::Tokio>;
     type Opened = ();
     type Pending = Self::Handles;
 }

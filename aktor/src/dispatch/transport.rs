@@ -75,6 +75,7 @@ dispatch!(ReadDispatch, ReadCall, Deref,);
 dispatch!(WriteDispatch, WriteCall, DerefMut, mut);
 
 /// Selects a direct call on a borrowed state, including a connection behind a transaction.
+#[doc(hidden)]
 pub struct Borrowed;
 
 impl<'a, T, S: 'static, I, O: 'static, Role, Codec> ReadDispatch<Borrowed, S, I, O, Role, Codec>

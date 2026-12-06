@@ -57,7 +57,7 @@ trait Answer<O>: Send + Sync {
     fn abandon(&self);
 }
 
-pub struct Message<S> {
+pub(crate) struct Message<S> {
     pub operation: crate::operation::Operation,
     job: Arc<dyn Job<S>>,
     finished: bool,

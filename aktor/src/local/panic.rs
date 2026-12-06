@@ -9,7 +9,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
 };
 
-type Payload = Box<dyn Any + Send>;
+pub type Payload = Box<dyn Any + Send>;
 
 pub(crate) struct Reported(pub Payload, pub Option<crate::FailureId>);
 
@@ -18,6 +18,8 @@ struct During {
     phase: crate::AktorPhase,
 }
 
+// Cross core owners rethrow the panic they started with, not aktor's reported wrapper.
+#[cfg(aktor_cross_core)]
 pub(crate) async fn original<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
     let result =
@@ -40,7 +42,7 @@ pub(crate) async fn original<F: Future>(future: F) -> F::Output {
 
 impl<S> Inner<S> {
     pub(super) fn resume(&self, payload: Payload) -> ! {
-        if self.completion.group.borrow().is_some() {
+        if self.jobs.completion.group.borrow().is_some() {
             panic::resume_unwind(Box::new(Reported(payload, None)))
         }
         panic::resume_unwind(payload)
@@ -57,8 +59,7 @@ impl<S> Inner<S> {
             .await
         {
             Ok(value) => Ok(value),
-            Err(Reported(payload, id)) => {
-                self.remember(id);
+            Err(Reported(payload, _)) => {
                 let error = panic_tree(&payload);
 
                 if primary.is_none() {
@@ -79,7 +80,7 @@ impl<S> Inner<S> {
     ) -> F::Output {
         match self.capture_result(phase, future).await {
             Ok(output) => output,
-            Err(reported) if self.completion.group.borrow().is_some() => {
+            Err(reported) if self.jobs.completion.group.borrow().is_some() => {
                 panic::resume_unwind(Box::new(reported))
             }
             Err(reported) => panic::resume_unwind(reported.0),
@@ -112,8 +113,6 @@ impl<S> Inner<S> {
                             | crate::AktorPhase::Interval
                     ) {
                         self.lost(recorded);
-                    } else {
-                        self.remember(recorded);
                     }
                     id.set(recorded);
                 }
@@ -141,17 +140,20 @@ impl<S> Inner<S> {
         payload: &Payload,
         secondary: bool,
     ) -> Option<crate::FailureId> {
-        if !secondary || self.completion.group.borrow().is_some() {
+        if !secondary || self.jobs.completion.group.borrow().is_some() {
             return Some(
-                self.completion
+                self.jobs
+                    .completion
                     .record_cause(er_new!(phase, panic_tree(payload)))
                     .0,
             );
         }
-        self.save_panic(phase, payload);
+        self.jobs.save_panic(phase, payload);
         None
     }
+}
 
+impl jobs::Jobs {
     pub(super) fn save_panic(&self, phase: crate::AktorPhase, payload: &Payload) {
         if self.completion.group.borrow().is_some() {
             self.completion
@@ -257,6 +259,28 @@ pub fn capture_each<T>(
     }
 
     primary
+}
+
+/// Runs `action` on each value on its own. The first panic unwinds, or goes to `record` when the
+/// thread already does. Later ones always go to `record`.
+pub fn run_each<T>(
+    values: impl IntoIterator<Item = T>,
+    action: impl FnMut(T),
+    mut record: impl FnMut(&Payload),
+) {
+    if let Some(payload) = capture_each(values, action, &mut record) {
+        // Drop impls wake too, a second panic while unwinding would abort.
+        if std::thread::panicking() {
+            record(&payload);
+            dispose_with(payload, record);
+        } else {
+            panic::resume_unwind(payload);
+        }
+    }
+}
+
+pub fn wake_each(wakers: impl IntoIterator<Item = Waker>, record: impl FnMut(&Payload)) {
+    run_each(wakers, Waker::wake, record);
 }
 
 pub fn discard_hooks<S>(

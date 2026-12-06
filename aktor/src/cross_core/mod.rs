@@ -102,26 +102,18 @@ impl<S> Control<S> {
         target_feature = "atomics"
     ))]
     pub(crate) fn finish_failed(&self, failure: ErTree<RunErr>, delivery: crate::Delivery) {
-        let failure: OwnerFailure = failure.into();
-        let already_finished = self.inner.status.state.lock(|state| {
-            let mut state = state.borrow_mut();
-            if let Some(completed) = &mut state.completed {
-                match completed {
-                    Ok(()) => *completed = Err(failure.clone()),
-                    Err(_) => state.diagnostics.push(failure.clone()),
-                }
-                state.returned.push(delivery.clone());
-                true
-            } else {
-                false
-            }
-        });
+        let failure = failure.into();
 
-        if already_finished {
-            self.inner.status.changed.notify();
-        } else {
-            self.inner.finish(Err(failure), Some(delivery));
+        // A close or discard panic is in the diagnostics already. It mustn't stop the page's
+        // monitor before it sends retirement.
+        #[cfg(feature = "std")]
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.teardown(Err(failure), Some(delivery))
+        })) {
+            crate::panic::dispose_with(payload, |nested| self.inner.status.secondary(nested));
         }
+        #[cfg(not(feature = "std"))]
+        self.inner.teardown(Err(failure), Some(delivery));
     }
 }
 
@@ -134,6 +126,9 @@ pub struct Owner<S> {
     intervals: Vec<Interval>,
     interval_cursor: usize,
     work_cursor: usize,
+    /// The cancellation guard. Until `run_prepared`'s teardown finished, dropping the owner
+    /// tears it down as cancelled.
+    armed: bool,
 }
 
 #[derive(Clone, Copy, Er)]
@@ -217,6 +212,9 @@ struct State {
     diagnostics: Vec<OwnerFailure>,
     #[cfg(feature = "std")]
     pending_drops: Option<Vec<OwnerFailure>>,
+    /// A standalone owner's first panic that nobody could take, it folds into the result.
+    #[cfg(feature = "std")]
+    saved: Option<OwnerFailure>,
     #[cfg(feature = "std")]
     phase: Option<Activity>,
     cleanup_failure: Option<OwnerFailure>,

@@ -1,12 +1,31 @@
-use super::shutdown::contain_drop;
+use super::shutdown::{contain_drop, drop_panic};
 use super::*;
+use crate::AktorFailureInput;
+#[cfg(not(target_family = "wasm"))]
+use crate::AktorProcess;
 use er::*;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 
 pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownObserver>) {
     if let Some(observer) = observer {
-        deliver(kill, observer).await;
+        let now = Instant::now();
+        let budget = crate::report::callback_budget(kill.control.grace);
+        let deadline = kill.deadline();
+
+        // A close that ran past its deadline still gives `on_close` its whole window.
+        let until = if now < deadline {
+            deadline.min(shutdown_deadline(now, budget))
+        } else {
+            kill.callback_window_end()
+        };
+        deliver(kill, observer, until).await;
+    }
+
+    // A startup rollback may have taken the callback before we got here.
+    #[cfg(not(target_family = "wasm"))]
+    if kill.control.lock().aborting {
+        super::native::terminate();
     }
 
     {
@@ -20,11 +39,8 @@ pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownOb
     kill.publish_stopped();
 }
 
-pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver) {
-    let deadline = kill.deadline().min(shutdown_deadline(
-        Instant::now(),
-        crate::report::callback_budget(kill.control.grace),
-    ));
+/// Runs `on_close` with the report until `deadline`.
+pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadline: Instant) {
     let recording = kill.clone();
     #[cfg(not(target_family = "wasm"))]
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
@@ -44,14 +60,11 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver) {
         let result = Some(delivery.await);
 
         if let Some(Err(payload)) = result {
-            recording.fail(
-                er_new!(
-                    crate::AktorFailureSource::ShutdownCallback,
-                    crate::panic::panic_tree(&payload)
-                )
-                .into(),
-            );
-            contain_drop(
+            recording.fail(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::ShutdownCallback,
+                crate::panic::panic_tree(&payload)
+            )));
+            drop_panic(
                 payload,
                 &recording,
                 crate::AktorFailureSource::ShutdownCallback,
@@ -76,8 +89,9 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver) {
             },
         );
 
+        // Not the group's bounded, an aborting close runs this past the group's deadline.
         let wait = async {
-            let result = kill.bounded(deadline, finished).await;
+            let result = super::shutdown::bounded(deadline, finished).await;
             drop(cancel);
             result
         };
@@ -90,24 +104,35 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver) {
         match result {
             Some(Err(error)) => {
                 let cause = er_new!(error);
-                kill.fail(
+                kill.fail(AktorFailureInput::from_tree(
                     er_new!(
                         crate::AktorFailureSource::ShutdownCallback,
                         "Shutdown callback dispatcher exited before completion"
                     )
-                    .er_add([cause])
-                    .into(),
-                );
+                    .er_add([cause]),
+                ));
             }
             None => kill.callback_overrun(),
             Some(Ok(finished_at)) if finished_at > deadline => kill.callback_overrun(),
             Some(Ok(_)) => {}
         }
+
+        match kill.control.process {
+            AktorProcess::End => {
+                if kill.control.lock().aborting {
+                    super::native::terminate();
+                }
+
+                // Leave the watchdog armed through any process exit handlers.
+                super::native::exit(kill);
+            }
+            AktorProcess::KeepRunning => {}
+        }
     }
     #[cfg(target_family = "wasm")]
     {
         kill.control.lock().freeze_report();
-        if kill.bounded(deadline, notify).await.is_none() || Instant::now() > deadline {
+        if super::shutdown::bounded(deadline, notify).await.is_none() || Instant::now() > deadline {
             kill.callback_overrun();
         }
     }
@@ -123,14 +148,17 @@ pub fn dispatch<F: Future<Output = ()> + Send + 'static>(
     let worker = match callback_worker() {
         Ok(worker) => worker,
         Err(error) => {
-            kill.fail(er_new!(source, error).into());
+            kill.fail(AktorFailureInput::from_tree(er_new!(source, error)));
             return Some(future);
         }
     };
     match worker.send(future) {
         Ok(()) => None,
         Err(error) => {
-            kill.fail(er_new!(source, "Shutdown notification worker exited").into());
+            kill.fail(AktorFailureInput::from_tree(er_new!(
+                source,
+                "Shutdown notification worker exited"
+            )));
             Some(error.0)
         }
     }
@@ -184,13 +212,10 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
 
 impl AktorKillSwitch {
     fn callback_overrun(&self) {
-        self.fail(
-            er_new!(
-                crate::AktorFailureSource::ShutdownCallback,
-                "Shutdown callback exceeded its deadline"
-            )
-            .into(),
-        );
+        self.fail(AktorFailureInput::from_tree(er_new!(
+            crate::AktorFailureSource::ShutdownCallback,
+            "Shutdown callback exceeded its deadline"
+        )));
     }
 }
 
@@ -208,7 +233,8 @@ mod tests {
         });
         crate::executor::FAIL_SPAWN
             .with(|setting| setting.set(Some("aktor shutdown notification")));
-        crate::executor::block_on(deliver(&kill, observer));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        crate::executor::block_on(deliver(&kill, observer, deadline));
         crate::executor::FAIL_SPAWN.with(|setting| setting.set(None));
 
         let report = received.recv_timeout(Duration::from_secs(1))?.to_string();
