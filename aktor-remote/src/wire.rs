@@ -63,8 +63,7 @@ pub enum Envelope<'a, P> {
         revision: u64,
         output: Result<P, WireFailure>,
     },
-    /// A call that only wants admission. The server says Admitted and nothing after it, so the
-    /// connection is free again while the actor still runs the work.
+    // Server only sends Admitted for a cast, freeing the connection while the actor runs it.
     Cast {
         id: u64,
         operation: Cow<'a, str>,

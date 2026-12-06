@@ -31,7 +31,7 @@ use tokio::{
 
 type CodecResult<T> = Result<T, DataError>;
 
-/// Sends updates to a remote `#[aktor(latest)]` session, superseding older inputs.
+/// Sends updates to a remote `#[aktor(latest)]` session, replacing any older queued input.
 pub struct LatestSender<I> {
     input: Arc<dyn Input<I> + Send + Sync>,
 }

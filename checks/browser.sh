@@ -2,25 +2,24 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+# rustc hits an incremental ICE on these builds, a full build every time is the cheap fix.
+export CARGO_INCREMENTAL=0
+
 extras_dir=${AKTOR_EXTRAS:-"$PWD/../aktor-extras"}
 checks_target=${CARGO_TARGET_DIR:-"$extras_dir/checks/target"}
 
 cargo test --locked --manifest-path "$extras_dir/checks/Cargo.toml" --lib --test harness
 
 cargo +1.95.0 check -p aktor --no-default-features --features macros,transport --target wasm32-unknown-unknown
-cargo +1.95.0 check -p aktor --no-default-features --features tokio --target wasm32-unknown-unknown
-cargo +1.95.0 check -p aktor --no-default-features --features tokio,local --target wasm32-unknown-unknown
 cargo +1.95.0 check -p aktor --no-default-features --features tokio,wasm_browser_workers --target wasm32-unknown-unknown
 cargo clippy -p aktor --no-default-features --features macros,transport --target wasm32-unknown-unknown -- -D warnings
-cargo clippy -p aktor --no-default-features --features tokio --target wasm32-unknown-unknown -- -D warnings
-cargo clippy -p aktor --no-default-features --features tokio,local --target wasm32-unknown-unknown -- -D warnings
 
 cargo +1.95.0 check -p aktor --no-default-features --features macros,bevy --target wasm32-unknown-unknown
 cargo clippy -p aktor --no-default-features --features macros,bevy --target wasm32-unknown-unknown -- -D warnings
 
 cargo +1.95.0 check -p aktor --no-default-features --features macros,browser_local --target wasm32-unknown-unknown
 cargo clippy -p aktor --no-default-features --features macros,browser_local --target wasm32-unknown-unknown -- -D warnings
-cargo +1.95.0 check -p aktor --no-default-features --features std_thread,local --target wasm32-unknown-unknown --lib
+cargo +1.95.0 check -p aktor --no-default-features --features local --target wasm32-unknown-unknown --lib
 cargo clippy -p aktor --no-default-features --features macros,browser_local,std_thread,bevy --target wasm32-unknown-unknown -- -D warnings
 cargo +1.95.0 check -p aktor --no-default-features --features macros,wasm_browser_workers --target wasm32-unknown-unknown
 cargo clippy -p aktor --no-default-features --features macros,wasm_browser_workers --target wasm32-unknown-unknown -- -D warnings

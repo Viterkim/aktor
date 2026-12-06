@@ -15,7 +15,7 @@ pub trait CastRequest {
     fn cast(self) -> Self::Cast;
 }
 
-/// Bound the time spent waiting for the call.
+/// Put a time limit on waiting for a call.
 pub trait TimeoutRequest {
     type Timed;
 
@@ -23,6 +23,7 @@ pub trait TimeoutRequest {
 }
 
 /// Set the retry policy on a remote request or latest sender.
+#[cfg(feature = "remote")]
 pub trait RetryRequest: Sized {
     type Options;
 

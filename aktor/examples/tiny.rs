@@ -1,7 +1,7 @@
 use aktor::*;
 use er::*;
 use rusqlite::Connection;
-use std::{process::ExitCode, time::Duration};
+use std::time::Duration;
 
 #[derive(Er)]
 struct DbErr;
@@ -36,7 +36,7 @@ fn end_db(db: Connection) -> ErResult<(), DbErr> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ErMain<ExitCode> {
+async fn main() -> ErMain {
     let (app, _) = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "db".into(),
@@ -48,34 +48,32 @@ async fn main() -> ErMain<ExitCode> {
         },
         grace: AktorGrace {
             duration: Duration::from_secs(2),
-            stuck: AktorGroupStuck::AbortProcess,
+            process: AktorProcess::End,
         },
         on_close: |report| eprintln!("{report}"),
     })
     .await
     .er(())?;
 
-    let quit = app.clone();
+    let signal_app = app.clone();
     tokio::spawn(async move {
         if let Err(error) = tokio::signal::ctrl_c().await {
             eprintln!("Ctrl+C handler failed: {error}");
         }
-        quit.close_now();
+        quit(&signal_app);
     });
 
-    let closed = app.wait_until_closed();
-    tokio::spawn(async move {
-        if let Err(error) = play(&app).await {
-            eprintln!("{}", error.er_report());
-        }
-    });
+    // Reach quit even when play fails so the actors can run end.
+    if let Err(error) = play(&app).await {
+        eprintln!("{}", error.er_report());
+    }
+    quit(&app).await;
+    Ok(())
+}
 
-    let report = closed.await;
-    Ok(if report.failed() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+fn quit(app: &AktorStarted<Aktor<Connection>>) -> AktorClosed {
+    // Whatever else your app stops on the way out goes here too
+    app.close_now()
 }
 
 struct Player(u32);

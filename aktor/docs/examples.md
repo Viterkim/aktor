@@ -8,6 +8,7 @@ Every field on `AktorNew` is required so `end` and `capacity` are always an expl
 
 ```rust
 use aktor::*;
+use er::*;
 use rusqlite::Connection;
 use std::time::Duration;
 
@@ -34,9 +35,9 @@ let (users, _) = aktor_start(AktorSetup {
     },
     grace: AktorGrace {
         duration: Duration::from_secs(5),
-        stuck: AktorGroupStuck::KeepRunning,
+        process: AktorProcess::KeepRunning,
     },
-}).await?;
+}).await.er(())?;
 
 let id = insert_user(&users, "Katten".into()).await?;
 ```
@@ -53,9 +54,9 @@ let (started, _) = aktor_start(AktorSetup {
     on_close: |report| eprintln!("{report}"),
     grace: AktorGrace {
         duration: Duration::from_secs(5),
-        stuck: AktorGroupStuck::KeepRunning,
+        process: AktorProcess::KeepRunning,
     },
-}).await?;
+}).await.er(())?;
 
 let (users, archive) = (&started.0, &started.1);
 let id = insert_user(users, "Katten".into()).await?;
@@ -67,15 +68,47 @@ If `archive_actor` needs `users` during startup, just take the `users` handle as
 
 ## Closing the app
 
-A panic in main and an explicit quit go through the same close path: live runners stop first, then main actors finish calls, jobs and `end` in reverse start order. Any clone can request close, and any task can wait for the report.
+A crash in a main actor and an explicit quit go through the same close path. Live runners stop first, then main actors finish their calls, jobs and `end` in reverse start order.
+
+With `AktorProcess::End`, call actors directly from `main`. Aktor runs `on_close` and exits with code 0 on a clean close or 1 on a failed report, even when `main` is still awaiting a call to a crashed actor. The Ctrl+C handler can use the same quit function as the rest of the app.
 
 ```rust
-app.close_now();
-let report = app.wait_until_closed().await;
+// In the AktorSetup for app
+grace: AktorGrace {
+    duration: Duration::from_secs(5),
+    process: AktorProcess::End,
+},
+on_close: |report| eprintln!("{report}"),
+```
+
+```rust
+fn quit(app: &AktorStarted<Aktor<Connection>>) -> AktorClosed {
+    app.close_now()
+}
+
+let signal_app = app.clone();
+tokio::spawn(async move {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("Ctrl+C handler failed: {error}");
+    }
+    quit(&signal_app);
+});
+
+// Reach quit even when the insert fails so the actors can run end.
+if let Err(error) = insert_user(&app, "Katten".into()).await {
+    eprintln!("{error}");
+}
+quit(&app).await;
+```
+
+Use `AktorProcess::KeepRunning` in tests or when you have work to do after the actors close.
+
+```rust
+let report = app.close_now().await;
 report.into_result().er(())?;
 ```
 
-`Kill` cuts stuck work at the actor's grace, while `Leave` waits up to the group's hard deadline (`AbortProcess` exits, `KeepRunning` returns a report naming whatever was left). Put fallible saves in `end` so `on_close` sees if cleanup failed.
+`Kill` cuts stuck work at the actor's grace, while `Leave` waits up to the group's hard deadline. Stuck work past that deadline triggers a hard kill with `End`. `KeepRunning` leaves that work running and names it in the report. Put fallible saves in `end` so `on_close` sees if cleanup failed.
 
 ## A connection that comes and goes
 
@@ -187,12 +220,12 @@ pub async fn main_count(db: &Connection) -> rusqlite::Result<u32> {
 
 let (main_db, _) = aktor_start(AktorSetup {
     actors: AktorRole { role: MainDb, actor: database_setup },
-    on_close: |_| {},
+    on_close: |report| eprintln!("{report}"),
     grace: AktorGrace {
         duration: Duration::from_secs(5),
-        stuck: AktorGroupStuck::KeepRunning,
+        process: AktorProcess::KeepRunning,
     },
-}).await?;
+}).await.er(())?;
 
 let count = main_count(&main_db).await?;
 ```
@@ -205,10 +238,10 @@ From outside, `handle.spawn(work, policy)` gives you an `AktorOwnerTask` receipt
 
 ```rust
 let receipt = storage.spawn(write_body(file, bytes), AktorJob::FinishBeforeEnd);
-let written = receipt.await?;
+let written = receipt.await.er(())?;
 ```
 
-If close drops a job, its receipt returns `AktorJobError::Dropped`. If a job needs to call another actor while draining, put that actor earlier in the tuple so it stays open.
+If close drops a job, its receipt returns `AktorJobError::Unfinished`. If a job needs to call another actor while draining, put that actor earlier in the tuple so it stays open.
 
 If you have a blocking device loop, you can wake it on stop with a guard:
 
@@ -277,15 +310,14 @@ let (started, _) = aktor_start(AktorSetup {
     on_close: |_| {},
     grace: AktorGrace {
         duration: Duration::from_secs(5),
-        stuck: AktorGroupStuck::KeepRunning,
+        process: AktorProcess::KeepRunning,
     },
-}).await?;
+}).await.er(())?;
 
 let id = drive(&started, insert_user(&started, "Katten".into())).await?;
 assert_eq!(id, 7);
 
-started.close_now();
-started.wait_until_closed().await.into_result()?;
+started.close_now().await.into_result().er(())?;
 ```
 
 If a handler is missing or panics, `drive` fails the test with the close report instead of hanging.
@@ -300,16 +332,16 @@ Presets work right next to real actors in a tuple, and adding a handler again ov
 
 ## Other executors
 
-`TokioThread`, `StdThread`, `TokioTask` and `BrowserWebWorker` are the main targets: calls on main return what the function declares, and all four support runners. Closing a browser tab can kill every worker without running `end`, so save edits while the page is open.
+`TokioThread`, `StdThread`, `TokioTask` and `BrowserWebWorker` are the main targets. Calls on main return what the function declares, and these executors support runners. Closing a browser tab can kill every worker without running `end`, so save edits while the page is open.
 
 - `TokioLocal` keeps state on a Tokio `LocalSet` (keep driving it through close)
 - `Local` runs on the spawner and clock you supply
-- `BrowserLocal` uses the page's event loop and browser clock
+- `BrowserLocal` uses the page's event loop and browser clock. A runner can use it for calls, jobs and `AktorWork` on the page.
 - `BrowserThread` shares Wasm memory across threads (inputs must be `Send`)
 - `EmbassyLocal` runs on the board's local executor
 - `EmbassyCrossCore` lets another core call the actor over a shared queue
 - `BevyLocal` keeps state on the local Bevy executor
 - `BevyTask` runs on a Bevy task pool and returns the function's output directly
-- `Custom` gives your runner the inbox to poll
+- `Custom` gives your runner the inbox, pass `local::serve` as the runner unless you need your own loop (a plain `while let` over the inbox never gives the executor a turn)
 
-The local and cross core handles above (everything except `BevyTask`) still wrap the function's output in a delivery result.
+Local handles return what the function declares too. Only the cross core ones, `BrowserThread` and `EmbassyCrossCore`, still wrap the output in a delivery result.

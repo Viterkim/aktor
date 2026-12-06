@@ -37,13 +37,20 @@ struct Control<Clock: AktorGroupClock> {
     shutdown_hook: RefCell<Option<ShutdownHook>>,
     polling_final: Cell<bool>,
     grace: Duration,
-    deadline: Cell<Option<Clock::Deadline>>,
+    deadline: Cell<Option<Deadlines<Clock::Deadline>>>,
     owner_deadline: Cell<Option<(crate::ActorId, Clock::Deadline)>>,
     owners_count: Cell<u32>,
     frozen: core::cell::OnceCell<AktorShutdownReport>,
     published: Cell<bool>,
     changed: Event,
     report: RefCell<crate::Recorder>,
+}
+
+// Both deadlines are computed at stop time because Clock::Deadline has no add.
+#[derive(Clone, Copy)]
+struct Deadlines<D> {
+    close: D,
+    callback: D,
 }
 
 type ShutdownFuture = LocalFuture<'static, ()>;
@@ -80,7 +87,6 @@ struct Entry {
     name: String,
     kind: crate::AktorExecution,
     shutdown: Box<dyn Fn()>,
-    /// Drops the running calls once the actor's grace is up, `end` still runs.
     cancel: Option<Box<dyn Fn()>>,
     owner: LocalFuture<'static, Option<AktorFailureInput>>,
     finished: bool,

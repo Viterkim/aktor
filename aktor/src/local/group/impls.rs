@@ -9,6 +9,8 @@ use crate::setup::{
 use crate::types::group::RegisterOwnerErr;
 use crate::types::group::{ClaimListenerErr, RegisterShutdownErr, RegistrationErr};
 
+#[cfg(feature = "std")]
+use crate::panic::panic_tree;
 use crate::{AktorGroupError, OwnerExit};
 
 impl<Clock: AktorGroupClock> Control<Clock> {
@@ -18,9 +20,25 @@ impl<Clock: AktorGroupClock> Control<Clock> {
 
     pub(super) fn publish(&self) -> &AktorShutdownReport {
         let report = self.freeze();
+
+        // Someone waiting for the close may exit right away, the late lines go out first.
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        crate::report::flush_late(crate::report::reserve(self.grace));
+
         self.published.set(true);
-        self.changed.notify();
+        self.wake();
         report
+    }
+
+    pub fn wake(&self) {
+        #[cfg(feature = "std")]
+        self.changed.notify(|payload| {
+            let failure = er_new!(crate::AktorFailureSource::GroupDriver, panic_tree(payload));
+
+            self.record_failure(self.root, AktorFailureInput::from_tree(failure));
+        });
+        #[cfg(not(feature = "std"))]
+        self.changed.notify();
     }
 
     pub fn record_failure(
@@ -84,11 +102,10 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
             finished: false,
         });
 
-        self.control.changed.notify();
+        self.control.wake();
         Ok(())
     }
 
-    /// Unrepresentable deadlines clamp to the clock's last supported instant.
     pub(crate) fn with_grace(
         grace: Duration,
         #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
@@ -260,7 +277,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
             || drop(value),
             |error| {
                 errors.push(source.clone().er_save("drop", error.er_snapshot()));
-                let failure = er_new!(source.clone(), error).into();
+                let failure = AktorFailureInput::from_tree(er_new!(source.clone(), error));
                 self.killswitch().fail(failure);
             },
         );
@@ -296,7 +313,8 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
             let error = er_new!(AktorStartReason::SpawnFailed, report);
             let source =
                 crate::AktorFailureSource::GroupDriver.er_save("startup", error.er_snapshot());
-            self.killswitch().fail_startup(source.into());
+            self.killswitch()
+                .fail_startup(AktorFailureInput::from_tree(source));
             return Err(error);
         }
 
@@ -305,18 +323,15 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         Ok(())
     }
 
-    /// A handle whose actor never launched, calls on it find it closed.
-    pub(crate) fn closed_handle<S: 'static, End>(&self, name: &str) -> Handle<S, (), Clock, End> {
-        let (handle, owner) = closed_channel::<S, Clock, End>(
+    pub(crate) fn closed_handle<S: 'static>(&self, name: &str) -> Handle<S, (), Clock> {
+        let (handle, owner) = closed_channel::<S, Clock>(
             #[cfg(aktor_host_producer)]
             self.producer(),
         );
 
-        owner.inner.completion.set_group(
-            name,
-            crate::AktorExecution::Local,
-            self.killswitch().into(),
-        );
+        owner
+            .inner
+            .set_group(name, crate::AktorExecution::Local, self.killswitch().into());
         drop(owner);
         handle.with_membership(self.startup_failure.member.0)
     }
@@ -326,6 +341,8 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         E: 'static,
         Kind: crate::setup::kind::AktorMode,
         Runner,
+        RunnerOutput,
+        RunnerError,
         SetupOutput,
         CleanupOutput,
     >(
@@ -336,12 +353,12 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         end: impl AsyncFnOnce(S) -> CleanupOutput + 'static,
         hooks: hooks::CallHooks<S>,
         runner: Runner,
-    ) -> Result<Handle<S, (), Clock, E>, AktorStateError>
+    ) -> Result<Handle<S, (), Clock>, AktorStateError>
     where
         SetupOutput: crate::local::impls::runner::LocalSetupOutput<S, E>,
         CleanupOutput: crate::local::impls::runner::LocalCleanupOutput<E>,
-        Runner:
-            for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> Result<(), (RunnerError, String)> + 'static,
+        Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput + 'static,
+        RunnerOutput: crate::AktorJobOutput<RunnerError, Value = ()>,
     {
         let kind = Kind::EXECUTION;
         if self.killswitch().is_stopping() {
@@ -354,23 +371,26 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
             return Err(AktorStateError::NotStarted);
         }
 
-        let (handle, mut owner) = crate::local::channel::<S, E, Clock>(
+        let (handle, mut owner) = crate::local::channel::<S, Clock>(
             capacity,
             #[cfg(aktor_host_producer)]
             self.producer(),
         )?;
 
         owner.hooks = hooks;
+        #[cfg(aktor_browser_local)]
+        {
+            owner.page = Clock::EXECUTION == crate::AktorExecution::BrowserLocal;
+        }
         owner
             .inner
-            .completion
             .set_group(name.as_str(), kind, self.killswitch().into());
 
         let shutdown = handle.clone();
         let cancel = handle.clone();
 
         let id = self.register_attempt(&name, kind);
-        let completion = owner.inner.completion.clone();
+        let completion = owner.inner.jobs.completion.clone();
         self.owners.borrow_mut().push(Entry {
             id,
             status: Box::new(move || OwnerStatus {
@@ -399,12 +419,10 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
             finished: false,
         });
 
-        self.control.changed.notify();
+        self.control.wake();
         Ok(handle.with_membership(id))
     }
 
-    /// Move this future onto your local executor to drive the actors.
-    /// Dropping it cancels the actors and publishes a failed report.
     pub(crate) fn listen(
         &mut self,
     ) -> ErResult<LocalFuture<'static, AktorShutdownReport>, AktorGroupError> {
@@ -487,8 +505,10 @@ impl<Clock: AktorGroupClock> crate::start_context::StartScope for AktorGroup<Clo
         driver::contain(
             || drop(hook),
             |error| {
-                self.killswitch()
-                    .fail(er_new!(crate::AktorFailureSource::ShutdownCallback, error).into());
+                self.killswitch().fail(AktorFailureInput::from_tree(er_new!(
+                    crate::AktorFailureSource::ShutdownCallback,
+                    error
+                )));
                 report = self.control.report.borrow().snapshot();
             },
         );
@@ -502,7 +522,7 @@ impl<Clock: AktorGroupClock> crate::start_context::StartScope for AktorGroup<Clo
 
     fn abandon_start(&self, _: crate::start_context::GroupCreation) {
         self.control.observer.set(Observer::Shutdown);
-        self.control.changed.notify();
+        self.control.wake();
         if self.control.stopping.get()
             && (self.control.driver_loss.get().is_some() || !self.control.listening.get())
             && !self.control.published.get()
@@ -534,24 +554,28 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
             attempt.init = attempt.init.observed(init);
         }
         if init == crate::InitState::Ready {
-            self.control.changed.notify();
+            self.control.wake();
         }
     }
 
     pub(crate) fn stop_with(&self, cause: StopCause) {
         if !self.control.stopping.replace(true) {
             self.control.report.borrow_mut().stop_cause = Some(cause);
-            let budget =
-                crate::report::shutdown_budget(self.control.grace, self.control.owners_count.get());
+            let grace = self.control.grace;
+            let budget = crate::report::shutdown_budget(grace, self.control.owners_count.get());
+            let callback = budget.saturating_add(crate::report::callback_budget(grace));
 
-            self.control.deadline.set(Some(Clock::deadline(budget)));
+            self.control.deadline.set(Some(Deadlines {
+                close: Clock::deadline(budget),
+                callback: Clock::deadline(callback),
+            }));
 
             if !self.control.listening.get() {
                 super::driver::finish_without_driver(&self.control);
             }
         }
 
-        self.control.changed.notify();
+        self.control.wake();
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
@@ -574,7 +598,6 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         .await
     }
 
-    /// Use the time left on the actor’s shutdown deadline.
     #[cfg(feature = "embassy_cross_core")]
     pub(crate) async fn end_within<F: Future>(&self, end: F) -> Option<F::Output> {
         crate::local::signal::within(end, self.cleanup_turn().await?).await
@@ -594,7 +617,6 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         .await
     }
 
-    /// Stopped or failed while a `start` was still running.
     pub(crate) fn is_startup_aborted(&self) -> bool {
         self.is_stopping()
     }
@@ -606,6 +628,7 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         })
     }
 
+    #[cfg(aktor_cross_core)]
     pub(crate) fn delivery(&self, id: FailureId) -> Option<crate::Delivery> {
         self.control
             .report

@@ -2,6 +2,9 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+# rustc hits an incremental ICE on these builds, a full build every time is the cheap fix.
+export CARGO_INCREMENTAL=0
+
 package_dir=$(mktemp -d "${TMPDIR:-/tmp}/aktor-package.XXXXXX")
 trap 'rm -rf -- "$package_dir"' EXIT
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)

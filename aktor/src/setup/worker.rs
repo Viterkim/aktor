@@ -3,7 +3,8 @@ mod impls;
 use super::*;
 use crate::worker::browser::{opened, retirement_signal};
 use crate::{
-    AktorGroup, AktorPhase, AktorStuck, AktorWorkerContract, AktorWorkerPhase, OwnerOutcome,
+    AktorFailureInput, AktorGroup, AktorPhase, AktorStuck, AktorWorkerContract, AktorWorkerPhase,
+    OwnerOutcome,
     worker::{Options, Worker},
 };
 use alloc::rc::Rc;
@@ -40,7 +41,8 @@ fn launch_worker<C: AktorWorkerContract>(
                 kind,
                 AktorPhase::Worker(AktorWorkerPhase::Setup),
             );
-            let id = kill.observe_failure(source.er_add(error.clone()).into());
+            let id =
+                kill.observe_failure(AktorFailureInput::from_tree(source.er_add(error.clone())));
             kill.stop_startup(id);
 
             let mut start = LaunchError::new(AktorStartReason::WorkerHandshake);

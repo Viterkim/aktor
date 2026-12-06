@@ -68,7 +68,6 @@ impl<S: 'static, Role: 'static> Launch for Preset<S, Role> {
     }
 
     fn begin(&self, _: GroupCreation, group: &mut AktorGroup) -> ErResult<(), AktorStartReason> {
-        // Without a Tokio runtime around, the standard group is the one that can start.
         #[cfg(all(feature = "tokio", feature = "std_thread"))]
         let started = match tokio::runtime::Handle::try_current() {
             Ok(_) => group.start(),
@@ -112,7 +111,6 @@ type HandlersLaunch = Result<
     crate::setup::StartFailure,
 >;
 
-/// The mock runs on whichever backend its group already uses.
 fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -> HandlersLaunch {
     #[cfg(all(feature = "tokio", feature = "std_thread"))]
     if let crate::owner::ThreadBackend::Std =

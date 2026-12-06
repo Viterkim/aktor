@@ -3,6 +3,7 @@ pub use impls::channel;
 
 use crate::{
     cross_core::event::{Event, Listener},
+    local::panic::Payload,
     threads::lock::Mutex,
 };
 use portable_atomic_util::Arc;
@@ -11,7 +12,10 @@ use std::sync::MutexGuard;
 struct Shared<T> {
     state: Mutex<State<T>>,
     changed: Arc<Event>,
+    record: Record,
 }
+
+pub type Record = Box<dyn Fn(&Payload) + Send + Sync>;
 
 struct State<T> {
     value: T,

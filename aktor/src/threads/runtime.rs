@@ -41,13 +41,17 @@ self.addEventListener('unhandledrejection', event => {
 });
 
 self.onmessage = async ({ data }) => {
+    // A cancel is what the page asked for, so it ends clean. Still importing, finish's
+    // self.close() ends the worker and the import with it. That import's failure isn't observed,
+    // the page asked it to stop so it's moot. Mid Wasm setup it finishes that first so destroy
+    // can run.
     if (data.cancel) {
         stopping = true;
 
         if (exports) {
             bindings.__aktor_thread_cancel(job);
         } else if (!initializing) {
-            finish({ error: 'actor worker cancelled during startup' });
+            finish({ done: true });
         }
 
         return;
@@ -55,13 +59,14 @@ self.onmessage = async ({ data }) => {
 
     job = data.job;
 
-    let outcome;
+    let outcome = { done: true };
     let orderly = true;
 
     try {
         bindings = await import(data.program);
 
-        if (stopping) throw new Error('actor worker cancelled during startup');
+        // The page cancelled the start, stopping here is what it asked for.
+        if (stopping) return;
         initializing = true;
         const instantiate = WebAssembly.instantiate;
         let threadDestroy;
@@ -98,9 +103,9 @@ self.onmessage = async ({ data }) => {
         }
 
         destroy = threadDestroy;
-        if (stopping) throw new Error('actor worker cancelled during startup');
+        if (stopping) return;
+
         await bindings.__aktor_thread_start(job);
-        outcome = { done: true };
     } catch (error) {
         orderly = !(error instanceof WebAssembly.RuntimeError);
         outcome = { error: exception(error) };
@@ -110,7 +115,7 @@ self.onmessage = async ({ data }) => {
 };
 `;
 
-export function openThread(program, module, memory, job) {
+export function openThread(program, module, memory, job, onError) {
     if (!(memory.buffer instanceof SharedArrayBuffer)) {
         throw new Error('BrowserThread requires a shared-memory Wasm build and cross-origin isolation');
     }
@@ -126,22 +131,29 @@ export function openThread(program, module, memory, job) {
     }
 
     const thread = { worker, job, retired: false };
+
+    // An error the worker didn't handle itself goes to Rust each time. It doesn't stop the
+    // worker, so it isn't an end.
+    worker.onerror = event => {
+        event.preventDefault();
+        onError({
+            message: event.message, stack: event.error?.stack,
+            filename: event.filename || program, lineno: event.lineno, colno: event.colno
+        });
+    };
+
+    // Only the worker's own last message says it stopped, it comes after its last Wasm call.
+    // Rust lets go of onError after this, so nothing calls it anymore.
     const finished = new Promise((resolve, reject) => {
         worker.onmessage = ({ data }) => {
             if (data?.type !== 'aktor-thread-finished') return;
 
+            worker.onerror = null;
             const { outcome } = data;
             thread.retired = outcome.retired === true;
             thread.destruction = outcome.destruction;
             if (outcome.done) resolve();
             else reject(outcome.error);
-        };
-        worker.onerror = event => {
-            event.preventDefault();
-            reject({
-                message: event.message, stack: event.error?.stack,
-                filename: event.filename || program, lineno: event.lineno, colno: event.colno
-            });
         };
     });
 
@@ -179,6 +191,7 @@ extern "C" {
         module: JsValue,
         memory: JsValue,
         job: u32,
+        on_error: &Closure<dyn FnMut(JsValue)>,
     ) -> Result<Thread, JsValue>;
 
     #[wasm_bindgen(js_name = destructionError)]
@@ -195,8 +208,19 @@ extern "C" {
 }
 
 impl Thread {
-    pub fn start(program: &str, job: u32) -> Result<Self, JsValue> {
-        open(program, wasm_bindgen::module(), wasm_bindgen::memory(), job)
+    // `on_error` has to stay alive until `wait` finishes.
+    pub fn start(
+        program: &str,
+        job: u32,
+        on_error: &Closure<dyn FnMut(JsValue)>,
+    ) -> Result<Self, JsValue> {
+        open(
+            program,
+            wasm_bindgen::module(),
+            wasm_bindgen::memory(),
+            job,
+            on_error,
+        )
     }
 
     pub async fn wait(&self) -> Result<(), JsValue> {

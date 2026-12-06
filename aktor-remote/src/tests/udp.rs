@@ -80,8 +80,7 @@ async fn packets() -> ErTest {
     relay.abort();
     let _ = relay.await;
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }

@@ -41,8 +41,7 @@ async fn independent() -> ErTest {
         .await
         .er_test()?
         .er_test()?;
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }
@@ -83,8 +82,7 @@ async fn detached() -> ErTest {
 
     drop(load(&mock, 7).send().await);
 
-    actors.close_now();
-    assert!(actors.wait_until_closed().await.failed());
+    assert!(actors.close_now().await.failed());
 
     Ok(())
 }
@@ -111,8 +109,7 @@ async fn shared_wire_name() -> ErTest {
     sender.send();
     assert_eq!(results.next().await, Some(22));
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -134,8 +131,7 @@ async fn runner_preset() -> ErTest {
     .er_test()?;
 
     assert_eq!(load(&runner, 9).await.er_test()?, Ok(Row(9)));
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()?;
+    app.close_now().await.into_result().er_test()?;
     Ok(())
 }
 

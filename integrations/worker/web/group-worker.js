@@ -3,7 +3,6 @@ import init, {
     start_role_worker,
     start_group_setup_worker,
     start_rejected_worker,
-    start_unconfirmed_worker,
     typed_setup_failed
 } from './pkg/aktor_worker_proof.js';
 
@@ -21,8 +20,6 @@ if (parameters.has('bootstrap_result')) {
     } finally {
         result.close();
     }
-} else if (parameters.has('unconfirmed')) {
-    await start_unconfirmed_worker(Number(parameters.get('unconfirmed')));
 } else if (parameters.has('rollback')) {
     await start_rejected_worker();
 } else if (parameters.has('configured')) {

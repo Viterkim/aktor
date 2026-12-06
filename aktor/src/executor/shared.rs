@@ -1,5 +1,4 @@
-//! The supervisor thread for builds without Tokio's runtime. Supervisors and observers mostly
-//! wait, a thread each made a hundred small groups run hundreds of idle threads.
+//! One supervisor thread for builds without Tokio, groups mostly just wait.
 
 use core::{future::Future, pin::Pin};
 use er::*;
@@ -13,7 +12,6 @@ pub(crate) enum SharedErr {
     Stopped,
 }
 
-/// Every future gets polled on one thread, a panic in one of them only ends that one.
 pub(crate) fn spawn(work: Work) -> ErResult<(), SharedErr> {
     use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
     use tokio::sync::mpsc;
@@ -22,7 +20,6 @@ pub(crate) fn spawn(work: Work) -> ErResult<(), SharedErr> {
 
     let mut shared = SHARED.lock().unwrap_or_else(|error| error.into_inner());
 
-    // Each future runs under catch_unwind, the thread itself doesn't stop.
     if let Some(sender) = &*shared {
         if let Err(mpsc::error::SendError(_)) = sender.send(work) {
             er_bail!(SharedErr::stopped(), mpsc::error::SendError(()));

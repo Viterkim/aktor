@@ -125,7 +125,7 @@ async fn main() -> ErMain {
         on_close: |_| {},
         grace: actor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: actor::AktorGroupStuck::KeepRunning,
+            process: actor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er(())?;
@@ -148,8 +148,7 @@ async fn main() -> ErMain {
     assert_eq!(results.next().await.unwrap().by, 87);
     drop((sender, results));
 
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }

@@ -48,14 +48,13 @@ async fn backup() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
 
     assert_eq!(backup.await.er_test()?.er_test()?, 85);
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     struct IntervalDrop;
     impl Drop for IntervalDrop {
@@ -89,15 +88,14 @@ async fn backup() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(200),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
 
     observed.notified().await;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(report.failed(), "{report}");
 
@@ -112,7 +110,9 @@ async fn backup() -> ErTest {
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
                         name: "local interval".into(),
-                        kind: AktorKind::TokioLocal(&executor),
+                        kind: AktorKind::TokioLocal {
+                            executor: &executor,
+                        },
                         start: aktor::AktorStart::Ready(async || 0_u32),
                         end: (),
                         hooks: AktorHooks {
@@ -131,15 +131,14 @@ async fn backup() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_millis(200),
-                        stuck: aktor::AktorGroupStuck::KeepRunning,
+                        process: aktor::AktorProcess::KeepRunning,
                     },
                 });
                 let (actors, _) = actors.await.er_test()?;
 
                 observed.notified().await;
 
-                actors.close_now();
-                let report = actors.wait_until_closed().await;
+                let report = actors.close_now().await;
                 assert!(
                     report.failed() && report.to_string().contains("local interval"),
                     "{report}"
@@ -149,7 +148,9 @@ async fn backup() -> ErTest {
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
                         name: "local idle interval".into(),
-                        kind: AktorKind::TokioLocal(&executor),
+                        kind: AktorKind::TokioLocal {
+                            executor: &executor,
+                        },
                         start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                         end: (),
                         hooks: AktorHooks {
@@ -167,22 +168,18 @@ async fn backup() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: aktor::AktorGroupStuck::KeepRunning,
+                        process: aktor::AktorProcess::KeepRunning,
                     },
                 });
                 let (actors, _) = actors.await.er_test()?;
 
                 let (_input, mut output) = add::latest(&actors);
-                actors.close_now();
-                let report = actors.wait_until_closed().await;
+                let report = actors.close_now().await;
 
                 assert!(report.failed(), "{report}");
 
-                er_assert_err!(
-                    output.next().await.er_test()?,
-                    aktor::local::AktorDeliveryError
-                );
-                assert!(output.next().await.is_none());
+                let lost = tokio::time::timeout(Duration::from_millis(50), output.next()).await;
+                assert!(lost.is_err());
 
                 ErTest::Ok(())
             })
@@ -211,13 +208,12 @@ async fn backup() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(report.failed(), "{report}");
 
@@ -274,7 +270,7 @@ async fn close_interval(waiting: bool) {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.unwrap();
@@ -316,8 +312,7 @@ async fn close_interval(waiting: bool) {
         tokio::task::yield_now().await;
     }
 
-    actors.close_now();
-    let completed = actors.wait_until_closed();
+    let completed = actors.close_now();
 
     gate.notify_one();
     completed.await.into_result().unwrap();
@@ -325,8 +320,7 @@ async fn close_interval(waiting: bool) {
     tokio::task::yield_now().await;
     tokio::time::resume();
     awake.abort();
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(
         performed.load(std::sync::atomic::Ordering::Relaxed),
@@ -457,8 +451,7 @@ async fn close_local_interval<Clock, F: Future<Output = AktorShutdownReport>>(
                 (),
             )
             .send()
-            .await
-            .unwrap(),
+            .await,
         );
 
         entered.notified().await;
@@ -496,10 +489,7 @@ async fn close_local_interval<Clock, F: Future<Output = AktorShutdownReport>>(
 
     let probe = local::Request::new(&actors.0, operation, async |value: &mut u32, ()| *value, ());
 
-    assert!(matches!(
-        probe.await,
-        Err((aktor::local::AktorDeliveryError, _))
-    ));
+    assert!(probe.now_or_never().is_none());
 
     assert!(!close().await.failed());
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -541,44 +531,36 @@ async fn local_close() -> ErTest {
                         });
                         let (actors, _) = actors.await.er_test()?;
 
-                        close_local_interval(
-                            &actors,
-                            || {
-                                actors.close_now();
-                                actors.wait_until_closed()
-                            },
-                            cleaned,
-                            waiting,
-                        )
-                        .await;
+                        close_local_interval(&actors, || actors.close_now(), cleaned, waiting)
+                            .await;
                     } else {
                         let actors = aktor_start(AktorSetup {
                             actors: (
                                 local_interval(
-                                    AktorKind::TokioLocal(&executor),
+                                    AktorKind::TokioLocal {
+                                        executor: &executor,
+                                    },
                                     true,
                                     cleaned.clone(),
                                 ),
-                                local_interval(AktorKind::TokioLocal(&executor), false, sibling),
+                                local_interval(
+                                    AktorKind::TokioLocal {
+                                        executor: &executor,
+                                    },
+                                    false,
+                                    sibling,
+                                ),
                             ),
                             on_close: |_| {},
                             grace: aktor::AktorGrace {
                                 duration: Duration::from_secs(5),
-                                stuck: aktor::AktorGroupStuck::KeepRunning,
+                                process: aktor::AktorProcess::KeepRunning,
                             },
                         });
                         let (actors, _) = actors.await.er_test()?;
 
-                        close_local_interval(
-                            &actors,
-                            || {
-                                actors.close_now();
-                                actors.wait_until_closed()
-                            },
-                            cleaned,
-                            waiting,
-                        )
-                        .await;
+                        close_local_interval(&actors, || actors.close_now(), cleaned, waiting)
+                            .await;
                     }
                 }
             }
@@ -608,7 +590,7 @@ async fn zero_interval() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await;

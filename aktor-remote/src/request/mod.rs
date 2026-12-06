@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-/// Per-call retry count and timeout for remote requests and latest sessions.
+/// Retry count and timeout for a remote call or latest session.
 #[derive(Clone, Copy, Debug)]
 pub struct AktorRetryOptions {
     /// Total attempts, including the first one.
@@ -44,7 +44,7 @@ pub struct Request<I, O, C> {
     codec: PhantomData<fn() -> (C, O)>,
 }
 
-/// Reply handle for an admitted remote request.
+/// Future for the result of a remote call after the server admits it.
 #[must_use = "await the reply to receive the operation's result"]
 pub struct Reply<O> {
     receipt: crate::receipt::Receipt,

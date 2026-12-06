@@ -1,4 +1,4 @@
-//! Where the actor runs. Use AktorExecution to read the kind from a report.
+//! Where the actor runs.
 
 #[cfg(feature = "local")]
 use crate::{local::clock::AktorGroupClock, message::LocalFuture};
@@ -8,7 +8,7 @@ use alloc::rc::Rc;
 use core::marker::PhantomData;
 
 mod impls;
-pub use crate::AktorExecution;
+pub use crate::types::execution::AktorExecution;
 #[cfg(feature = "local")]
 pub use impls::*;
 
@@ -31,11 +31,7 @@ mod tokio {
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 pub use tokio::*;
 
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_local)]
 #[derive(Clone, Copy, Debug)]
 pub struct BrowserLocal;
 

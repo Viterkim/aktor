@@ -21,7 +21,6 @@ pub async fn yield_owner() {
     }
 }
 
-/// The time an actor's host keeps, for its intervals.
 #[derive(Clone, Copy)]
 pub enum Clock {
     #[cfg(all(feature = "tokio", not(target_family = "wasm")))]

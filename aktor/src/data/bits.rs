@@ -1,8 +1,7 @@
 use super::{DataError, Reader, Writer};
 use alloc::vec::Vec;
 
-/// Eight to a byte. The last byte gets one more bit set right after the values, so the
-/// reader knows where they stop without a separate count.
+// 8 bools per byte, with a sentinel bit after the last one so we don't need a separate count.
 pub fn encode_slice(values: &[bool], writer: &mut Writer) {
     if values.is_empty() {
         writer.length(0);
@@ -46,8 +45,7 @@ pub fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<bool>, Data
         .ok_or_else(|| DataError::from(super::DataReason::CountOverflow))?;
     super::within(count, max, "values")?;
 
-    // with_capacity panics when it can't get the memory, or on 32 bit targets when the count
-    // is past isize::MAX. Both are a refusal here.
+    // try_reserve_exact refuses cleanly on OOM or 32 bit counts past isize::MAX.
     let mut values = Vec::new();
     if let Err(error) = values.try_reserve_exact(count) {
         return Err(super::DataReason::BooleanAllocation { count, error }.into());

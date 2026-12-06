@@ -1,7 +1,7 @@
 use crate::operation::Operation;
 use core::ops::AsyncFnOnce;
 
-/// Only marked functions get one, so a missing impl means a missing `#[aktor(latest)]`.
+/// Opens a latest session for an `#[aktor(latest)]` function.
 #[diagnostic::on_unimplemented(
     message = "`latest` needs `#[aktor(latest)]` on this function",
     label = "this function wasn't marked `latest`",
@@ -14,13 +14,10 @@ pub trait Factory<T, I> {
     fn create(self, target: T, operation: Operation) -> (Self::Sender, Self::Results);
 }
 
-/// The factory of a function without `latest`. It never implements `Factory`, so `.latest()` on
-/// it fails with `Factory`'s message.
+// Placeholder factory for unmarked functions so .latest() shows Factory's error.
 #[doc(hidden)]
 pub struct AddAktorLatest;
 
-/// Never implemented. Stands in for `latest` on a function that wasn't marked, so calling it says
-/// what's missing.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`latest` needs `#[aktor(latest)]` on this function",

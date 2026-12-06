@@ -1,4 +1,5 @@
 use super::*;
+use crate::{operation::hooks::CallHooks, serve::Mail};
 use core::task::{Context, Poll};
 use er::*;
 use std::{
@@ -113,6 +114,7 @@ async fn latest_publication() -> ErTest {
     }
 
     let mut state = 0;
+    let mut hooks = CallHooks::NONE;
 
     if entered {
         mailbox
@@ -120,7 +122,7 @@ async fn latest_publication() -> ErTest {
             .recv()
             .await
             .er_test()?
-            .run(&mut state)
+            .run(&mut state, &mut hooks)
             .await;
     }
 

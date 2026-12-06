@@ -54,7 +54,6 @@ pub fn is_packed(attrs: &[Attribute]) -> syn::Result<bool> {
     Ok(packed)
 }
 
-/// `#[aktor(skip)]` and `#[aktor(max_len = N)]` on one field.
 pub fn field_options(field: &Field) -> syn::Result<(bool, Option<syn::Expr>)> {
     let mut skip = false;
     let mut max_len = None;

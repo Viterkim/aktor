@@ -221,9 +221,9 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let lints = crate::input::attributes::lints(&function.attributes)?;
     let visibility = &function.visibility;
 
-    // Docs instead of an allow, so `forbid(missing_docs)` crates can use `pub` functions too.
+    // Real docs here let `forbid(missing_docs)` crates use `pub` functions too.
     let module_docs = format!(
-        "More ways to call `{}`, like `.latest()` and test handlers.",
+        "Call helpers for `{}`.",
         function
             .signature
             .ident
@@ -504,11 +504,8 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
         quote! {
             #[doc(hidden)]
-            /// Builds each run of a `latest()` session.
             #factory_visibility struct #latest_factory #factory_impl #factory_where {
-                /// The function behind this session.
                 pub factory: fn(#latest_lease, #latest_input) -> #latest_future,
-                /// The types the session works with.
                 pub marker: ::core::marker::PhantomData<
                     fn(#(#markers),*) -> (#latest_state, #latest_input, #latest_output, #latest_role)
                 >,

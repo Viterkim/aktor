@@ -6,6 +6,14 @@
 extern crate alloc;
 extern crate self as aktor;
 
+// Cargo enables parking_lot via tokio on worker builds without using it, so silence unused warnings.
+#[cfg(all(
+    any(feature = "tokio", feature = "std_thread"),
+    target_family = "wasm",
+    not(aktor_browser_local)
+))]
+use parking_lot as _;
+
 mod impls;
 #[cfg(all(
     target_family = "wasm",
@@ -48,7 +56,7 @@ pub use group::AktorGroup;
 #[cfg(aktor_shared_group)]
 pub(crate) use group::AktorKillSwitch;
 
-#[cfg(aktor_main_turn)]
+#[cfg(all(feature = "std", any(aktor_main_turn, feature = "local")))]
 #[path = "call/turn.rs"]
 mod turn;
 
@@ -76,22 +84,9 @@ pub mod executor;
 pub mod threads;
 
 pub mod latest;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(any(aktor_dedicated, aktor_browser_local))]
 pub use setup::AktorWork;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 pub use setup::runner::{
     AktorApp, AktorRunner, AktorRunnerActors, AktorRunnerEnded, AktorRunnerHandle,
     AktorRunnerOwner, AktorRunnerResult, AktorRunnerSetup, AktorRunnerStarting, aktor_run,
@@ -105,9 +100,11 @@ mod owner_tasks;
 ))]
 pub use owner_tasks::aktor_spawn_local;
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
-pub use owner_tasks::{
-    AktorOwnerTask, AktorStopGuard, AktorStopping, aktor_retire, aktor_spawn, aktor_stopping,
-};
+pub use owner_tasks::{AktorOwnerTask, aktor_spawn};
+#[cfg(aktor_stopping)]
+mod stopping;
+#[cfg(aktor_stopping)]
+pub use stopping::{AktorStopGuard, AktorStopping, aktor_stopping};
 #[cfg(aktor_dedicated)]
 pub mod listener;
 #[cfg(feature = "local")]
@@ -131,7 +128,7 @@ pub mod operation;
     any(feature = "tokio", feature = "std_thread"),
     not(target_family = "wasm")
 ))]
-pub mod owner;
+mod owner;
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod queue;
 #[cfg(any(
@@ -142,60 +139,17 @@ mod queue;
     feature = "bevy"
 ))]
 mod serve;
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub mod setup;
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 mod start_context;
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 pub mod task;
 #[cfg(feature = "testing")]
 pub mod testing;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 pub use setup::AktorDefinition;
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub use setup::{AktorActors, AktorClosed, AktorRole, AktorStarting, aktor_start};
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 pub use task::{AktorTask, AktorTaskState};

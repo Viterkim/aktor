@@ -4,8 +4,8 @@
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.14", features = ["tokio"] }
-aktor-remote = "0.0.14"
+aktor = { version = "0.0.15", features = ["tokio"] }
+aktor-remote = "0.0.15"
 ```
 
 ## Shared functions
@@ -32,7 +32,7 @@ let (power, _) = aktor_start(AktorSetup {
     on_close: |report| eprintln!("{report}"),
     grace: aktor::AktorGrace {
         duration: Duration::from_secs(5),
-        stuck: aktor::AktorGroupStuck::KeepRunning,
+        process: aktor::AktorProcess::KeepRunning,
     },
 }).await?;
 

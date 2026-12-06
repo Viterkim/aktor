@@ -31,7 +31,6 @@ use tokio::{
     time::timeout,
 };
 
-/// Settings for a remote [`Server`].
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub build: String,

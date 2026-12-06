@@ -13,14 +13,12 @@ impl Ready {
 }
 
 impl<M> Queue<M> {
-    /// Something the owner has to see changed, it gets another look.
     fn wake(&self) {
         let waiting = self.entries.lock().waiting.take();
 
         Ready(waiting).wake();
     }
 
-    /// Like `wake`, and the owner hears it even while a call runs.
     fn nudge(&self) {
         let (waiting, watching) = {
             let mut entries = self.entries.lock();
@@ -33,6 +31,7 @@ impl<M> Queue<M> {
         Ready(watching).wake();
     }
 
+    #[cfg(aktor_dedicated)]
     pub fn retire(&self) {
         let waiting = {
             let mut entries = self.entries.lock();
@@ -111,8 +110,14 @@ impl<M> Messages<M> {
 }
 
 impl Permit<'_> {
-    pub fn commit<M>(self, sender: &Sender<M>, message: M) -> Result<Ready, (Self, M)> {
-        let ready = match sender.commit(message, Slot::Call, false) {
+    pub fn commit<M>(
+        self,
+        sender: &Sender<M>,
+        message: M,
+        stop: &StopFlag,
+    ) -> Result<Ready, (Self, M)> {
+        let closed = || sender.0.permits.is_closed() || stop.is_stopping();
+        let ready = match sender.commit(message, Slot::Call, closed) {
             Ok(ready) => ready,
             Err(message) => return Err((self, message)),
         };
@@ -133,18 +138,21 @@ impl<M> Sender<M> {
     }
 
     pub fn commit_service(&self, message: M, draining: bool) -> Result<Ready, M> {
-        self.commit(message, Slot::Interval, draining)
+        self.commit(message, Slot::Interval, || {
+            !draining && self.0.permits.is_closed()
+        })
     }
 
     pub fn commit_latest(&self, message: M, id: usize, draining: bool) -> Result<Ready, M> {
-        self.commit(message, Slot::Latest(id), draining)
+        self.commit(message, Slot::Latest(id), || {
+            !draining && self.0.permits.is_closed()
+        })
     }
 
-    /// The owner can reschedule a service while draining after admission closed.
-    fn commit(&self, message: M, slot: Slot, draining: bool) -> Result<Ready, M> {
+    fn commit(&self, message: M, slot: Slot, closed: impl FnOnce() -> bool) -> Result<Ready, M> {
         let mut entries = self.0.entries.lock();
 
-        if !entries.receiving || (!draining && self.0.permits.is_closed()) {
+        if !entries.receiving || closed() {
             return Err(message);
         }
 
@@ -170,7 +178,6 @@ impl<M> Sender<M> {
         self.0.permits.available_permits()
     }
 
-    /// The owner takes another look at its stop and force, also in the middle of a call.
     pub fn nudge(&self) {
         self.0.nudge();
     }
@@ -183,6 +190,7 @@ impl<M> Drop for Sender<M> {
 }
 
 impl<M> Receiver<M> {
+    #[cfg(aktor_dedicated)]
     pub(crate) fn retirer(&self) -> impl Fn() + 'static
     where
         M: 'static,
@@ -209,7 +217,6 @@ impl<M> Receiver<M> {
         .await
     }
 
-    /// The next message, or a nudge to look at the stop and force again.
     pub async fn next(&mut self) -> Received<M> {
         #[cfg(feature = "tokio")]
         tokio::task::coop::consume_budget().await;
@@ -217,14 +224,11 @@ impl<M> Receiver<M> {
         poll_fn(|cx| self.poll_next(cx)).await
     }
 
-    /// Pops a message or registers the owner, under one lock. A sender that closes after the
-    /// check takes the waker under the same lock, so the owner can't miss it.
     fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Received<M>> {
         let result = {
             let mut entries = self.0.entries.lock();
 
-            // A nudge goes before the queue. A force that lands while the owner was on its way
-            // here gets seen before another call starts, instead of cutting it after one poll.
+            // Check nudges before the queue so a pending force stops the next call from starting.
             if entries.nudged {
                 entries.nudged = false;
                 drop(entries);
@@ -258,7 +262,6 @@ impl<M> Receiver<M> {
         })
     }
 
-    /// Ready on a nudge. Waits next to a running call, so new messages don't wake it.
     pub fn poll_nudge(&self, cx: &mut Context<'_>) -> Poll<()> {
         let previous = {
             let mut entries = self.0.entries.lock();
@@ -292,7 +295,6 @@ impl<M> Receiver<M> {
         }
     }
 
-    /// A counted message gives its queue slot back once it's out.
     fn counted(&self, (entry, slot): (M, Slot)) -> M {
         if matches!(slot, Slot::Call) {
             self.0.permits.add_permits(1);
@@ -433,7 +435,8 @@ mod tests {
         EMPTY.with(|empty| {
             *empty.borrow_mut() = Some(Box::new(move || {
                 let permit = super::Permit::Borrowed(sender.try_reserve().unwrap());
-                let Ok(ready) = permit.commit(&sender, 85) else {
+                let stop = crate::stopping::StopFlag::default();
+                let Ok(ready) = permit.commit(&sender, 85, &stop) else {
                     panic!("queue closed");
                 };
                 ready.wake();

@@ -20,6 +20,8 @@ impl AktorWorkerContract for MainDb {
 With `wasm_browser_workers` on the page, start the worker with its contract and config:
 
 ```rust
+use er::*;
+
 let (db, opened) = aktor_start(AktorSetup {
     actors: AktorWorkerNew {
         name: "database".into(),
@@ -36,13 +38,13 @@ let (db, opened) = aktor_start(AktorSetup {
         }
     },
     grace: Duration::from_secs(5),
-}).await?;
+}).await.er(())?;
 ```
 
 With `wasm_browser_worker_server` enabled in the worker crate, you open SQLite in `start` and return the connection along with its ready payload (or just return the state directly when `type Ready = ();`):
 
 ```rust
-worker::serve_setup::<MainDb>(options, |config| {
+worker::serve_setup::<MainDb>(|config| {
     AktorServe {
         start: AktorStart::Try(async move || -> ErResult<_, OpenErr> {
             let (db, opened) = opening(config).await?;
@@ -53,10 +55,10 @@ worker::serve_setup::<MainDb>(options, |config| {
         hooks,
     }
 })
-.await?;
+.await.er(())?;
 ```
 
-`serve_setup` runs until cleanup finishes.
+`serve_setup` runs until cleanup finishes. Capacity and byte limits come from the page's `options`, the worker never sets its own.
 
 On the page, `opened` holds the ready payload (match `AktorStartError::Initializer { error }` for `OpenErr` on failure), and `db` takes ordinary actor calls:
 
@@ -73,15 +75,17 @@ struct SaveErr {
 }
 
 #[aktor::aktor(role = MainDb)]
-async fn save(db: &mut Database, record: Record) -> ErResult<(), SaveErr> {
+async fn save(db: &mut Database, record: Record) -> Result<(), (SaveErr, String)> {
     db.save(record).await
 }
 
-let (db, opened) = aktor_start(setup).await?;
-save(&db, record).await?;
+let (db, opened) = aktor_start(setup).await.er(())?;
+save(&db, record).await.er(())?;
 ```
 
-You can derive `AktorData` on owned arguments and results, and callers get the original `ErResult<(), SaveErr>` back with both the typed `SaveErr` and its report. Use `type Role = ();` for plain `#[aktor]` functions, or a role type when two workers share a state type.
+The worker sends back the typed `SaveErr` and its report. When the page calls `.er(())?`, er keeps both. Use `type Role = ();` for plain `#[aktor]` functions, or a role type when two workers share a state type.
+
+Text in those errors has to be owned too, so er's usual `msg: &'static str` won't derive `AktorData`. Use `aktor::AktorMsg` there, it's a `Cow<'static, str>` that `.er("Save the record")` fills like before.
 
 Passing the worker handle runs the call in the worker, and passing `&mut Database` runs it right on the page. If a body uses imports or macros like `params!` that only exist in the worker build, mark it `#[aktor(worker, role = MainDb)]` so the page only compiles the call (keep worker imports inside the body or behind the worker feature).
 
@@ -95,7 +99,7 @@ Your database worker can live in main while optional workers like an archive ind
 let (archive, _) = aktor_run(&db, AktorRunnerSetup {
     actors: archive_setup,
     grace: Duration::from_secs(2),
-    on_close: |report| eprintln!("{report}"),
+    on_close: |report| log(report),
 }).await.er(())?;
 
 let rows = index(&archive, records).await.er_flat().er(())?;

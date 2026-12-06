@@ -172,7 +172,6 @@ where
         clock,
         yields: shares_threads(clock),
         ready: move |started| {
-            // The group records startup even when the caller drops the receipt.
             let _ = tell.send(started);
         },
     });
@@ -192,7 +191,6 @@ where
         name,
     });
 
-    // Shutdown can already have dropped the join receiver.
     let _ = join.send(Join { task, released });
 
     let task = AktorTask {
@@ -219,8 +217,7 @@ fn interval_message<S: Send + 'static>(
     }
 }
 
-/// Tokio budgets its own tasks. The others share their threads with no budget, so the actor gives
-/// them a turn now and then.
+// Tokio has its own coop budget, other executors need manual yields so other tasks get a turn.
 fn shares_threads(clock: Clock) -> bool {
     match clock {
         #[cfg(all(feature = "tokio", not(target_family = "wasm")))]

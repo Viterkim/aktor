@@ -1,5 +1,3 @@
-//! Thread actors block on the mailbox loop on their own thread. Task actors spawn it.
-
 use crate::{
     AktorCleanupError, AktorCleanupFailure, AktorExecution, AktorKillSwitch, AktorStuck,
     OwnerOutcome,
@@ -42,7 +40,6 @@ pub(crate) struct Serve<S, M, Start, End, Ready> {
     pub kind: AktorExecution,
     pub kill: AktorKillSwitch,
     pub mailbox: Mailbox<M>,
-    /// Intervals post their messages through it, without keeping the actor alive.
     pub handle: Weak<HandleInner<M>>,
     pub force: watch::Receiver<bool>,
     pub start: Start,
@@ -51,10 +48,8 @@ pub(crate) struct Serve<S, M, Start, End, Ready> {
     pub intervals: Vec<Interval<M>>,
     pub stuck: AktorStuck,
     pub clock: Clock,
-    /// Give the executor a turn every few calls, for hosts that share their threads with others.
     pub yields: bool,
     pub ready: Ready,
-    /// What `end` returned, as soon as it's back.
     pub report: Report,
 }
 
@@ -70,8 +65,6 @@ pub(crate) struct Served {
     pub outcome: OwnerOutcome,
 }
 
-/// An interval turns into a message each time it's due. The message carries `Due` and drops it
-/// once it ran or got thrown away, then the next wait starts.
 pub struct Interval<M> {
     pub every: Duration,
     pub message: Box<dyn FnMut(Due) -> M + Send>,
@@ -84,7 +77,6 @@ struct DueState {
     waker: AtomicWaker,
 }
 
-/// Dropping an unfinished report tells the group the actor was cancelled.
 pub(crate) struct Report {
     admission: Arc<crate::queue::Admission>,
     served: Option<mpsc::UnboundedSender<Served>>,
@@ -95,6 +87,5 @@ pub(crate) struct Report {
     outcome: OwnerOutcome,
     panic: Option<Box<dyn Any + Send>>,
     cut: bool,
-    /// Something went wrong in this actor, not just somewhere in its group.
     failed: bool,
 }

@@ -30,7 +30,7 @@ async fn observer_failure() -> ErTest {
         on_close: |_| {},
         grace: crate::AktorGrace {
             duration: core::time::Duration::from_secs(1),
-            stuck: crate::AktorGroupStuck::KeepRunning,
+            process: crate::AktorProcess::KeepRunning,
         },
     });
     let (error, _) = started.await.err().unwrap();
@@ -46,7 +46,7 @@ async fn thread_failure() -> ErTest {
         actors: (),
         grace: crate::AktorGrace {
             duration: std::time::Duration::from_secs(1),
-            stuck: crate::AktorGroupStuck::KeepRunning,
+            process: crate::AktorProcess::KeepRunning,
         },
         on_close: |_| {},
     })
@@ -78,7 +78,7 @@ async fn thread_failure() -> ErTest {
         actors: (),
         grace: crate::AktorGrace {
             duration: std::time::Duration::from_secs(1),
-            stuck: crate::AktorGroupStuck::KeepRunning,
+            process: crate::AktorProcess::KeepRunning,
         },
         on_close: |_| {},
     })
@@ -110,8 +110,7 @@ async fn thread_failure() -> ErTest {
 
     assert!(matches!(error, crate::AktorStartError::Failed));
     assert_eq!(cleaned.load(Ordering::SeqCst), 0);
-    group.close_now();
-    group.wait_until_closed().await;
+    group.close_now().await;
     assert_eq!(cleaned.load(Ordering::SeqCst), 1);
 
     Ok(())

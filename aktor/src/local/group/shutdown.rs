@@ -14,12 +14,12 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
         .control
         .deadline
         .get()
+        .map(|deadlines| deadlines.close)
         .unwrap_or_else(|| Clock::deadline(Duration::ZERO));
     let changed = kill.control.changed.listen();
 
     let grace = kill.control.grace;
     let mut remaining = (0..owners.borrow().len()).rev();
-    // The actor, its timer, and whether its calls were cancelled already.
     let mut current: Option<(usize, LocalFuture<'static, ()>, bool)> = None;
 
     // Stop dependants before closing admission on the actors they use.
@@ -95,9 +95,7 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
             );
 
             *owners.borrow_mut() = entries;
-            // One wait per owner, a second alarm used to wake the driver after it returned. This one can
-            // still fire late: Embassy keeps a dropped timer's waker until its deadline, so the task's pool
-            // slot stays Busy until then.
+            // One wait per owner, Embassy keeps a dropped timer's waker until its deadline so the slot stays Busy.
             current = Some((index, Clock::wait(until), false));
             poll_owners(&owners, cx, &kill.control);
         }
@@ -156,7 +154,7 @@ fn record_drop<Clock: AktorGroupClock>(
 ) {
     kill.owner_failure(
         actor,
-        er_new!(
+        AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::Actor {
                 id: (),
                 name: name.into(),
@@ -164,8 +162,7 @@ fn record_drop<Clock: AktorGroupClock>(
                 phase: crate::AktorPhase::Drop,
             },
             error
-        )
-        .into(),
+        )),
     );
 }
 

@@ -23,8 +23,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let tokens = input.to_token_stream();
     let macro_syntax = names::collect(tokens.clone(), &mut reserved);
 
-    // Names produced inside a caller's macro are invisible here. Keep the impl bounds in
-    // their original scope and avoid reusing a predictable parameter name in that scope.
+    // Caller macros can hide names we can't see, so hash the tokens to avoid collisions.
     let suffix = macro_syntax.then(|| {
         let mut hash = DefaultHasher::new();
         tokens.to_string().hash(&mut hash);
@@ -75,8 +74,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         add_bounds(&mut generics, name, &shapes, &aktor);
     }
 
-    // A max_len field goes through the checked write and read, spanned at the field so a
-    // field without a length gets AktorMaxLen's message right there.
+    // Span checked calls on the field type so missing AktorMaxLen errors point right at it.
     let write = |field: &Member, value: TokenStream| {
         let member = &field.name;
         match &field.max_len {
@@ -287,8 +285,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     };
 
     let (implementation, arguments, bounds) = generics.split_for_impl();
-    // A constant in the caller's module can turn a parameter into a constant pattern.
-    // An opaque macro in the impl bounds still needs the caller's value names.
+    // Shadow param names so caller consts don't turn them into patterns, unless bounds have macros.
     let opaque_bounds =
         macro_syntax && names::collect(quote!(#implementation #bounds), &mut HashSet::new());
     let parameter_imports = (!opaque_bounds).then(|| {

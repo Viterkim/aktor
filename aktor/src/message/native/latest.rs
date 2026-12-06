@@ -7,7 +7,6 @@ use crate::{
 };
 use core::ops::AsyncFnOnce;
 
-/// Runs a thread `latest` session's newest input against `&mut S`.
 struct LatestJob<S, I, O, F> {
     session: Arc<latest::Session<Message<S>, I, O>>,
     function: Arc<Mutex<F>>,

@@ -1,4 +1,6 @@
 use super::*;
+use crate::AktorFailureInput;
+use crate::panic::{dispose_with, each, panic_tree};
 use er::*;
 use futures_util::FutureExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,6 +22,31 @@ pub async fn published(
 
 pub fn runner_report(kill: &AktorKillSwitch) -> AktorShutdownReport {
     kill.control.lock().snapshot()
+}
+
+fn unpublished_runners(kill: &AktorKillSwitch, runners: Vec<AktorKillSwitch>) {
+    for runner in runners {
+        let published = runner.control.completed.borrow().clone();
+        let report = match published {
+            Some(report) => (*report).clone(),
+            None => {
+                let mut report = runner_report(&runner);
+                for actor in &mut report.actors {
+                    if let Some(owner) = &mut actor.owner
+                        && owner.retirement == crate::OwnerExit::StillRunning
+                    {
+                        owner.retirement = crate::OwnerExit::LeftRunning;
+                    }
+                }
+                kill.fail(AktorFailureInput::from_tree(er_new!(
+                    crate::AktorFailureSource::GroupDriver,
+                    "Runner did not publish its shutdown report"
+                )));
+                report
+            }
+        };
+        unfinished_runners(kill, report);
+    }
 }
 
 fn unfinished_runners(kill: &AktorKillSwitch, report: AktorShutdownReport) {
@@ -86,7 +113,7 @@ impl AktorGroup {
         for runner in runners {
             match kill
                 .bounded(
-                    runner.deadline(),
+                    runner.callback_window_end(),
                     crate::group::shutdown::wait_rollback(&runner),
                 )
                 .await
@@ -216,7 +243,7 @@ impl AktorGroup {
         }
 
         for entry in entries.into_iter().rev() {
-            // A missed end still matters in the report after its owner drops.
+            // Keep EndNotStarted in the report even after the owner drops.
             left_running |= match kill.bounded(deadline, entry.outcome).await {
                 Some(Some(outcome)) => match outcome.retirement {
                     crate::OwnerExit::Released
@@ -229,38 +256,16 @@ impl AktorGroup {
         }
 
         if left_running {
+            // With End, wait out the hard deadline here and let the kill happen after on_close.
             #[cfg(not(target_family = "wasm"))]
-            if kill.control.shutdown_policy == crate::AktorGroupStuck::AbortProcess {
-                kill.bounded(deadline, core::future::pending::<()>()).await;
-                super::native::terminate();
+            if kill.control.process == crate::AktorProcess::End {
+                kill.bounded(kill.hard_deadline(), core::future::pending::<()>())
+                    .await;
+                kill.control.lock().aborting = true;
             }
         }
 
-        for runner in unpublished {
-            let published = runner.control.completed.borrow().clone();
-            let report = match published {
-                Some(report) => (*report).clone(),
-                None => {
-                    let mut report = runner_report(&runner);
-                    for actor in &mut report.actors {
-                        if let Some(owner) = &mut actor.owner
-                            && owner.retirement == crate::OwnerExit::StillRunning
-                        {
-                            owner.retirement = crate::OwnerExit::LeftRunning;
-                        }
-                    }
-                    kill.fail(
-                        er_new!(
-                            crate::AktorFailureSource::GroupDriver,
-                            "Runner did not publish its shutdown report"
-                        )
-                        .into(),
-                    );
-                    report
-                }
-            };
-            unfinished_runners(&kill, report);
-        }
+        unpublished_runners(&kill, unpublished);
         kill.shorten_deadline();
         notify(&self).await;
 
@@ -333,14 +338,11 @@ impl AktorKillSwitch {
     }
 
     pub(super) fn driver_panicked(&self, payload: Box<dyn core::any::Any + Send>) {
-        self.fail(
-            er_new!(
-                crate::AktorFailureSource::GroupDriver,
-                crate::panic::panic_tree(&payload)
-            )
-            .into(),
-        );
-        contain_drop(payload, self, crate::AktorFailureSource::GroupDriver);
+        self.fail(AktorFailureInput::from_tree(er_new!(
+            crate::AktorFailureSource::GroupDriver,
+            panic_tree(&payload)
+        )));
+        drop_panic(payload, self, crate::AktorFailureSource::GroupDriver);
     }
 }
 
@@ -348,8 +350,7 @@ impl AktorKillSwitch {
 pub fn timer(duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     let wall_deadline = shutdown_deadline(Instant::now(), duration);
 
-    // A runtime with timers disabled reports that by panicking. An aborting build uses the
-    // independent timer without probing the runtime.
+    // Tokio panics when timers are disabled, so only probe it on unwind builds.
     #[cfg(all(feature = "tokio", panic = "unwind"))]
     if tokio::runtime::Handle::try_current().is_ok() {
         let deadline = shutdown_deadline(tokio::time::Instant::now().into_std(), duration);
@@ -408,13 +409,26 @@ pub(crate) fn contain_drop(
     catch_panics(
         || drop(value),
         |payload| {
-            let detail = crate::panic::panic_tree(payload).er_share();
+            let detail = panic_tree(payload).er_share();
             failures.push(source.clone().er_add(detail.clone()));
-            let failure = er_new!(source.clone(), detail).into();
+            let failure = AktorFailureInput::from_tree(er_new!(source.clone(), detail));
             kill.fail(failure);
         },
     );
     failures
+}
+
+pub(crate) fn drop_panic(
+    payload: Box<dyn core::any::Any + Send>,
+    kill: &AktorKillSwitch,
+    source: crate::AktorFailureSource<()>,
+) {
+    dispose_with(payload, |nested| {
+        kill.fail(AktorFailureInput::from_tree(er_new!(
+            source.clone(),
+            panic_tree(nested)
+        )));
+    });
 }
 
 pub(crate) fn contain(
@@ -431,15 +445,18 @@ pub(crate) fn contain_with(
     source: impl Fn() -> crate::AktorFailureSource<()>,
 ) {
     catch_panics(action, |payload| {
-        kill.fail(er_new!(source(), crate::panic::panic_tree(payload)).into());
+        kill.fail(AktorFailureInput::from_tree(er_new!(
+            source(),
+            panic_tree(payload)
+        )));
     });
 }
 
 fn catch_panics(action: impl FnOnce(), mut record: impl FnMut(&Box<dyn core::any::Any + Send>)) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
-        crate::panic::each(payload, |payload, _| {
+        each(payload, |payload, _| {
             record(&payload);
-            crate::panic::dispose_with(payload, &mut record);
+            dispose_with(payload, &mut record);
         });
     }
 }
@@ -618,17 +635,7 @@ pub fn wait_rollback(
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    feature = "bevy",
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "bevy"))]
 impl AktorKillSwitch {
     #[cfg(any(aktor_dedicated, feature = "bevy"))]
     pub(crate) async fn cleanup_turn(
@@ -670,7 +677,7 @@ impl AktorKillSwitch {
             any(feature = "tokio", feature = "bevy"),
             not(target_family = "wasm")
         ),
-        all(feature = "browser_local", target_family = "wasm"),
+        aktor_browser_local,
         all(
             feature = "wasm_threads",
             target_family = "wasm",
@@ -708,7 +715,7 @@ impl AktorKillSwitch {
         not(target_family = "wasm")
     ),
     feature = "bevy",
-    all(feature = "browser_local", target_family = "wasm")
+    aktor_browser_local
 ))]
 pub async fn end_within<F: Future>(
     until: Instant,

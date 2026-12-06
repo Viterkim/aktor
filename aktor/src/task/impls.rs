@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::{message::consumed, queue, serve::Mail};
 use core::ops::{Deref, DerefMut};
 use er::*;
@@ -36,7 +37,7 @@ impl<S, Role> AktorTask<S, Role> {
     }
 
     /// Run a job beside this actor's calls. During close, the job is dropped and its receipt
-    /// resolves to `AktorJobError::Dropped`.
+    /// resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,
@@ -45,7 +46,7 @@ impl<S, Role> AktorTask<S, Role> {
     ) -> crate::AktorOwnerTask<O::Value, E>
     where
         O: crate::AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         self.inner
@@ -72,7 +73,6 @@ impl<S> DerefMut for AktorTaskState<S> {
 }
 
 impl<S> Leased<S> {
-    /// The state back for `end`, once whatever holds the lease let go of it.
     pub async fn into_inner(self) -> Option<S> {
         match self.lease {
             Some(mut lease) => lease.guard.take(),
@@ -217,7 +217,6 @@ where
         let (state, output) = core::task::ready!(this.state.poll(cx, owner, hooks, operation));
 
         if let Some(reply) = this.reply.take() {
-            // The caller can drop its reply after the operation starts.
             let _ = reply.send(output);
         }
 
@@ -294,14 +293,11 @@ impl TaskOwner {
         if let Some(future) = self.future.as_mut()
             && let Err(payload) = AssertUnwindSafe(future).catch_unwind().await
         {
-            self.kill.fail(
-                er_new!(
-                    self.source(crate::AktorPhase::Join),
-                    crate::panic::panic_tree(&payload)
-                )
-                .into(),
-            );
-            crate::group::shutdown::contain_drop(
+            self.kill.fail(AktorFailureInput::from_tree(er_new!(
+                self.source(crate::AktorPhase::Join),
+                crate::panic::panic_tree(&payload)
+            )));
+            crate::group::shutdown::drop_panic(
                 payload,
                 &self.kill,
                 self.source(crate::AktorPhase::Drop),
@@ -311,7 +307,7 @@ impl TaskOwner {
 }
 impl Drop for TaskOwner {
     fn drop(&mut self) {
-        // A runtime can cancel the task before the first poll. Its captures still belong here.
+        // If the runtime drops the task before its first poll, record any drop panic on the actor.
         let future = self.future.take();
         crate::group::shutdown::contain_with(
             || drop(future),

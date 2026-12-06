@@ -17,7 +17,7 @@ fn setup<A: aktor::setup::Member<Group = AktorGroup, Inputs = ()>>(
         actors,
         grace: aktor::AktorGrace {
             duration: grace,
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
         on_close: |_| {},
     }
@@ -58,8 +58,7 @@ async fn stop() -> ErTest {
 
     let (capture, _) = capture.await.er_test()?;
 
-    capture.close_now();
-    let closed: aktor::AktorClosed = capture.wait_until_closed();
+    let closed: aktor::AktorClosed = capture.close_now();
     tokio::spawn(closed)
         .await
         .er_test()?
@@ -68,8 +67,7 @@ async fn stop() -> ErTest {
 
     assert!(capture.result().await.is_err());
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -103,8 +101,7 @@ async fn reports_error() -> ErTest {
     let report = encoder.wait_until_closed().await;
     assert!(report.to_string().contains("DeviceLost"));
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -130,8 +127,7 @@ async fn keeps_error_type() -> ErTest {
 
     let DeviceLost = encoder.result().await.er_test()?.unwrap_err();
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -196,8 +192,7 @@ async fn result_waits_after_drop() -> ErTest {
     let result = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
     assert_eq!(result??, 42);
 
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()
+    app.close_now().await.into_result().er_test()
 }
 
 #[tokio::test]
@@ -229,16 +224,15 @@ async fn spawn_while_closing() -> ErTest {
         .er_test()?;
 
     // The cache still serves calls while flush sits in its end.
-    runner.close_now();
+    let closing = runner.close_now();
     ending.await.er_test()?;
 
     let receipt = runner.0.spawn(async {}, AktorJob::FinishBeforeEnd);
-    assert!(matches!(receipt.await, Err((AktorJobError::Dropped, _))));
+    assert!(matches!(receipt.await, Err((AktorJobError::Unfinished, _))));
 
     release.send(()).er_test()?;
-    runner.wait_until_closed().await.into_result().er_test()?;
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    closing.await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -279,8 +273,7 @@ async fn sibling_errors() -> ErTest {
     let report = app.wait_until_closed().await.to_string();
     assert!(report.contains("DeviceLost") && report.contains("device lost"));
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -325,8 +318,7 @@ async fn panics() -> ErTest {
             .contains("decoder exploded")
     );
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -357,8 +349,7 @@ async fn drop_stops_runner() -> ErTest {
     tokio::time::timeout(Duration::from_secs(2), ended)
         .await?
         .er_test()?;
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -387,14 +378,12 @@ async fn runner_member_policy() -> ErTest {
         .await
         .er_test()?;
 
-        runner.close_now();
-        let report = runner.wait_until_closed().await;
+        let report = runner.close_now().await;
         assert!(report.failed(), "{report}");
         assert!(release.is_closed());
     }
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -436,8 +425,7 @@ async fn reports_late_flush() -> ErTest {
             .contains("late flush failed")
     );
     drop(closed.await);
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -471,16 +459,14 @@ async fn leave_after_blocking_call() -> ErTest {
     let gpu = aktor_run(&parent, members(device, grace));
     let (gpu, _) = gpu.await.er_test()?;
     blocking.await.er_test()?;
-    gpu.close_now();
-    let stopping = gpu.wait_until_closed();
+    let stopping = gpu.close_now();
     let report = tokio::time::timeout(Duration::from_secs(2), gpu.wait_until_closed()).await?;
     assert!(
         report
             .to_string()
             .contains("Thread left running at shutdown for gpu")
     );
-    parent.close_now();
-    let closing = parent.wait_until_closed();
+    let closing = parent.close_now();
     release.send(()).er_test()?;
     assert_eq!(stopping.await.to_string(), report.to_string());
     drop(gpu);
@@ -526,11 +512,9 @@ async fn late_product() -> ErTest {
     .er_test()?;
 
     blocking.await.er_test()?;
-    gpu.close_now();
-    gpu.wait_until_closed().await;
+    gpu.close_now().await;
 
-    // The work returns after its report froze. The owner drops its hooks only after leaving the
-    // poll that saved the product or didn't.
+    // Wait for the owner to leave its poll (dropping hooks) after the work returns late.
     release.send(()).er_test()?;
     assert!(
         tokio::time::timeout(Duration::from_secs(2), owner_gone)
@@ -539,8 +523,7 @@ async fn late_product() -> ErTest {
     );
     assert!(matches!(gpu.result().await, Err(AktorRunnerEnded)));
 
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -586,8 +569,7 @@ async fn finite_task_stops_sibling() -> ErTest {
     let (value, ()) = runner.result().await.er_test()?;
     assert_eq!(value?, 7);
     ended.await.er_test()?;
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -641,8 +623,7 @@ async fn app_closes_runners_before_database() -> ErTest {
     .await
     .er_test()?;
 
-    app.close_now();
-    let report = app.wait_until_closed().await;
+    let report = app.close_now().await;
     assert_eq!(rows.await.er_test()?, 1);
     assert_eq!(
         runner_report
@@ -661,8 +642,7 @@ async fn app_closes_runners_before_database() -> ErTest {
 #[tokio::test]
 async fn refuses_start_after_close() -> ErTest {
     let app = crate::support::runner_app().await;
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()?;
+    app.close_now().await.into_result().er_test()?;
     let entered = std::sync::atomic::AtomicBool::new(false);
     let entered = std::sync::Arc::new(entered);
     let init = entered.clone();
@@ -723,8 +703,7 @@ async fn stuck_runner_leaves_database_time() -> ErTest {
     .await
     .er_test()?;
 
-    app.close_now();
-    let report = tokio::time::timeout(Duration::from_secs(2), app.wait_until_closed()).await?;
+    let report = tokio::time::timeout(Duration::from_secs(2), app.close_now()).await?;
     assert!(
         report
             .to_string()
@@ -765,12 +744,10 @@ async fn admitted_reply_survives_close() -> ErTest {
     .await
     .er_test()?;
 
-    let reply = read(&runner).send().await.er_test()?;
-    runner.close_now();
-    runner.wait_until_closed().await.into_result().er_test()?;
+    let reply = read(&runner).send().await;
+    runner.close_now().await.into_result().er_test()?;
     assert_eq!(reply.await, Ok(Err(7)));
-    parent.close_now();
-    parent.wait_until_closed().await.into_result().er_test()?;
+    parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -806,8 +783,7 @@ async fn work_finishes_after_stop() -> ErTest {
     runner.close_now();
     assert_eq!(runner.result().await??, 42);
 
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()
+    app.close_now().await.into_result().er_test()
 }
 
 #[tokio::test]
@@ -843,21 +819,21 @@ async fn work_is_cut_at_grace() -> ErTest {
     .er_test()?;
 
     tokio::time::timeout(Duration::from_secs(1), entered_wait).await??;
-    runner.close_now();
-    let report = tokio::time::timeout(Duration::from_secs(1), runner.wait_until_closed())
+    let report = tokio::time::timeout(Duration::from_secs(1), runner.close_now())
         .await?
         .to_string();
-    assert_eq!(
-        dropped.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    // A cut job's future drops when its task next runs, which can be after the report is out.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut dropped)
+            .await?
+            .is_err()
     );
     assert!(
         report.contains("JobCut { spawned_at:") && report.contains("loop_actor.rs"),
         "{report}"
     );
 
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()
+    app.close_now().await.into_result().er_test()
 }
 
 #[tokio::test]
@@ -900,7 +876,7 @@ async fn stop_before_work_commits() -> ErTest {
     );
 
     tokio::time::timeout(Duration::from_secs(1), initialized).await??;
-    app.close_now();
+    let closing = app.close_now();
     tokio::time::timeout(Duration::from_secs(1), ended).await??;
     let Err((_, report)) = startup.await else {
         panic!("work committed after the parent had stopped");
@@ -911,5 +887,5 @@ async fn stop_before_work_commits() -> ErTest {
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     );
 
-    app.wait_until_closed().await.into_result().er_test()
+    closing.await.into_result().er_test()
 }

@@ -322,7 +322,7 @@ async fn drive<S: 'static, Role: 'static>(
         }
     }
 
-    // All sessions have returned, so every admitted cast has an observer now.
+    // Sessions are all done, so no new cast observers can be added from here.
     let mut observers = std::mem::take(&mut *casts.observers.lock());
     let drain = async {
         while let Some(joined) = observers.join_next().await {
@@ -847,8 +847,7 @@ async fn session<S: 'static, Role: 'static>(
 struct NextFrameErr {
     cause: Cause,
 }
-/// Without a slot the client may only replace an old latest connection, and gets one timeout
-/// for that.
+// Without a slot, the client only gets one timeout to replace an old latest connection.
 async fn next_frame(
     frames: &wire::FrameReader,
     stream: &mut BufferedStream,

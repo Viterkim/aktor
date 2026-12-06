@@ -67,13 +67,12 @@ fn caller_runtime() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
 
         let (actors, _) = runtime.block_on(actors).er_test()?;
-        let completion = actors.wait_until_closed();
-        actors.close_now();
+        let completion = actors.close_now();
         runtime.block_on(running).er_test()?;
 
         if case == "task stop" {
@@ -140,7 +139,7 @@ fn caller_runtime() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
 
@@ -165,8 +164,7 @@ fn caller_runtime() -> ErTest {
         assert_eq!(ticks.recv_timeout(Duration::from_secs(1)).er_test()?, 1);
     }
 
-    actors.close_now();
-    let stopped = actors.wait_until_closed();
+    let stopped = actors.close_now();
     assert_eq!(cleanup.recv_timeout(Duration::from_secs(2)).er_test()?, 1);
     finish.send(()).er_test()?;
 
@@ -252,7 +250,7 @@ async fn counter() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
 
@@ -272,8 +270,7 @@ async fn counter() -> ErTest {
     input.send(3);
     assert_eq!(output.next().await, Some(Ok(8)));
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(!report.failed(), "{report}");
     assert!(!completion.await.failed());
@@ -331,7 +328,7 @@ async fn multiple() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let result = attempt.await;
@@ -372,7 +369,7 @@ async fn multiple() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
 
@@ -391,8 +388,7 @@ async fn multiple() -> ErTest {
 
     input.send();
     assert_eq!(output.next().await, Some(1));
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }
@@ -452,7 +448,7 @@ fn standard() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let (actors, _) = actors.await.er_test()?;
@@ -485,8 +481,7 @@ fn standard() -> ErTest {
         assert_eq!(output.next().await, Some(Ok(7)));
         input.send(1);
 
-        actors.close_now();
-        let report = actors.wait_until_closed().await;
+        let report = actors.close_now().await;
 
         assert!(!report.failed(), "{report}");
         assert_eq!(output.next().await, Some(Ok(8)));
@@ -541,7 +536,7 @@ async fn definition_inputs_and_opened() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await
@@ -550,7 +545,6 @@ async fn definition_inputs_and_opened() -> ErTest {
 
     assert_eq!(opened, 42);
     assert_eq!(add(&app.0, 1).await, Ok(8));
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
     Ok(())
 }

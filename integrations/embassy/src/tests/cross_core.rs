@@ -160,8 +160,7 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
     actors.close_now();
     released.signal(());
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(!report.failed(), "{report}");
 
@@ -223,7 +222,7 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
     });
     let (actors, _) = actors.await.unwrap();
 
-    assert_eq!(record(&actors.1, 4).await.er(())?.er(())?, 1);
+    assert_eq!(record(&actors.1, 4).await.er(())?, 1);
 
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let callers: Vec<_> = (0..4)
@@ -259,8 +258,7 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
 
     let shared = actors.0.clone();
     let reply = record(&shared, 85).send().await.unwrap();
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(!report.failed());
     assert_eq!(reply.await.er(())?.er(())?, 33);
@@ -488,8 +486,7 @@ async fn cancellation() {
     entered.wait().await;
     drop(driver.borrow_mut().take());
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(report.failed());
     assert!(!cleaned.get());
@@ -834,12 +831,11 @@ async fn startup_origin() {
                 async move |inbox: aktor::AktorInbox<'_, ()>| {
                     if runtime_failure {
                         fault.wait().await;
-                        return Err((
-                            local::RunnerError::Failed,
-                            String::from("earlier runtime failure"),
-                        ));
+                        return Err(((), String::from("earlier runtime failure")));
                     }
-                    local::serve_on::<local::clock::Embassy, _>(inbox).await
+
+                    local::serve(inbox).await;
+                    Ok(())
                 },
             ),
             start: aktor::AktorStart::Ready(async || ()),
@@ -896,7 +892,6 @@ async fn startup_origin() {
     }
 }
 
-// A call that never finishes gets cut after the grace, and `end` still runs.
 async fn stuck_call_end(spawner: Spawner) {
     let ended = Rc::new(Cell::new(false));
     let cleaned = ended.clone();
@@ -938,8 +933,7 @@ async fn stuck_call_end(spawner: Spawner) {
     });
 
     entered.wait().await;
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(
         ended.get(),

@@ -1,4 +1,5 @@
 use aktor::*;
+use er::*;
 use futures_util::FutureExt;
 use std::{
     cell::Cell,
@@ -30,7 +31,16 @@ async fn wait(counter: &mut Counter, millis: u32) -> u32 {
 
 #[wasm_bindgen]
 pub async fn local_setup_check() -> Result<bool, JsValue> {
-    browser_budget().await?;
+    Ok(local_setup().await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct LocalSetupErr {
+    pub msg: &'static str,
+}
+async fn local_setup() -> ErResult<bool, LocalSetupErr> {
+    browser_budget().await.er("browser budget")?;
+
     let value = Rc::new(Cell::new(0));
     let count = value.clone();
     let before = Rc::new(Cell::new(0));
@@ -69,9 +79,7 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
         },
         grace: Duration::from_secs(5),
     });
-    let (actors, _) = actors
-        .await
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
+    let (actors, _) = actors.await.er("start browser counter")?;
 
     let local = Rc::new(Cell::new(false));
     let done = local.clone();
@@ -83,13 +91,13 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
             AktorJob::FinishBeforeEnd,
         )
         .await
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
+        .er("spawn local job")?;
     assert!(local.get());
 
-    let result = add(&actors, 2).await.unwrap();
+    let result = add(&actors, 2).await;
 
     if !Rc::ptr_eq(&result, &value) || result.get() != 2 {
-        return Err(JsValue::from_str("local state or output changed"));
+        er_bail!("local state or output changed");
     }
 
     let (sender, mut results) = add::latest(&actors);
@@ -97,38 +105,27 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
     sender.send(3);
     sender.send(5);
 
-    let result = results
-        .next()
-        .await
-        .ok_or_else(|| JsValue::from_str("latest ended early"))?
-        .unwrap();
+    let result = results.next().await.er("latest ended early")?;
 
     if result.get() != 7 {
-        return Err(JsValue::from_str("latest did not coalesce"));
+        er_bail!("latest did not coalesce");
     }
 
     let timed = wait(&actors, 20).timeout(Duration::from_millis(1)).await;
 
     if !matches!(timed, Err(AktorTimeoutError { .. })) {
-        return Err(JsValue::from_str(
-            "browser timeout did not expire after admission",
-        ));
+        er_bail!("browser timeout did not expire after admission");
     }
 
-    if add(&actors, 0).await.unwrap().get() != 8 || !interval.get() || before.get() < 4 {
-        return Err(JsValue::from_str(
-            "timed operation or owner hooks did not run",
-        ));
+    if add(&actors, 0).await.get() != 8 || !interval.get() || before.get() < 4 {
+        er_bail!("timed operation or owner hooks did not run");
     }
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
-    let notified = closing
-        .await
-        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let report = actors.close_now().await;
+    let notified = closing.await.er("close notification")?;
 
     if report.to_string() != notified.to_string() || report.failed() || !cleaned.get() {
-        return Err(JsValue::from_str("browser local cleanup"));
+        er_bail!("browser local cleanup");
     }
 
     let actors = aktor_start(AktorSetup {
@@ -148,25 +145,22 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
         on_close: |_| {},
         grace: Duration::from_secs(5),
     });
-    let (actors, _) = actors
-        .await
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
+    let (actors, _) = actors.await.er("start supplied executor")?;
 
     let timed = wait(&actors, 10).timeout(Duration::from_millis(1)).await;
 
     if !matches!(timed, Err(AktorTimeoutError { .. })) {
-        return Err(JsValue::from_str("supplied executor timeout"));
+        er_bail!("supplied executor timeout");
     }
 
-    if add(&actors, 0).await.unwrap().get() != 1 {
-        return Err(JsValue::from_str("supplied executor lost admitted work"));
+    if add(&actors, 0).await.get() != 1 {
+        er_bail!("supplied executor lost admitted work");
     }
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     if report.failed() {
-        return Err(JsValue::from_str("supplied executor cleanup"));
+        er_bail!("supplied executor cleanup");
     }
 
     let actors = aktor_start(AktorSetup {
@@ -178,13 +172,7 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
                     wasm_bindgen_futures::spawn_local(future);
                     Ok::<(), ((), String)>(())
                 },
-                async |mut runner: AktorInbox<'_, Counter>| {
-                    while let Some(call) = runner.next().await {
-                        call.run().await;
-                    }
-
-                    Ok(())
-                },
+                local::serve,
             ),
             start: AktorStart::Ready(async || Counter {
                 value: Rc::new(Cell::new(0)),
@@ -196,18 +184,128 @@ pub async fn local_setup_check() -> Result<bool, JsValue> {
         on_close: |_| {},
         grace: Duration::from_secs(5),
     });
-    let (actors, _) = actors
-        .await
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
+    let (actors, _) = actors.await.er("start custom executor")?;
 
-    if add(&actors, 3).await.unwrap().get() != 3 {
-        return Err(JsValue::from_str("custom browser call"));
+    if add(&actors, 3).await.get() != 3 {
+        er_bail!("custom browser call");
     }
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     Ok(!report.failed())
+}
+
+#[aktor]
+async fn echo(_: &mut (), value: u32) -> u32 {
+    value
+}
+
+#[wasm_bindgen]
+pub async fn page_runner_check() -> Result<bool, JsValue> {
+    Ok(page_runner().await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct PageRunnerErr {
+    pub msg: &'static str,
+}
+async fn page_runner() -> ErResult<bool, PageRunnerErr> {
+    let (app, ()) = aktor_start(AktorSetup {
+        actors: (),
+        on_close: |_| {},
+        grace: Duration::from_secs(5),
+    })
+    .await
+    .er("start app")?;
+
+    // Return an Rc to prove page runner results don't need Send.
+    let (capture, ()) = aktor_run(
+        &app,
+        AktorRunnerSetup {
+            actors: AktorNew {
+                name: "capture".into(),
+                kind: AktorKind::BrowserLocal,
+                start: AktorWork::run(
+                    async move |_| {
+                        aktor_stopping().stopped().await;
+                        Ok::<_, ((), String)>(Rc::new(7_u32))
+                    },
+                    AktorJob::FinishBeforeEnd,
+                ),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 1,
+            },
+            grace: Duration::from_secs(5),
+            on_close: |_| {},
+        },
+    )
+    .await
+    .er("run capture")?;
+
+    if echo(&capture, 7).await != Ok(7) {
+        er_bail!("page runner call");
+    }
+
+    let ran = Rc::new(Cell::new(false));
+    let job = ran.clone();
+    let spawned = capture
+        .spawn(async move { job.set(true) }, AktorJob::FinishBeforeEnd)
+        .await;
+
+    if spawned.is_err() || !ran.get() {
+        er_bail!("page runner job");
+    }
+
+    let closing = capture.close_now();
+    let late = capture.spawn(async {}, AktorJob::FinishBeforeEnd).await;
+
+    if !matches!(late, Err((AktorJobError::Unfinished, _))) {
+        er_bail!("page runner took a job while closing");
+    }
+
+    closing.await.into_result().er("page runner cleanup")?;
+
+    let product = capture.result().await;
+
+    if !matches!(&product, Ok(Ok(value)) if **value == 7) {
+        er_bail!("page runner product");
+    }
+
+    if echo(&capture, 7).await != Err(AktorRunnerEnded) {
+        er_bail!("page runner call after it ended");
+    }
+
+    let (failing, ()) = aktor_run(
+        &app,
+        AktorRunnerSetup {
+            actors: AktorNew {
+                name: "failing".into(),
+                kind: AktorKind::BrowserLocal,
+                start: AktorWork::run(
+                    async move |_| Err::<u32, _>((7_u32, String::from("page work failed"))),
+                    AktorJob::FinishBeforeEnd,
+                ),
+                end: (),
+                hooks: AktorHooks::NONE,
+                capacity: 1,
+            },
+            grace: Duration::from_secs(5),
+            on_close: |_| {},
+        },
+    )
+    .await
+    .er("run failing")?;
+
+    let report = failing.wait_until_closed().await.to_string();
+
+    if !report.contains("page work failed") || failing.result().await != Ok(Err(7)) {
+        er_bail!(PageRunnerErr::new("failed work report").er_save("report", report));
+    }
+
+    app.close_now().await;
+
+    Ok(true)
 }
 
 #[aktor(latest)]
@@ -216,15 +314,21 @@ async fn increment(counter: &mut Cell<u32>, by: u32) -> u32 {
     counter.get()
 }
 
-async fn browser_budget() -> Result<(), JsValue> {
+#[derive(Er)]
+pub enum BrowserBudgetErr {
+    Run { kind: &'static str, stop: bool },
+    TimerWaited { runs: Vec<(&'static str, bool)> },
+}
+async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
     let pool = bevy_tasks::TaskPool::new();
-    let mut failures = Vec::new();
+    let mut waited = Vec::new();
 
     for (mode, name) in ["BrowserLocal", "BevyLocal", "BevyTask", "Local<Browser>"]
         .into_iter()
         .enumerate()
     {
         for stop in [false, true] {
+            let run = move || BrowserBudgetErr::run(name, stop);
             let count = Arc::new(AtomicU32::new(0));
             let counted = count.clone();
             let cleaned = Arc::new(AtomicU32::new(0));
@@ -266,30 +370,29 @@ async fn browser_budget() -> Result<(), JsValue> {
                         on_close: |_| {},
                         grace: Duration::from_secs(5),
                     });
-                    let (actors, _) = actors
-                        .await
-                        .map_err(|(_, report)| JsValue::from_str(&report))?;
+                    let (actors, _) = actors.await.er(run)?;
 
                     observe_budget(
                         &actors,
-                        || {
-                            actors.close_now();
-                            actors.wait_until_closed()
-                        },
+                        || actors.close_now(),
                         entered,
                         count,
                         cleaned,
                         stop,
                         |handle| increment(handle, 1).send().now_or_never().is_some(),
                     )
-                    .await?
+                    .await
+                    .er(run)?
                 }};
             }
 
             let observed = match mode {
                 0 => check!(AktorKind::BrowserLocal),
-                1 => check!(AktorKind::BevyLocal(&pool)),
-                2 => check!(AktorKind::BevyTask(&pool, AktorStuck::Kill)),
+                1 => check!(AktorKind::BevyLocal { executor: &pool }),
+                2 => check!(AktorKind::BevyTask {
+                    stuck: AktorStuck::Kill,
+                    executor: &pool
+                }),
                 _ => check!(AktorKind::Local::<local::clock::Browser, _, _>(|future| {
                     wasm_bindgen_futures::spawn_local(future);
                     Ok::<(), ((), String)>(())
@@ -297,20 +400,24 @@ async fn browser_budget() -> Result<(), JsValue> {
             };
 
             if observed == 4096 {
-                failures.push(format!(
-                    "{name}, stop {stop}: timer waited for all {observed} calls"
-                ));
+                waited.push((name, stop));
             }
         }
     }
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(JsValue::from_str(&failures.join("\n")))
+    if waited.is_empty() {
+        return Ok(());
     }
+
+    er_bail!(BrowserBudgetErr::timer_waited(waited))
 }
 
+#[derive(Er)]
+pub enum ObserveBudgetErr {
+    AdmissionBlocked,
+    NotStarted,
+    Cleanup { cleanups: u32 },
+}
 async fn observe_budget<H, F: Future<Output = AktorShutdownReport>>(
     actors: &H,
     close: impl Fn() -> F,
@@ -319,17 +426,15 @@ async fn observe_budget<H, F: Future<Output = AktorShutdownReport>>(
     cleaned: Arc<AtomicU32>,
     stop: bool,
     send: impl Fn(&H) -> bool,
-) -> Result<u32, JsValue> {
+) -> ErResult<u32, ObserveBudgetErr> {
     for _ in 0..4096 {
         if !send(actors) {
-            let report = close().await;
-            return Err(JsValue::from_str(&format!("busy admission: {report}")));
+            let report = close().await.to_string();
+            er_bail!(ObserveBudgetErr::AdmissionBlocked.er_save("report", report));
         }
     }
 
-    entered
-        .await
-        .map_err(|_| JsValue::from_str("busy owner did not start"))?;
+    entered.await.er(ObserveBudgetErr::not_started)?;
     gloo_timers::future::TimeoutFuture::new(0).await;
     let observed = count.load(Ordering::Relaxed);
 
@@ -340,9 +445,11 @@ async fn observe_budget<H, F: Future<Output = AktorShutdownReport>>(
     }
 
     let report = close().await;
+    let cleanups = cleaned.load(Ordering::Relaxed);
 
-    if report.failed() || cleaned.load(Ordering::Relaxed) != 1 {
-        return Err(JsValue::from_str(&format!("busy cleanup: {report}")));
+    if report.failed() || cleanups != 1 {
+        let error = ObserveBudgetErr::cleanup(cleanups);
+        er_bail!(error.er_save("report", report.to_string()));
     }
 
     Ok(observed)
@@ -360,10 +467,18 @@ async fn gated(
 
 #[wasm_bindgen]
 pub async fn bevy_setup_check() -> Result<bool, JsValue> {
+    Ok(bevy_setup().await.er_report()?)
+}
+
+#[derive(Er)]
+pub struct BevySetupErr {
+    pub msg: &'static str,
+}
+async fn bevy_setup() -> ErResult<bool, BevySetupErr> {
     let pool = bevy_tasks::TaskPool::new();
     let local_setup = AktorNew {
         name: "Bevy browser local".into(),
-        kind: AktorKind::BevyLocal(&pool),
+        kind: AktorKind::BevyLocal { executor: &pool },
         start: AktorStart::Ready(async || Counter {
             value: Rc::new(Cell::new(0)),
         }),
@@ -374,7 +489,10 @@ pub async fn bevy_setup_check() -> Result<bool, JsValue> {
 
     let task_setup = AktorNew {
         name: "Bevy browser task".into(),
-        kind: AktorKind::BevyTask(&pool, AktorStuck::Kill),
+        kind: AktorKind::BevyTask {
+            stuck: AktorStuck::Kill,
+            executor: &pool,
+        },
         start: AktorStart::Ready(async || Cell::new(0)),
         end: async |counter: Cell<u32>| {
             if counter.get() == 7 {
@@ -392,12 +510,10 @@ pub async fn bevy_setup_check() -> Result<bool, JsValue> {
         on_close: |_| {},
         grace: Duration::from_secs(5),
     });
-    let (actors, _) = actors
-        .await
-        .map_err(|(_, report)| JsValue::from_str(&report))?;
+    let (actors, _) = actors.await.er("start Bevy owners")?;
 
-    if add(&actors.0, 2).await.unwrap().get() != 2 || increment(&actors.1, 2).await != 2 {
-        return Err(JsValue::from_str("Bevy ordinary calls"));
+    if add(&actors.0, 2).await.get() != 2 || increment(&actors.1, 2).await != 2 {
+        er_bail!("Bevy ordinary calls");
     }
 
     let (release, gate) = tokio::sync::oneshot::channel();
@@ -405,23 +521,23 @@ pub async fn bevy_setup_check() -> Result<bool, JsValue> {
     let timed = reply.timeout(Duration::from_millis(1)).await;
 
     if !matches!(timed, Err(AktorTimeoutError { .. })) {
-        return Err(JsValue::from_str("Bevy browser timeout"));
+        er_bail!("Bevy browser timeout");
     }
 
     drop(reply);
-    release
-        .send(())
-        .map_err(|_| JsValue::from_str("Bevy operation was cancelled"))?;
+
+    if release.send(()).is_err() {
+        er_bail!("Bevy operation was cancelled");
+    }
 
     let (input, mut output) = increment::latest(&actors.1);
 
     input.send(4);
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     if report.failed() || output.next().await != Some(7) || output.next().await.is_some() {
-        return Err(JsValue::from_str("Bevy browser cleanup/latest"));
+        er_bail!("Bevy browser cleanup/latest");
     }
 
     Ok(true)

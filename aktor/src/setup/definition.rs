@@ -80,20 +80,12 @@ impl<T, Handle, E, Group, Args, O, Path> LocalDefinition<Handle, E, Group, Args,
 }
 
 /// Return a browser actor setup from a helper.
-#[cfg(all(
-    any(feature = "browser_local", feature = "wasm_browser_workers"),
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser)]
 pub trait AktorDefinition<Handle, E = Infallible, Args = (), O = (), Path = ()>:
     LocalDefinition<Handle, E, AktorGroup, Args, O, Path>
 {
 }
-#[cfg(all(
-    any(feature = "browser_local", feature = "wasm_browser_workers"),
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser)]
 impl<T, Handle, E, Args, O, Path> AktorDefinition<Handle, E, Args, O, Path> for T where
     T: LocalDefinition<Handle, E, AktorGroup, Args, O, Path>
 {

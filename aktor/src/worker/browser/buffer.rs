@@ -132,8 +132,9 @@ pub(super) fn incoming(frame: &Incoming, buffers: &Buffers) -> ErResult<ArrayBuf
             };
             prepare(&header, input, None, Some(buffers))
         }
-        Incoming::Initialize { config } => {
+        Incoming::Initialize { options, config } => {
             let header = Incoming::Initialize {
+                options: options.clone(),
                 config: config.len(),
             };
             prepare(&header, config, None, None)
@@ -162,13 +163,11 @@ pub(super) fn outgoing(
             payload,
             version,
             build,
-            options,
         } => (
             Outgoing::Ready {
                 payload: PayloadRange::for_header(payload.len()),
                 version: *version,
                 build: build.clone(),
-                options: options.clone(),
             },
             payload,
         ),

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aktor"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "aktor-macros",
  "bevy_platform",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-macros"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-remote"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "aktor",
  "er",
@@ -391,18 +391,14 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "er"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05091ec7e846fcc9bfdfcbd750f7700975d1212bc5ab305bf33414dd25a28433"
+version = "0.11.0"
 dependencies = [
  "er-macros",
 ]
 
 [[package]]
 name = "er-macros"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6fec45f8f961ff28234482ec97d99038b6715c84e1aded43829763256426415"
+version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -795,9 +791,9 @@ checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mio"
@@ -1062,9 +1058,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.3"
+version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustc_version"
@@ -1143,9 +1139,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signal-hook-registry"
-version = "1.4.8"
+version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",

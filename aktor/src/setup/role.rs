@@ -1,7 +1,6 @@
 use super::*;
 
-/// Bind a role to an actor when registering it.
-/// Tag one of two earlier members with the same handle type so a later `start` can tell them apart.
+/// Tag an actor with a role when two earlier members share a handle type so a later `start` can tell them apart.
 pub struct AktorRole<A, R> {
     pub actor: A,
     pub role: R,
@@ -97,8 +96,8 @@ impl<S: 'static, R> Bind<R> for crate::AktorTask<S> {
 }
 
 #[cfg(feature = "local")]
-impl<S, Clock, R, End> Bind<R> for crate::local::Handle<S, (), Clock, End> {
-    type Handle = crate::local::Handle<S, R, Clock, End>;
+impl<S, Clock, R> Bind<R> for crate::local::Handle<S, (), Clock> {
+    type Handle = crate::local::Handle<S, R, Clock>;
 
     fn bind(self) -> Self::Handle {
         self.bind_role()

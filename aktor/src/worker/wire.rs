@@ -36,7 +36,6 @@ pub trait Codec<T> {
     fn encode(value: &T) -> Result<Vec<u8>, DataError>;
     fn decode(bytes: &[u8]) -> Result<T, DataError>;
 }
-// Same bytes and same handshake name as the codec it wraps.
 impl<T, C: Codec<T>> Codec<T> for crate::dispatch::RemoteCodec<C> {
     const NAME: &'static str = C::NAME;
 

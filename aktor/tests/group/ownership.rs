@@ -16,7 +16,7 @@ async fn value() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -64,7 +64,7 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
     for block_join in [false, true] {
         let grace = || aktor::AktorGrace {
             duration: Duration::from_millis(80),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         };
         let actor = || AktorNew {
             name: "blocked owner".into(),
@@ -103,15 +103,13 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
         })
         .await;
 
-        blocked.close_now();
+        let closing = blocked.close_now();
         waiting.await?;
-        other.close_now();
-        tokio::time::timeout(Duration::from_secs(2), other.wait_until_closed())
+        tokio::time::timeout(Duration::from_secs(2), other.close_now())
             .await?
             .into_result()
             .er_test()?;
-        let report =
-            tokio::time::timeout(Duration::from_secs(2), blocked.wait_until_closed()).await?;
+        let report = tokio::time::timeout(Duration::from_secs(2), closing).await?;
         assert!(report.failed());
 
         release.send(())?;
@@ -139,7 +137,7 @@ async fn drop_group() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (started, _) = started.await.er_test()?;
@@ -194,7 +192,7 @@ fn stop_before_start() -> ErTest {
                         on_close: |_| {},
                         grace: aktor::AktorGrace {
                             duration: Duration::from_millis(20),
-                            stuck: aktor::AktorGroupStuck::KeepRunning,
+                            process: aktor::AktorProcess::KeepRunning,
                         },
                     });
                     let (started, _) = started.await.er_test()?;
@@ -202,8 +200,7 @@ fn stop_before_start() -> ErTest {
                     started.close_now();
                     started.close_now();
                     assert!(!completion.await.failed());
-                    started.close_now();
-                    assert!(!started.wait_until_closed().await.failed());
+                    assert!(!started.close_now().await.failed());
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
 
@@ -243,24 +240,24 @@ async fn closed_actor_refuses_jobs() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     })
     .await
     .er_test()?;
 
-    actors.close_now();
+    let closing = actors.close_now();
     entered.await.er_test()?;
     let during_end = futures_util::FutureExt::now_or_never(
         actors.spawn(async {}, aktor::AktorJob::FinishBeforeEnd),
     );
     release.send(()).er_test()?;
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!closing.await.failed());
 
     let after_end = actors.spawn(async {}, aktor::AktorJob::DropAtStop).await;
     for result in [during_end.er_test()?, after_end] {
         let failure = er_assert_err!(result);
-        assert_eq!(failure.0, aktor::AktorJobError::Dropped);
+        assert_eq!(failure.0, aktor::AktorJobError::Unfinished);
     }
 
     Ok(())
@@ -306,15 +303,12 @@ async fn late_runner_callback() -> ErTest {
 
     let cancelled = (case == "cancelled wait").then(|| runner.wait_until_closed());
     if case == "waited" {
-        let closed = runner.wait_until_closed();
-        runner.close_now();
-        closed.await.into_result().er_test()?;
+        runner.close_now().await.into_result().er_test()?;
     } else {
         drop(runner);
     }
 
-    app.close_now();
-    let closed = app.wait_until_closed().await;
+    let closed = app.close_now().await;
     drop(cancelled);
 
     closed.into_result().er_test()

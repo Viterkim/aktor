@@ -30,7 +30,7 @@ fn check(options: &ClientOptions) -> ErResult<(), ClientOptionsError> {
 }
 
 impl<S: 'static, Role: 'static> Client<S, Role> {
-    /// Validate the options now and connect when the first call needs a session.
+    /// Checks the options right away and connects lazily on the first call.
     pub fn new(
         address: Address,
         options: ClientOptions,
@@ -353,8 +353,7 @@ impl Inner {
         detached: &mut bool,
         receipt: &crate::receipt::Pending,
     ) -> ErResult<Payload<'static>, AttemptErr> {
-        // Only the cached connection sits behind the lock. Holding it until the answer came
-        // back would leave every other call on this client waiting on that one reply.
+        // Drop the lock before I/O so other calls on this client don't wait on this reply.
         let (id, cached) = {
             let mut connection = self.connection.lock().await;
             let id = connection.next;
@@ -553,7 +552,7 @@ impl Drop for Exchange<'_> {
 struct ScanIdleErr;
 
 impl Connection {
-    /// The newest idle connection that's still good, the older ones are likelier to be gone.
+    // Pop the newest idle connection first, older ones are more likely to be closed.
     fn take_idle(&mut self) -> ErResult<Option<Active>, ScanIdleErr> {
         while let Some(mut active) = self.idle.pop() {
             if idle(&mut active.stream).er(())? {

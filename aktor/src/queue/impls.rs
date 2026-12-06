@@ -1,10 +1,10 @@
 use super::*;
 use crate::message::{AktorStateError, AktorStateResult};
 use crate::owner_tasks::External;
+use crate::panic::Failure;
 use crate::{AktorJob, AktorJobOutput, AktorOwnerTask};
 
 use core::future::Future;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 pub fn channel<M>(capacity: usize) -> AktorStateResult<(Arc<HandleInner<M>>, Mailbox<M>)> {
     if capacity == 0 {
@@ -18,7 +18,7 @@ pub fn channel<M>(capacity: usize) -> AktorStateResult<(Arc<HandleInner<M>>, Mai
     Ok(build(capacity))
 }
 
-/// One slot for a handle whose actor never launched, the caller closes it right away.
+// The caller closes this right away.
 pub fn closed_channel<M>() -> (Arc<HandleInner<M>>, Mailbox<M>) {
     build(1)
 }
@@ -57,13 +57,12 @@ impl<M> HandleInner<M> {
     ) -> AktorOwnerTask<O::Value, E>
     where
         O: AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         External::spawn(&self.jobs, &self.admission, work, policy, from)
     }
 
-    /// Finish what's queued, then stop.
     pub fn request_close(&self) {
         self.admission.close(|| self.sender.nudge());
     }
@@ -78,17 +77,14 @@ impl Admission {
             actor: Default::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(capacity)),
             state: ReentrantMutex::new(RefCell::new(AdmissionState {
-                phase: Phase::Running,
                 refused: None,
                 sessions: Vec::new(),
                 prune_at: 64,
-                callbacks: Default::default(),
                 jobs: BTreeMap::new(),
-                next_callback: 0,
                 #[cfg(not(target_family = "wasm"))]
                 stopping_callbacks: None,
             })),
-            changed: watch::channel(()).0,
+            stop: Default::default(),
         }
     }
 
@@ -118,12 +114,11 @@ impl Admission {
         self.runner().is_some_and(|(group, _)| group.is_stopping())
     }
 
-    pub fn watch(&self) -> watch::Receiver<()> {
-        self.changed.subscribe()
-    }
-
     pub fn phase(&self) -> Phase {
-        self.state.lock().borrow().phase
+        match self.stop.is_stopping() {
+            false => Phase::Running,
+            true => Phase::Closing,
+        }
     }
 
     pub fn calls_closed(&self) -> bool {
@@ -136,19 +131,7 @@ impl Admission {
         permit: mailbox::Permit<'_>,
         message: M,
     ) -> Result<(), M> {
-        let lock = self.state.lock();
-
-        if lock.borrow().phase.is_closing() {
-            drop(lock);
-            drop(permit);
-            return Err(message);
-        }
-
-        let result = permit.commit(sender, message);
-
-        drop(lock);
-
-        match result {
+        match permit.commit(sender, message, &self.stop) {
             Ok(ready) => {
                 ready.wake();
                 Ok(())
@@ -179,7 +162,7 @@ impl Admission {
             #[cfg(aktor_dedicated)]
             JobFrom::Runner => self.runner_closing(),
         };
-        if state.phase.is_closing() || self.permits.is_closed() || runner_closing {
+        if self.stop.is_stopping() || self.permits.is_closed() || runner_closing {
             return JobAdmission::Closing;
         }
 
@@ -219,26 +202,6 @@ impl Admission {
             .collect()
     }
 
-    pub(crate) fn on_stop(&self, callback: Box<dyn FnOnce() + Send>) -> usize {
-        {
-            let lock = self.state.lock();
-            let mut state = lock.borrow_mut();
-            if !state.phase.is_closing() {
-                let id = state.next_callback;
-                state.next_callback += 1;
-                state.callbacks.insert(id, callback);
-                return id;
-            }
-        }
-        callback();
-        usize::MAX
-    }
-
-    pub(crate) fn unregister(&self, id: usize) {
-        let callback = self.state.lock().borrow_mut().callbacks.remove(&id);
-        drop(callback);
-    }
-
     pub fn register_session(&self, callback: Arc<dyn Fn(Phase) -> bool + Send + Sync>) {
         let phase = {
             let lock = self.state.lock();
@@ -258,7 +221,7 @@ impl Admission {
             }
 
             state.sessions.push(Arc::downgrade(&callback));
-            state.phase
+            self.phase()
         };
 
         callback(phase);
@@ -288,31 +251,37 @@ impl Admission {
         #[cfg(not(target_family = "wasm"))]
         let mut callbacks = None;
 
-        let previous = {
+        let stop_waits = {
             let lock = self.state.lock();
             let mut state = lock.borrow_mut();
-            if !state.phase.is_closing() {
+
+            // New `on_stop` callbacks run right away after close, so the list is final here.
+            let waits = self.stop.close();
+            if waits.is_some() {
                 state.refused = self.lost.get().cloned();
+
                 #[cfg(not(target_family = "wasm"))]
-                if !state.callbacks.is_empty() {
+                if self.stop.has_callbacks() {
                     let (running, waiting) = tokio::sync::mpsc::channel(1);
                     state.stopping_callbacks = Some(waiting);
                     callbacks = Some(running);
                 }
             }
-            core::mem::replace(&mut state.phase, Phase::Closing)
+            waits
         };
-        if previous.is_closing() {
+        let Some(stop_waits) = stop_waits else {
             nudge();
             return;
-        }
+        };
 
         let mut first = None;
-        notify(&mut first, || self.permits.close());
-        notify(&mut first, nudge);
-        notify(&mut first, || self.changed.send_replace(()));
+        Failure::catch(&mut first, || self.permits.close());
+        Failure::catch(&mut first, nudge);
+        for waker in stop_waits {
+            Failure::catch(&mut first, || waker.wake());
+        }
         for job in self.jobs(Some(AktorJob::DropAtStop)) {
-            notify(&mut first, || job.stop());
+            Failure::catch(&mut first, || job.stop());
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(callbacks) = callbacks {
@@ -340,32 +309,19 @@ impl Admission {
         };
 
         for callback in callbacks {
-            notify(&mut first, || {
+            Failure::catch(&mut first, || {
                 callback(Phase::Closing);
             });
         }
 
-        if let Some(payload) = first {
-            resume_unwind(payload);
+        if let Some(failure) = first {
+            failure.resume();
         }
     }
 
     fn run_callbacks(&self) {
-        loop {
-            let stop = self.state.lock().borrow_mut().callbacks.pop_first();
-            match stop {
-                Some((_, stop)) => stop(),
-                None => return,
-            }
-        }
-    }
-}
-
-fn notify(first: &mut Option<Box<dyn std::any::Any + Send>>, action: impl FnOnce()) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
-        match first {
-            Some(_) => crate::panic::dispose_secondary(payload),
-            None => *first = Some(payload),
+        while let Some(stop) = self.stop.next_callback() {
+            stop();
         }
     }
 }
@@ -393,6 +349,7 @@ impl Drop for JobPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{operation::hooks::CallHooks, serve::Mail};
     use er::*;
 
     struct AdmissionWake(Arc<Admission>);
@@ -440,7 +397,14 @@ mod tests {
         .cast()
         .await;
         drop(receiver);
-        mailbox.receiver.try_recv().er_test()?.run(&mut 0).await;
+
+        let mut hooks = CallHooks::NONE;
+        mailbox
+            .receiver
+            .try_recv()
+            .er_test()?
+            .run(&mut 0, &mut hooks)
+            .await;
 
         Ok(())
     }

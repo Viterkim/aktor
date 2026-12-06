@@ -7,7 +7,6 @@ impl<S: 'static, O> Request<S, O> {
     }
 
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-    /// Admit a request on behalf of a Unix remote peer.
     pub async fn forward(mut self) -> Result<Reply<O>, crate::message::ForwardError> {
         if core::future::poll_fn(|cx| self.poll_submit(cx, true)).await {
             Ok(self.reply)
@@ -71,7 +70,6 @@ impl<S: 'static, O> Future for Request<S, O> {
     }
 }
 impl<S: 'static> Request<S, ()> {
-    /// Submit without waiting for completion.
     pub fn cast(self) -> RequestCast<S> {
         RequestCast(Some(self))
     }

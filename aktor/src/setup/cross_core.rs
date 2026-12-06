@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::setup::arguments::LocalStart;
 use crate::{cross_core, local::hooks::CallHooks};
 
@@ -19,15 +20,16 @@ fn cleanup_failure<E>(
 ) -> ErTree<cross_core::RunErr> {
     let source =
         |phase| crate::AktorFailureSource::actor((), name, AktorExecution::EmbassyCrossCore, phase);
-    let primary = kill.fail(
-        source(crate::AktorPhase::End)
-            .er_save("cleanup", report.clone())
-            .into(),
-    );
+    let primary = kill.fail(AktorFailureInput::from_tree(
+        source(crate::AktorPhase::End).er_save("cleanup", report.clone()),
+    ));
 
     #[cfg(feature = "std")]
     if let Some(panic) = crate::panic::drop_error(error) {
-        kill.fail(er_new!(source(crate::AktorPhase::Drop), panic).into());
+        kill.fail(AktorFailureInput::from_tree(er_new!(
+            source(crate::AktorPhase::Drop),
+            panic
+        )));
     }
     #[cfg(not(feature = "std"))]
     drop(error);
@@ -180,6 +182,7 @@ where
         let shutdown = control.clone();
         let cancel = control;
         let completion = handle.completion();
+        let finished = handle.completion();
 
         let watching = NotifyGroupStopped(handle.downgrade());
         let kept = handle.clone();
@@ -232,6 +235,7 @@ where
                                 },
                             )
                             .await
+                            .inspect(|()| finished.succeed())
                             .err()
                             .filter(|(id, _)| id.is_none())
                             .map(|(_, error)| crate::AktorFailureInput {
@@ -245,8 +249,7 @@ where
                             })
                     });
 
-                    // Wake the owner even if its queue already closed.
-                    // An actor that ends closes its group too, so `run` hears about it either way.
+                    // Wake the owner on group stop even if its queue already closed.
                     let mut watch = core::pin::pin!(async {
                         stopping.wait_stopping().await;
                         watching.0.group_stopped();

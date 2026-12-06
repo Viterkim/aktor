@@ -32,7 +32,7 @@ async fn modules() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
     .await
@@ -41,7 +41,6 @@ async fn modules() -> ErTest {
 
     assert_eq!(get::row(&started, id).await.as_deref(), Some("BingoManden"));
 
-    started.close_now();
-    assert!(!started.wait_until_closed().await.failed());
+    assert!(!started.close_now().await.failed());
     Ok(())
 }

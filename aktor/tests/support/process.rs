@@ -1,0 +1,105 @@
+use std::{
+    process::{Command, Output, Stdio},
+    string::String,
+    thread,
+    time::{Duration, Instant},
+    vec::Vec,
+};
+
+pub fn test_command(test: &str) -> Command {
+    // Skip core dumps for aborting tests, a limit of 1 stops even systemd-coredump.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        let limit = getrlimit(Resource::Core);
+        setrlimit(
+            Resource::Core,
+            Rlimit {
+                current: Some(1),
+                maximum: limit.maximum,
+            },
+        )
+        .unwrap();
+    }
+
+    let executable = std::env::current_exe().unwrap();
+    let listed = Command::new(&executable)
+        .args(["--list", "--exact", test])
+        .output()
+        .unwrap();
+    let names = String::from_utf8_lossy(&listed.stdout);
+    let expected = std::format!("{test}: test");
+
+    assert!(
+        listed.status.success() && names.lines().any(|name| name == expected),
+        "unknown test: {test}\n{names}\n{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+
+    let mut command = Command::new(executable);
+    command.args([
+        "--exact",
+        test,
+        "--nocapture",
+        "--test-threads=1",
+        "--format=pretty",
+        "--color=never",
+    ]);
+    command
+}
+
+pub fn run_process(test: &str, case: &str) -> Output {
+    use std::io::Read;
+
+    let mut process = test_command(test)
+        .env("AKTOR_TEST_CASE", case)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = process.stdout.take().unwrap();
+    let mut stderr = process.stderr.take().unwrap();
+    let output = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+
+    let errors = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            break status;
+        }
+
+        if Instant::now() >= deadline {
+            process.kill().unwrap();
+            timed_out = true;
+            break process.wait().unwrap();
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let output = Output {
+        status,
+        stdout: output.join().unwrap(),
+        stderr: errors.join().unwrap(),
+    };
+
+    assert!(
+        !timed_out,
+        "process timed out: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    output
+}

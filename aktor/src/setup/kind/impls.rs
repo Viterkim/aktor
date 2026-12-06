@@ -5,12 +5,6 @@ use crate::{operation::Operation, setup::AktorIntervalLogic};
 mod tokio {
     use super::*;
 
-    #[cfg(feature = "local")]
-    #[allow(non_snake_case)]
-    pub fn TokioLocal(executor: &::tokio::task::LocalSet) -> TokioLocal<'_> {
-        TokioLocal { executor }
-    }
-
     impl AktorMode for TokioTask {
         type Each<S: 'static> = dyn FnMut(&mut S, Operation) + Send;
         type Interval<S: 'static> = dyn crate::task::hooks::AktorTaskInterval<S> + Send;
@@ -36,9 +30,6 @@ mod tokio {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "local", not(target_family = "wasm")))]
-pub use tokio::TokioLocal;
-
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
 mod standard {
     use super::*;
@@ -56,16 +47,6 @@ mod standard {
 mod bevy {
     use super::*;
 
-    #[allow(non_snake_case)]
-    pub fn BevyTask(executor: &bevy_tasks::TaskPool, stuck: crate::AktorStuck) -> BevyTask<'_> {
-        BevyTask { executor, stuck }
-    }
-
-    #[allow(non_snake_case)]
-    pub fn BevyLocal(executor: &bevy_tasks::TaskPool) -> BevyLocal<'_> {
-        BevyLocal { executor }
-    }
-
     impl AktorMode for BevyLocal<'_> {
         type Each<S: 'static> = dyn FnMut(&mut S, Operation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
@@ -81,9 +62,6 @@ mod bevy {
         const MAX_CAPACITY: usize = ::tokio::sync::Semaphore::MAX_PERMITS;
     }
 }
-
-#[cfg(feature = "bevy")]
-pub use bevy::*;
 
 #[cfg(feature = "local")]
 fn spawn_failed<E, X: Into<(E, alloc::string::String)>>(error: X) -> ErTree<SpawnErr> {
@@ -213,11 +191,7 @@ mod cross_core {
 #[cfg(feature = "embassy_cross_core")]
 pub use cross_core::*;
 
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_local)]
 mod browser {
     use super::*;
 
@@ -265,29 +239,6 @@ mod worker {
 ))]
 pub use worker::*;
 
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
-#[allow(non_snake_case)]
-pub fn BrowserThread(
-    program: impl Into<alloc::string::String>,
-    stuck: crate::AktorStuck,
-) -> BrowserThread {
-    BrowserThread {
-        stuck,
-        program: program.into(),
-    }
-}
-
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
 #[cfg(all(
     feature = "wasm_threads",
     target_family = "wasm",

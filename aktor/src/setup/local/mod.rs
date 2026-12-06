@@ -1,8 +1,4 @@
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_local)]
 mod browser;
 mod impls;
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]

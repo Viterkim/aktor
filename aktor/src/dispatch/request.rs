@@ -30,7 +30,7 @@ where
     }
 }
 
-/// Dedicated actor request before its input enters the mailbox.
+#[doc(hidden)]
 pub struct Queued<'a, S, I, O, Role = ()> {
     handle: &'a Handle<S, Role>,
     pending: Option<Box<dyn Prepared<S, I, O, Role> + Send>>,

@@ -1,5 +1,6 @@
 use super::arguments::{Earlier, Select};
 use super::*;
+use crate::AktorFailureInput;
 
 type Launched<G, P, E> = Result<group::Launched<G, P, E>, StartFailure<E>>;
 
@@ -88,9 +89,9 @@ fn begin_member<Path, A: Launch<Path>>(
         if A::Group::startup_id(&kill).is_none() {
             A::Group::fail_startup(
                 &kill,
-                crate::AktorFailureSource::GroupDriver
-                    .er_save("startup", cause.er_snapshot())
-                    .into(),
+                AktorFailureInput::from_tree(
+                    crate::AktorFailureSource::GroupDriver.er_save("startup", cause.er_snapshot()),
+                ),
             );
         }
     }

@@ -2,28 +2,20 @@ use super::WireShape;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use er::*;
 
-/// The wire representation of a worker argument or result.
+/// Error text that crosses a worker. Literals go in as they are, the far side decodes it owned.
+pub type AktorMsg = alloc::borrow::Cow<'static, str>;
+
+/// Wire format for worker arguments and results. Derive it with `#[derive(AktorData)]` (supports `#[aktor(skip)]` and `#[aktor(max_len = N)]`).
 ///
-/// `#[derive(AktorData)]` writes the Rust fields and variants in order, nothing else.
-/// `#[aktor(skip)]` omits a field and restores `Default::default()` when decoding it.
-/// `#[aktor(max_len = N)]` on a `Vec`, `String` or boxed slice refuses anything longer, and the
-/// receiver says no before it builds the field, so a size cap never needs a hand-written impl.
-/// Packed structs copy each encoded field before borrowing it, so those fields must be `Copy`.
-///
-/// Writing one by hand is just calling [`Writer::write`] and [`Reader::read`] on the parts
-/// in the same order. Those two keep the limits, so go through them for anything nested.
+/// When writing one by hand, go through [`Writer::write`] and [`Reader::read`] for nested fields so the depth and memory limits still apply.
 #[diagnostic::on_unimplemented(
     note = "Derive AktorData for the arguments and result of a worker call."
 )]
 pub trait AktorData: Sized {
-    /// Inline storage counted when a collection or enum holds this type. Handwritten types
-    /// with a platform-specific layout can give their size in an eight-byte-pointer layout.
+    /// Inline size counted when a collection or enum holds this type, assuming 8 byte pointers.
     const INLINE: usize = super::opaque_size::<Self>();
 
-    /// Memory a value takes beyond what its own bytes pay for, counted against the message's
-    /// size. With the default, the sender budgets for the peer's layout and the receiver
-    /// counts its own size. Types whose bytes already cover the cost, like integers and
-    /// strings, set 0.
+    /// Extra memory charged per value beyond its wire bytes. Types whose bytes already cover it set 0.
     const MEMORY: usize = Self::INLINE;
 
     #[doc(hidden)]
@@ -35,13 +27,11 @@ pub trait AktorData: Sized {
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError>;
 
-    /// Encode consecutive values in wire order.
     fn encode_slice(values: &[Self], writer: &mut Writer) -> Result<(), DataError> {
         super::impls::encode_slice(values, writer)
     }
 
-    /// Refuses more than `max` values before building any of them, that's what
-    /// `#[aktor(max_len)]` checks with. Everything else passes `usize::MAX`.
+    /// Refuses more than `max` values before allocating, used by `#[aktor(max_len)]`.
     fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
         super::impls::decode_vec(reader, max)
     }
@@ -54,14 +44,12 @@ pub trait AktorData: Sized {
         values.iter().try_for_each(|value| writer.write(value))
     }
 
-    /// Decode a fixed array of the declared length.
     fn decode_array<const N: usize>(reader: &mut Reader<'_>) -> Result<[Self; N], DataError> {
         super::impls::decode_array(reader)
     }
 }
 
-/// The bytes of one message on their way out. The counters keep the encoder as strict as the
-/// decoder will be, so the sender hears about a message that would be refused.
+/// Output buffer for one encoded message, enforcing the same limits as [`Reader`].
 pub struct Writer {
     pub(super) bytes: Vec<u8>,
     pub(super) depth: usize,
@@ -71,7 +59,6 @@ pub struct Writer {
 pub struct Reader<'a> {
     pub(crate) memory_limit: usize,
     pub(super) rest: &'a [u8],
-    /// The whole message, the value budget follows how much of it has been read.
     pub(super) total: usize,
     pub(super) depth: usize,
     pub(super) values: usize,

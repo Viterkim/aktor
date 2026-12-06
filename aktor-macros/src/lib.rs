@@ -12,19 +12,9 @@ mod worker;
 use proc_macro::TokenStream;
 use syn::parse_macro_input;
 
-/// Turns an `async fn` taking `&State` or `&mut State` into an actor call.
+/// Turns an `async fn` with `&State` or `&mut State` into an actor call you can `.await` on a handle or run directly on state.
 ///
-/// You can pass an actor handle to queue the call and `.await` it, or pass `&State` / `&mut State`
-/// directly (for example inside another query or transaction) to run it right there.
-///
-/// A worker can run the same function when its arguments and result implement `AktorData`.
-/// Its page build keeps the call signature. Ordinary operations keep their local body.
-///
-/// For a return type of `Result<T, (E, String)>`, the body can return any error that converts
-/// into the pair, including the error from an `ErResult`.
-///
-/// Options include `role = Type`, `latest` (for `.latest()` sessions), `remote` (for
-/// `aktor-remote`), `name = "..."`, and `crate = path`.
+/// Supports `role = Type`, `latest`, `worker`, `remote`, `name = "..."`, and `crate = path`.
 #[proc_macro_attribute]
 pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(options as input::Options);
@@ -36,12 +26,9 @@ pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Derives `AktorData` encoding for args and replies crossing a browser worker or `aktor-remote`
-/// boundary. It works in every build, `transport` only adds the sending, so a type shared between
-/// a native build and a worker just derives it.
+/// Derives `AktorData` encoding for types sent across browser workers or `aktor-remote`.
 ///
-/// Options include `#[aktor(skip)]` and `#[aktor(max_len = N)]` on fields,
-/// `#[aktor(bound = "...")]`, and `#[aktor(crate = path)]`.
+/// Supports `#[aktor(skip)]`, `#[aktor(max_len = N)]`, `#[aktor(bound = "...")]`, and `#[aktor(crate = path)]`.
 #[proc_macro_derive(AktorData, attributes(aktor))]
 pub fn data(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);

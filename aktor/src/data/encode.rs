@@ -4,10 +4,7 @@ use super::{Counting, memory_budget};
 #[cfg(feature = "transport")]
 use alloc::vec::Vec;
 
-/// Encode compact data with bounded nesting and work before admission.
-///
-/// Work is limited by the bytes already written, with an initial allowance for
-/// small values. Large collections of zero-sized values can exceed this budget.
+/// Encode a value in aktor's wire format. Rejects deep nesting and overly large collections of zero sized values.
 #[cfg(feature = "transport")]
 #[track_caller]
 pub fn encode<T: AktorData>(value: &T) -> Result<Vec<u8>, (DataError, String)> {
@@ -38,8 +35,7 @@ pub(crate) fn encode_value<T: AktorData>(value: &T) -> Result<Vec<u8>, DataError
 }
 
 impl Writer {
-    /// Write a value that sits inside this one. Every nested value goes through here, it's where
-    /// nesting and the work per byte get counted, the same way the reader counts them.
+    /// Write a nested value so depth and work get counted the same way the reader does.
     #[inline]
     pub fn write<T: AktorData>(&mut self, value: &T) -> Result<(), DataError> {
         self.enter()?;

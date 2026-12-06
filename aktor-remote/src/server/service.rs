@@ -67,8 +67,6 @@ impl<S> Service<S> {
                     | WorkerCause::Protocol
                     | WorkerCause::Version { .. }
                     | WorkerCause::Build { .. }
-                    | WorkerCause::Capacity { .. }
-                    | WorkerCause::ByteBudget { .. }
                     | WorkerCause::Transport => (Cause::Protocol, Rejection::Dispatch),
                 };
                 DispatchErr::new(outcome, cause, reason)

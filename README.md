@@ -1,10 +1,12 @@
 # Aktor, not an actor framework
 
-Write normal functions, call them with a handle and `.await`. Go to definition takes you straight to the SQL or whatever you wrote. Each actor runs one call at a time on its own thread, task or browser worker.
+Lifetime helper for sharing code between platforms, actor style (tokio, std threads, the browser and embassy).
+
+Write normal functions and organize them however you want, without java style giant impls. Go to definition takes you to the SQL or whatever you wrote, not 4 layers of Request/Response enums where each call only ever gets one variant back anyway.
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.14", features = ["tokio"] }
+aktor = { version = "0.0.15", features = ["tokio"] }
 ```
 
 [Full examples / usage patterns](aktor/docs/examples.md)
@@ -58,7 +60,7 @@ let (app, _) = aktor_start(AktorSetup {
     },
     grace: AktorGrace {
         duration: Duration::from_secs(2),
-        stuck: AktorGroupStuck::AbortProcess,
+        process: AktorProcess::End,
     },
     on_close: |report| eprintln!("{report}"),
 }).await.er(())?;
@@ -69,31 +71,6 @@ if let Err(error) = add_note(&app, "frame 1".into()).await {
 ```
 
 A call on main returns whatever your function declares, with no "database gone" wrapper around every query. Inside a query, pass the `&Connection` you already have instead of your own handle (calling your own handle queues behind yourself and deadlocks).
-
-## Closing the app
-
-A crash in main or calling `app.close_now()` from Quit or Ctrl+C both take the same close path. Live runners stop first on their own grace, then main actors run `end` in reverse start order. Dropping an `app` clone leaves the app running because drop can't await your saves in `end`, so `main` stays on `app.wait_until_closed()`.
-
-```rust
-let quit = app.clone();
-tokio::spawn(async move {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        eprintln!("Ctrl+C handler failed: {error}");
-    }
-    quit.close_now();
-});
-
-let closed = app.wait_until_closed();
-tokio::spawn(async move {
-    if let Err(error) = play(&app).await {
-        eprintln!("{}", error.er_report());
-    }
-});
-
-let report = closed.await;
-```
-
-`play` runs in its own task so `main` can stay on `wait_until_closed()`, and `on_close` always gets the final report either way.
 
 ## Runners (things that come and go)
 
@@ -130,11 +107,42 @@ async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
 }
 ```
 
-Since a runner can end while the app stays up, calls through it wrap your function's result in `Result<_, AktorRunnerEnded>` (`call.await.er_flat().er(e)?` with er, or `call.await??` with thiserror or anyhow). Dropping a runner closes it, and its own `on_close` gets its report. Reconnecting is just starting a new runner.
+Since a runner can end while the app stays up, calls through it wrap your function's result in `Result<_, AktorRunnerEnded>` (`call.await.er_flat().er(())?` with er, or `call.await??` with thiserror or anyhow). Dropping a runner closes it, and its own `on_close` gets its report. Reconnecting is just starting a new runner.
 
-If you want to try the full notes and player example, run `cargo run -p aktor --features tokio --example tiny`. It writes one note to `tiny.db` and waits for Ctrl+C. [Complete example](aktor/examples/tiny.rs)
+## Closing the app
+
+When something in main dies, the app closes, no restart. That's why the main calls up top have no "actor gone" error to check on every call, there's nothing useful left to do without your database anyway. A crash and your own quit take the same path. Live runners stop first on their own grace, then main actors run `end` in reverse start order, and `on_close` gets one report.
+
+Dropping `app` doesn't close anything like dropping a runner does, once `main` returns nothing is left to wait for the saves in your `end`. So you close it yourself through one quit function, called from Ctrl+C and from the end of `main` so both ways out do the same thing.
+
+```rust
+let signal_app = app.clone();
+tokio::spawn(async move {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("Ctrl+C handler failed: {error}");
+    }
+    quit(&signal_app);
+});
+
+// Reach quit even when play fails so the actors can run end.
+if let Err(error) = play(&app).await {
+    eprintln!("{}", error.er_report());
+}
+quit(&app).await;
+
+fn quit(app: &AktorStarted<Aktor<Connection>>) -> AktorClosed {
+    // Whatever else your app stops on the way out goes here too
+    app.close_now()
+}
+```
+
+With `AktorProcess::End` the process ends right after `on_close`, exit code 0 for a clean close and 1 if something failed, even when `main` is stuck in a call to an actor that crashed. Tests and programs that keep going after the close pick `KeepRunning`, and then `close_now().await` hands you the report.
+
+If you want to try the full notes and player example, run `cargo run -p aktor --features tokio --example tiny`. It plays one frame through a runner, writes it to `tiny.db` and closes. [Complete example](aktor/examples/tiny.rs)
 
 ## Where work belongs
+
+If the program can't do anything useful without it, it's main, like your database or the worker holding your storage. Making everything a runner because it feels safer puts `Result<_, AktorRunnerEnded>` on every call again, for failures nobody can do anything about anyway.
 
 - Same tuple: actors that live and die together, like a recorder and its meter in one runner. Put the database before anything that writes to it so the writer can still flush in `end`.
 - Background job (`aktor_spawn`): work tied to one actor, using `AktorJob::DropAtStop` for loops or `AktorJob::FinishBeforeEnd` for writes that need to finish before `end`.

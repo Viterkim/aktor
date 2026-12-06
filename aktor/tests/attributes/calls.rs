@@ -74,7 +74,7 @@ async fn counter() -> (
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
 
@@ -100,8 +100,7 @@ fn composition() -> ErTest {
                 release.send(()).unwrap();
                 assert_eq!(reply.await, 1);
                 assert_eq!(VISITS.swap(0, Ordering::Relaxed), 1, "queued {}", stringify!($function));
-                group.close_now();
-                assert!(!group.wait_until_closed().await.failed());
+                assert!(!group.close_now().await.failed());
             };
         }
 
@@ -113,8 +112,7 @@ fn composition() -> ErTest {
 
             release.send(()).er_test()?;
             assert_eq!(reply.await, 1);
-            group.close_now();
-            assert!(!group.wait_until_closed().await.failed());
+            assert!(!group.close_now().await.failed());
         }
 
         check!(outer);

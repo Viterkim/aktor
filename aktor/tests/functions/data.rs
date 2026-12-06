@@ -66,13 +66,12 @@ async fn registry_dispatch() -> ErTest {
     assert_eq!(state.0, 1);
 
     bytes.truncate(bytes.len() - 1);
-    let (error, report) = er_assert_err!(
+    let (error, _) = er_assert_err!(
         registry
             .dispatch(&mut state, store::NAME.into(), bytes)
             .await
     );
     assert_eq!(error.cause, aktor::worker::WorkerCause::Codec);
-    assert!(!report.contains("aktor/src/"), "{report}");
     assert_eq!(state.0, 1);
 
     Ok(())

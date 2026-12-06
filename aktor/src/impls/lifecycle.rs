@@ -1,10 +1,10 @@
+#[cfg(any(aktor_shared_group, feature = "local"))]
+use crate::AktorExecution;
 #[cfg(feature = "local")]
 use crate::AktorPhase;
-use crate::{
-    AktorExecution, AktorShutdownAsync, AktorShutdownOutput, AktorShutdownReport, AktorShutdownSync,
-};
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use crate::{AktorFailure, AktorFailureInput, AktorFailureSource};
+use crate::{AktorShutdownAsync, AktorShutdownOutput, AktorShutdownReport, AktorShutdownSync};
 use alloc::string::String;
 use core::{
     fmt,
@@ -18,6 +18,7 @@ use {
     alloc::vec::Vec,
 };
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl fmt::Display for AktorExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -61,8 +62,8 @@ impl AktorFailure {
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
-impl From<ErTree<AktorFailureSource<()>>> for AktorFailureInput {
-    fn from(cause: ErTree<AktorFailureSource<()>>) -> Self {
+impl AktorFailureInput {
+    pub(crate) fn from_tree(cause: ErTree<AktorFailureSource<()>>) -> Self {
         Self {
             source: cause.top.clone(),
             cause: crate::types::Recorded::Group(cause.into()),
@@ -79,9 +80,7 @@ impl AktorFailureInput {
         phase: AktorPhase,
         cause: ErSnapshot,
     ) -> Self {
-        AktorFailureSource::actor((), name, kind, phase)
-            .er_save("startup", cause)
-            .into()
+        Self::from_tree(AktorFailureSource::actor((), name, kind, phase).er_save("startup", cause))
     }
 }
 
@@ -190,9 +189,10 @@ impl crate::Recorder {
     #[cfg(aktor_shared_group)]
     pub fn publication_lost(&mut self) {
         if !self.publication_lost {
-            let id = self.record(
-                er_new!(AktorFailureSource::GroupDriver, crate::report::LOST_REPORT).into(),
-            );
+            let id = self.record(AktorFailureInput::from_tree(er_new!(
+                AktorFailureSource::GroupDriver,
+                crate::report::LOST_REPORT
+            )));
             self.publication_lost = true;
             self.stop_cause.get_or_insert(crate::StopCause::Failure(id));
         }
@@ -301,8 +301,7 @@ impl AktorShutdownReport {
     /// Returns the error and printed report when [`failed()`](Self::failed) is true. A clean shutdown returns `Ok(())` even past grace.
     ///
     /// ```ignore
-    /// started.close_now();
-    /// if let Err((_, report)) = started.wait_until_closed().await.into_result() {
+    /// if let Err((_, report)) = started.close_now().await.into_result() {
     ///     eprintln!("{report}");
     /// }
     /// ```

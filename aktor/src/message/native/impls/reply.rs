@@ -29,7 +29,6 @@ impl<O> Reply<O> {
     }
 
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-    /// Receive the outcome that the Unix server sends to its peer.
     pub async fn forward(mut self) -> Result<O, crate::message::ForwardError> {
         let result =
             core::future::poll_fn(|cx| self.answer.as_ref().unwrap_or_else(|| consumed()).poll(cx))

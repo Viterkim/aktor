@@ -4,7 +4,6 @@ mod runtime;
 
 pub(crate) use runtime::Thread;
 
-use crate::report::user_report;
 use crate::{cross_core::OwnerError, message::LocalFuture};
 use alloc::{boxed::Box, collections::BTreeMap};
 use core::{
@@ -41,6 +40,21 @@ pub(crate) fn insert(job: Job) -> u32 {
     })
 }
 
+// Replace with a no-op so a cancelled start ends clean when the worker picks it up.
+pub(crate) fn take_back(id: u32) -> bool {
+    let job = JOBS.lock(|jobs| {
+        let nothing: Job = Box::new(|| Box::pin(async { Ok(()) }));
+
+        jobs.borrow_mut()
+            .get_mut(&id)
+            .map(|job| core::mem::replace(job, nothing))
+    });
+    let taken = job.is_some();
+
+    drop(job);
+    taken
+}
+
 pub(crate) fn remove(id: u32) -> bool {
     let job = JOBS.lock(|jobs| jobs.borrow_mut().remove(&id));
     let removed = job.is_some();
@@ -64,7 +78,7 @@ pub async fn __aktor_thread_start(id: u32) -> Result<(), JsValue> {
 
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(JsValue::from_str(&user_report(error.er_snapshot()))),
+        Ok(Err(error)) => Err(JsValue::from_str(&error.er_report())),
         Err(_) => Err(JsValue::from_str(
             "shared actor cancelled before cleanup completed",
         )),

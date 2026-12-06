@@ -6,17 +6,18 @@ pub(crate) enum StopSignal {
     Local(alloc::rc::Rc<dyn LocalStop>),
     #[cfg(any(
         all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        all(feature = "browser_local", target_family = "wasm")
+        aktor_browser_local
     ))]
     Native(crate::AktorKillSwitch),
 }
 impl StopSignal {
+    #[cfg(aktor_cross_core)]
     pub(crate) fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery> {
         match self {
             Self::Local(kill) => kill.delivery(id),
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(kill) => kill.delivery(id),
         }
@@ -27,7 +28,7 @@ impl StopSignal {
             Self::Local(kill) => kill.driver_failure(),
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(_) => None,
         }
@@ -38,7 +39,7 @@ impl StopSignal {
             Self::Local(kill) => kill.init_evidence(init),
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(kill) => kill.init_evidence(init),
         }
@@ -49,19 +50,18 @@ impl StopSignal {
             Self::Local(kill) => kill.is_stopping(),
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(kill) => kill.is_stopping(),
         }
     }
 
-    /// Use the time left on the actor’s shutdown deadline.
     pub async fn end_within<F: Future>(&self, end: F) -> Option<F::Output> {
         match self {
             Self::Local(kill) => within(end, kill.cleanup_turn().await?).await,
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(kill) => {
                 crate::group::shutdown::end_within(
@@ -79,7 +79,7 @@ impl StopSignal {
             Self::Local(kill) => kill.stopping().await,
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(kill) => kill.wait_stopping().await,
         }
@@ -90,13 +90,12 @@ impl StopSignal {
             Self::Local(kill) => kill.record_failure(failure, startup),
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                all(feature = "browser_local", target_family = "wasm")
+                aktor_browser_local
             ))]
             Self::Native(kill) => kill.record_failure(failure, startup, |_| {}),
         }
     }
 }
-/// `end` against a timer, `None` when the timer wins.
 pub async fn within<F: Future>(
     end: F,
     mut timer: crate::message::LocalFuture<'static, ()>,
@@ -115,6 +114,7 @@ pub async fn within<F: Future>(
 }
 
 pub(crate) trait LocalStop {
+    #[cfg(aktor_cross_core)]
     fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery>;
     fn driver_failure(&self) -> Option<crate::FailureId>;
     fn init_evidence(&self, init: crate::InitState);
@@ -126,6 +126,7 @@ pub(crate) trait LocalStop {
     fn record_failure(&self, failure: AktorFailureInput, startup: bool) -> crate::Delivery;
 }
 impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKillSwitch<Clock> {
+    #[cfg(aktor_cross_core)]
     fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery> {
         self.delivery(id)
     }

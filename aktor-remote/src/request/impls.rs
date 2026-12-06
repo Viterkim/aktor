@@ -255,7 +255,6 @@ impl<O> Future for Reply<O> {
     }
 }
 
-/// A reply task that died says nothing about whether the call ran.
 fn finish<O>(
     joined: Result<ErResult<O, RequestErr>, JoinError>,
 ) -> Result<O, (crate::AktorDeliveryError, String)> {

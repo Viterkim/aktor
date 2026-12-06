@@ -111,7 +111,7 @@ async fn custom() -> ErTest {
 
                                 if mode == 2 {
                                     signal.notified().await;
-                                    return Ok(());
+                                    return;
                                 }
 
                                 if mode == 3 {
@@ -126,8 +126,6 @@ async fn custom() -> ErTest {
                                         call.run().await;
                                     }
                                 }
-
-                                Ok(())
                             },
                         ),
                         start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
@@ -152,8 +150,7 @@ async fn custom() -> ErTest {
                 if mode == 3 {
                     entered.notified().await;
 
-                    actors.close_now();
-                    let report = actors.wait_until_closed().await;
+                    let report = actors.close_now().await;
 
                     assert!(ended.get().is_none());
                     let text = report.to_string();
@@ -172,10 +169,10 @@ async fn custom() -> ErTest {
                     assert!(
                         report
                             .to_string()
-                            .contains("RunnerError::StoppedBeforeDraining")
+                            .contains("runner stopped before draining its calls")
                     );
                 } else if mode == 1 {
-                    drop(add(&actors, 3).send().await.er_test()?);
+                    drop(add(&actors, 3).send().await);
                     let report = tokio::time::timeout(
                         Duration::from_millis(200),
                         actors.wait_until_closed(),
@@ -185,22 +182,25 @@ async fn custom() -> ErTest {
 
                     assert!(report.failed(), "{report}");
                     assert_eq!(ended.get(), Some(0));
-                    assert!(report.to_string().contains("RunnerError::DiscardedCall"));
+                    assert!(
+                        report
+                            .to_string()
+                            .contains("runner dropped a call without running it")
+                    );
                 } else {
-                    assert_eq!(add(&actors, 0).await, Ok(Err("give me something")));
-                    assert_eq!(add(&actors, 3).await, Ok(Ok(3)));
+                    assert_eq!(add(&actors, 0).await, Err("give me something"));
+                    assert_eq!(add(&actors, 3).await, Ok(3));
 
                     let (input, mut output) = add::latest(&actors);
 
                     input.send(4);
 
-                    actors.close_now();
-                    let report = actors.wait_until_closed().await;
+                    let report = actors.close_now().await;
 
                     assert!(!report.failed(), "{report}");
                     assert_eq!(ended.get(), Some(7));
                     assert_eq!(before.get(), 3);
-                    assert_eq!(output.next().await, Some(Ok(Ok(7))));
+                    assert_eq!(output.next().await, Some(Ok(7)));
                     assert!(output.next().await.is_none());
                     drop(input);
                 }
@@ -217,83 +217,99 @@ async fn custom() -> ErTest {
 
 #[tokio::test]
 async fn local_panic() -> ErTest {
-    use futures_util::FutureExt;
-    use std::panic::AssertUnwindSafe;
+    let executor = Rc::new(tokio::task::LocalSet::new());
 
-    for phase in 0..4 {
-        for cleanup_failure in 0..3 {
-            let (handle, mut owner) = local::channel::<u32, (), ()>(1).unwrap();
+    executor
+        .run_until(async {
+            for phase in 0..4 {
+                for cleanup_failure in 0..3 {
+                    let name = match phase {
+                        0 => "operation died",
+                        1 => "before died",
+                        2 => "after died",
+                        _ => "custom died",
+                    };
+                    let spawn = executor.clone();
+                    let cleaned = Rc::new(Cell::new(0));
+                    let cleanup = cleaned.clone();
+                    let (app, _) = aktor_start(AktorSetup {
+                        actors: AktorNew {
+                            name: "local panic".into(),
+                            kind: AktorKind::Custom(
+                                local::clock::Tokio,
+                                move |future| {
+                                    spawn.spawn_local(future);
+                                    Ok::<(), ((), String)>(())
+                                },
+                                async move |mut runner: AktorInbox<'_, u32>| {
+                                    // Dying before a call would fail the start instead.
+                                    if phase == 3 {
+                                        drop(runner.next().await);
+                                        panic!("custom died");
+                                    }
 
-            if phase == 1 {
-                owner.hooks.before_each = Some(Box::new(|_, _| panic!("before died")));
-            }
+                                    local::serve(runner).await
+                                },
+                            ),
+                            start: aktor::AktorStart::Ready(async || 7_u32),
+                            end: async move |_: u32| {
+                                cleanup.set(cleanup.get() + 1);
 
-            if phase == 2 {
-                owner.hooks.after_each = Some(Box::new(|_, _| panic!("after died")));
-            }
+                                match cleanup_failure {
+                                    1 => Err(((), String::from("cleanup refused"))),
+                                    2 => panic!("cleanup died"),
+                                    _ => Ok(()),
+                                }
+                            },
+                            hooks: AktorHooks {
+                                intervals: vec![],
+                                before_each: move |_: &mut u32, _: operation::Operation| {
+                                    if phase == 1 {
+                                        panic!("before died");
+                                    }
+                                },
+                                after_each: move |_: &mut u32, _: operation::Operation| {
+                                    if phase == 2 {
+                                        panic!("after died");
+                                    }
+                                },
+                            },
+                            capacity: 1,
+                        },
+                        on_close: |_| {},
+                        grace: Duration::from_secs(1),
+                    })
+                    .await
+                    .er_test()?;
 
-            let name = match phase {
-                0 => "operation died",
-                1 => "before died",
-                2 => "after died",
-                _ => "custom died",
-            };
+                    local::Request::new(
+                        &*app,
+                        operation::Operation {
+                            name: "panic",
+                            caller: std::panic::Location::caller(),
+                        },
+                        async move |_: &mut u32, ()| {
+                            if phase == 0 {
+                                panic!("operation died");
+                            }
+                        },
+                        (),
+                    )
+                    .cast()
+                    .await;
 
-            local::Request::new(
-                &handle,
-                operation::Operation {
-                    name: "panic",
-                    caller: std::panic::Location::caller(),
-                },
-                async move |_: &mut u32, ()| {
-                    if phase == 0 {
-                        panic!("operation died");
+                    let report = app.wait_until_closed().await.to_string();
+                    assert!(report.contains(name), "{report}");
+                    assert_eq!(cleaned.get(), 1);
+                    if cleanup_failure == 1 {
+                        assert!(report.contains("cleanup refused"), "{report}");
                     }
-                },
-                (),
-            )
-            .cast()
-            .await
-            .er_test()?;
-
-            let cleaned = Rc::new(Cell::new(0));
-            let cleanup = cleaned.clone();
-            let completion = owner.completion();
-            let result = er_assert_err!(
-                AssertUnwindSafe(owner.run_custom(
-                    7,
-                    async move |_| {
-                        cleanup.set(cleanup.get() + 1);
-
-                        match cleanup_failure {
-                            1 => Err(((), "cleanup refused".into())),
-                            2 => panic!("cleanup died"),
-                            _ => Ok(()),
-                        }
-                    },
-                    async move |runner: local::AktorInbox<'_, u32>| {
-                        if phase == 3 {
-                            panic!("custom died");
-                        }
-
-                        local::serve(runner).await
-                    },
-                ))
-                .catch_unwind()
-                .await
-            );
-
-            assert_eq!(result.downcast_ref::<&str>(), Some(&name));
-            assert_eq!(cleaned.get(), 1);
-
-            let report = er_assert_err!((&completion).await).1;
-            if cleanup_failure == 1 {
-                assert!(report.contains("cleanup refused"));
+                }
             }
-        }
-    }
 
-    Ok(())
+            ErTest::Ok(())
+        })
+        .await
 }
 
 #[cfg(feature = "embassy_cross_core")]
@@ -366,7 +382,9 @@ async fn local() -> ErTest {
                     thread("first"),
                     AktorNew {
                         name: "local counter".into(),
-                        kind: AktorKind::TokioLocal(&executor),
+                        kind: AktorKind::TokioLocal {
+                            executor: &executor,
+                        },
                         start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                         end: async move |counter: Counter| {
                             end.set(counter.0.get());
@@ -385,7 +403,7 @@ async fn local() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             });
 
@@ -413,15 +431,14 @@ async fn local() -> ErTest {
 
     executor
         .run_until(async {
-            assert_eq!(local_add(&actors.1, 5).await, Ok(Ok(15)));
+            assert_eq!(local_add(&actors.1, 5).await, Ok(15));
 
             let (sender, mut results) = local_add::latest(&actors.1);
 
             sender.send(3);
-            assert_eq!(results.next().await, Some(Ok(Ok(18))));
+            assert_eq!(results.next().await, Some(Ok(18)));
 
-            actors.close_now();
-            assert!(!actors.wait_until_closed().await.failed());
+            assert!(!actors.close_now().await.failed());
             assert_eq!(count.get(), 3);
             assert_eq!(finished.get(), 18);
 
@@ -442,15 +459,14 @@ async fn local() -> ErTest {
             });
             let (actors, _) = actors.await.er_test()?;
 
-            assert_eq!(local_add(&actors, 85).await, Ok(Ok(85)));
+            assert_eq!(local_add(&actors, 85).await, Ok(85));
 
             let (sender, mut results) = local_add::latest(&actors);
 
             sender.send(1);
-            assert_eq!(results.next().await, Some(Ok(Ok(86))));
+            assert_eq!(results.next().await, Some(Ok(86)));
 
-            actors.close_now();
-            let report = actors.wait_until_closed().await;
+            let report = actors.close_now().await;
 
             assert!(!report.failed(), "{report}");
 
@@ -524,8 +540,7 @@ async fn local_time() -> ErTest {
             ticked.notified().await;
             assert_eq!(ticks.get(), 1);
 
-            actors.close_now();
-            let mut shutdown = actors.wait_until_closed();
+            let mut shutdown = actors.close_now();
 
             assert!((&mut shutdown).now_or_never().is_none());
             tokio::task::yield_now().await;
@@ -621,11 +636,7 @@ async fn driver_loss_during_callback() -> ErTest {
     release.send(()).er_test()?;
     let report = tokio::time::timeout(Duration::from_secs(1), app.wait_until_closed()).await?;
     assert!(report.failed());
-    app.close_now();
-    assert_eq!(
-        report.to_string(),
-        app.wait_until_closed().await.to_string()
-    );
+    assert_eq!(report.to_string(), app.close_now().await.to_string());
     Ok(())
 }
 
@@ -650,8 +661,7 @@ async fn local_driver_loss() -> ErTest {
             },
         );
         let (group, _) = opening.await.er_test()?;
-        group.close_now();
-        let stop = group.wait_until_closed();
+        let stop = group.close_now();
         let report = tokio::time::timeout(Duration::from_secs(1), driver)
             .await?
             .er_test()?
@@ -760,7 +770,7 @@ async fn local_driver_loss() -> ErTest {
                 grace: Duration::from_secs(5),
             });
             let (actors, _) = actors.await.er_test()?;
-            let reply = add(&actors.0, 1).send().await.er_test()?;
+            let reply = add(&actors.0, 1).send().await;
             let report = actors.wait_until_closed().await;
 
             assert!(report.failed());
@@ -785,7 +795,9 @@ async fn local_driver_loss() -> ErTest {
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "local counter".into(),
-                    kind: AktorKind::TokioLocal(&executor),
+                    kind: AktorKind::TokioLocal {
+                        executor: &executor,
+                    },
                     start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                     end: (),
                     hooks: AktorHooks::NONE,
@@ -794,7 +806,7 @@ async fn local_driver_loss() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             });
 
@@ -818,7 +830,9 @@ async fn local_driver_loss() -> ErTest {
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "local failure".into(),
-                    kind: AktorKind::TokioLocal(&executor),
+                    kind: AktorKind::TokioLocal {
+                        executor: &executor,
+                    },
                     start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                     end: (),
                     hooks: AktorHooks {
@@ -833,14 +847,14 @@ async fn local_driver_loss() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             });
             let (actors, _) = actors.await.er_test()?;
 
-            let error = er_assert_err!(add(&actors, 1).await);
+            let lost = tokio::time::timeout(Duration::from_millis(200), add(&actors, 1)).await;
             let report = actors.wait_until_closed().await;
-            assert!(error.1.contains("before died"));
+            assert!(lost.is_err());
             assert!(report.to_string().contains("before died"));
 
             struct Hook;
@@ -855,7 +869,9 @@ async fn local_driver_loss() -> ErTest {
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
                         name: "local hook drop".into(),
-                        kind: AktorKind::TokioLocal(&executor),
+                        kind: AktorKind::TokioLocal {
+                            executor: &executor,
+                        },
                         start: aktor::AktorStart::Ready(async || 85_u32),
                         end: async move |_: u32| {
                             if cleanup_fails {
@@ -876,14 +892,13 @@ async fn local_driver_loss() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: aktor::AktorGroupStuck::KeepRunning,
+                        process: aktor::AktorProcess::KeepRunning,
                     },
                 });
                 let (actors, _) = actors.await.er_test()?;
 
                 let (_input, mut output) = user_count::latest(&actors);
-                actors.close_now();
-                let report = actors.wait_until_closed().await;
+                let report = actors.close_now().await;
 
                 assert!(report.failed());
 
@@ -892,11 +907,8 @@ async fn local_driver_loss() -> ErTest {
                 } else {
                     "hook drop died"
                 }));
-                er_assert_err!(
-                    output.next().await.er_test()?,
-                    aktor::local::AktorDeliveryError
-                );
-                assert!(output.next().await.is_none());
+                let lost = tokio::time::timeout(Duration::from_millis(50), output.next()).await;
+                assert!(lost.is_err());
             }
 
             ErTest::Ok(())

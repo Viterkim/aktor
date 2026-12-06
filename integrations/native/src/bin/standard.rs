@@ -38,7 +38,7 @@ fn check() -> Result<(), Report> {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let failed = attempt.await;
@@ -91,7 +91,7 @@ fn check() -> Result<(), Report> {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let (actors, _) = actors.await?;
@@ -141,12 +141,10 @@ fn check() -> Result<(), Report> {
         .await?;
         assert_eq!(opened, 17);
 
-        runner.close_now();
-        runner.wait_until_closed().await;
+        runner.close_now().await;
         assert!(matches!(read(&runner.0).await, Err(AktorRunnerEnded)));
 
-        actors.close_now();
-        let report = actors.wait_until_closed().await;
+        let report = actors.close_now().await;
 
         assert!(!report.failed(), "{report}");
         assert_eq!(output.next().await, Some(Ok(7)));

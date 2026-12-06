@@ -13,7 +13,7 @@ impl External {
     ) -> AktorOwnerTask<O::Value, E>
     where
         O: AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         let receipt = AktorOwnerTask::new(policy);
@@ -29,7 +29,6 @@ impl External {
                         Ok(value) => output.lock().value = Some(value),
                         Err(error) => output.lock().error = Some(error),
                     },
-                    shared_job_error,
                     Handover::Receipt,
                 );
 

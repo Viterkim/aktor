@@ -39,22 +39,20 @@ pub use encode::encode;
 pub(crate) use encode::encode_value;
 #[doc(hidden)]
 pub use impls::WireShape;
-pub use types::{AktorData, DataError, DataReason, Reader, Writer};
+pub use types::{AktorData, AktorMsg, DataError, DataReason, Reader, Writer};
 
 #[cfg(feature = "transport")]
 use core::cell::Cell;
 
 const MAX_DEPTH: usize = 128;
 
-// A skipped field or a handwritten codec may hold any Rust type. Allow every native word
-// to be a pointer when estimating what that value could occupy on the receiver.
+// Assume every native word could be an 8 byte pointer on the receiver.
 #[doc(hidden)]
 pub const fn opaque_size<T>() -> usize {
     core::mem::size_of::<T>().saturating_mul(8 / core::mem::size_of::<usize>())
 }
 
-// Use the same padding on each target. A field's alignment divides its size. Rust scalars
-// align to at most 16 bytes, and an explicitly larger alignment comes from the type itself.
+// Match layout padding across targets using each field's size, capped at 16 unless T aligns higher.
 #[doc(hidden)]
 pub const fn aggregate_size<T>(variants: &[&[usize]]) -> usize {
     let align = core::mem::align_of::<T>();
@@ -107,14 +105,11 @@ const fn align_size(size: usize, align: usize) -> usize {
     }
 }
 
-/// How many values the bytes so far may hold. Every nested value counts one, so a short
-/// `Vec<()>` length can't turn into a loop over billions of units.
 fn value_budget(bytes: usize) -> usize {
     bytes.saturating_mul(64).saturating_add(512)
 }
 
-/// What the values may take in memory. A value that encodes to nothing still takes its size,
-/// and without this a few KB of `Box<()>` or empty enum variants could build gigabytes.
+/// Memory limit for decoded values, so tiny inputs of `Box<()>` or empty variants can't build gigabytes.
 #[cfg(feature = "transport")]
 pub fn memory_budget(bytes: usize) -> usize {
     bytes.saturating_mul(256).saturating_add(8 << 20)
@@ -122,9 +117,8 @@ pub fn memory_budget(bytes: usize) -> usize {
 
 #[cfg(feature = "transport")]
 std::thread_local! {
-    /// Memory the running `encode` or `decode` may still build. `IDLE` outside of them.
     static LEFT: Cell<usize> = const { Cell::new(IDLE) };
-    /// Something didn't fit. Only failures write this, the hot path stays one counter.
+    // Only written on failure so the hot path stays one counter.
     static OVER: Cell<bool> = const { Cell::new(false) };
     static DECODING: Cell<bool> = const { Cell::new(false) };
 }
@@ -132,15 +126,12 @@ std::thread_local! {
 #[cfg(feature = "transport")]
 const IDLE: usize = usize::MAX;
 
-/// Without transport there's no `encode` or `decode`, so nothing can build a `Reader` or
-/// `Writer` and there's nothing to count for.
 #[cfg(not(feature = "transport"))]
 #[inline]
 fn charge(_size: usize) -> bool {
     true
 }
 
-/// Count a value against this thread's memory budget. False once it's past the limit.
 #[cfg(feature = "transport")]
 #[inline]
 fn charge(size: usize) -> bool {
@@ -170,8 +161,6 @@ fn charge(size: usize) -> bool {
     })
 }
 
-/// A packed struct's fields get copied out before they're encoded, borrowing one in place
-/// could point off its alignment. This puts that on the field instead of on generated code.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has to be Copy to sit in a packed struct that derives AktorData",
@@ -181,8 +170,6 @@ fn charge(size: usize) -> bool {
 pub trait PackedField: Copy {}
 impl<T: Copy> PackedField for T {}
 
-/// A field that can take `#[aktor(max_len = N)]`: anything sent with its length in front. Text
-/// counts bytes, the rest counts values.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`max_len` works on `Vec`, `String`, `Box<[T]>`, `Box<str>` and `Cow` fields",
@@ -245,17 +232,12 @@ pub fn write_packed<T: AktorData + PackedField>(
     writer.write(&field)
 }
 
-/// Counts for one encode or decode. A decode inside another decode builds part of the outer
-/// value, so it spends from the same budget and its count goes up when it's done. Anything else
-/// in the middle, like an encode inside a custom decoder, is its own message and leaves
-/// the outer count alone.
+// A nested decode spends from the outer budget, an encode inside a decoder gets its own.
 #[cfg(feature = "transport")]
 struct Counting {
     limit: usize,
     outer: (usize, bool, bool),
-    /// A decode inside a decode, it counts toward the outer one.
     nested: bool,
-    /// The limit is what the outer one had left, going over it is going over the outer one too.
     shared: bool,
 }
 #[cfg(feature = "transport")]
@@ -289,7 +271,6 @@ impl Counting {
         self.limit - LEFT.with(Cell::get)
     }
 
-    /// Went past the limit at some point, even if an error ended things there.
     fn over(&self) -> bool {
         OVER.with(Cell::get)
     }

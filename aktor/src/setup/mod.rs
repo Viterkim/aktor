@@ -1,5 +1,4 @@
-// Convert the initializer error once for launch. A macro, because a method returning
-// `impl AsyncFnOnce` would also capture `Kind`, and a kind with a lifetime then isn't `'static`.
+// A macro because returning `impl AsyncFnOnce` would capture `Kind`'s lifetime and break `'static`.
 macro_rules! pair_start {
     ($setup:expr, $inputs:expr, $context:ident, $invoke:ident, $convert:path, $end:ty) => {{
         let crate::AktorNew {
@@ -47,56 +46,22 @@ mod bevy;
 mod cross_core;
 #[cfg(feature = "local")]
 mod custom;
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) mod definition;
 mod dispatch;
 #[cfg(feature = "local")]
 mod driven;
 mod impls;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 mod membership;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+mod seal {
+    pub struct Token;
+}
+#[cfg(aktor_shared_group)]
 pub mod runner;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(any(aktor_dedicated, aktor_browser_local))]
 mod work;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(any(aktor_dedicated, aktor_browser_local))]
 pub use work::AktorWork;
 #[cfg(feature = "local")]
 mod intervals;
@@ -104,11 +69,7 @@ mod intervals;
     feature = "local",
     any(
         all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        all(
-            feature = "browser_local",
-            target_family = "wasm",
-            target_os = "unknown"
-        )
+        aktor_browser_local
     )
 ))]
 mod local;
@@ -132,18 +93,8 @@ mod tuple;
 mod worker;
 
 pub use crate::types::{AktorHooks, AktorInterval, AktorNew, AktorSetup};
-pub use closures::AktorIntervalLogic;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+pub use closures::{AktorIntervalLogic, AktorIntervalShape};
+#[cfg(aktor_shared_group)]
 pub use definition::AktorDefinition;
 #[cfg(any(feature = "local", all(feature = "tokio", not(target_family = "wasm"))))]
 pub(crate) use impls::validation_error;
@@ -152,6 +103,12 @@ pub use initial::{AktorBranch, AktorStart, ReadyInit};
 /// Choose where the actor runs.
 pub use kind as AktorKind;
 pub use kind::{AktorExecution, AktorMode};
+
+/// Keeps the inferred cleanup signature on the setup so helpers don't need to box it.
+pub trait EndCallback<End, Signature> {
+    type Function;
+}
+
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
@@ -223,23 +180,17 @@ enum LocalSetupErr {
 
 /// The owned future returned by an app or runner waiting for shutdown.
 pub struct AktorClosed<
-    #[cfg(any(
-        aktor_dedicated,
-        all(
-            target_family = "wasm",
-            any(feature = "browser_local", feature = "wasm_browser_workers")
-        )
-    ))] G: AktorSetupGroup = crate::AktorGroup,
-    #[cfg(not(any(
-        aktor_dedicated,
-        all(
-            target_family = "wasm",
-            any(feature = "browser_local", feature = "wasm_browser_workers")
-        )
-    )))] G: AktorSetupGroup,
+    #[cfg(aktor_shared_group)] G: AktorSetupGroup = crate::AktorGroup,
+    #[cfg(not(aktor_shared_group))] G: AktorSetupGroup,
 > {
-    future: G::Completion,
+    future: Exclusive<G::Completion>,
 }
+
+// Gives `Sync` without `unsafe` since the mutex is never locked, only reached via `get_mut`.
+#[cfg(feature = "std")]
+struct Exclusive<F>(std::sync::Mutex<F>);
+#[cfg(not(feature = "std"))]
+struct Exclusive<F>(F);
 
 pub(crate) type AktorReady<Group, E> = <Group as AktorSetupGroup>::Ready<E>;
 

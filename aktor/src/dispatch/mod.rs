@@ -1,7 +1,7 @@
-pub mod call;
-pub mod opaque;
+mod call;
+mod opaque;
 #[cfg(aktor_dedicated)]
-pub mod request;
+mod request;
 
 mod transport;
 
@@ -19,21 +19,20 @@ use crate::{
 };
 use core::{future::Future, ops::AsyncFnOnce};
 
-/// Dispatch through the local operation body.
+#[doc(hidden)]
 pub struct Native<Mode = ()>(core::marker::PhantomData<Mode>);
 
-/// Dispatch through the transport implementation for the handle.
+#[doc(hidden)]
 pub struct Remote;
 
 #[doc(hidden)]
 pub struct DataCodec;
 
-/// The codec of an `#[aktor(remote)]` function. A remote client only takes this one, so a plain
-/// `#[aktor]` function on a client fails to compile instead of failing on the server.
+// Remote clients only accept this codec, so a plain #[aktor] function fails to compile.
 #[doc(hidden)]
 pub struct RemoteCodec<C>(core::marker::PhantomData<fn() -> C>);
 
-/// A data transport used by generated operations with concrete signatures.
+/// Data transport used by generated actor calls.
 #[diagnostic::on_unimplemented(
     note = "Derive AktorData for the arguments and result of a worker call."
 )]
@@ -43,7 +42,6 @@ pub trait Transport<S, I, O, Role = (), Codec = DataCodec, Mode = Remote> {
     fn request(self, operation: Operation, input: I) -> Self::Request;
 }
 
-/// The local body and types needed when registering a concrete operation for transport.
 #[doc(hidden)]
 pub trait Export<Codec = DataCodec> {
     const REMOTE: bool = false;
@@ -59,7 +57,6 @@ pub trait Export<Codec = DataCodec> {
         feature = "wasm_browser_workers",
         not(feature = "wasm_browser_worker_server")
     )))]
-    /// The registry boxes the whole execution once, this future lives inside that box.
     fn run(
         self,
         state: &mut Self::State,
