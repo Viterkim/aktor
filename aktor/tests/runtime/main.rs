@@ -45,7 +45,7 @@ async fn thread_actor<S: Send + 'static>(
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.unwrap();

@@ -1,15 +1,10 @@
 use super::super::*;
-use crate::report::user_report;
 use core::future::{IntoFuture, poll_fn};
 
-impl<E> Completion<E> {
+impl Completion {
     #[cfg(any(
         all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        all(
-            feature = "browser_local",
-            target_family = "wasm",
-            target_os = "unknown"
-        )
+        aktor_browser_local
     ))]
     pub(crate) fn cleanup_completed(&self) -> bool {
         self.inner.cleanup_completed.get()
@@ -17,11 +12,7 @@ impl<E> Completion<E> {
 
     #[cfg(any(
         all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        all(
-            feature = "browser_local",
-            target_family = "wasm",
-            target_os = "unknown"
-        )
+        aktor_browser_local
     ))]
     pub(crate) fn init(&self) -> crate::InitState {
         self.inner.init.get()
@@ -29,18 +20,13 @@ impl<E> Completion<E> {
 
     #[cfg(any(
         all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        all(
-            feature = "browser_local",
-            target_family = "wasm",
-            target_os = "unknown"
-        )
+        aktor_browser_local
     ))]
-    /// Shutdown cut its calls or its `end`, so it ran past its grace.
     pub(crate) fn ran_past_grace(&self) -> bool {
         self.inner.cut_call.get() || self.inner.ran_out.get()
     }
 
-    pub(crate) async fn observe(&self) -> Result<(), (SharedOwnerError<E>, ErSnapshot)> {
+    pub(crate) async fn observe(&self) -> Result<(), (SharedOwnerError, ErSnapshot)> {
         let changed = self.inner.changed.listen();
 
         poll_fn(|context| {
@@ -59,30 +45,30 @@ impl<E> Completion<E> {
         .await
     }
 
-    async fn reported(&self) -> Result<(), (SharedOwnerError<E>, String)> {
+    async fn reported(&self) -> Result<(), (SharedOwnerError, String)> {
         match self.observe().await {
             Ok(()) => Ok(()),
-            Err((error, report)) => Err((error, user_report(report))),
+            Err((error, report)) => Err((error, report.er_report())),
         }
     }
 }
-impl<E: 'static> IntoFuture for Completion<E> {
-    type Output = Result<(), (SharedOwnerError<E>, String)>;
+impl IntoFuture for Completion {
+    type Output = Result<(), (SharedOwnerError, String)>;
     type IntoFuture = LocalFuture<'static, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move { self.reported().await })
     }
 }
-impl<'a, E: 'a> IntoFuture for &'a Completion<E> {
-    type Output = Result<(), (SharedOwnerError<E>, String)>;
+impl<'a> IntoFuture for &'a Completion {
+    type Output = Result<(), (SharedOwnerError, String)>;
     type IntoFuture = LocalFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.reported())
     }
 }
-impl<E> Clone for Completion<E> {
+impl Clone for Completion {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.15
+
+`AktorGroupStuck` is now `AktorProcess` and `AktorGrace.stuck` is `process`. `AktorProcess::End` (was `AbortProcess`) exits the process after `on_close`, with exit code 1 if something failed, so `main` can call actors directly. `close_now()` returns the close future, so closing and waiting is `app.close_now().await`. Use `KeepRunning` for tests and servers that do more after the close.
+
+Local calls return the function's result directly like main calls (`aktor::local::AktorDeliveryError` is gone, drop the `.unwrap()`), local `latest` returns `Option<O>`, and `AktorKind::BrowserLocal` runs as a runner with `aktor_run` without needing `Send`.
+
+`AktorJobError` is now `Application(E)` or `Unfinished` with `E` defaulting to `Infallible`, the kind fns are gone (`AktorKind::TokioLocal { executor: &set }`, same for `BevyTask`, `BevyLocal` and `BrowserThread`), intervals only use `AktorInterval::new`, `completion()` and `shutdown()` on local handles are removed, import `Aktor` from the crate root and dispatch items from `aktor::dispatch`, and `.retry()` needs the `remote` feature.
+
+Plus a pile of shutdown and report fixes.
+
 ## 0.0.14
 
 Swapped `Args` before `O` on `AktorDefinition`, `local::AktorDefinition`, and `embassy::AktorDefinition`, so helpers taking sibling handles can write `impl AktorDefinition<Handle, StartErr, (Dep,)>` without a placeholder `()`. Callers that passed a custom opened value now write `AktorDefinition<Handle, StartErr, (), Opened>` (or `local::AktorDefinition<Handle, StartErr, Group, (), Opened>`). `local::AktorDefinition` is now also exposed with just the `local` feature.

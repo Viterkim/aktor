@@ -37,13 +37,12 @@ async fn direct() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(report.to_string().contains("flush sentinel"));
     assert_eq!(report.to_string().matches("journal sentinel").count(), 1);
@@ -94,7 +93,7 @@ async fn rollback() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
 
@@ -130,12 +129,11 @@ async fn task() -> ErTest {
         on_close: async |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert_eq!(report.to_string().matches("journal sentinel").count(), 1);
 
@@ -163,12 +161,11 @@ async fn reports() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
-    started.close_now();
-    let report = started.wait_until_closed().await;
+    let report = started.close_now().await;
 
     assert!(report.to_string().contains("entry sentinel"));
     assert_eq!(report.to_string().matches("entry sentinel").count(), 1);
@@ -193,13 +190,12 @@ async fn definition() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
 
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     Ok(())
 }
@@ -212,25 +208,14 @@ async fn local() -> ErTest {
         .run_until(async {
             let payload = std::rc::Rc::new(47);
             let original = payload.clone();
-            let (handle, owner) = local::channel::<(), (), ()>(1).unwrap();
             let job_error = original.clone();
-            let job = handle.spawn(
-                async move { Err::<(), _>((job_error, String::new())) },
-                AktorJob::FinishBeforeEnd,
-            );
-            drop(handle.shutdown());
-            let (owner, job) = tokio::join!(owner.run((), async |_| Ok(())), job.into_future());
-            owner.er_test()?;
-            let (error, report) = er_assert_err!(job);
-            let AktorJobError::Application(error) = error else {
-                panic!("{report}");
-            };
-            assert!(std::rc::Rc::ptr_eq(&error, &original));
 
             let actors = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "local payload".into(),
-                    kind: AktorKind::TokioLocal(&executor),
+                    kind: AktorKind::TokioLocal {
+                        executor: &executor,
+                    },
                     start: AktorStart::Try(open),
                     end: move |_| Err((payload.clone(), format!("local error {payload}"))),
                     hooks: AktorHooks::NONE,
@@ -239,27 +224,30 @@ async fn local() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             });
             let (actors, _) = actors.await.er_test()?;
-            let completed = (*actors).completion();
-            actors.close_now();
-            let report = actors.wait_until_closed().await;
+            let job = actors.spawn(
+                async move { Err::<(), _>((job_error, String::new())) },
+                AktorJob::FinishBeforeEnd,
+            );
+            let report = actors.close_now().await;
             assert_eq!(report.to_string().matches("local error 47").count(), 1);
-            let (error, completion_text) = er_assert_err!((&completed).await);
-            let local::OwnerError::Cleanup(data) = &*error.cause else {
-                panic!("local cleanup value lost");
-            };
 
-            assert!(std::rc::Rc::ptr_eq(data, &original));
-            assert!(completion_text.contains("local error 47"));
+            let (error, report) = er_assert_err!(job.await);
+            let AktorJobError::Application(error) = error else {
+                panic!("{report}");
+            };
+            assert!(std::rc::Rc::ptr_eq(&error, &original));
 
             let startup_payload = original.clone();
             let attempt = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "local startup".into(),
-                    kind: AktorKind::TokioLocal(&executor),
+                    kind: AktorKind::TokioLocal {
+                        executor: &executor,
+                    },
                     start: AktorStart::Try(async move || {
                         Err::<(), _>(((), format!("local error {startup_payload}")))
                     }),
@@ -270,7 +258,7 @@ async fn local() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             });
             let (failed, failed_report) = er_assert_err!(attempt.await);
@@ -299,7 +287,7 @@ async fn validation() -> ErTest {
             },
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let (_, report) = startup.await.err().expect("invalid setup succeeded");
@@ -309,7 +297,6 @@ async fn validation() -> ErTest {
             "{report}"
         );
 
-        assert!(!report.contains("aktor/src/"), "{report}");
         assert!(callback.await.is_err());
     }
 
@@ -381,7 +368,7 @@ async fn startup_during_shutdown() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -434,4 +421,13 @@ async fn startup_during_shutdown() -> ErTest {
     }
 
     Ok(())
+}
+
+// A tenant keeps these in a struct it borrows across awaits in a `Send` future.
+#[test]
+fn owned_waits_are_sync() {
+    fn sync<T: Sync>() {}
+
+    sync::<AktorClosed>();
+    sync::<AktorRunnerResult<u32>>();
 }

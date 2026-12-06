@@ -1,5 +1,4 @@
-//! One supervisor thread for the whole process. Groups mostly wait, a thread each made a server
-//! with a hundred small groups run a hundred idle runtimes.
+//! One supervisor thread for the whole process, groups mostly just wait.
 
 use er::*;
 
@@ -11,8 +10,6 @@ pub(crate) enum RuntimeError {
     Stopped,
 }
 
-/// The Tokio side, shared by every group. It lives as long as the process, so a group keeps
-/// shutting down after the runtime that started it is gone.
 #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
 pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
     static SHARED: std::sync::Mutex<Option<tokio::runtime::Handle>> = std::sync::Mutex::new(None);
@@ -39,7 +36,6 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
                     }
                 }
                 Err(error) => {
-                    // The caller can leave while the shared runtime starts.
                     let _ = started.send(Err(error));
                 }
             }

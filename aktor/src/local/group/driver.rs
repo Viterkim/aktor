@@ -19,7 +19,10 @@ impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
         } else {
             crate::report::LOST_REPORT
         };
-        let loss = kill.fail(er_new!(crate::AktorFailureSource::GroupDriver, message).into());
+        let loss = kill.fail(AktorFailureInput::from_tree(er_new!(
+            crate::AktorFailureSource::GroupDriver,
+            message
+        )));
 
         self.control.driver_loss.set(Some(loss));
 
@@ -29,7 +32,7 @@ impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
             let record = |error| {
                 kill.owner_failure(
                     entry.id,
-                    er_new!(
+                    AktorFailureInput::from_tree(er_new!(
                         crate::AktorFailureSource::Actor {
                             id: (),
                             name: entry.name.clone(),
@@ -37,8 +40,7 @@ impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
                             phase: crate::AktorPhase::Drop,
                         },
                         error
-                    )
-                    .into(),
+                    )),
                 );
             };
             contain(entry.shutdown, record);
@@ -55,7 +57,7 @@ impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
                     .owner_outcome(OwnerOutcome {
                         retirement,
                         init: status.init,
-                        ran_past_grace: false,
+                        ran_past_grace: status.ran_past_grace,
                     });
             }
         }
@@ -70,7 +72,7 @@ pub fn finish_without_driver<Clock: AktorGroupClock>(control: &Rc<Control<Clock>
     if poll_final_hook(control, &mut cx).is_ready() {
         control.publish();
     } else {
-        control.changed.notify();
+        control.wake();
     }
 }
 
@@ -80,29 +82,38 @@ pub fn prepare_callback<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
     };
 
     let report = control.freeze().clone();
-    let budget = Clock::deadline(crate::report::callback_budget(control.grace));
-    let mut timer = Clock::wait(budget);
-    let hard_deadline = control.deadline.get().unwrap_or(budget);
-    let mut hard = Clock::wait(hard_deadline);
+    let now = Clock::deadline(Duration::ZERO);
+    let window = Clock::deadline(crate::report::callback_budget(control.grace));
+
+    // A close that ran past its deadline still gives `on_close` its whole window.
+    let until = match control.deadline.get() {
+        Some(deadlines) if now < deadlines.close => {
+            if deadlines.close < window {
+                deadlines.close
+            } else {
+                window
+            }
+        }
+        Some(deadlines) => deadlines.callback,
+        None => window,
+    };
+    let mut timer = Clock::wait(until);
     let mut hook = run(report);
     let recording = Rc::downgrade(control);
 
     *control.final_hook.borrow_mut() = Some(Box::pin(poll_fn(move |cx| {
         let polled = hook.as_mut().poll(cx);
-        let now = Clock::deadline(core::time::Duration::ZERO);
-        if now > hard_deadline
-            || now > budget
-            || (polled.is_pending()
-                && (timer.as_mut().poll(cx).is_ready() || hard.as_mut().poll(cx).is_ready()))
-        {
+
+        // Finishing after `until` is an overrun too, like native's.
+        let late = Clock::deadline(Duration::ZERO) > until;
+        if late || (polled.is_pending() && timer.as_mut().poll(cx).is_ready()) {
             if let Some(recording) = recording.upgrade() {
                 recording.record_failure(
                     recording.root,
-                    er_new!(
+                    AktorFailureInput::from_tree(er_new!(
                         crate::AktorFailureSource::ShutdownCallback,
                         "Shutdown callback exceeded its deadline"
-                    )
-                    .into(),
+                    )),
                 );
             }
             return Poll::Ready(());
@@ -118,7 +129,7 @@ pub fn poll_final_hook<Clock: AktorGroupClock>(
     match control.observer.get() {
         Observer::Startup => {
             control.observer.set(Observer::RolledBack);
-            control.changed.notify();
+            control.wake();
             return Poll::Pending;
         }
         Observer::RolledBack => return Poll::Pending,
@@ -140,7 +151,10 @@ pub fn poll_final_hook<Clock: AktorGroupClock>(
         |_, error| {
             control.record_failure(
                 control.root,
-                er_new!(crate::AktorFailureSource::ShutdownCallback, error).into(),
+                AktorFailureInput::from_tree(er_new!(
+                    crate::AktorFailureSource::ShutdownCallback,
+                    error
+                )),
             );
         },
     )
@@ -155,7 +169,10 @@ pub fn poll_final_hook<Clock: AktorGroupClock>(
             |error| {
                 control.record_failure(
                     control.root,
-                    er_new!(crate::AktorFailureSource::ShutdownCallback, error).into(),
+                    AktorFailureInput::from_tree(er_new!(
+                        crate::AktorFailureSource::ShutdownCallback,
+                        error
+                    )),
                 );
             },
         );
@@ -197,7 +214,6 @@ pub(super) fn capture<T>(
     }
     #[cfg(not(feature = "std"))]
     {
-        // Embedded panic handlers never return a payload to this driver.
         let _ = record;
         Some(action())
     }
@@ -222,7 +238,7 @@ pub fn poll_owners<Clock: AktorGroupClock>(
         let record = |phase, error| {
             kill().owner_failure(
                 entry.id,
-                er_new!(
+                AktorFailureInput::from_tree(er_new!(
                     crate::AktorFailureSource::Actor {
                         id: (),
                         name: entry.name.clone(),
@@ -230,8 +246,7 @@ pub fn poll_owners<Clock: AktorGroupClock>(
                         phase,
                     },
                     error
-                )
-                .into(),
+                )),
             );
         };
         let polled = capture(
@@ -262,7 +277,7 @@ pub fn poll_owners<Clock: AktorGroupClock>(
         };
 
         entry.finished = true;
-        control.changed.notify();
+        control.wake();
         let status = (entry.status)();
         let retirement = status.retirement();
         let mut report = control.report.borrow_mut();

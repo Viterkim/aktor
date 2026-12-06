@@ -27,7 +27,7 @@ pub struct UnixListenerOptions {
     pub permissions: u32,
 }
 
-/// Address passed to [`Server::listen`](crate::Server::listen).
+/// Address for [`Server::listen`](crate::Server::listen), with permissions for Unix sockets.
 pub type ListenAddress = Address<UnixListenerOptions>;
 
 pub enum Stream {

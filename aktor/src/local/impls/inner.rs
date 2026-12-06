@@ -1,4 +1,6 @@
 use super::super::*;
+#[cfg(feature = "std")]
+use crate::local::panic::{capture_each, discard, wake_each};
 
 impl<S> Inner<S> {
     pub fn has_work(&self) -> bool {
@@ -11,15 +13,71 @@ impl<S> Inner<S> {
     }
 
     pub fn close(&self) {
-        if self.open.replace(false) {
-            if let Some(cause) = self.completion.lost.get() {
-                self.completion.refused.get_or_init(|| cause.clone());
-            }
-            let owner = || self.wake_owner();
-            let space = || self.space.notify();
-            let closed = || self.closed.notify();
-            self.notify(&[&owner, &space, &closed]);
+        #[cfg(feature = "std")]
+        let Some(waiting) = self.jobs.stop.flag.close() else {
+            return;
+        };
+        #[cfg(not(feature = "std"))]
+        if !self.jobs.open.replace(false) {
+            return;
         }
+
+        #[cfg(feature = "std")]
+        {
+            let report = |payload: &_| self.jobs.save_panic(crate::AktorPhase::Background, payload);
+            let callbacks = core::iter::from_fn(|| self.jobs.stop.flag.next_callback());
+            let callbacks = capture_each(callbacks, |run| run(), report);
+            let waiting = capture_each(waiting, Waker::wake, report);
+
+            let caught = self.jobs.stop.take_caught();
+            self.report_caught([callbacks, waiting].into_iter().flatten().chain(caught));
+        }
+
+        let owner = || self.wake_owner();
+        let space = || self.jobs.wake(&self.space);
+        let closed = || self.jobs.wake(&self.jobs.closed);
+        self.notify(&[&owner, &space, &closed]);
+    }
+
+    pub fn wake_one(&self, waker: Waker) {
+        #[cfg(feature = "std")]
+        wake_each([waker], |payload| {
+            self.jobs.save_panic(crate::AktorPhase::Drop, payload)
+        });
+        #[cfg(not(feature = "std"))]
+        waker.wake();
+    }
+
+    #[cfg(feature = "std")]
+    fn report_caught(&self, caught: impl IntoIterator<Item = Box<dyn core::any::Any + Send>>) {
+        for payload in caught {
+            self.jobs
+                .save_panic(crate::AktorPhase::Background, &payload);
+            self.dispose_panic(payload);
+        }
+    }
+
+    pub fn enter<T>(&self, poll: impl FnOnce() -> T) -> T {
+        #[cfg(feature = "std")]
+        let _entered = Entered {
+            inner: self,
+            previous: crate::stopping::enter(self.jobs.clone()),
+        };
+
+        poll()
+    }
+
+    pub fn set_group(
+        &self,
+        name: impl Into<Rc<str>>,
+        kind: crate::AktorExecution,
+        group: StopSignal,
+    ) {
+        let name = name.into();
+
+        #[cfg(feature = "std")]
+        self.jobs.stop.set_owner(String::from(&*name), kind);
+        self.jobs.completion.set_group(name, kind, group);
     }
 
     fn notify(&self, actions: &[&dyn Fn()]) {
@@ -28,16 +86,16 @@ impl<S> Inner<S> {
 
         #[cfg(feature = "std")]
         {
-            let primary = crate::local::panic::capture_each(
+            let primary = capture_each(
                 actions,
                 |action| action(),
-                |payload| self.save_panic(crate::AktorPhase::Drop, payload),
+                |payload| self.jobs.save_panic(crate::AktorPhase::Drop, payload),
             );
 
             if let Some(payload) = primary {
                 // Drop impls notify too, a second panic while unwinding would abort.
                 if std::thread::panicking() {
-                    self.save_panic(crate::AktorPhase::Drop, &payload);
+                    self.jobs.save_panic(crate::AktorPhase::Drop, &payload);
                     self.dispose_panic(payload);
                 } else {
                     std::panic::resume_unwind(payload);
@@ -58,16 +116,16 @@ impl<S> Inner<S> {
         };
 
         #[cfg(feature = "std")]
-        if let Some(payload) = crate::local::panic::capture_each(
+        if let Some(payload) = capture_each(
             callbacks,
             |callback| {
                 callback();
             },
-            |payload| self.save_panic(crate::AktorPhase::Drop, payload),
+            |payload| self.jobs.save_panic(crate::AktorPhase::Drop, payload),
         ) {
             // Drop impls notify too, a second panic while unwinding would abort.
             if std::thread::panicking() {
-                self.save_panic(crate::AktorPhase::Drop, &payload);
+                self.jobs.save_panic(crate::AktorPhase::Drop, &payload);
                 self.dispose_panic(payload);
             } else {
                 std::panic::resume_unwind(payload);
@@ -123,36 +181,14 @@ impl<S> Inner<S> {
         }
     }
 
-    pub(in crate::local) fn remember(&self, id: Option<crate::FailureId>) {
-        if let Some(id) = id
-            && let Some((_, _, group)) = &*self.completion.group.borrow()
-            && !self
-                .completion
-                .returned
-                .borrow()
-                .iter()
-                .any(|delivery| delivery.0 == id)
-            && let Some(delivery) = group.delivery(id)
-        {
-            self.completion.returned.borrow_mut().push(delivery);
-        }
-    }
-
     pub(in crate::local) fn lost(&self, id: Option<crate::FailureId>) {
-        self.remember(id);
-        if let Some(delivery) = self
-            .completion
-            .returned
-            .borrow()
-            .iter()
-            .find(|d| Some(d.0) == id)
-        {
-            self.completion.lost.get_or_init(|| delivery.clone());
+        if id.is_some() {
+            self.jobs.completion.lost.set(true);
         }
     }
 
     pub(in crate::local) fn cancelled(&self) {
-        if self.completion.lost.get().is_none() {
+        if !self.jobs.completion.lost.get() {
             let (error, report) = OwnerError::<()>::Cancelled.observed();
             self.lost(self.fail(&error, &report));
         }
@@ -172,7 +208,7 @@ impl<S> Inner<S> {
             OwnerError::Cleanup(_) | OwnerError::CleanupFailure { .. } => AktorPhase::End,
             OwnerError::Runner => AktorPhase::Runner,
             OwnerError::Cancelled => {
-                if let Some((_, _, group)) = self.completion.group.borrow().as_ref()
+                if let Some((_, _, group)) = self.jobs.completion.group.borrow().as_ref()
                     && group.is_stopping()
                 {
                     return group.driver_failure();
@@ -182,7 +218,8 @@ impl<S> Inner<S> {
         };
 
         Some(
-            self.completion
+            self.jobs
+                .completion
                 .record(phase, crate::types::Recorded::Local(report.clone()))
                 .0,
         )
@@ -193,10 +230,10 @@ impl<S> Inner<S> {
         let queued = core::mem::take(&mut *self.queue.borrow_mut());
         let services = core::mem::take(&mut *self.services.borrow_mut());
         #[cfg(feature = "std")]
-        let primary = crate::local::panic::discard(
+        let primary = discard(
             queued.into_iter().chain(services.into_messages()),
             |payload| {
-                self.save_panic(crate::AktorPhase::Drop, payload);
+                self.jobs.save_panic(crate::AktorPhase::Drop, payload);
             },
         );
         #[cfg(not(feature = "std"))]
@@ -210,8 +247,8 @@ impl<S> Inner<S> {
     }
 }
 
-impl<S, E> OwnerState<S, E> {
-    pub fn finish(&self, result: Result<(), Observed<E>>) {
+impl<S> OwnerState<S> {
+    pub fn finish<E>(&self, result: Result<(), Observed<E>>) {
         #[cfg(feature = "std")]
         let mut primary =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close())).err();
@@ -271,22 +308,37 @@ impl<S, E> OwnerState<S, E> {
         }
     }
 
-    fn complete(&self, result: Result<(), Observed<E>>) {
+    fn complete<E>(&self, result: Result<(), Observed<E>>) {
         if self.result.outcome.borrow().is_some() {
             return;
         }
 
-        let diagnostic = match &result {
-            Ok(()) => Ok(()),
-            Err((error, text)) => Err((Rc::new(error.without_data()), text.clone())),
+        #[cfg(feature = "std")]
+        self.report_caught(self.jobs.stop.finish());
+
+        // Standalone, a panic or cut that only reached the diagnostics still fails the owner.
+        let result = match result {
+            Ok(()) if self.jobs.completion.group.borrow().is_none() => {
+                let mut diagnostics = self.jobs.completion.diagnostics.borrow_mut();
+                if diagnostics.is_empty() {
+                    Ok(())
+                } else {
+                    Err((Rc::new(OwnerError::Runner), diagnostics.remove(0)))
+                }
+            }
+            result => result,
         };
+
+        let result = match result {
+            Ok(()) => Ok(()),
+            Err((error, text)) => Err((Rc::new(error.without_data()), text)),
+        };
+        if self.jobs.completion.ready.borrow().is_none() {
+            *self.jobs.completion.ready.borrow_mut() = Some(result.clone());
+        }
         *self.result.outcome.borrow_mut() = Some(result);
 
-        if self.completion.ready.borrow().is_none() {
-            *self.completion.ready.borrow_mut() = Some(diagnostic);
-        }
-
-        self.notify(&[&|| self.completion.changed.notify()]);
+        self.notify(&[&|| self.jobs.wake(&self.jobs.completion.changed)]);
     }
 }
 
@@ -301,7 +353,54 @@ impl<S, E> Drop for CompletionGuard<'_, S, E> {
     }
 }
 
+// Report any stop callback that panicked while this poll was running.
+#[cfg(feature = "std")]
+impl<S> Drop for Entered<'_, S> {
+    fn drop(&mut self) {
+        crate::stopping::leave(self.previous.take());
+        self.inner.report_caught(self.inner.jobs.stop.take_caught());
+    }
+}
+
 impl Completed {
+    pub fn lost<T>(&self, dead: &mut Dead, cx: &mut core::task::Context<'_>) -> Poll<T> {
+        #[cfg(aktor_shared_group)]
+        {
+            self.with_runner(|runner| dead.pending_in_group(cx, runner))
+        }
+        #[cfg(not(aktor_shared_group))]
+        {
+            dead.pending(cx)
+        }
+    }
+
+    #[cfg(aktor_shared_group)]
+    pub fn waiting<T>(&self, dead: &mut Dead, cx: &mut core::task::Context<'_>) -> Poll<T> {
+        self.with_runner(|runner| dead.waiting_in_group(cx, runner))
+    }
+
+    #[cfg(aktor_browser_local)]
+    pub fn runner_closing(&self) -> bool {
+        self.with_runner(|runner| runner.is_some_and(|(group, _)| group.is_stopping()))
+    }
+
+    #[cfg(aktor_shared_group)]
+    fn with_runner<T>(&self, look: impl FnOnce(Option<(&crate::AktorKillSwitch, &str)>) -> T) -> T {
+        let group = self.group.borrow();
+        let runner = match group.as_ref() {
+            #[cfg(any(
+                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+                aktor_browser_local
+            ))]
+            Some((name, _, StopSignal::Native(group))) => {
+                group.is_runner().then_some((group, &**name))
+            }
+            Some((_, _, StopSignal::Local(_))) | None => None,
+        };
+
+        look(runner)
+    }
+
     pub fn set_group(
         &self,
         name: impl Into<Rc<str>>,
@@ -311,8 +410,47 @@ impl Completed {
         *self.group.borrow_mut() = Some((name.into(), kind, group));
     }
 
+    #[cfg(aktor_browser_local)]
+    pub fn record_keeping<R>(
+        &self,
+        error: ErTree<crate::AktorPhase>,
+        in_report: impl FnOnce() -> R,
+    ) -> (crate::Delivery, Option<R>) {
+        let group = self.group.borrow().clone();
+        let Some((name, kind, StopSignal::Native(kill))) = group else {
+            return (self.record_cause(error), Some(in_report()));
+        };
+
+        let startup = self.ready.borrow().is_none();
+        let source = crate::AktorFailureSource::Actor {
+            name: name.as_ref().into(),
+            kind,
+            phase: error.top.clone(),
+            id: (),
+        };
+        let failure = crate::AktorFailureInput {
+            source,
+            cause: crate::types::Recorded::owner(error),
+        };
+        kill.record_keeping(failure, startup, None, |_| {}, in_report)
+    }
+
+    pub fn record_background(&self, error: ErTree<crate::AktorPhase>) -> crate::Delivery {
+        if self.group.borrow().is_some() {
+            return self.record_cause(error);
+        }
+
+        let failure: OwnerFailure = er_new!(OwnerError::<()>::Runner, error).into();
+        self.diagnostics.borrow_mut().push(failure.clone());
+        let id = crate::FailureId::next(
+            #[cfg(aktor_host_producer)]
+            self.producer,
+        );
+        crate::Delivery::new(id, crate::types::Recorded::Local(failure))
+    }
+
     pub fn record_cause(&self, error: ErTree<crate::AktorPhase>) -> crate::Delivery {
-        self.record(error.top.clone(), error.into())
+        self.record(error.top.clone(), crate::types::Recorded::owner(error))
     }
 
     fn record(&self, phase: crate::AktorPhase, cause: crate::types::Recorded) -> crate::Delivery {
@@ -321,9 +459,7 @@ impl Completed {
                 #[cfg(aktor_host_producer)]
                 self.producer,
             );
-            let receipt = crate::Delivery::new(id, cause);
-            self.returned.borrow_mut().push(receipt.clone());
-            return receipt;
+            return crate::Delivery::new(id, cause);
         };
 
         let startup = self.ready.borrow().is_none();

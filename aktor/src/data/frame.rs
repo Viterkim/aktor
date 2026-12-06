@@ -2,7 +2,6 @@ use super::{AktorData, DataError, Reader, Writer};
 use alloc::{borrow::Cow, vec::Vec};
 use core::{cell::Cell, ops::Deref};
 
-/// An encoded argument or reply, which can still own the frame it arrived in.
 #[derive(Clone, Debug, Default)]
 pub struct Payload<'a> {
     bytes: Cow<'a, [u8]>,
@@ -46,7 +45,6 @@ impl AktorData for Payload<'_> {
     }
 }
 
-/// The length in the envelope header and the position of its bytes in the complete frame.
 pub struct PayloadRange {
     start: Cell<usize>,
     len: usize,

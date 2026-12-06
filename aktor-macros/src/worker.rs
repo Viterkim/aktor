@@ -182,7 +182,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     predicates.push(parse_quote!(#target::Lease: #future_lifetime));
     predicates.push(parse_quote!(#input_type: #future_lifetime));
 
-    // Only a function marked `latest` carries the factory `.latest()` needs.
     let wrapper_latest = match options.latest {
         true => quote!(#name::#latest_factory<
             #state_type, #input_type, #output, #role, #target::Lease,
@@ -209,9 +208,9 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let attributes = input::attributes::wrapper(&function.attributes)?;
     let lints = input::attributes::lints(&function.attributes)?;
 
-    // Docs instead of an allow, so `forbid(missing_docs)` crates can use `pub` functions too.
+    // Real docs here let `forbid(missing_docs)` crates use `pub` functions too.
     let module_docs = format!(
-        "More ways to call `{}`, like `.latest()` and test handlers.",
+        "Call helpers for `{}`.",
         function
             .signature
             .ident
@@ -445,6 +444,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             },
             quote! {
 
+                        #[doc(hidden)]
                         #factory_visibility struct #latest_factory;
 
                         impl<#target> #aktor::latest::Factory<#target, #input_type> for #latest_factory
@@ -473,6 +473,17 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
             },
         )
+    });
+    let retry = (options.latest && remote).then(|| quote! {
+        #aktor::__aktor_remote! {
+            impl<#latest_inner: #aktor::call::RetryRequest> #aktor::call::RetryRequest for Sender<#latest_inner> {
+                type Options = #latest_inner::Options;
+
+                fn retry(self, options: Self::Options) -> Self {
+                    Self { inner: #aktor::call::RetryRequest::retry(self.inner, options) }
+                }
+            }
+        }
     });
     let latest_items = match options.latest {
         false => quote! {
@@ -505,14 +516,8 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     #aktor::latest::SendLatest::send(&self.inner, #input_name);
                 }
             }
-            impl<#latest_inner: #aktor::call::RetryRequest> #aktor::call::RetryRequest for Sender<#latest_inner> {
-                type Options = #latest_inner::Options;
 
-                fn retry(self, options: Self::Options) -> Self {
-                    Self { inner: #aktor::call::RetryRequest::retry(self.inner, options) }
-                }
-            }
-
+            #retry
             #latest_methods
         },
     };
@@ -643,8 +648,7 @@ fn serve_cfg(ty: &syn::Type) -> TokenStream {
     }
 }
 
-/// Borrowed data can't take the concrete path. `'static` isn't borrowed from the call, so
-/// `-> Result<u8, &'static str>` still gets its NAME, export and test handler.
+// Borrowed args can't use the worker path, `'static` still can since it doesn't borrow from the call.
 struct References(bool);
 impl<'ast> syn::visit::Visit<'ast> for References {
     fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {

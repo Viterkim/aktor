@@ -13,7 +13,7 @@ fn main() {
         },
         grace: AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
         on_close: |_| {},
     }));

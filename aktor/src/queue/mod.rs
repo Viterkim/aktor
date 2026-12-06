@@ -30,7 +30,7 @@ pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::Fo
         Some(receipt) => (error, receipt.report()),
         None => {
             let tree = er_new!(error);
-            let text = crate::report::user_report(tree.er_snapshot());
+            let text = tree.er_report();
             (tree.top, text)
         }
     };
@@ -40,7 +40,7 @@ pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::Fo
 pub struct HandleInner<M> {
     pub sender: mailbox::Sender<M>,
     pub(crate) jobs: Weak<crate::owner_tasks::External>,
-    /// Turns `true` when the actor failed, and closes once it's gone.
+    // Turns true on failure, closes once the actor is gone.
     pub finished: watch::Receiver<bool>,
     pub admission: Arc<Admission>,
 }
@@ -49,7 +49,6 @@ pub struct Mailbox<M> {
     pub receiver: mailbox::Receiver<M>,
     pub(crate) jobs: Arc<crate::owner_tasks::External>,
     pub admission: Arc<Admission>,
-    /// Dropped once the owner let go of everything, `finished` on the handles waits for it.
     pub finished: watch::Sender<bool>,
 }
 
@@ -60,7 +59,7 @@ pub struct Admission {
     actor: std::sync::OnceLock<Actor>,
     permits: Arc<tokio::sync::Semaphore>,
     state: ReentrantMutex<RefCell<AdmissionState>>,
-    changed: watch::Sender<()>,
+    pub stop: crate::stopping::StopFlag,
 }
 
 #[cfg(aktor_dedicated)]
@@ -72,12 +71,9 @@ pub struct Actor {
 
 struct AdmissionState {
     refused: Option<crate::Delivery>,
-    phase: Phase,
     jobs: BTreeMap<usize, Arc<crate::owner_tasks::Shared>>,
     sessions: Vec<Weak<dyn Fn(Phase) -> bool + Send + Sync>>,
     prune_at: usize,
-    callbacks: std::collections::BTreeMap<usize, Box<dyn FnOnce() + Send>>,
-    next_callback: usize,
     #[cfg(not(target_family = "wasm"))]
     stopping_callbacks: Option<tokio::sync::mpsc::Receiver<std::io::Error>>,
 }
@@ -93,8 +89,6 @@ pub enum JobAdmission {
     Closing,
 }
 
-/// Who hands a job in. Work from outside a runner is dropped once any member is closing, a
-/// member's own work follows that member.
 #[derive(Clone, Copy)]
 pub enum JobFrom {
     Member,

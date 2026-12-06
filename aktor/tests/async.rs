@@ -19,7 +19,7 @@ fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     })
 }
@@ -102,8 +102,7 @@ async fn ownership() -> ErTest {
     assert_eq!(first.await.er_test()?, 1);
     assert_eq!(second.await, 2);
 
-    actors.close_now();
-    assert!(!actors.wait_until_closed().await.failed());
+    assert!(!actors.close_now().await.failed());
 
     assert_eq!(*cleaned.lock(), Some(vec![1, 2]));
 
@@ -148,8 +147,7 @@ async fn panic_after_await() -> ErTest {
     assert!(report.contains("after await"));
     assert!(report.contains("cleanup failed too"));
     assert_eq!(*cleaned.lock(), Some(vec![9]));
-    actors.close_now();
-    assert!(actors.wait_until_closed().await.failed());
+    assert!(actors.close_now().await.failed());
 
     Ok(())
 }
@@ -166,8 +164,7 @@ async fn completion() -> ErTest {
     });
     let (actors, _) = actors.await.er_test()?;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await.to_string();
+    let report = actors.close_now().await.to_string();
     let repeated = actors.wait_until_closed().await.to_string();
     assert!(report.contains("database connection stayed open"));
     assert!(repeated.contains("database connection stayed open"));

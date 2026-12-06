@@ -68,12 +68,7 @@ impl Inner {
             .as_ref()
             .and_then(|result| result.as_ref().err())
             .cloned()
-            .or_else(|| {
-                if self.setup_failure_pending.get() || self.cleanup_pending.get().is_some() {
-                    return None;
-                }
-                self.failure.borrow().as_ref().cloned()
-            })
+            .or_else(|| self.failure.borrow().as_ref().cloned())
     }
 
     pub fn reject_recorded(self: &Rc<Self>, error: WireFailure) {
@@ -136,35 +131,6 @@ impl Inner {
         }
     }
 
-    pub fn cleanup_pending(self: &Rc<Self>, mut error: WireFailure) {
-        let id = self.record_at(
-            crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup),
-            &error,
-        );
-        if self.retirement.borrow().is_some() || self.cleanup_pending.get().is_some() {
-            return;
-        }
-        self.cleanup_pending.set(Some(id));
-        error.failure_id = Some(id);
-        self.end_unconfirmed();
-        self.failure.borrow_mut().get_or_insert(error);
-    }
-
-    pub fn setup_pending(self: &Rc<Self>, mut failure: WireFailure) {
-        if self.ready.borrow().is_some() || self.retirement.borrow().is_some() {
-            self.record(&mut failure);
-            return;
-        }
-
-        self.init_entered.set(true);
-        self.setup_failure_pending.set(true);
-        self.accepted.set(true);
-        self.init_evidence(crate::InitState::Entered);
-        self.record(&mut failure);
-        *self.failure.borrow_mut() = Some(failure.clone().discard_payload());
-        self.publish_failure(ReadyFailure::entered(failure));
-    }
-
     pub fn setup_failed(self: &Rc<Self>, failure: ReadyFailure) {
         if matches!(*self.ready.borrow(), Some(Ok(()))) {
             self.fail(WorkerCause::Protocol);
@@ -174,17 +140,7 @@ impl Inner {
         self.accepted.set(true);
         self.initialize.borrow_mut().take();
 
-        if self.setup_failure_pending.replace(false) {
-            let error = self
-                .failure
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| failure.error.discard_payload());
-            self.end_unconfirmed();
-            self.close_with_error(error, false);
-        } else {
-            self.fail_start(failure);
-        }
+        self.fail_start(failure);
     }
 
     pub fn script_failed(
@@ -194,7 +150,7 @@ impl Inner {
     ) {
         if self.retirement.borrow().is_some() {
             let error = WorkerError::new(WorkerCause::Crashed);
-            self.record(&mut detail(error).into());
+            self.record(&mut WireFailure::from_tree(detail(error)));
             return;
         }
 
@@ -206,7 +162,7 @@ impl Inner {
         let starting = self.ready.borrow().is_none();
         if starting && !self.accepted.get() {
             let error = WorkerError::new(WorkerCause::Setup);
-            self.fail_start(ReadyFailure::not_run(detail(error).into()));
+            self.fail_start(ReadyFailure::not_run(WireFailure::from_tree(detail(error))));
         } else {
             let cause = if starting {
                 WorkerCause::Setup
@@ -214,9 +170,8 @@ impl Inner {
                 WorkerCause::Crashed
             };
             let error = WorkerError::new(cause);
-            let mut failure = detail(error).into();
+            let mut failure = WireFailure::from_tree(detail(error));
             self.record(&mut failure);
-            self.end_unconfirmed();
             self.close_with_error(failure, false);
         }
 
@@ -251,7 +206,6 @@ impl Inner {
             || !self.failed.get()
             || !self.outstanding.borrow().is_empty()
             || self.initialize.borrow().is_some()
-            || self.setup_failure_pending.get()
         {
             self.fail(WorkerCause::Protocol);
             return;
@@ -274,7 +228,6 @@ impl Inner {
         self.init_evidence(failure.evidence);
         self.record(&mut failure.error);
         let error = failure.error.clone().discard_payload();
-        self.end_unconfirmed();
         self.publish_failure(failure);
         self.close_with_error(error, false);
     }
@@ -302,7 +255,6 @@ impl Inner {
             let mut startup = error.clone();
             if matches!(error.error.cause, WorkerCause::Setup) {
                 error.error.data = None;
-                self.end_unconfirmed();
             } else {
                 startup.error.data = None;
             }
@@ -347,15 +299,11 @@ impl Inner {
         mut result: Result<(), WireFailure>,
     ) -> Result<(), WireFailure> {
         if let Err(error) = &mut result {
-            if let Some(id) = self.cleanup_pending.take() {
-                error.failure_id = Some(id);
-            } else {
-                let id = self.record_at(
-                    crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup),
-                    error,
-                );
-                error.failure_id = Some(id);
-            }
+            let id = self.record_at(
+                crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup),
+                error,
+            );
+            error.failure_id = Some(id);
         }
 
         self.end.send_replace(End::Returned(result.clone()));
@@ -456,7 +404,9 @@ impl Inner {
                             error.failure_id = Some(self.record_at(work.operation.phase(), &error));
                             error
                         };
-                        if let Some(error) = service.answer(Err(error.into()), &record) {
+                        if let Some(error) =
+                            service.answer(Err(WireFailure::from_tree(error)), &record)
+                        {
                             self.reject_recorded(error);
                         }
 
@@ -511,7 +461,6 @@ impl Inner {
         if !self.accepted.get() && self.ready.borrow().is_none() {
             let error = WireFailure::new(WorkerCause::Closed);
             self.initialize.borrow_mut().take();
-            self.end_unconfirmed();
             self.ready
                 .send_replace(Some(Err(ReadyFailure::not_run(error.clone()))));
             self.retire_worker(OwnerExit::Released);
@@ -550,21 +499,8 @@ impl Inner {
         self.continue_shutdown(false);
     }
 
-    fn end_unconfirmed(&self) {
-        self.end.send_if_modified(|end| {
-            if matches!(end, End::Returned(_)) {
-                return false;
-            }
-            *end = End::Unconfirmed;
-            true
-        });
-    }
-
     fn retire_worker(&self, status: OwnerExit) {
         if self.retirement.borrow().is_none() {
-            if matches!(*self.end.borrow(), End::Waiting) {
-                self.end_unconfirmed();
-            }
             if (status == OwnerExit::Terminated || !self.accepted.get())
                 && let Some(worker) = &self.worker
             {
@@ -629,8 +565,7 @@ pub(in crate::worker::browser) struct PostErr {
 }
 impl PostErr {
     pub fn failure(tree: ErTree<Self>) -> WireFailure {
-        tree.er_with(|err| WorkerError::new(err.cause.clone()))
-            .into()
+        WireFailure::from_tree(tree.er_with(|err| WorkerError::new(err.cause.clone())))
     }
 }
 pub fn post(

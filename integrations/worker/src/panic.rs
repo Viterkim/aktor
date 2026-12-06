@@ -1,11 +1,11 @@
 use wasm_bindgen::prelude::*;
 
-#[wasm_bindgen(inline_js = "export function report_panic(message) { console.error(message); }")]
+#[wasm_bindgen(inline_js = "export function log_error(message) { console.error(message); }")]
 extern "C" {
-    fn report_panic(message: &str);
+    pub fn log_error(message: &str);
 }
 
 #[wasm_bindgen(start)]
 pub fn install_hook() {
-    std::panic::set_hook(Box::new(|info| report_panic(&info.to_string())));
+    std::panic::set_hook(Box::new(|info| log_error(&info.to_string())));
 }

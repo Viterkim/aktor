@@ -10,7 +10,7 @@ async fn start() {
             on_close: |_| {},
             grace: AktorGrace {
                 duration: Duration::from_secs(2),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         })
         .await,

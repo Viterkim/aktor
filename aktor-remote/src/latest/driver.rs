@@ -23,7 +23,6 @@ pub struct LatestErr {
     pub failure_id: Option<aktor::FailureId>,
 }
 
-/// The connection doesn't know how far the update got, `run` adds the outcome.
 #[derive(Er)]
 pub struct SessionErr {
     pub cause: Cause,

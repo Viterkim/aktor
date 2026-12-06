@@ -20,8 +20,7 @@ pub fn wrapper(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
     })
 }
 
-/// The `allow` lints for the generated module, it names the same types as the function.
-/// Copying `deny` or `expect` there would hold generated code to rules written for the body.
+// Only copy allow and cfg to the generated module, deny or expect would trip on generated code.
 pub fn lints(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
     filter(attributes, |meta| {
         meta.path().is_ident("allow") || meta.path().is_ident("cfg")
@@ -76,8 +75,7 @@ fn filter_meta(meta: &Meta, keep: fn(&Meta) -> bool) -> syn::Result<Option<Meta>
     Ok(keep(&meta).then_some(meta))
 }
 
-/// The function turns into several items and a lint only fires on some of them, an `expect`
-/// would come back unfulfilled on the rest. `allow` takes the same lints and the same reason.
+// A lint may only fire on one generated item, so expect would fail as unfulfilled on the rest.
 fn expect_as_allow(meta: &Meta) -> Meta {
     let mut meta = meta.clone();
 

@@ -35,7 +35,7 @@ async fn main() -> ErMain {
         on_close: |_| println!("application cleanup finished"),
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er(())?;
@@ -43,8 +43,7 @@ async fn main() -> ErMain {
     println!("reply: {}", add(&actors, 2).await);
     println!("reply: {}", add(&actors, 3).await);
 
-    actors.close_now();
-    actors.wait_until_closed().await.into_result().er(())?;
+    actors.close_now().await.into_result().er(())?;
 
     Ok(())
 }

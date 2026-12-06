@@ -102,26 +102,17 @@ impl<S> Control<S> {
         target_feature = "atomics"
     ))]
     pub(crate) fn finish_failed(&self, failure: ErTree<RunErr>, delivery: crate::Delivery) {
-        let failure: OwnerFailure = failure.into();
-        let already_finished = self.inner.status.state.lock(|state| {
-            let mut state = state.borrow_mut();
-            if let Some(completed) = &mut state.completed {
-                match completed {
-                    Ok(()) => *completed = Err(failure.clone()),
-                    Err(_) => state.diagnostics.push(failure.clone()),
-                }
-                state.returned.push(delivery.clone());
-                true
-            } else {
-                false
-            }
-        });
+        let failure = failure.into();
 
-        if already_finished {
-            self.inner.status.changed.notify();
-        } else {
-            self.inner.finish(Err(failure), Some(delivery));
+        // Teardown panics are already recorded, don't unwind before the page monitor retires.
+        #[cfg(feature = "std")]
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.teardown(Err(failure), Some(delivery))
+        })) {
+            crate::panic::dispose_with(payload, |nested| self.inner.status.secondary(nested));
         }
+        #[cfg(not(feature = "std"))]
+        self.inner.teardown(Err(failure), Some(delivery));
     }
 }
 
@@ -134,6 +125,7 @@ pub struct Owner<S> {
     intervals: Vec<Interval>,
     interval_cursor: usize,
     work_cursor: usize,
+    armed: bool,
 }
 
 #[derive(Clone, Copy, Er)]
@@ -180,7 +172,6 @@ struct Inner<S> {
 struct Queue<S> {
     owner: Option<Waker>,
     open: bool,
-    /// Set when shutdown cuts the running call, the owner stops serving and runs `end`.
     cancelled: bool,
     handles: usize,
     ordinary: VecDeque<Message<S>>,
@@ -204,11 +195,9 @@ struct State {
     lost: Option<crate::Delivery>,
     refused: Option<crate::Delivery>,
     cut_call: bool,
-    /// `end` ran out of its grace and got dropped.
     ran_out: bool,
     init: crate::InitState,
     cleanup_completed: bool,
-    /// The group lives on one thread or core, it says so here once it starts closing.
     group_stopped: bool,
     closing: bool,
     finishing: bool,
@@ -217,6 +206,8 @@ struct State {
     diagnostics: Vec<OwnerFailure>,
     #[cfg(feature = "std")]
     pending_drops: Option<Vec<OwnerFailure>>,
+    #[cfg(feature = "std")]
+    saved: Option<OwnerFailure>,
     #[cfg(feature = "std")]
     phase: Option<Activity>,
     cleanup_failure: Option<OwnerFailure>,

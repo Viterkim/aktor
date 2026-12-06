@@ -15,7 +15,6 @@ mod outputs;
 mod presets;
 mod signatures;
 
-/// The handles and the group that owns the actors, keep the group around while calling.
 fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
     actors: Actors,
 ) -> (Actors::Handles, AktorStarted<Actors::Handles>)
@@ -27,7 +26,7 @@ where
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(5),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
 
@@ -38,7 +37,6 @@ where
     }
 }
 
-/// An actor holding `state` on its own thread, for calling through a handle.
 fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorStarted<Aktor<S>>) {
     start(AktorNew {
         name: "test".into(),
@@ -64,7 +62,7 @@ async fn startup_context() {
             },
             grace: AktorGrace {
                 duration: core::time::Duration::from_secs(1),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
             on_close: |_| {},
         });

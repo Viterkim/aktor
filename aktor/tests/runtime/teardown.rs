@@ -1,5 +1,4 @@
 use super::*;
-use aktor::setup::closures::AktorIntervalLogic;
 use er::*;
 use std::panic::AssertUnwindSafe;
 use std::sync::{
@@ -20,21 +19,16 @@ impl Drop for Broken {
 fn teardown() -> ErTest {
     let Ok(mode) = std::env::var("AKTOR_TEST_CASE") else {
         for mode in [
-            "local queue",
-            "local hooks",
             "cross queue",
             "cross hooks",
-            "local cancelled",
             "cross cancelled",
             "task queue",
             "task hooks",
             "task before",
             "thread unpolled",
             "task latest before",
-            "local intervals",
             "cross intervals",
             "task intervals",
-            "local setup",
             "cross setup",
         ] {
             let output = support::run_test("teardown::teardown", mode);
@@ -56,11 +50,6 @@ fn teardown() -> ErTest {
 
     runtime.block_on(async {
         let count = Arc::new(AtomicUsize::new(0));
-        let operation = operation::Operation {
-            name: "primary",
-            caller: std::panic::Location::caller(),
-        };
-
         if mode == "thread unpolled" {
             let (handle, app) = thread_actor((), 1).await;
             let primary = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -70,124 +59,11 @@ fn teardown() -> ErTest {
             .unwrap_err();
 
             assert_eq!(primary.downcast_ref::<&str>(), Some(&"caller failed"));
-            app.close_now();
-            app.wait_until_closed().await;
+            app.close_now().await;
             return ErTest::Ok(());
         }
 
-        if mode.starts_with("local") {
-            let (handle, mut owner) = local::channel::<(), (), ()>(3).unwrap();
-
-            if mode.ends_with("queue") {
-                local::Request::new(
-                    &handle,
-                    operation,
-                    async |_: &mut (), ()| panic!("primary operation"),
-                    (),
-                )
-                .cast()
-                .await
-                .unwrap();
-
-                for _ in 0..2 {
-                    local::Request::new(
-                        &handle,
-                        operation,
-                        async |_: &mut (), _: Broken| {},
-                        Broken(count.clone()),
-                    )
-                    .cast()
-                    .await
-                    .unwrap();
-                }
-            } else if mode.ends_with("intervals") {
-                for _ in 0..2 {
-                    let capture = Broken(count.clone());
-                    let callback: Box<dyn AktorIntervalLogic<()>> = (async move |_: &mut ()| {
-                        std::hint::black_box(&capture);
-                    })
-                    .into();
-
-                    owner
-                        .hooks
-                        .intervals
-                        .push(std::rc::Rc::new(std::cell::RefCell::new(Some(callback))));
-                }
-
-                drop(handle.shutdown());
-            } else {
-                let before = Broken(count.clone());
-                let after = Broken(count.clone());
-
-                owner.hooks.before_each = Some(Box::new(move |_, _| {
-                    std::hint::black_box(&before);
-                }));
-                owner.hooks.after_each = Some(Box::new(move |_, _| {
-                    std::hint::black_box(&after);
-                }));
-                drop(handle.shutdown());
-            }
-
-            let completion = owner.completion();
-
-            if mode.ends_with("cancelled") {
-                let payload =
-                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(owner))).unwrap_err();
-                assert_eq!(
-                    payload.downcast_ref::<&str>(),
-                    Some(&"independent destructor")
-                );
-
-                let (error, report) = er_assert_err!((&completion).await);
-                assert!(
-                    matches!(&*error.cause, local::OwnerError::Cancelled),
-                    "{report}"
-                );
-                assert_eq!(count.load(Ordering::SeqCst), 2);
-                return ErTest::Ok(());
-            }
-
-            if mode.ends_with("setup") {
-                let result = owner
-                    .run_with(async || Err(((), "primary setup".into())), async |_| Ok(()))
-                    .await;
-
-                assert!(er_assert_err!(result).1.contains("primary setup"));
-                let (error, report) = er_assert_err!((&completion).await);
-                assert!(matches!(&*error.cause, local::OwnerError::Setup(())));
-                assert!(report.contains("primary setup"));
-                assert_eq!(count.load(Ordering::SeqCst), 2);
-                return ErTest::Ok(());
-            }
-
-            let queued = mode.ends_with("queue");
-            let dropped = count.clone();
-            let payload = er_assert_err!(
-                AssertUnwindSafe(owner.run((), async move |_| {
-                    if queued {
-                        assert_eq!(dropped.load(Ordering::SeqCst), 2);
-                    }
-
-                    Ok(())
-                }))
-                .catch_unwind()
-                .await
-            );
-
-            assert_eq!(
-                payload.downcast_ref::<&str>(),
-                Some(&if mode.ends_with("queue") {
-                    "primary operation"
-                } else {
-                    "independent destructor"
-                })
-            );
-            let (error, report) = er_assert_err!((&completion).await);
-            assert!(
-                matches!(&*error.cause, local::OwnerError::Runner),
-                "{report}"
-            );
-        } else if mode.starts_with("cross") {
+        if mode.starts_with("cross") {
             let (handle, mut owner) = cross_core::channel::<()>(3).unwrap();
 
             if mode.ends_with("queue") {
@@ -204,12 +80,12 @@ fn teardown() -> ErTest {
 
                 for _ in 0..2 {
                     let capture = Broken(count.clone());
-                    let callback: Box<dyn AktorIntervalLogic<()>> = (async move |_: &mut ()| {
-                        std::hint::black_box(&capture);
-                    })
-                    .into();
-
-                    intervals.push(AktorInterval::new(Duration::from_secs(60), callback));
+                    intervals.push(AktorInterval::new(
+                        Duration::from_secs(60),
+                        async move |_: &mut ()| {
+                            std::hint::black_box(&capture);
+                        },
+                    ));
                 }
 
                 owner.set_intervals(intervals);
@@ -335,7 +211,7 @@ fn teardown() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             });
             let (actors, _) = actors.await.unwrap();

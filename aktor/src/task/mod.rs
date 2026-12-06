@@ -53,12 +53,7 @@ pub struct AktorTaskState<S> {
     guard: OwnedMutexGuard<Option<S>>,
 }
 
-/// A task actor's state. A call takes it out as a lease and the next one gets it back.
-///
-/// The lease only exists because "the future of `async fn(&mut S, I)` is `Send` for every borrow"
-/// can't be written down without return type notation. A future that owns its lease is one type
-/// the compiler can check. Once return type notation is stable, task calls can run against
-/// `&mut S` like thread calls and this goes.
+/// Leased state for a task actor. Exists until Rust stabilizes return type notation so task calls can borrow `&mut S`.
 pub struct Leased<S> {
     owner: Arc<Mutex<Option<S>>>,
     lease: Option<AktorTaskState<S>>,
@@ -111,8 +106,6 @@ pin_project! {
     }
 }
 
-/// An interval's turn. It gets the lease, and the after hook takes the state back once the
-/// interval let go of it.
 struct IntervalJob<S> {
     run: Arc<parking_lot::Mutex<alloc::boxed::Box<dyn hooks::AktorTaskInterval<S> + Send>>>,
     future: Option<AktorTaskFuture<'static, ()>>,

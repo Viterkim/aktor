@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::setup::arguments::LocalStart;
 use crate::{
     AktorGroup, AktorStuck, OwnerExit, OwnerOutcome, cross_core,
@@ -8,6 +9,7 @@ use crate::{
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 use tokio::sync::oneshot;
+use wasm_bindgen::{JsValue, closure::Closure};
 
 #[derive(Er)]
 enum BrowserThreadErr {
@@ -195,8 +197,8 @@ where
                                     let error = crate::AktorCleanupError
                                         .er_save("cleanup", failure.report)
                                         .er_share();
-                                    let primary = owner_kill.fail(
-                                        er_new!(
+                                    let primary =
+                                        owner_kill.fail(AktorFailureInput::from_tree(er_new!(
                                             crate::AktorFailureSource::Actor {
                                                 name: label.clone(),
                                                 id: (),
@@ -204,9 +206,7 @@ where
                                                 phase: crate::AktorPhase::End,
                                             },
                                             error.clone()
-                                        )
-                                        .into(),
-                                    );
+                                        )));
                                     Err(er_new!(cross_core::RunErr::new(primary), error))
                                 }
                             })
@@ -225,7 +225,44 @@ where
                 }
             })
         }));
-        let thread = match Thread::start(&setup.kind.program, job) {
+        let control = handle.control();
+        let startup_failure = Rc::new(RefCell::new(None));
+        let monitor_startup = startup_failure.clone();
+        let failed = control.clone();
+        let monitor_kill = kill.clone();
+        let label = name.clone();
+
+        let record = Rc::new(move |error: ErSharedTree<BrowserThreadErr>, phase| {
+            let initialized = failed.completion().initialized();
+            let failure = AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::Actor {
+                    id: (),
+                    name: label.clone(),
+                    kind,
+                    phase,
+                },
+                error.clone()
+            ));
+
+            if !initialized && monitor_startup.borrow().is_none() {
+                *monitor_startup.borrow_mut() = Some(error.clone());
+            }
+            let receipt = monitor_kill.record_failure(failure, !initialized, |_| {});
+
+            failed.finish_failed(
+                er_new!(crate::cross_core::RunErr::new(receipt.0), error),
+                receipt,
+            );
+        });
+
+        let seen = record.clone();
+        let phase = control.clone();
+        let on_error = Closure::<dyn FnMut(JsValue)>::new(move |error| {
+            let error = BrowserThreadErr::exited(crate::js::JsData::from(error)).er_share();
+            seen(error, phase.completion().interrupted_phase());
+        });
+
+        let thread = match Thread::start(&setup.kind.program, job, &on_error) {
             Ok(thread) => Rc::new(thread),
             Err(error) => {
                 threads::remove(job);
@@ -237,20 +274,16 @@ where
             }
         };
 
-        let bootstrap_cancelled = Rc::new(Cell::new(false));
-        let cancelled_bootstrap = bootstrap_cancelled.clone();
-        let stopping_bootstrap = bootstrap_cancelled.clone();
-        let control = handle.control();
+        let taken_back = Rc::new(Cell::new(false));
+        let cancelled_start = taken_back.clone();
+        let killed_start = taken_back.clone();
+        let refused_start = taken_back.clone();
         let shutdown = control.clone();
         let killing = stuck == AktorStuck::Kill;
         let cancelling_calls = control.clone();
-        let failed = control;
-        let startup_failure = Rc::new(RefCell::new(None));
-        let monitor_startup = startup_failure.clone();
+        let ended = control;
         let (finished, result) = oneshot::channel::<(bool, bool)>();
         let monitor = thread.clone();
-        let monitor_kill = kill.clone();
-        let label = name.clone();
 
         let cancel = thread.clone();
         let bootstrap = thread.clone();
@@ -263,8 +296,8 @@ where
                 stuck,
             },
             Box::new(move || {
-                if threads::remove(job) {
-                    stopping_bootstrap.set(true);
+                if threads::take_back(job) {
+                    cancelled_start.set(true);
                     bootstrap.cancel();
                 }
 
@@ -278,7 +311,9 @@ where
             // Aborting the job doesn't stop the thread right away, so it isn't gone for sure.
             killing.then(|| {
                 Box::new(move || {
-                    threads::remove(job);
+                    if threads::take_back(job) {
+                        killed_start.set(true);
+                    }
                     cancel.cancel();
                     false
                 }) as Box<dyn FnOnce() -> bool>
@@ -292,8 +327,10 @@ where
                         outcome
                     }
                     Err(error) => {
-                        observer
-                            .fail(er_new!(crate::AktorFailureSource::GroupDriver, error).into());
+                        observer.fail(AktorFailureInput::from_tree(er_new!(
+                            crate::AktorFailureSource::GroupDriver,
+                            error
+                        )));
                         (false, false)
                     }
                 };
@@ -315,67 +352,34 @@ where
         );
 
         wasm_bindgen_futures::spawn_local(async move {
-            let error =
-                monitor.wait().await.err().map(|error| {
-                    BrowserThreadErr::exited(crate::js::JsData::from(error)).er_share()
-                });
-            let never_entered = threads::remove(job) || cancelled_bootstrap.get();
+            let outcome = monitor.wait().await;
+            drop(on_error);
+            let never_entered = threads::remove(job) || taken_back.get();
 
-            if let Some(error) = error.filter(|_| !cancelled_bootstrap.get()) {
-                let initialized = failed.completion().initialized();
-                let failure = er_new!(
-                    crate::AktorFailureSource::Actor {
-                        id: (),
-                        name: label.clone(),
-                        kind,
-                        phase: failed.completion().interrupted_phase(),
-                    },
-                    error.clone()
-                )
-                .into();
+            let exited = outcome.err();
+            let destroyed = monitor.destruction_error();
+            let clean = exited.is_none() && destroyed.is_none();
 
-                if !initialized {
-                    *monitor_startup.borrow_mut() = Some(error.clone());
-                }
-                let receipt = monitor_kill.record_failure(failure, !initialized, |_| {});
-
-                failed.finish_failed(
-                    er_new!(crate::cross_core::RunErr::new(receipt.0), error),
-                    receipt,
-                );
+            if let Some(error) = exited {
+                let error = BrowserThreadErr::exited(crate::js::JsData::from(error)).er_share();
+                record(error, ended.completion().interrupted_phase());
+            }
+            if let Some(error) = destroyed {
+                let error = BrowserThreadErr::destroy(crate::js::JsData::from(error)).er_share();
+                record(error, crate::AktorPhase::Drop);
+            }
+            if clean {
+                ended.completion().succeed();
             }
 
-            if let Some(error) = monitor.destruction_error() {
-                let report = BrowserThreadErr::destroy(crate::js::JsData::from(error)).er_share();
-                let receipt = monitor_kill.record_failure(
-                    er_new!(
-                        crate::AktorFailureSource::Actor {
-                            id: (),
-                            name: label,
-                            kind,
-                            phase: crate::AktorPhase::Drop,
-                        },
-                        report.clone()
-                    )
-                    .into(),
-                    false,
-                    |_| {},
-                );
-                if !failed.completion().initialized() && monitor_startup.borrow().is_none() {
-                    *monitor_startup.borrow_mut() = Some(report.clone());
-                }
-                failed.finish_failed(
-                    er_new!(crate::cross_core::RunErr::new(receipt.0), report),
-                    receipt,
-                );
-            }
             // The group may already have reported the missing retirement.
             let _ = finished.send((monitor.retirement_received(), never_entered));
         });
 
         if let Err(error) = registered {
-            bootstrap_cancelled.set(true);
-            threads::remove(job);
+            if threads::take_back(job) {
+                refused_start.set(true);
+            }
             thread.cancel();
             return Err(er_new!(LaunchError::new(error.top.start_reason()), error));
         }
@@ -393,7 +397,6 @@ where
         let ending = thread.clone();
         let watch_kill = kill.clone();
 
-        // An actor that ends closes its group too, so the watcher ends with either.
         wasm_bindgen_futures::spawn_local(async move {
             let stopping = core::pin::pin!(watch_kill.wait_stopping());
             let ended = core::pin::pin!(ending.wait());

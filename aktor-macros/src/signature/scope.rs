@@ -3,9 +3,7 @@ use syn::{
     visit_mut::{self, VisitMut},
 };
 
-/// The same visibility seen from inside the generated module. A plain `pub` in there claims
-/// more than a private function has, and the compiler then refuses private traits in the
-/// types that item mentions.
+// Plain pub inside the generated module breaks private traits in a private fn's signature.
 pub fn nested_visibility(visibility: &syn::Visibility) -> syn::Visibility {
     match visibility {
         syn::Visibility::Public(_) => visibility.clone(),

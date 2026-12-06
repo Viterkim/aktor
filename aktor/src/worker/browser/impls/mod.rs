@@ -64,7 +64,6 @@ impl<W: AktorWorkerContract> Worker<W> {
         }
     }
 
-    /// Whether the worker is executing a call.
     #[cfg(feature = "testing")]
     pub fn executing(&self) -> bool {
         self.inner.executing.get()
@@ -117,7 +116,6 @@ where
     }
 }
 
-/// Supervision can observe shutdown while the group holds the worker through retirement.
 pub(crate) struct WorkerControl<E> {
     inner: Rc<Inner>,
     data: PhantomData<fn() -> E>,

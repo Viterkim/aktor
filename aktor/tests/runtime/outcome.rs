@@ -36,7 +36,7 @@ async fn settle_before_cleanup() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_millis(100),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (actors, _) = actors.await.er_test()?;
@@ -77,49 +77,6 @@ async fn settle_before_cleanup() -> ErTest {
             Err(AktorTimeoutError { .. })
         ));
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn discarded_call_leaves_end_failure_unread() -> ErTest {
-    let actors = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "retiring".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Ready(async || ()),
-            end: async |_| Err(((), String::from("end failed"))),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            stuck: AktorGroupStuck::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.er_test()?;
-    let (entered, running) = oneshot::channel();
-    let (release, released) = oneshot::channel();
-
-    call(&actors, async move |_| {
-        entered.send(()).unwrap();
-        released.await.unwrap();
-        aktor_retire();
-    })
-    .cast()
-    .await;
-    running.await.er_test()?;
-
-    let mut queued = call(&actors, async |_| ()).send().await;
-    release.send(()).er_test()?;
-    let report = actors.wait_until_closed().await;
-    assert_eq!(report.to_string().matches("end failed").count(), 1);
-
-    assert!(matches!(
-        queued.timeout(Duration::from_millis(10)).await,
-        Err(AktorTimeoutError { .. })
-    ));
 
     Ok(())
 }

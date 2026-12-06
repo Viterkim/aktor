@@ -19,8 +19,7 @@ impl<T, I, R, L> Call<T, I, R, L> {
     }
 
     /// Send this input, then keep updating the session.
-    // The session types are named as generics, not `L::Sender`, so an unmarked function gets
-    // `Factory`'s message instead of "method exists but its trait bounds were not satisfied".
+    // Naming Sender and Results as generics makes unmarked functions show Factory's error message.
     pub fn latest<Sender, Results>(self) -> (Sender, Results)
     where
         L: Factory<T, I, Sender = Sender, Results = Results>,
@@ -57,6 +56,7 @@ impl<T, I, R, L> Call<T, I, R, L> {
         self.into_request().timeout(duration)
     }
 
+    #[cfg(feature = "remote")]
     pub fn retry(self, options: R::Options) -> Retried<T, I, R, L>
     where
         R: RetryRequest,

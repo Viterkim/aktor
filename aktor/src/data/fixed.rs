@@ -1,8 +1,6 @@
 use super::{DataError, Reader, Writer};
 use alloc::vec::Vec;
 
-/// Little endian values back to back, behind their length in bytes. On a little endian machine
-/// that's the slice's own memory.
 pub fn encode_slice<T: bytemuck::NoUninit, const N: usize>(
     values: &[T],
     writer: &mut Writer,
@@ -37,8 +35,7 @@ pub fn decode_vec<T, const N: usize>(
     Ok(collect(values, value))
 }
 
-/// On its own, LLVM sees the plain copy and hands it to memcpy. Inlined next to the reader it
-/// wrote its own 16 byte loop, about a fifth slower on a misaligned 32 KB vector.
+// Kept out of line so LLVM lowers this to memcpy, inlining it was about 20% slower on misaligned slices.
 #[inline(never)]
 fn collect<T, const N: usize>(values: &[[u8; N]], value: impl Fn([u8; N]) -> T) -> Vec<T> {
     values.iter().map(|bytes| value(*bytes)).collect()

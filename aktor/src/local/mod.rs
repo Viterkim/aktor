@@ -1,5 +1,3 @@
-pub use crate::delivery::AktorDeliveryError;
-
 pub use crate::AktorShutdownReport;
 pub mod clock;
 pub mod hooks;
@@ -13,6 +11,10 @@ mod group;
 mod impls;
 mod jobs;
 mod latest;
+#[cfg(aktor_browser_local)]
+pub(crate) use jobs::JobFrom;
+#[cfg(feature = "std")]
+pub(crate) use jobs::Jobs;
 pub use jobs::LocalJob;
 mod opaque_dispatch;
 mod request;
@@ -24,18 +26,9 @@ pub use group::AktorGroup;
 pub(crate) use group::AktorKillSwitch;
 #[cfg(feature = "embassy_cross_core")]
 pub(crate) use group::OwnerStatus;
-pub use impls::channel;
+pub(crate) use impls::channel;
 pub(crate) use impls::closed_channel;
-/// Drive a custom local inbox until its mailbox closes.
 pub use impls::runner::serve;
-#[cfg(all(
-    feature = "browser_local",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub(crate) use impls::runner::serve_browser;
-/// Drive a custom inbox using its host clock.
-pub use impls::runner::serve_on;
 pub use impls::runner::{AktorCustomCall, AktorInbox};
 pub use latest::{LatestResults, LatestSender};
 pub use request::{RequestCast, RequestSend};
@@ -61,70 +54,66 @@ use event::Event;
 pub(crate) use signal::StopSignal;
 
 /// A local handle. The queue and state stay on the executor where the owner runs.
-pub struct Handle<
-    S,
-    Role = (),
-    Clock = (),
-    End = core::convert::Infallible,
-    Member = crate::ActorId,
-> {
+pub struct Handle<S, Role = (), Clock = (), Member = crate::ActorId> {
     membership: Member,
     inner: Rc<Inner<S>>,
-    result: OwnerResult<End>,
+    result: OwnerResult,
     role: PhantomData<fn() -> (Role, Clock)>,
 }
 
-pub struct WeakHandle<
-    S,
-    Role = (),
-    Clock = (),
-    End = core::convert::Infallible,
-    Member = crate::ActorId,
-> {
+#[cfg(any(
+    all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+    aktor_browser_local
+))]
+pub(crate) struct WeakHandle<S, Role = (), Clock = (), Member = crate::ActorId> {
     membership: Member,
     inner: Weak<Inner<S>>,
-    result: Weak<Published<End>>,
+    result: Weak<Published>,
     role: PhantomData<fn() -> (Role, Clock)>,
 }
 
-/// Move this into one application task and await run or run_with there.
-/// Keep a completion first if you want the original typed failure data.
-/// The standalone local mailbox owner. Its host drives the mailbox future.
-pub struct Owner<S, E = core::convert::Infallible> {
+pub(crate) struct Owner<S> {
     pub hooks: hooks::CallHooks<S>,
-    inner: Rc<OwnerState<S, E>>,
+    #[cfg(aktor_browser_local)]
+    pub page: bool,
+    inner: Rc<OwnerState<S>>,
 }
 
-/// The result of a standalone local owner, including its cleanup.
-pub struct Completion<E> {
+pub(crate) struct Completion {
     inner: Rc<Completed>,
-    result: OwnerResult<E>,
+    result: OwnerResult,
 }
 
 #[must_use = "await the request, or explicitly send or cast it"]
-pub struct Request<'a, S, O, Role = (), Clock = (), End = core::convert::Infallible> {
+pub struct Request<'a, S, O, Role = (), Clock = ()> {
     inner: &'a Inner<S>,
-    role: PhantomData<fn() -> (Role, End)>,
+    role: PhantomData<fn() -> Role>,
     operation: Operation,
     call: Option<Box<dyn request::Prepared<S, O>>>,
     reply: Option<Reply<O, Clock>>,
     space: Option<event::Listener<'a>>,
     submitted: bool,
+    dead: Dead,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct Reply<O, Clock = ()> {
     clock: PhantomData<fn() -> Clock>,
-    taken: bool,
     answer: Rc<Answer<O>>,
+    dead: Dead,
 }
 
-/// A standalone local mailbox and the owner its host drives.
-pub type Channel<S, E = core::convert::Infallible, Clock = ()> =
-    (Handle<S, (), Clock, E, ()>, Owner<S, E>);
+// Detecting unanswered calls inside a runner needs `turn`, which needs std.
+#[cfg(feature = "std")]
+type Dead = crate::turn::DeadCall;
+#[cfg(not(feature = "std"))]
+#[derive(Default)]
+struct Dead;
+
+pub(crate) type Channel<S, Clock = ()> = (Handle<S, (), Clock, ()>, Owner<S>);
 
 #[derive(Er)]
-pub enum OwnerError<E = ()> {
+pub(crate) enum OwnerError<E = ()> {
     Setup(#[er(fmt_skip)] E),
     SetupDiagnostic { id: crate::FailureId },
     SetupPanic,
@@ -134,37 +123,28 @@ pub enum OwnerError<E = ()> {
     Cancelled,
 }
 
-#[derive(Er)]
-pub enum RunnerError {
-    Failed,
-    StoppedBeforeDraining,
-    DiscardedCall,
-}
-
 type OwnerFailure = crate::report::Stored<OwnerError>;
 type Observed<E> = (Rc<OwnerError<E>>, OwnerFailure);
 
-/// The original local lifecycle error, shared between typed observers.
 #[derive(Er)]
-#[non_exhaustive]
-pub struct SharedOwnerError<E> {
+pub(crate) struct SharedOwnerError {
     #[er(source)]
-    pub cause: Rc<OwnerError<E>>,
-    pub later: alloc::vec::Vec<Rc<OwnerError<E>>>,
+    pub cause: Rc<OwnerError>,
+    pub later: alloc::vec::Vec<Rc<OwnerError>>,
 }
 
-struct Published<E> {
-    outcome: RefCell<Option<Result<(), Observed<E>>>>,
-    later: RefCell<alloc::vec::Vec<Rc<OwnerError<E>>>>,
+struct Published {
+    outcome: RefCell<Option<Result<(), Observed<()>>>>,
+    later: RefCell<alloc::vec::Vec<Rc<OwnerError>>>,
 }
 
-type OwnerResult<E> = Rc<Published<E>>;
+type OwnerResult = Rc<Published>;
 
-struct OwnerState<S, E> {
+struct OwnerState<S> {
     mailbox: Rc<Inner<S>>,
-    result: OwnerResult<E>,
+    result: OwnerResult,
 }
-impl<S, E> core::ops::Deref for OwnerState<S, E> {
+impl<S> core::ops::Deref for OwnerState<S> {
     type Target = Inner<S>;
 
     fn deref(&self) -> &Self::Target {
@@ -178,38 +158,36 @@ struct Inner<S> {
     prefer_service: Cell<bool>,
     sessions: RefCell<alloc::vec::Vec<Weak<dyn Fn() -> bool>>>,
     prune_at: Cell<usize>,
-    open: Cell<bool>,
-    /// Shutdown gave up on the calls, `end` still runs.
     cancelled: Cell<bool>,
     handles: Cell<usize>,
     capacity: usize,
-    jobs: jobs::Jobs,
+    jobs: Rc<jobs::Jobs>,
     owner_waker: RefCell<Option<Waker>>,
     space: Event,
-    closed: Event,
-    completion: Rc<Completed>,
+}
+
+#[cfg(feature = "std")]
+struct Entered<'a, S> {
+    inner: &'a Inner<S>,
+    previous: Option<Rc<jobs::Jobs>>,
 }
 
 struct Completed {
     #[cfg(aktor_host_producer)]
     producer: core::num::NonZeroU128,
     group: RefCell<Option<(Rc<str>, crate::AktorExecution, StopSignal)>>,
-    lost: core::cell::OnceCell<crate::Delivery>,
-    refused: core::cell::OnceCell<crate::Delivery>,
-    returned: RefCell<alloc::vec::Vec<crate::Delivery>>,
+    lost: Cell<bool>,
     init: Cell<crate::InitState>,
     cleanup_completed: Cell<bool>,
     ready: RefCell<Option<Result<(), Observed<()>>>>,
     diagnostics: Rc<RefCell<alloc::vec::Vec<OwnerFailure>>>,
-    /// Shutdown's cancel stopped it while calls were still going.
     cut_call: Cell<bool>,
-    /// `end` used up its grace and got dropped.
     ran_out: Cell<bool>,
     changed: Event,
 }
 
 struct CompletionGuard<'a, S, E> {
-    inner: &'a OwnerState<S, E>,
+    inner: &'a OwnerState<S>,
     failure: Option<Observed<E>>,
     armed: bool,
 }
@@ -244,13 +222,14 @@ struct Answer<O> {
 
 enum AnswerState<O> {
     Waiting(Option<Waker>),
-    Ready(Result<O, Option<crate::Delivery>>),
+    Ready(O),
+    Lost,
+    Taken,
     Abandoned,
-    Consumed,
 }
 
-impl<S, Role, Clock, End, Member> Handle<S, Role, Clock, End, Member> {
-    fn with_membership<T>(&self, membership: T) -> Handle<S, Role, Clock, End, T> {
+impl<S, Role, Clock, Member> Handle<S, Role, Clock, Member> {
+    fn with_membership<T>(&self, membership: T) -> Handle<S, Role, Clock, T> {
         self.inner.handles.set(self.inner.handles.get() + 1);
 
         Handle {

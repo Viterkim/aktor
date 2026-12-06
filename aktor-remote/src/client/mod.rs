@@ -21,7 +21,6 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
-/// Settings for a remote [`Client`].
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
     /// Change this on both sides when a type's wire layout changes.

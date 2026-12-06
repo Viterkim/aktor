@@ -116,7 +116,7 @@ impl DataError {
     #[track_caller]
     pub(super) fn reported(self) -> (Self, String) {
         let tree = crate::report::codec_error(self);
-        let text = crate::report::user_report(tree.er_snapshot());
+        let text = tree.er_report();
         (tree.top, text)
     }
 }
@@ -187,9 +187,7 @@ pub fn encode_slice<T: AktorData>(values: &[T], writer: &mut Writer) -> Result<(
     values.iter().try_for_each(|value| writer.write(value))
 }
 
-// No size hints on purpose. A count reserves room before a single element arrived, and nested
-// collections would each reserve on their own. Growing as charged elements show up keeps the
-// memory budget honest.
+// Don't preallocate from `count`, growing as elements arrive keeps the memory budget honest.
 pub fn decode_vec<T: AktorData>(reader: &mut Reader<'_>, max: usize) -> Result<Vec<T>, DataError> {
     let count = reader.length()?;
     super::within(count, max, "values")?;
@@ -626,8 +624,7 @@ impl AktorData for Box<str> {
     }
 }
 
-// Decoding always owns the text, so any lifetime works and a borrowing message type can
-// decode as its owned self.
+// Any lifetime works because decoding always produces `Cow::Owned`.
 impl AktorData for Cow<'_, str> {
     const INLINE: usize = 24;
     const MEMORY: usize = 0;
@@ -736,7 +733,7 @@ impl<E: AktorData + core::error::Error + 'static> AktorData for ErTree<E> {
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
         writer.write(&self.top)?;
-        writer.write(&crate::report::user_report(self.er_snapshot()))
+        writer.write(&self.er_report())
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {

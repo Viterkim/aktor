@@ -27,23 +27,40 @@ async fn local_results() -> ErTest {
 
     #[cfg(feature = "local")]
     {
-        let (handle, owner) = aktor::local::channel::<Rc<u32>, (), ()>(2).unwrap();
-        let client = async {
-            assert_eq!(*local_value(&handle, Rc::new(5)).await.unwrap(), 90);
-            assert_eq!(*opaque_local_value(&handle).await.unwrap(), 85);
+        let executor = tokio::task::LocalSet::new();
+        executor
+            .run_until(async {
+                let (app, _) = aktor_start(AktorSetup {
+                    actors: AktorNew {
+                        name: "local results".into(),
+                        kind: AktorKind::TokioLocal {
+                            executor: &executor,
+                        },
+                        start: AktorStart::Ready(async move || value),
+                        end: (),
+                        hooks: AktorHooks::NONE,
+                        capacity: 2,
+                    },
+                    on_close: |_| {},
+                    grace: aktor::AktorGrace {
+                        duration: std::time::Duration::from_secs(1),
+                        process: aktor::AktorProcess::KeepRunning,
+                    },
+                })
+                .await
+                .er_test()?;
+                assert_eq!(*local_value(&*app, Rc::new(5)).await, 90);
+                assert_eq!(*opaque_local_value(&*app).await, 85);
 
-            let (sender, mut results) = local_value::latest(&handle);
+                let (sender, mut results) = local_value::latest(&*app);
 
-            sender.send(Rc::new(10));
-            assert_eq!(*results.next().await.unwrap().unwrap(), 95);
-            drop(sender);
-            drop(results);
-            handle.shutdown();
-        };
-
-        let (result, ()) = tokio::join!(owner.run(value, async |_| Ok(())), client);
-
-        result.er_test()?;
+                sender.send(Rc::new(10));
+                assert_eq!(*results.next().await.unwrap(), 95);
+                drop(sender);
+                drop(results);
+                app.close_now().await.into_result().er_test()
+            })
+            .await?;
     }
 
     Ok(())
@@ -188,8 +205,7 @@ async fn replies() -> ErTest {
     assert_eq!(nested_inputs.await.collect::<Vec<_>>(), [15]);
     assert_eq!(named.await.collect::<Vec<_>>(), [0, 1, 2]);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -241,7 +257,7 @@ async fn runner_calls() -> ErTest {
     }
 
     let (release, wait) = tokio::sync::oneshot::channel();
-    let mut reply = overwrite(&runner, 9u8, wait).send().await.er_test()?;
+    let mut reply = overwrite(&runner, 9u8, wait).send().await;
     assert!(reply.timeout(Duration::ZERO).await.is_err());
     release.send(()).unwrap();
     assert_eq!(reply.await.er_test()?, 9);
@@ -263,8 +279,7 @@ async fn runner_calls() -> ErTest {
         Ok(Err(AktorRunnerEnded))
     ));
 
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()?;
+    app.close_now().await.into_result().er_test()?;
     Ok(())
 }
 
@@ -295,7 +310,6 @@ async fn role_work() -> ErTest {
 
     let _: &AktorRunnerHandle<Aktor<(), Reader>> = &runner;
     assert_eq!(runner.result().await.er_test()?, Ok(7));
-    app.close_now();
-    app.wait_until_closed().await.into_result().er_test()?;
+    app.close_now().await.into_result().er_test()?;
     Ok(())
 }

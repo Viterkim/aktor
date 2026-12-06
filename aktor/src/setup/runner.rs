@@ -7,6 +7,10 @@ macro_rules! runner_targets {
 }
 
 mod impls;
+#[cfg(any(
+    aktor_dedicated,
+    all(feature = "wasm_browser_workers", target_family = "wasm")
+))]
 mod latest;
 
 use super::{
@@ -14,9 +18,8 @@ use super::{
     group::Launch,
     membership::{Membership, Product, Token},
 };
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
 use crate::dispatch::Transport;
-#[cfg(not(target_family = "wasm"))]
 use crate::dispatch::{CallOutput, ReadCall, ReadOpaque, WriteCall, WriteOpaque};
 use crate::{
     AktorGroup, AktorKillSwitch, AktorShutdownReport, AktorStartError,
@@ -52,12 +55,21 @@ pub struct AktorRunnerOwner<H: RunnerMember> {
     calls: H::Calls,
 }
 
+#[cfg(not(target_family = "wasm"))]
 type TakeProduct<P> = Box<dyn FnOnce() -> Option<P> + Send>;
+#[cfg(not(target_family = "wasm"))]
+type Waiting<T> = super::AktorThreadFuture<T>;
 
-/// Owned future returned by [`AktorRunner::result`] that resolves when the runner's work finishes.
+// A page runner stays on its thread, what it hands back can hold `JsValue`s.
+#[cfg(target_family = "wasm")]
+type TakeProduct<P> = Box<dyn FnOnce() -> Option<P>>;
+#[cfg(target_family = "wasm")]
+type Waiting<T> = Pin<Box<dyn Future<Output = T>>>;
+
+/// Waits for the runner's work to finish and gives back its output.
 #[must_use]
 pub struct AktorRunnerResult<P> {
-    future: super::AktorThreadFuture<Result<P, AktorRunnerEnded>>,
+    future: super::Exclusive<Waiting<Result<P, AktorRunnerEnded>>>,
 }
 
 struct Lifetime {
@@ -85,20 +97,23 @@ impl<H: RunnerMember> Deref for AktorRunnerOwner<H> {
 }
 
 impl<H: RunnerMember> AktorRunnerOwner<H> {
-    pub fn close_now(&self) {
+    /// Starts closing now and returns the wait for the runner's report.
+    pub fn close_now(&self) -> super::AktorClosed {
         self.lifetime.kill.stop_with(crate::StopCause::Requested);
+        self.wait_until_closed()
     }
 
     pub fn wait_until_closed(&self) -> super::AktorClosed {
         super::AktorClosed {
-            future: Box::pin(self.lifetime.kill.wait_until_closed()),
+            future: super::Exclusive::new(Box::pin(self.lifetime.kill.wait_until_closed())),
         }
     }
 }
 
 impl<H: RunnerMember, P> AktorRunner<H, P> {
-    pub fn close_now(&self) {
-        self.owner.close_now();
+    /// Starts closing now and returns the wait for the runner's report.
+    pub fn close_now(&self) -> super::AktorClosed {
+        self.owner.close_now()
     }
 
     pub fn wait_until_closed(&self) -> super::AktorClosed {
@@ -127,10 +142,10 @@ impl<H: RunnerMember, P> AktorRunner<H, P> {
 
         let closed = self.owner.lifetime.kill.wait_until_closed();
         AktorRunnerResult {
-            future: Box::pin(async move {
+            future: super::Exclusive::new(Box::pin(async move {
                 closed.await;
                 product().ok_or(AktorRunnerEnded)
-            }),
+            })),
         }
     }
 }
@@ -160,7 +175,7 @@ pub trait RunnerMember: Membership {
 }
 
 macro_rules! actor {
-    ($state:ident, $handle:ty, $($bound:tt)*) => {
+    ($handle:ty, $($bound:tt)*) => {
         impl<$($bound)*> RunnerMember for $handle {
             type Actor = Self;
         }
@@ -176,17 +191,22 @@ macro_rules! actor {
 }
 
 #[cfg(not(target_family = "wasm"))]
-actor!(S, crate::Aktor<S, Role>, S, Role);
+actor!(crate::Aktor<S, Role>, S, Role);
 #[cfg(all(feature = "testing", not(target_family = "wasm")))]
-actor!(S, crate::testing::Mock<S, Role>, S, Role);
+actor!(crate::testing::Mock<S, Role>, S, Role);
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-actor!(S, crate::AktorTask<S, Role>, S, Role);
+actor!(crate::AktorTask<S, Role>, S, Role);
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
     target_os = "unknown"
 ))]
-actor!(C, crate::worker::Worker<C>, C: crate::AktorWorkerContract);
+actor!(crate::worker::Worker<C>, C: crate::AktorWorkerContract);
+#[cfg(aktor_browser_local)]
+actor!(
+    crate::local::Handle<S, Role, crate::local::clock::Browser>,
+    S: 'static, Role
+);
 
 impl RunnerMember for () {
     type Actor = ();
@@ -257,10 +277,10 @@ impl<A, Path> AktorRunnerActors<Path> for A where
 {
 }
 
-/// Configuration passed to [`aktor_run`].
 pub struct AktorRunnerSetup<A, F: FnOnce(AktorShutdownReport) -> O, O = ()> {
     pub actors: A,
     pub on_close: F,
+    /// How long each member gets to finish calls, jobs and `end`, like main's.
     pub grace: core::time::Duration,
 }
 
@@ -272,7 +292,7 @@ type Running<H, O, E> = Result<
     (AktorStartError<E>, String),
 >;
 
-/// The startup of a runner launched by [`aktor_run`].
+/// Await this to get the started runner. Dropping it starts shutdown.
 #[must_use]
 pub struct AktorRunnerStarting<S: Member<Group = AktorGroup>> {
     start: AktorStarting<S>,
@@ -295,7 +315,7 @@ where
         #[cfg(not(target_family = "wasm"))]
         crate::AktorGrace {
             duration: setup.grace,
-            stuck: crate::AktorGroupStuck::KeepRunning,
+            process: crate::AktorProcess::KeepRunning,
         },
         #[cfg(target_family = "wasm")]
         setup.grace,
@@ -338,7 +358,7 @@ pub struct Request<R>(R);
 pin_project_lite::pin_project! {
     pub struct Answer<F> {
         #[pin]
-        future: F,
+        future: Option<F>,
     }
 }
 
@@ -348,17 +368,20 @@ impl<R: IntoFuture> IntoFuture for Request<R> {
 
     fn into_future(self) -> Self::IntoFuture {
         Answer {
-            future: self.0.into_future(),
+            future: Some(self.0.into_future()),
         }
     }
 }
 
+// A call into a member that's gone never answers, the turn sees it waiting on a dead call.
 impl<F: Future> Future for Answer<F> {
     type Output = Result<F::Output, AktorRunnerEnded>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        crate::turn::poll_answer(|| self.project().future.poll(cx))
-            .map(|value| value.ok_or(AktorRunnerEnded))
+        let Some(future) = self.project().future.as_pin_mut() else {
+            return Poll::Ready(Err(AktorRunnerEnded));
+        };
+        crate::turn::poll_answer(|| future.poll(cx)).map(|value| value.ok_or(AktorRunnerEnded))
     }
 }
 
@@ -369,7 +392,10 @@ fn timed<F>(future: F, duration: core::time::Duration) -> crate::AktorTimeout<F>
     crate::AktorTimeout::browser(future, duration)
 }
 
-impl<R: crate::call::TimeoutRequest + IntoFuture> crate::call::TimeoutRequest for Request<R> {
+impl<R> crate::call::TimeoutRequest for Request<R>
+where
+    R: crate::call::TimeoutRequest + IntoFuture,
+{
     type Timed = crate::AktorTimeout<Answer<R::IntoFuture>>;
 
     fn timeout(self, duration: core::time::Duration) -> Self::Timed {
@@ -389,7 +415,7 @@ impl<R: crate::call::CastRequest> crate::call::CastRequest for Request<R> {
 
     fn cast(self) -> Self::Cast {
         Answer {
-            future: self.0.cast(),
+            future: Some(self.0.cast()),
         }
     }
 }
@@ -401,44 +427,53 @@ pin_project_lite::pin_project! {
     }
 }
 
-impl<F: Future<Output: Future>> Future for Sending<F> {
-    type Output = Result<Answer<F::Output>, AktorRunnerEnded>;
+// One "ended" layer: a runner closed at admission hands back an answer that's already ended.
+impl<F: Future> Future for Sending<F> {
+    type Output = Answer<F::Output>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project()
-            .admission
-            .poll(cx)
-            .map(|result| result.map(|future| Answer { future }))
+        self.project().admission.poll(cx).map(|admitted| Answer {
+            future: admitted.ok(),
+        })
     }
 }
 
-impl<R: crate::call::SendRequest<Send: Future<Output: Future>>> crate::call::SendRequest
-    for Request<R>
-{
+impl<R: crate::call::SendRequest> crate::call::SendRequest for Request<R> {
     type Send = Sending<R::Send>;
 
     fn send(self) -> Self::Send {
         Sending {
             admission: Answer {
-                future: self.0.send(),
+                future: Some(self.0.send()),
             },
         }
     }
 }
 
-macro_rules! dispatch {
-    ($state:ident, $call:ident, $opaque:ident, $($mutable:tt)?) => {
+macro_rules! state {
+    ($state:ident) => {
         impl<'a, H: 'a, T: Target<H>, S: 'static, Role> $state<S, Role, RunnerDispatch<H>> for &'a T
         where
             &'a H: $state<S, Role>,
         {
             type Lease = <&'a H as $state<S, Role>>::Lease;
         }
+    };
+}
+state!(ReadState);
+state!(WriteState);
 
-        #[cfg(not(target_family = "wasm"))]
-        impl<'a, H: 'a, T: Target<H>, S: 'static, I, O: 'static, Role>
-            $call<S, I, O, Role, RunnerDispatch<H>> for &'a T
+// Concrete impl headers avoid overlapping with the browser worker transport impl.
+macro_rules! calls {
+    ($target:ty, $($generics:tt)*) => {
+        calls!(@ $target, ReadCall, ReadOpaque, [$($generics)*],);
+        calls!(@ $target, WriteCall, WriteOpaque, [$($generics)*], mut);
+    };
+    (@ $target:ty, $call:ident, $opaque:ident, [$($generics:tt)*], $($mutable:tt)?) => {
+        impl<'a, S: 'static, I, O: 'static, Role, $($generics)*>
+            $call<S, I, O, Role, RunnerDispatch<H>> for &'a $target
         where
+            H: 'a,
             &'a H: $call<S, I, O, Role>,
         {
             type Request<Fut> = Request<<&'a H as $call<S, I, O, Role>>::Request<Fut>>;
@@ -452,10 +487,10 @@ macro_rules! dispatch {
             }
         }
 
-        #[cfg(not(target_family = "wasm"))]
-        impl<'a, H: 'a, T: Target<H>, S: 'static, I, Role>
-            $opaque<S, I, Role, RunnerDispatch<H>> for &'a T
+        impl<'a, S: 'static, I, Role, $($generics)*>
+            $opaque<S, I, Role, RunnerDispatch<H>> for &'a $target
         where
+            H: 'a,
             &'a H: $opaque<S, I, Role>,
         {
             type Output<Fut: Future> = Request<<&'a H as $opaque<S, I, Role>>::Output<Fut>>
@@ -473,10 +508,9 @@ macro_rules! dispatch {
         }
     };
 }
-dispatch!(ReadState, ReadCall, ReadOpaque,);
-dispatch!(WriteState, WriteCall, WriteOpaque, mut);
+runner_targets!(calls);
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
 macro_rules! transport {
     ($target:ty, $($generics:tt)*) => {
         impl<'a, S, I, O, R, C, $($generics)*> Transport<S, I, O, R, C> for &'a $target
@@ -491,5 +525,5 @@ macro_rules! transport {
         }
     };
 }
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
 runner_targets!(transport);

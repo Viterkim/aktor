@@ -108,11 +108,9 @@ async fn listening(
         let actor = actors.1.clone();
         let value = append(&actor, Line("ordinary startup".into()))
             .await
-            .er("listener delivery")
-            .and_then(|result| result.er("listener append"));
+            .er("listener append");
 
-        actors.close_now();
-        let report = actors.wait_until_closed().await;
+        let report = actors.close_now().await;
         assert!(!report.failed(), "{report}");
         value
     };
@@ -153,7 +151,6 @@ async fn grouped(
                     .next()
                     .await
                     .er("latest ended")?
-                    .er("latest delivery")?
                     .er("latest append")?,
                 "c"
             );
@@ -188,7 +185,6 @@ async fn grouped(
         let result = async {
             append(&actor, Line("a".into()))
                 .await
-                .er("timeout delivery")?
                 .er("timeout append")?;
             ErOk::<_, CheckErr>(())
         }
@@ -214,105 +210,120 @@ async fn timeout_limits(
         yield_once().await;
     }
 
-    let (actor, owner) = aktor::local::channel::<State, (), aktor::local::clock::Embassy>(
-        1,
+    let kept = Rc::new(Cell::new(false));
+    let saw = kept.clone();
+    let (opening, closing) = manual::launch(
+        lines("timeouts", async move |state| {
+            saw.set(state.text == "akept")
+        }),
+        core::time::Duration::from_secs(5),
+        async |_| (),
         #[cfg(target_family = "wasm")]
         producer,
-    )
-    .er("channel")?;
-    let mut reply = append(&actor, Line("kept".into())).send().await.unwrap();
-    let mut context = Context::from_waker(Waker::noop());
+    );
+    let work = async {
+        let (group, _) = opening.await.er("start timeouts")?;
+        let actor = group.1.clone();
+        let result = async {
+            let started = Rc::new(Signal::new());
+            let release = Rc::new(Signal::new());
+            let holding = hold(&actor, started.clone(), release.clone()).send().await;
+            started.wait().await;
 
-    let mut request =
-        Box::pin(append(&actor, Line("unqueued".into())).timeout(std::time::Duration::MAX));
+            // The actor sits in `hold`, so `kept` stays queued while the timeouts run.
+            let mut reply = append(&actor, Line("kept".into())).send().await;
+            let mut context = Context::from_waker(Waker::noop());
 
-    for _ in 0..2 {
-        if request.as_mut().poll(&mut context).is_ready() {
-            er_bail!("huge request timeout expired");
-        }
-    }
+            let mut request =
+                Box::pin(append(&actor, Line("unqueued".into())).timeout(std::time::Duration::MAX));
 
-    drop(request);
-
-    let mut timeout = Box::pin(reply.timeout(std::time::Duration::MAX));
-
-    for _ in 0..2 {
-        if timeout.as_mut().poll(&mut context).is_ready() {
-            er_bail!("huge reply timeout expired");
-        }
-    }
-
-    drop(timeout);
-
-    #[cfg(target_family = "wasm")]
-    for duration in [
-        std::time::Duration::from_nanos(1),
-        std::time::Duration::from_millis(1),
-    ] {
-        let ticks = duration
-            .as_nanos()
-            .saturating_mul(u128::from(embassy_time::TICK_HZ))
-            .div_ceil(1_000_000_000) as u64;
-        let mut timeout = Box::pin(reply.timeout(duration));
-
-        if timeout.as_mut().poll(&mut context).is_ready() {
-            er_bail!("positive timeout expired on first poll");
-        }
-
-        TICKS.fetch_add(ticks - 1, std::sync::atomic::Ordering::Relaxed);
-
-        if timeout.as_mut().poll(&mut context).is_ready() {
-            er_bail!("positive timeout lost its clock tick");
-        }
-
-        TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        let Poll::Ready(Err(error)) = timeout.as_mut().poll(&mut context) else {
-            er_bail!("positive timeout did not expire");
-        };
-
-        if error.duration != duration {
-            er_bail!("reply timeout lost its duration");
-        }
-    }
-
-    let error = append(&actor, Line("unqueued".into()))
-        .timeout(std::time::Duration::ZERO)
-        .await
-        .err()
-        .er("zero request timeout")?;
-
-    if !error.duration.is_zero() {
-        er_bail!("expected a zero timeout");
-    }
-
-    let error = reply
-        .timeout(std::time::Duration::ZERO)
-        .await
-        .err()
-        .er("zero reply timeout")?;
-
-    if !error.duration.is_zero() {
-        er_bail!("expected a zero timeout");
-    }
-
-    drop(reply);
-    drop(actor.shutdown());
-    owner
-        .run(
-            State {
-                text: String::new(),
-            },
-            async |state| {
-                if state.text == "kept" {
-                    Ok(())
-                } else {
-                    Err(((), "timed out operation was lost".into()))
+            for _ in 0..2 {
+                if request.as_mut().poll(&mut context).is_ready() {
+                    er_bail!("huge request timeout expired");
                 }
-            },
-        )
-        .await
-        .er("timeout ownership")?;
+            }
+
+            drop(request);
+
+            let mut timeout = Box::pin(reply.timeout(std::time::Duration::MAX));
+
+            for _ in 0..2 {
+                if timeout.as_mut().poll(&mut context).is_ready() {
+                    er_bail!("huge reply timeout expired");
+                }
+            }
+
+            drop(timeout);
+
+            #[cfg(target_family = "wasm")]
+            for duration in [
+                std::time::Duration::from_nanos(1),
+                std::time::Duration::from_millis(1),
+            ] {
+                let ticks = duration
+                    .as_nanos()
+                    .saturating_mul(u128::from(embassy_time::TICK_HZ))
+                    .div_ceil(1_000_000_000) as u64;
+                let mut timeout = Box::pin(reply.timeout(duration));
+
+                if timeout.as_mut().poll(&mut context).is_ready() {
+                    er_bail!("positive timeout expired on first poll");
+                }
+
+                TICKS.fetch_add(ticks - 1, std::sync::atomic::Ordering::Relaxed);
+
+                if timeout.as_mut().poll(&mut context).is_ready() {
+                    er_bail!("positive timeout lost its clock tick");
+                }
+
+                TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                let Poll::Ready(Err(error)) = timeout.as_mut().poll(&mut context) else {
+                    er_bail!("positive timeout did not expire");
+                };
+
+                if error.duration != duration {
+                    er_bail!("reply timeout lost its duration");
+                }
+            }
+
+            let error = append(&actor, Line("unqueued".into()))
+                .timeout(std::time::Duration::ZERO)
+                .await
+                .err()
+                .er("zero request timeout")?;
+
+            if !error.duration.is_zero() {
+                er_bail!("expected a zero timeout");
+            }
+
+            let error = reply
+                .timeout(std::time::Duration::ZERO)
+                .await
+                .err()
+                .er("zero reply timeout")?;
+
+            if !error.duration.is_zero() {
+                er_bail!("expected a zero timeout");
+            }
+            drop(reply);
+            release.signal(());
+            drop(holding);
+            ErOk::<_, CheckErr>(())
+        }
+        .await;
+
+        drop(actor);
+        group.close_now();
+        result
+    };
+    let (report, result) = join(closing, work).await;
+    result?;
+
+    if report.er("timeout callback")?.failed() || !kept.get() {
+        er_bail!("timed out operation was lost");
+    }
+
     Ok(())
 }
 
@@ -358,24 +369,17 @@ async fn local_setup(
             .next()
             .await
             .er("host latest ended")?
-            .er("host latest delivery")?
             .er("host latest append")?;
 
         if latest != "b" {
             er_bail!("host latest input");
         }
 
-        if append(&actors, Line("c".into()))
-            .await
-            .er("host delivery")?
-            .er("host append")?
-            != "bc"
-        {
+        if append(&actors, Line("c".into())).await.er("host append")? != "bc" {
             er_bail!("host ordinary input");
         }
 
-        actors.close_now();
-        let report = actors.wait_until_closed().await;
+        let report = actors.close_now().await;
 
         if report.failed() {
             er_bail!("host cleanup report");
@@ -417,134 +421,109 @@ async fn exercise(
     )
     .await?;
 
-    let (actor, owner) =
-        aktor::local::channel::<State, &'static str, aktor::local::clock::Embassy>(
-            1,
-            #[cfg(target_family = "wasm")]
-            producer,
-        )
-        .er("channel")?;
-    let opening = owner.startup();
     let cleaned = Rc::new(Cell::new(false));
     let cleanup = cleaned.clone();
-    let run = owner.run_with(
-        async || {
-            yield_once().await;
-            Ok(State {
-                text: String::new(),
-            })
+    let (opening, closing) = manual::launch(
+        AktorNew {
+            name: "lines".into(),
+            kind: AktorKind::EmbassyLocal(|_| Err(((), "group driver already running".into()))),
+            start: AktorStart::Ready(async || {
+                yield_once().await;
+                State {
+                    text: String::new(),
+                }
+            }),
+            end: async move |state: State| {
+                yield_once().await;
+                cleanup.set(state.text == "abcd");
+            },
+            hooks: AktorHooks::NONE,
+            capacity: 1,
         },
-        async move |state| {
-            yield_once().await;
-            cleanup.set(state.text == "abcd");
-            Ok(())
-        },
+        core::time::Duration::from_secs(5),
+        async |_| (),
+        #[cfg(target_family = "wasm")]
+        producer,
     );
 
     let client = async {
-        opening.await.er("setup")?;
+        let (group, _) = opening.await.er("setup")?;
+        let actor = group.1.clone();
 
         let AppendErr = append(&actor, Line(String::new()))
             .await
-            .unwrap()
             .err()
             .er("domain error")?
             .top;
 
         let started = Rc::new(Signal::new());
         let release = Rc::new(Signal::new());
-        let running = hold(&actor, started.clone(), release.clone())
-            .send()
-            .await
-            .unwrap();
+        let running = hold(&actor, started.clone(), release.clone()).send().await;
 
         started.wait().await;
 
-        drop(append(&actor, Line("b".into())).send().await.unwrap());
+        drop(append(&actor, Line("b".into())).send().await);
 
         let waiting = append(&actor, Line("c".into()));
 
         release.signal(());
 
-        if running.await.er("running call")? != "a" {
+        if running.await != "a" {
             er_bail!("running output");
         }
 
-        if waiting
-            .send()
-            .await
-            .unwrap()
-            .await
-            .unwrap()
-            .er("queued call")?
-            != "abc"
-        {
+        if waiting.send().await.await.er("queued call")? != "abc" {
             er_bail!("queued output");
         }
 
-        let last = append(&actor, Line("d".into())).send().await.unwrap();
-        let completed = actor.shutdown();
-        let observer = completed.clone();
-
+        let last = append(&actor, Line("d".into())).send().await;
+        group.close_now();
         drop(actor);
 
-        if last.await.unwrap().er("last call")? != "abcd" {
+        if last.await.er("last call")? != "abcd" {
             er_bail!("last output");
         }
 
-        if let Err((error, report)) = (&completed).await {
-            er_bail!("borrowed completion", (error.without_data(), report));
-        }
-        if let Err((error, report)) = observer.await {
-            er_bail!("completion observer", (error.without_data(), report));
-        }
-        if let Err((error, report)) = completed.await {
-            er_bail!("completion", (error.without_data(), report));
-        }
         ErOk::<_, CheckErr>(())
     };
 
-    let (owner, client) = join(run, client).await;
-
-    owner.er("owner")?;
+    let (report, client) = join(closing, client).await;
     client?;
 
-    if !cleaned.get() {
+    if report.er("close callback")?.failed() || !cleaned.get() {
         er_bail!("cleanup");
     }
 
-    let (actor, owner) = aktor::local::channel::<State, AppendErr, aktor::local::clock::Embassy>(
-        1,
+    let (opening, closing) = manual::launch(
+        AktorNew {
+            name: "backup".into(),
+            kind: AktorKind::EmbassyLocal(|_| Err(((), "group driver already running".into()))),
+            start: AktorStart::Ready(async || ()),
+            end: async |()| -> Result<(), (AppendErr, String)> {
+                er_bail!(AppendErr, "backup folder is read only")
+            },
+            hooks: AktorHooks::NONE,
+            capacity: 1,
+        },
+        core::time::Duration::from_secs(5),
+        async |_| (),
         #[cfg(target_family = "wasm")]
         producer,
-    )
-    .er("channel")?;
-    let completion = owner.completion();
-    drop(actor.shutdown());
-    let result = owner
-        .run(
-            State {
-                text: String::new(),
-            },
-            async |_| er_bail!(AppendErr, "backup folder is read only"),
-        )
-        .await;
-
-    let (_, report) = result.err().er("cleanup failure")?;
-
-    if !report.contains("backup folder is read only") {
-        er_bail!("cleanup diagnostics");
-    }
-
-    let (typed, _) = (&completion).await.err().er("typed cleanup observation")?;
-    let embassy::OwnerError::Cleanup(AppendErr) = &*typed.cause else {
-        er_bail!("cleanup kind");
+    );
+    let work = async {
+        let (group, _) = opening.await.er("start backup")?;
+        group.close_now();
+        ErOk::<_, CheckErr>(())
     };
+    let (report, result) = join(closing, work).await;
+    result?;
 
-    let (observed, _) = (&completion).await.err().er("cleanup observation")?;
-
-    if !Rc::ptr_eq(&typed.cause, &observed.cause) {
-        er_bail!("retained cleanup failure");
+    if !report
+        .er("backup callback")?
+        .to_string()
+        .contains("backup folder is read only")
+    {
+        er_bail!("cleanup diagnostics");
     }
 
     listening(

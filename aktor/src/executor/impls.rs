@@ -91,7 +91,6 @@ impl Spawner {
             }
             #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
             Self::Std => {
-                // Futures share the thread, each one keeps its own injected failure.
                 #[cfg(test)]
                 let future = {
                     let mut future = Box::pin(future);
@@ -113,7 +112,7 @@ impl Spawner {
     pub async fn join<S: Send + 'static>(
         &self,
         thread: crate::listener::Dedicated<S>,
-    ) -> Result<S, crate::listener::DedicatedJoinError> {
+    ) -> ErResult<S, crate::listener::DedicatedJoinError> {
         match self {
             #[cfg(feature = "tokio")]
             Self::Tokio(_) => thread.join_async().await,
@@ -123,15 +122,15 @@ impl Spawner {
                 thread.wait().await;
                 let (done, joined) = tokio::sync::oneshot::channel();
 
-                // The owner signalled before its thread local destructors ran.
+                // The owner signals before thread local destructors run, so join can still block.
                 std::thread::Builder::new()
                     .name("aktor thread reaper".into())
                     .spawn(move || drop(done.send(thread.join())))
-                    .map_err(crate::listener::DedicatedJoinError::Reaper)?;
+                    .er(crate::listener::DedicatedJoinError::reaper)?;
 
                 joined
                     .await
-                    .map_err(crate::listener::DedicatedJoinError::ReaperGone)?
+                    .er(crate::listener::DedicatedJoinError::reaper_gone)?
             }
         }
     }
@@ -177,8 +176,7 @@ impl Wake for ThreadWake {
 }
 
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    // The park token belongs to the whole thread. The future can eat it with a park of its own,
-    // and so can a nested block_on, so each call keeps its own flag for the wake.
+    // Nested block_on or user parks can eat the thread's park token, so track wakes per call.
     let wake = Arc::new(ThreadWake {
         thread: thread::current(),
         notified: AtomicBool::new(false),

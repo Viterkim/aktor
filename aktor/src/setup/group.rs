@@ -1,4 +1,5 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::AktorShutdownReport;
 use core::task::Poll;
 
@@ -33,8 +34,6 @@ pub trait Launch<Path = ()>: Member {
 pub trait AktorSetupGroup: Sized + Unpin + StartScope {
     type AktorKillSwitch: Clone + Unpin;
     type Completion: Future<Output = AktorShutdownReport> + Unpin + 'static;
-    /// Finishes once `start` returned. Native groups keep it `Send` so the started value can
-    /// move between tasks.
     type Ready<E: 'static>: Future<Output = Result<(), StartFailure<E>>> + Unpin;
 
     type Grace;
@@ -64,7 +63,6 @@ pub trait AktorSetupGroup: Sized + Unpin + StartScope {
         failure: crate::AktorFailureInput,
     ) -> crate::FailureId;
 
-    /// Stopped from outside or failed while a `start` was still running.
     fn startup_aborted(kill: &Self::AktorKillSwitch) -> bool;
 
     fn observe_ready<E: 'static>(
@@ -74,7 +72,6 @@ pub trait AktorSetupGroup: Sized + Unpin + StartScope {
     ) -> Self::Ready<E>;
     fn failed_ready<E: 'static>(failure: StartFailure) -> Self::Ready<E>;
 
-    /// Ready once both are, the first failure wins.
     fn pair<A: 'static, B: 'static>(
         first: Self::Ready<A>,
         second: Self::Ready<B>,
@@ -104,7 +101,10 @@ pub(super) fn identify<G: AktorSetupGroup, E: 'static>(
             crate::AktorPhase::Start,
         );
         let evidence = source.er_save("startup", failure.er_snapshot());
-        failure.top.failure_id = Some(G::fail_startup(kill, evidence.into()));
+        failure.top.failure_id = Some(G::fail_startup(
+            kill,
+            AktorFailureInput::from_tree(evidence),
+        ));
     }
 }
 
@@ -121,8 +121,7 @@ pub async fn observed<G: AktorSetupGroup, E: 'static>(
     Ok(())
 }
 
-/// Waits for both. A failure with your own error in `init` is the reason and wins right away,
-/// the other one usually just got stopped along with it.
+// A failure with an init error wins right away since the other actor usually just got stopped.
 pub async fn both<A, B>(
     mut first: impl Future<Output = Result<(), StartFailure<A>>> + Unpin,
     mut second: impl Future<Output = Result<(), StartFailure<B>>> + Unpin,
@@ -191,17 +190,7 @@ pub async fn both<A, B>(
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl Member for () {
     type Inputs = ();
 
@@ -214,17 +203,7 @@ impl Member for () {
     type Error = core::convert::Infallible;
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl Launch for () {
     fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
         Ok(())
@@ -339,17 +318,7 @@ impl<Clock: crate::local::clock::AktorGroupClock> Launch for kind::Local<Clock> 
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 impl AktorSetupGroup for crate::AktorGroup {
     type AktorKillSwitch = crate::AktorKillSwitch;
     type Completion = AktorThreadFuture<AktorShutdownReport>;
@@ -371,7 +340,7 @@ impl AktorSetupGroup for crate::AktorGroup {
     ) -> Self {
         #[cfg(not(target_family = "wasm"))]
         {
-            Self::new_group(grace.duration, grace.stuck)
+            Self::new_group(grace.duration, grace.process)
         }
         #[cfg(target_family = "wasm")]
         {

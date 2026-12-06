@@ -1,7 +1,7 @@
 use super::*;
 use core::{future::poll_fn, task::Poll};
 
-/// Wait for the last tick to finish so a busy actor never accumulates missed ticks.
+// Wait for each tick to finish so a busy actor doesn't pile up missed ticks.
 pub async fn tick<M>(handle: Weak<HandleInner<M>>, mut interval: Interval<M>, clock: Clock) {
     loop {
         if let Some(deadline) = clock.deadline(interval.every) {

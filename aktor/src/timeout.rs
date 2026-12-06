@@ -47,15 +47,7 @@ impl<F> AktorTimeout<F> {
         }
     }
 
-    #[cfg(all(
-        any(
-            all(feature = "tokio", feature = "local"),
-            feature = "wasm_browser_workers",
-            feature = "browser_local"
-        ),
-        target_family = "wasm",
-        target_os = "unknown"
-    ))]
+    #[cfg(aktor_browser)]
     pub(crate) fn browser(future: F, duration: Duration) -> Self {
         Self::new(future, duration, |duration| {
             Box::pin(browser_sleep(duration))
@@ -72,20 +64,7 @@ impl<F> AktorTimeout<F> {
         })
     }
 
-    #[cfg(any(
-        aktor_dedicated,
-        feature = "embassy",
-        feature = "bevy",
-        all(
-            target_family = "wasm",
-            target_os = "unknown",
-            any(
-                all(feature = "tokio", feature = "local"),
-                feature = "wasm_browser_workers",
-                feature = "browser_local"
-            )
-        )
-    ))]
+    #[cfg(any(aktor_dedicated, feature = "embassy", feature = "bevy", aktor_browser))]
     fn new(future: F, duration: Duration, clock: fn(Duration) -> Timer) -> Self {
         Self {
             future: Box::pin(future),
@@ -127,41 +106,18 @@ fn standard_clock(duration: Duration) -> Timer {
     Box::pin(crate::executor::sleep_until(deadline))
 }
 
-#[cfg(any(
-    all(
-        target_family = "wasm",
-        target_os = "unknown",
-        any(
-            all(feature = "tokio", feature = "local"),
-            feature = "wasm_browser_workers",
-            feature = "browser_local"
-        )
-    ),
-    all(test, feature = "tokio")
-))]
+#[cfg(any(aktor_browser, all(test, feature = "tokio")))]
 pub(crate) fn browser_millis(duration: Duration) -> u32 {
     let millis = duration.as_nanos().div_ceil(1_000_000);
     millis.min(i32::MAX as u128) as u32
 }
 
-#[cfg(any(
-    all(
-        target_family = "wasm",
-        target_os = "unknown",
-        any(
-            all(feature = "tokio", feature = "local"),
-            feature = "wasm_browser_workers",
-            feature = "browser_local"
-        )
-    ),
-    all(test, feature = "tokio")
-))]
+#[cfg(any(aktor_browser, all(test, feature = "tokio")))]
 fn browser_timer<F: Future<Output = ()>>(
     duration: Duration,
     mut schedule: impl FnMut(u32) -> F,
 ) -> impl Future<Output = ()> {
-    // The first timer is armed right here, so the wait counts from this call and not from
-    // whenever the returned future first gets polled.
+    // Arm the first timer outside the async block so the wait starts at this call.
     let mut remaining = duration;
     let mut chunk = browser_millis(remaining);
     let mut timer = schedule(chunk);
@@ -254,15 +210,7 @@ mod embassy_tests {
     }
 }
 
-#[cfg(all(
-    target_family = "wasm",
-    target_os = "unknown",
-    any(
-        all(feature = "tokio", feature = "local"),
-        feature = "wasm_browser_workers",
-        feature = "browser_local"
-    )
-))]
+#[cfg(aktor_browser)]
 pub(crate) fn browser_sleep(duration: Duration) -> impl Future<Output = ()> {
     browser_timer(duration, gloo_timers::future::TimeoutFuture::new)
 }

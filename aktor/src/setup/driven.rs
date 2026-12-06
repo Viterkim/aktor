@@ -29,7 +29,7 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::embassy::AktorGroup;
     type Error = E;
-    type Handles = crate::embassy::Handle<S, (), End::Error>;
+    type Handles = crate::embassy::Handle<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
@@ -104,12 +104,7 @@ where
 
         let spawn = this.kind.spawn.clone();
 
-        launch_custom(
-            this,
-            context,
-            move |future| spawn(future),
-            local::serve_on::<local::clock::Embassy, _>,
-        )
+        launch_custom(this, context, move |future| spawn(future), local::serve)
     }
 }
 impl<
@@ -141,7 +136,7 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = local::AktorGroup<Clock>;
     type Error = E;
-    type Handles = local::Handle<S, (), Clock, End::Error>;
+    type Handles = local::Handle<S, (), Clock>;
     type Opened = ();
     type Pending = Self::Handles;
 }
@@ -227,34 +222,39 @@ where
 
         let spawn = this.kind.spawn.clone();
 
-        launch_custom(
-            this,
-            context,
-            move |future| spawn(future),
-            local::serve_on::<Clock, _>,
-        )
+        launch_custom(this, context, move |future| spawn(future), local::serve)
     }
 }
 
-/// A handle whose actor never launched, calls on it find it closed.
-pub fn closed_handle<S: 'static, Clock: AktorGroupClock, End>(
+pub fn closed_handle<S: 'static, Clock: AktorGroupClock>(
     name: &str,
     group: &local::AktorGroup<Clock>,
-) -> local::Handle<S, (), Clock, End> {
+) -> local::Handle<S, (), Clock> {
     group.closed_handle(name)
 }
 
-type CustomLaunch<S, Clock, E, End> = Result<
-    group::Launched<local::AktorGroup<Clock>, local::Handle<S, (), Clock, End>, E>,
+type CustomLaunch<S, Clock, E> = Result<
+    group::Launched<local::AktorGroup<Clock>, local::Handle<S, (), Clock>, E>,
     StartFailure<E>,
 >;
 
-pub fn launch_custom<S: 'static, Start, Kind, Clock: AktorGroupClock, Runner, End, CM, E>(
+pub fn launch_custom<
+    S: 'static,
+    Start,
+    Kind,
+    Clock: AktorGroupClock,
+    Runner,
+    RunnerOutput,
+    RunnerError,
+    End,
+    CM,
+    E,
+>(
     setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<local::AktorGroup<Clock>>,
     spawn: impl Fn(LocalFuture<'static, ()>) -> ErResult<(), crate::setup::kind::SpawnErr>,
     runner: Runner,
-) -> CustomLaunch<S, Clock, E, End::Error>
+) -> CustomLaunch<S, Clock, E>
 where
     Kind:
         AktorMode<Each<S> = dyn FnMut(&mut S, Operation), Interval<S> = dyn AktorIntervalLogic<S>>,
@@ -262,8 +262,8 @@ where
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, CM> + 'static,
     End::Error: 'static,
-    Runner: for<'a> AsyncFnOnce(local::AktorInbox<'a, S>) -> Result<(), (local::RunnerError, String)>
-        + 'static,
+    Runner: for<'a> AsyncFnOnce(local::AktorInbox<'a, S>) -> RunnerOutput + 'static,
+    RunnerOutput: crate::AktorJobOutput<RunnerError, Value = ()>,
 {
     let capacity = setup.capacity;
     let start = setup.start;
@@ -289,7 +289,7 @@ where
     let startup_name = name.clone();
     let launched = context
         .group
-        .spawn_with_custom::<_, End::Error, Kind, _, _, _>(
+        .spawn_with_custom::<_, End::Error, Kind, _, _, _, _, _>(
             setup.name,
             capacity,
             async move || {
@@ -342,7 +342,7 @@ where
         }
     }
 
-    let completion = handle.completion();
+    let completion = handle.owner_completion();
     let kill = context.group.killswitch();
     let id = kill.actor_id();
     let ready: LocalFuture<'static, Result<(), StartFailure<E>>> = Box::pin(async move {
@@ -362,7 +362,7 @@ where
                         AktorStartReason::Init
                     }
                 ),
-                error.without_data().er_save("owner", report)
+                error.cause.without_data().er_save("owner", report)
             ),
             Ok(()) => er_new!(
                 LaunchError::new(AktorStartReason::Stopping),
@@ -375,8 +375,8 @@ where
     Ok((handle, ready, alloc::vec![id]))
 }
 
-async fn while_running<S, Clock: AktorGroupClock, F: Future, End>(
-    handle: &local::Handle<S, (), Clock, End>,
+async fn while_running<S, Clock: AktorGroupClock, F: Future>(
+    handle: &local::Handle<S, (), Clock>,
     future: F,
 ) -> Option<F::Output> {
     let mut closing = Box::pin(handle.wait_closing());
@@ -392,9 +392,9 @@ async fn while_running<S, Clock: AktorGroupClock, F: Future, End>(
     .await
 }
 
-fn schedule<S: 'static, Clock: AktorGroupClock, End: 'static>(
+fn schedule<S: 'static, Clock: AktorGroupClock>(
     interval: LocalInterval<S>,
-    handle: local::Handle<S, (), Clock, End>,
+    handle: local::Handle<S, (), Clock>,
 ) -> LocalFuture<'static, ()> {
     let callback = interval.callback;
 

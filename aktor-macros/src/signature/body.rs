@@ -101,10 +101,18 @@ pub fn implementation(
 
         let marker = crate::names::binding(&mut names.reserved, "__aktor_result_type");
         let result = crate::names::binding(&mut names.reserved, "__aktor_result");
+
+        // Give the async block a return type before Rust sees the user's returns.
         quote!({
             use #aktor::operation::CallResult as _;
             let #marker = ::core::marker::PhantomData::<fn(_) -> #hint>;
-            let #result = (&&#marker).body(async move #body).await;
+            let #result = async move {
+                if let ::core::option::Option::Some(#result) = (&&#marker).output_hint() {
+                    return #result;
+                }
+
+                #body
+            }.await;
             (&#marker).finish(#result)
         })
     } else {

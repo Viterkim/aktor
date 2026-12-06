@@ -4,9 +4,7 @@ use quote::ToTokens;
 use std::collections::{HashMap, HashSet};
 use syn::{Generics, Ident, Lifetime, Path, Type, ext::IdentExt, parse_quote, visit::Visit};
 
-// A field called wire::Packet<T> might be this Packet through an import.
-// Rust rejects a T used only recursively, so if that's the only place T
-// occurs, wire::Packet must be a different type. Skipped fields count too.
+// Rust rejects a T used only recursively, so a path that's T's only use must be another type.
 type Module = (bool, Vec<Ident>);
 
 struct ParameterUses<'a> {
@@ -110,8 +108,7 @@ impl<'ast> FieldBounds<'_, 'ast> {
             return;
         }
 
-        // A recursive call with renamed type parameters needs the same field bounds with
-        // those names substituted, including projections such as B::Item.
+        // Recursive calls with swapped type params need the same bounds under those names.
         if supplied.args.len() == self.arguments.len() {
             let renamed: Option<HashMap<_, _>> = self
                 .arguments

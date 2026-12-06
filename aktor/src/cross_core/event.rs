@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "std")]
+use crate::local::panic::{Payload, wake_each};
 use alloc::collections::BTreeMap;
 use core::task::{Context, Waker};
 
@@ -28,28 +30,28 @@ impl Event {
         }
     }
 
+    #[cfg(feature = "std")]
+    pub fn notify(&self, record: impl FnMut(&Payload)) {
+        wake_each(self.take(), record);
+    }
+
+    #[cfg(not(feature = "std"))]
     pub fn notify(&self) {
+        for waker in self.take() {
+            waker.wake();
+        }
+    }
+
+    fn take(&self) -> impl Iterator<Item = Waker> + use<> {
         let waiters = self
             .waiters
             .lock(|waiters| core::mem::take(&mut *waiters.borrow_mut()));
-        let wakers = waiters
+
+        waiters
             .first
             .into_iter()
             .chain(waiters.rest.into_values())
-            .filter_map(|waiter| waiter.upgrade()?.lock(|waker| waker.borrow_mut().take()));
-
-        #[cfg(feature = "std")]
-        if let Some(payload) = crate::local::panic::capture_each(wakers, Waker::wake, |_| {}) {
-            if std::thread::panicking() {
-                crate::panic::dispose_secondary(payload);
-            } else {
-                std::panic::resume_unwind(payload);
-            }
-        }
-        #[cfg(not(feature = "std"))]
-        for waker in wakers {
-            waker.wake();
-        }
+            .filter_map(|waiter| waiter.upgrade()?.lock(|waker| waker.borrow_mut().take()))
     }
 }
 

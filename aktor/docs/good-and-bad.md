@@ -33,7 +33,9 @@ on_quit(move || drop(app));
 // Good, the quit handler starts cleanup even while storage holds its clone
 let (app, _) = aktor_start(setup).await?;
 let storage = Storage { database: app.clone() };
-on_quit(move || app.close_now());
+on_quit(move || {
+    app.close_now();
+});
 ```
 
 Drop can't await your `end` saves, so dropping a clone of `app` leaves main running. Call `close_now()` when you want the app to shut down.

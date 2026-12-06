@@ -1,7 +1,7 @@
 use super::*;
 use crate::listener::Handle;
 
-/// Queue a closure on a listener handle. The Unix server uses this after decoding an operation.
+/// Queue a closure on a listener handle.
 pub fn call_async<S: 'static, Role, F, I, O>(
     handle: &Handle<S, Role>,
     operation: crate::operation::Operation,
@@ -34,7 +34,6 @@ where
     }
 }
 
-/// A message nobody waits on, like an interval's turn.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn detached<S: 'static, F>(
     operation: crate::operation::Operation,

@@ -125,7 +125,6 @@ struct Slot<I, O> {
     failed: Option<Option<crate::Delivery>>,
 }
 
-/// What scheduling did. A refused job comes back with its input, both dropped outside the lock.
 type Scheduled<S, I> = Option<Result<Option<Waker>, (Message<S>, Option<I>)>>;
 
 struct LatestJob<S, I, O, F, Role> {
@@ -141,7 +140,7 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
         let discarded = self.shared.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
 
-            // The owner refused this job before it ever got queued, there's nothing it lost.
+            // Refused before queueing, so nothing was lost.
             if !slot.scheduled && !slot.running {
                 return None;
             }
@@ -164,7 +163,7 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
         }
 
         drop(discarded);
-        self.shared.changed.notify();
+        self.shared.handle.inner.status.wake(&self.shared.changed);
     }
 }
 
@@ -191,8 +190,7 @@ where
             }),
         });
 
-        // The owner only refuses once it's finishing. That input is as late as a send after
-        // close, so the stream just ends instead of counting as lost work.
+        // The owner only refuses while closing, so drop the late input and let the stream end cleanly.
         slot.scheduled = committed.is_ok();
         Some(match committed {
             Ok(wake) => Ok(wake),
@@ -202,12 +200,12 @@ where
 
     fn publish(&self, committed: Scheduled<S, I>) {
         match committed {
-            Some(Ok(Some(wake))) => crate::local::wake(wake),
+            Some(Ok(Some(wake))) => self.handle.inner.status.wake_one(wake),
             Some(Err(refused)) => drop(refused),
             Some(Ok(None)) | None => {}
         }
 
-        self.changed.notify();
+        self.handle.inner.status.wake(&self.changed);
     }
 }
 
@@ -252,7 +250,7 @@ where
 
     fn close_sender(&self) {
         self.slot.lock(|slot| slot.borrow_mut().senders -= 1);
-        self.changed.notify();
+        self.handle.inner.status.wake(&self.changed);
     }
 }
 impl<S, I: Send, O: Send, F: Send, Role> Output<O> for Arc<Shared<S, I, O, F, Role>> {

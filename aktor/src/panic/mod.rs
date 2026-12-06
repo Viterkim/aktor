@@ -1,3 +1,7 @@
+// Only native and bevy owners call the impls methods, other builds construct Failure directly.
+#[cfg(any(aktor_dedicated, feature = "bevy"))]
+mod impls;
+
 use crate::report::PanicErr;
 use alloc::{boxed::Box, vec::Vec};
 use er::*;
@@ -5,7 +9,6 @@ use std::panic::{self, AssertUnwindSafe};
 
 type Payload = Box<dyn core::any::Any + Send>;
 
-/// The original unwind and any panics caught while closing the call or dropping other work.
 pub struct Failure {
     pub payload: Payload,
     pub later: Vec<Payload>,
@@ -13,21 +16,24 @@ pub struct Failure {
 
 // The catch site isn't where the actor panicked.
 pub fn panic_tree(payload: &Payload) -> ErTree<PanicErr> {
-    if let Some(failure) = payload.downcast_ref::<Failure>() {
-        return panic_tree(&failure.payload).er_add(failure.later.iter().map(panic_tree));
-    }
+    let (panic, later) = first_panic(payload);
 
     ErTree {
-        top: PanicErr(ErPanic::from(&**payload)),
+        top: PanicErr(panic),
         src_location: None,
         sub: Vec::new(),
     }
+    .er_add(later)
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-impl Failure {
-    pub(crate) fn push(&mut self, payload: Payload) {
-        self.later.push(payload);
+pub fn first_panic(payload: &Payload) -> (ErPanic, Vec<ErTree<PanicErr>>) {
+    match payload.downcast_ref::<Failure>() {
+        Some(failure) => {
+            let (panic, mut later) = first_panic(&failure.payload);
+            later.extend(failure.later.iter().map(panic_tree));
+            (panic, later)
+        }
+        None => (ErPanic::from(&**payload), Vec::new()),
     }
 }
 
@@ -63,18 +69,32 @@ pub(crate) fn each(payload: Payload, mut caught: impl FnMut(Payload, bool)) {
     visit(payload, false, &mut caught);
 }
 
-pub fn dispose_secondary(payload: Box<dyn std::any::Any + Send>) {
+pub fn dispose_secondary(payload: Payload) {
     dispose_with(payload, |_| {});
 }
 
-pub fn dispose_with(
-    payload: Box<dyn std::any::Any + Send>,
-    report: impl FnOnce(&Box<dyn std::any::Any + Send>),
-) {
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-        report(&payload);
-        std::mem::forget(payload);
+// Drop one payload at a time so two panicking destructors in a Failure can't abort.
+pub fn dispose_with(payload: Payload, mut report: impl FnMut(&Payload)) {
+    fn dispose(payload: Payload, report: &mut dyn FnMut(&Payload)) {
+        match payload.downcast::<Failure>() {
+            Ok(failure) => {
+                let Failure { payload, later } = *failure;
+
+                dispose(payload, report);
+                for payload in later {
+                    dispose(payload, report);
+                }
+            }
+            Err(payload) => {
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    report(&payload);
+                    core::mem::forget(payload);
+                }
+            }
+        }
     }
+
+    dispose(payload, &mut report);
 }
 
 pub fn drop_error<T>(value: T) -> Option<ErTree<PanicErr>> {
@@ -83,12 +103,11 @@ pub fn drop_error<T>(value: T) -> Option<ErTree<PanicErr>> {
     };
 
     let mut tree = panic_tree(&payload);
-    let mut later = None;
-    dispose_with(payload, |secondary| {
-        later = Some(panic_tree(secondary));
-    });
-    if let Some(later) = later {
-        tree = tree.er_add(later);
+    let mut later = Vec::new();
+    dispose_with(payload, |secondary| later.push(panic_tree(secondary)));
+
+    for panic in later {
+        tree = tree.er_add(panic);
     }
     Some(tree)
 }

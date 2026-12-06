@@ -1,47 +1,35 @@
 use super::{Admission, Arc, JobOwner};
 use crate::{AktorFailureSource, AktorPhase};
-use er::*;
 use std::sync::Weak;
 
-/// Shutdown signal for the running actor, returned by [`aktor_stopping`](crate::aktor_stopping).
 #[derive(Clone)]
-pub struct AktorStopping {
+pub struct NativeStopping {
     admission: Arc<Admission>,
     owner: Arc<JobOwner>,
 }
 
-/// Keep the guard while the blocking wait needs waking.
 #[must_use]
-pub struct AktorStopGuard {
+pub struct NativeStopGuard {
     admission: Weak<Admission>,
     owner: Arc<JobOwner>,
     id: usize,
 }
-impl AktorStopping {
+impl NativeStopping {
     pub(super) fn new(admission: Arc<Admission>, owner: Arc<JobOwner>) -> Self {
         Self { admission, owner }
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.admission.phase().is_closing()
+        self.admission.stop.is_stopping()
     }
 
     pub async fn stopped(&mut self) {
-        let mut changed = self.admission.watch();
-        while !self.is_stopping() {
-            if changed.changed().await.is_err() {
-                self.owner.kill.fail(
-                    er_new!(AktorFailureSource::GroupDriver, "Actor stop signal closed").into(),
-                );
-                return;
-            }
-        }
+        self.admission.stop.stopped().await;
     }
 
-    /// Wakes a blocking wait when the actor stops. Runs immediately if it already stopped.
-    pub fn on_stop(&self, callback: impl FnOnce() + Send + 'static) -> AktorStopGuard {
+    pub fn on_stop(&self, callback: impl FnOnce() + Send + 'static) -> Option<NativeStopGuard> {
         let owner = self.owner.clone();
-        let id = self.admission.on_stop(Box::new(move || {
+        let contained = Box::new(move || {
             crate::group::shutdown::contain_with(callback, &owner.kill, || {
                 AktorFailureSource::Actor {
                     id: (),
@@ -50,20 +38,27 @@ impl AktorStopping {
                     phase: AktorPhase::Background,
                 }
             });
-        }));
+        });
 
-        AktorStopGuard {
-            admission: Arc::downgrade(&self.admission),
-            owner: self.owner.clone(),
-            id,
+        match self.admission.stop.on_stop(contained) {
+            Ok(id) => Some(NativeStopGuard {
+                admission: Arc::downgrade(&self.admission),
+                owner: self.owner.clone(),
+                id,
+            }),
+            Err(contained) => {
+                contained();
+                None
+            }
         }
     }
 }
-impl Drop for AktorStopGuard {
+impl Drop for NativeStopGuard {
     fn drop(&mut self) {
         if let Some(admission) = self.admission.upgrade() {
+            let removed = admission.stop.unregister(self.id);
             crate::group::shutdown::contain_with(
-                || admission.unregister(self.id),
+                || drop(removed),
                 &self.owner.kill,
                 || AktorFailureSource::Actor {
                     id: (),

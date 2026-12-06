@@ -1,14 +1,4 @@
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_shared_group)]
 use crate::AktorGroup;
 use crate::AktorShutdownOutput;
 use crate::{AktorGroupError, AktorShutdownReport};
@@ -32,11 +22,7 @@ where
         AktorGroup::on_shutdown(self, cleanup)
     }
 }
-#[cfg(all(
-    any(feature = "browser_local", feature = "wasm_browser_workers"),
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser)]
 impl<Cleanup, Output, Mode> AktorShutdown<Cleanup, Output, Mode> for AktorGroup
 where
     Cleanup: FnOnce(AktorShutdownReport) -> Output + 'static,

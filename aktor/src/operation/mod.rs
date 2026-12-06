@@ -1,12 +1,11 @@
 use alloc::string::String;
 use core::{marker::PhantomData, panic::Location};
 
-// Give the body its declared type, including coercions and aliases. A pair also accepts
-// a convertible error. Prefer the identity on the way out so a bare Ok can infer its error.
+// Autoref prefers the identity impl over Into<(E, String)>, so a bare Ok can infer its error.
 #[doc(hidden)]
 pub trait CallResult<I, O>: Sized {
-    fn body<F: core::future::Future<Output = I>>(self, value: F) -> F {
-        value
+    fn output_hint(self) -> Option<I> {
+        None
     }
 
     fn finish(self, value: I) -> O;

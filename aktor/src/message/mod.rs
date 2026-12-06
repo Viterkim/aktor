@@ -30,7 +30,6 @@ pub use crate::delivery::{
 pub type LocalFuture<'a, O> = Pin<Box<dyn Future<Output = O> + 'a>>;
 
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-/// A Unix remote server translates failed delivery into a peer response.
 pub type ForwardError = (
     (crate::delivery::RemoteDeliveryError, alloc::string::String),
     Option<crate::FailureId>,

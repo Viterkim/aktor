@@ -4,7 +4,7 @@ use er::*;
 
 #[test]
 fn cancelled() -> ErTest {
-    let (handle, _owner) = crate::local::channel::<(), (), ()>(1).unwrap();
+    let (handle, _owner) = crate::local::channel::<(), ()>(1).unwrap();
 
     let mut sessions = Vec::new();
     for _ in 0..1000 {

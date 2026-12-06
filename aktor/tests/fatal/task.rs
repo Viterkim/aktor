@@ -90,7 +90,7 @@ fn runtime() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (started, _) = started.await.er_test()?;
@@ -165,7 +165,7 @@ async fn cancellation() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(400),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -175,8 +175,7 @@ async fn cancellation() -> ErTest {
     drop(pending(&actors, entered.clone()).send().await);
     entered.notified().await;
 
-    actors.close_now();
-    let report = actors.wait_until_closed().await;
+    let report = actors.close_now().await;
 
     assert!(report.failed(), "{report}");
     assert!(cleaned.lock().unwrap().is_none());

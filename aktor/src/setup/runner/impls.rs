@@ -5,7 +5,7 @@ impl<P> Future for AktorRunnerResult<P> {
     type Output = Result<P, AktorRunnerEnded>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.future.as_mut().poll(cx)
+        Pin::new(&mut self.future).poll(cx)
     }
 }
 
@@ -35,7 +35,7 @@ impl<S: Member<Group = AktorGroup, Handles: RunnerMember>> Future for AktorRunne
 #[cfg(not(target_family = "wasm"))]
 impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
     /// Run a job beside this actor's calls. Once the runner is closing, the job is dropped and
-    /// its receipt resolves to `AktorJobError::Dropped`.
+    /// its receipt resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,
@@ -44,7 +44,7 @@ impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
     ) -> crate::AktorOwnerTask<O::Value, E>
     where
         O: crate::AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         self.handle
@@ -57,7 +57,7 @@ impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 impl<S, Role> AktorRunnerHandle<crate::AktorTask<S, Role>> {
     /// Run a job beside this actor's calls. Once the runner is closing, the job is dropped and
-    /// its receipt resolves to `AktorJobError::Dropped`.
+    /// its receipt resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,
@@ -66,11 +66,37 @@ impl<S, Role> AktorRunnerHandle<crate::AktorTask<S, Role>> {
     ) -> crate::AktorOwnerTask<O::Value, E>
     where
         O: crate::AktorJobOutput<E> + 'static,
-        E: Send + Sync + 'static,
+        E: Send + 'static,
         O::Value: Send + 'static,
     {
         self.handle
             .inner
             .spawn(work, policy, crate::queue::JobFrom::Runner)
+    }
+}
+
+#[cfg(aktor_browser_local)]
+impl<S: 'static, Role>
+    AktorRunnerHandle<crate::local::Handle<S, Role, crate::local::clock::Browser>>
+{
+    /// Run a job beside this actor's calls. Once the runner is closing, the job is dropped and
+    /// its receipt resolves to `AktorJobError::Unfinished`.
+    #[track_caller]
+    pub fn spawn<O, E>(
+        &self,
+        work: impl Future<Output = O> + 'static,
+        policy: crate::AktorJob,
+    ) -> crate::local::LocalJob<O::Value, E>
+    where
+        O: crate::AktorJobOutput<E> + 'static,
+        E: 'static,
+        O::Value: 'static,
+    {
+        self.handle.admit_job(
+            work,
+            policy,
+            core::panic::Location::caller(),
+            crate::local::JobFrom::Runner,
+        )
     }
 }

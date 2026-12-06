@@ -29,7 +29,6 @@ impl Shape {
         Ok(Self { style, members })
     }
 
-    /// The variant or struct built from one value per member, skipped ones included.
     pub fn construct(&self, prefix: TokenStream, values: Vec<TokenStream>) -> TokenStream {
         match self.style {
             Style::Named => {

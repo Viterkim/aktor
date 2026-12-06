@@ -2,11 +2,7 @@ use super::{AktorData, DataError, MAX_DEPTH, Reader, charge, value_budget};
 #[cfg(feature = "transport")]
 use super::{Counting, memory_budget};
 
-/// Decode compact data with bounded nesting and work, rejecting trailing bytes.
-///
-/// The value budget follows the bytes read so far, the same way encoding follows the bytes
-/// written. Extremely large collections of zero-sized values can exceed it even though
-/// their encoding occupies few bytes.
+/// Decode a value from aktor's wire format. Rejects trailing bytes and overly large collections of zero sized values.
 #[cfg(feature = "transport")]
 #[track_caller]
 pub fn decode<T: AktorData>(bytes: &[u8]) -> Result<T, (DataError, String)> {
@@ -56,7 +52,6 @@ impl<'a> Reader<'a> {
         self.read_with(T::decode_data)
     }
 
-    /// [`read`](Self::read) with another decode for the same type, counted the same way.
     #[inline]
     pub(super) fn read_with<T: AktorData>(
         &mut self,
@@ -93,8 +88,7 @@ impl<'a> Reader<'a> {
 
         self.values += 1;
 
-        // Bytes after this point haven't been read, they can't buy work for a message that gets
-        // rejected at the end anyway.
+        // Only count bytes already read so trailing garbage can't buy extra work.
         if self.values > value_budget(self.total - self.rest.len()) {
             return Err(
                 super::DataReason::Values(value_budget(self.total - self.rest.len())).into(),
@@ -129,8 +123,7 @@ impl<'a> Reader<'a> {
         Ok(*taken)
     }
 
-    /// A length or count. Nothing trusts it up front, a slice still has to find its bytes and
-    /// every element pays into the value budget as it shows up.
+    /// Read a length or count. Callers still pay per byte or element, so this isn't trusted up front.
     #[inline]
     pub fn length(&mut self) -> Result<usize, DataError> {
         Ok(usize::try_from(self.unsigned()?)?)

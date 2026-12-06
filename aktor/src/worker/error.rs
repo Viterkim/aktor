@@ -28,19 +28,10 @@ pub enum WorkerCause {
         expected: String,
         actual: String,
     },
-    Capacity {
-        required: usize,
-        available: usize,
-    },
-    ByteBudget {
-        required: usize,
-        available: usize,
-    },
     InvalidSetup(crate::AktorSetupError),
 }
 
 impl<T> WorkerError<T> {
-    /// Describe a failed worker operation with its cause.
     pub fn new(cause: WorkerCause) -> Self {
         Self { cause, data: None }
     }

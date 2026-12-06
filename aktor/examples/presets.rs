@@ -54,7 +54,7 @@ async fn main() -> ErMain {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er(())?;
@@ -64,8 +64,7 @@ async fn main() -> ErMain {
     };
 
     println!("{}", app.add_user("Katten".into()).await.er(())?);
-    started.close_now();
-    started.wait_until_closed().await.into_result().er(())?;
+    started.close_now().await.into_result().er(())?;
 
     Ok(())
 }
@@ -101,7 +100,7 @@ mod tests {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         })
         .await
@@ -113,8 +112,7 @@ mod tests {
 
         let result = drive(&started, app.add_user("Katten".into())).await;
         er_assert_err!(result, AddUserErr::Load);
-        started.close_now();
-        started.wait_until_closed().await.into_result().er_test()?;
+        started.close_now().await.into_result().er_test()?;
 
         Ok(())
     }

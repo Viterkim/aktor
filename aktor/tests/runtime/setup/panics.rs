@@ -59,7 +59,7 @@ async fn hook_and_value_panic() -> ErTest {
                         on_close: |_| {},
                         grace: AktorGrace {
                             duration: Duration::from_secs(2),
-                            stuck: AktorGroupStuck::KeepRunning,
+                            process: AktorProcess::KeepRunning,
                         },
                     })
                     .await
@@ -128,31 +128,35 @@ async fn fail_operation(_: &u32) {
 #[tokio::test]
 async fn local_late_cleanup() -> ErTest {
     let local = tokio::task::LocalSet::new();
-    local.run_until(async {
-        let original = Rc::new(Cell::new(7));
-        let cleanup = original.clone();
-        let (app, _) = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "writer".into(),
-                kind: AktorKind::TokioLocal(&local),
-                start: AktorStart::Ready(async || 0_u32),
-                end: async move |_| Err::<(), _>((cleanup, String::from("late flush"))),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
-            },
-            on_close: |_| {},
-            grace: aktor::AktorGrace { duration: Duration::from_secs(1), stuck: AktorGroupStuck::KeepRunning },
-        }).await.er_test()?;
-        let completion = (*app).completion();
-        fail_operation(&app).cast().await.er_test()?;
-        let report = app.wait_until_closed().await;
-        let evidence = report.to_string();
-        assert_eq!(evidence.matches("primary operation sentinel").count(), 1);
-        assert_eq!(evidence.matches("late flush").count(), 1);
-        let (error, _) = (&completion).await.unwrap_err();
-        assert!(error.later.iter().any(|later| matches!(later.as_ref(), local::OwnerError::Cleanup(value) if Rc::ptr_eq(value, &original))));
-        Ok(())
-    }).await
+    local
+        .run_until(async {
+            let original = Rc::new(Cell::new(7));
+            let cleanup = original.clone();
+            let (app, _) = aktor_start(AktorSetup {
+                actors: AktorNew {
+                    name: "writer".into(),
+                    kind: AktorKind::TokioLocal { executor: &local },
+                    start: AktorStart::Ready(async || 0_u32),
+                    end: async move |_| Err::<(), _>((cleanup, String::from("late flush"))),
+                    hooks: AktorHooks::NONE,
+                    capacity: 1,
+                },
+                on_close: |_| {},
+                grace: aktor::AktorGrace {
+                    duration: Duration::from_secs(1),
+                    process: AktorProcess::KeepRunning,
+                },
+            })
+            .await
+            .er_test()?;
+            fail_operation(&app).cast().await;
+            let report = app.wait_until_closed().await;
+            let evidence = report.to_string();
+            assert_eq!(evidence.matches("primary operation sentinel").count(), 1);
+            assert_eq!(evidence.matches("late flush").count(), 1);
+            Ok(())
+        })
+        .await
 }
 
 #[cfg(feature = "local")]
@@ -180,7 +184,7 @@ async fn local_job_drop() -> ErTest {
             let (app, _) = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "writer".into(),
-                    kind: AktorKind::TokioLocal(&local),
+                    kind: AktorKind::TokioLocal { executor: &local },
                     start: AktorStart::Ready(async || ()),
                     end: (),
                     hooks: AktorHooks::NONE,
@@ -189,7 +193,7 @@ async fn local_job_drop() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(1),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             })
             .await
@@ -242,7 +246,7 @@ async fn native_cleanup_primary() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             })
         } else {
@@ -251,14 +255,13 @@ async fn native_cleanup_primary() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             })
         };
         let (group, _) = group.await.er_test()?;
 
-        group.close_now();
-        let report = group.wait_until_closed().await;
+        let report = group.close_now().await;
 
         assert!(report.to_string().contains("hook drop died"));
     }
@@ -293,7 +296,7 @@ async fn native() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: aktor::AktorGroupStuck::KeepRunning,
+                        process: aktor::AktorProcess::KeepRunning,
                     },
                 })
             };
@@ -360,7 +363,7 @@ async fn native() -> ErTest {
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
-                        stuck: aktor::AktorGroupStuck::KeepRunning,
+                        process: aktor::AktorProcess::KeepRunning,
                     },
                 })
             };
@@ -407,7 +410,7 @@ async fn native() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (error, error_report) = er_assert_err!(attempt.await);
@@ -474,7 +477,7 @@ async fn siblings() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
-                    stuck: aktor::AktorGroupStuck::KeepRunning,
+                    process: aktor::AktorProcess::KeepRunning,
                 },
             });
             let (actors, _) = actors.await.unwrap();
@@ -532,7 +535,9 @@ async fn siblings() -> ErTest {
             #[cfg(feature = "std_thread")]
             check!(AktorKind::StdThread(AktorStuck::Kill));
             #[cfg(feature = "local")]
-            check!(AktorKind::TokioLocal(&executor));
+            check!(AktorKind::TokioLocal {
+                executor: &executor
+            });
 
             ErTest::Ok(())
         })
@@ -565,37 +570,40 @@ fn closures() -> ErTest {
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .er_test()?;
-    runtime.block_on(async {
-        let (_, owner) = local::channel::<(), (), ()>(1).unwrap();
-        let completion = owner.completion();
+    let executor = tokio::task::LocalSet::new();
+    runtime.block_on(executor.run_until(async {
         let dropped = Rc::new(Cell::new(0));
         let cleanup = Broken(dropped.clone(), 1, "cleanup capture sentinel");
-        let runner = Broken(dropped.clone(), 2, "runner capture sentinel");
-        let error = er_assert_err!(
-            owner
-                .run_with_custom(
-                    async || Err(((), "initialization refused".into())),
-                    async move |_| {
-                        std::hint::black_box(&cleanup);
-                        Ok(())
-                    },
-                    async move |_: local::AktorInbox<'_, ()>| {
-                        std::hint::black_box(&runner);
-                        Ok(())
-                    },
-                )
-                .await
-        );
+        let attempt = aktor_start(AktorSetup {
+            actors: AktorNew {
+                name: "closure drops".into(),
+                kind: AktorKind::TokioLocal {
+                    executor: &executor,
+                },
+                start: AktorStart::Try(async || {
+                    Err::<(), _>(((), "initialization refused".into()))
+                }),
+                end: async move |_| {
+                    std::hint::black_box(&cleanup);
+                },
+                hooks: AktorHooks::NONE,
+                capacity: 1,
+            },
+            on_close: |_| {},
+            grace: aktor::AktorGrace {
+                duration: std::time::Duration::from_secs(1),
+                process: aktor::AktorProcess::KeepRunning,
+            },
+        });
 
-        assert!(matches!(error.0, local::OwnerError::Setup(_)));
-        assert_eq!(dropped.get(), 3);
-        let diagnostics = er_assert_err!((&completion).await).1;
-        assert!(diagnostics.contains("cleanup capture sentinel"));
-        assert!(diagnostics.contains("runner capture sentinel"));
+        let (_, report) = er_assert_err!(attempt.await);
+        assert_eq!(dropped.get(), 1);
+        assert!(report.contains("cleanup capture sentinel"), "{report}");
         ErTest::Ok(())
-    })?;
+    }))?;
 
     Ok(())
 }
@@ -629,14 +637,13 @@ async fn cleanup_error_drop_panic_keeps_report() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(1),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             })
             .await
             .er_test()?;
 
-            app.close_now();
-            app.wait_until_closed().await
+            app.close_now().await
         } else {
             let (app, _) = aktor_start(AktorSetup {
                 actors: AktorNew {
@@ -652,14 +659,13 @@ async fn cleanup_error_drop_panic_keeps_report() -> ErTest {
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(1),
-                    stuck: AktorGroupStuck::KeepRunning,
+                    process: AktorProcess::KeepRunning,
                 },
             })
             .await
             .er_test()?;
 
-            app.close_now();
-            app.wait_until_closed().await
+            app.close_now().await
         };
 
         assert!(report.failed());

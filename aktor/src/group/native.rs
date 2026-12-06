@@ -1,11 +1,10 @@
 use super::*;
-use crate::AktorGroupStuck;
+use crate::AktorFailureInput;
+use crate::AktorProcess;
 #[cfg(any(feature = "tokio", feature = "std_thread"))]
 use crate::OwnerExit;
 use er::*;
 
-/// Every stopping group shares one watchdog thread. It cuts a group off at its deadline, and with
-/// `AbortProcess` it prints what's still pending right before the kill.
 struct Watchdog {
     watched: std::sync::Mutex<Watched>,
     wake: std::sync::Condvar,
@@ -20,9 +19,7 @@ struct Watched {
 #[derive(Clone)]
 struct Watch {
     kill: AktorKillSwitch,
-    /// Still has to enforce the deadline.
     guarding: bool,
-    /// Still has to print what's pending, `AbortProcess` only.
     reporting: bool,
 }
 
@@ -42,7 +39,6 @@ fn watched() -> std::sync::MutexGuard<'static, Watched> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// Something about a stopping group changed, the watchdog takes another look.
 pub fn poke() {
     let mut watched = watched();
 
@@ -72,7 +68,10 @@ pub fn watchdog(kill: &AktorKillSwitch) {
         watched.groups.push(Watch {
             kill: kill.clone(),
             guarding: true,
-            reporting: kill.control.shutdown_policy != AktorGroupStuck::KeepRunning,
+            reporting: match kill.control.process {
+                AktorProcess::End => true,
+                AktorProcess::KeepRunning => false,
+            },
         });
         watched.poked = true;
 
@@ -95,20 +94,22 @@ pub fn watchdog(kill: &AktorKillSwitch) {
         return;
     };
 
-    kill.fail(er_new!(crate::AktorFailureSource::GroupDriver, error).into());
+    kill.fail(AktorFailureInput::from_tree(er_new!(
+        crate::AktorFailureSource::GroupDriver,
+        error
+    )));
     let (report, deadline) = {
         let mut state = kill.control.lock();
         (state.snapshot(), state.deadline)
     };
 
-    if kill.control.shutdown_policy == AktorGroupStuck::AbortProcess {
+    if kill.control.process == AktorProcess::End {
         let printing = print_report(move || report);
-        // If the printer cannot start, writing to stderr here could block the kill.
+        // If the printer can't start, writing to stderr here could block the kill.
         if let Ok(printed) = printing {
             let remaining = deadline.map_or(Duration::ZERO, |at| {
                 at.saturating_duration_since(Instant::now())
             });
-            // Completion, disconnection and timeout all leave the watchdog at the kill.
             let _ = printed.recv_timeout(remaining.min(crate::report::reserve(kill.control.grace)));
         }
         terminate();
@@ -119,8 +120,7 @@ fn watch() {
     let mut watched = watched();
 
     loop {
-        // Each group gets looked at under its own lock only, a group waking the watchdog while
-        // holding it can't deadlock against this.
+        // Drop watched before locking any group, since groups can poke the watchdog under their own lock.
         watched.poked = false;
         let mut groups = watched.groups.clone();
         drop(watched);
@@ -181,27 +181,25 @@ fn watch() {
     }
 }
 
-/// Cuts the group off at its deadline. `None` once there's nothing left to guard.
 fn guard(kill: &AktorKillSwitch) -> Option<Instant> {
     let control = &kill.control;
     let state = control.lock();
 
     if settled(&state)
-        || (control.shutdown_policy == AktorGroupStuck::KeepRunning
+        || (control.process == AktorProcess::KeepRunning
             && state.finished
             && !state.callback_running)
     {
         return None;
     }
 
-    // Shutdown pulls the deadline in once every actor had its turn.
-    let deadline = state.watchdog_deadline(control.shutdown_policy);
+    let deadline = state.watchdog_deadline(control.process, control.grace);
 
     if Instant::now() < deadline {
         return Some(deadline);
     }
 
-    if control.shutdown_policy == AktorGroupStuck::AbortProcess {
+    if control.process == AktorProcess::End {
         drop(state);
         terminate();
     }
@@ -213,7 +211,6 @@ fn guard(kill: &AktorKillSwitch) -> Option<Instant> {
 #[derive(Er)]
 struct ShutdownDeadlineReached;
 
-/// Says what's still pending a little before an `AbortProcess` group gets killed.
 fn report(kill: &AktorKillSwitch) -> Option<Instant> {
     let reserve = crate::report::reserve(kill.control.grace);
     let mut state = kill.control.lock();
@@ -222,7 +219,7 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
         return None;
     }
 
-    let deadline = state.watchdog_deadline(AktorGroupStuck::AbortProcess);
+    let deadline = state.watchdog_deadline(AktorProcess::End, kill.control.grace);
     let reporting_at = deadline.checked_sub(reserve / 8).unwrap_or(deadline);
 
     if Instant::now() < reporting_at {
@@ -230,11 +227,12 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
     }
 
     let report = state.snapshot();
-    let callback_running = state.callback_running;
+    // A close past the hard deadline kills right after `on_close` had its window.
+    let callback_running = state.callback_running || state.aborting;
 
     drop(state);
 
-    // If the printer cannot start there is no reader left. Writing here could block the kill.
+    // Ignore spawn errors, writing to stderr here could block the kill.
     let _ = print_report(move || {
         let mut error: ErTree<_> = ShutdownDeadlineReached.into();
         if callback_running {
@@ -243,7 +241,7 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
         if report.failed() {
             error = error.er_add(crate::report::summary(&report, None));
         }
-        crate::report::user_report(error.er_snapshot())
+        error.er_report()
     });
     None
 }
@@ -262,10 +260,8 @@ fn print_report<T: core::fmt::Display>(
             use std::io::Write;
             let report = render();
             if writeln!(std::io::stderr(), "{report}").is_err() {
-                // Disconnect the printer. The watchdog still has to enforce the deadline.
                 return;
             }
-            // The watchdog may already have stopped waiting.
             let _ = done.send(());
         })
         .er(())?;
@@ -276,6 +272,16 @@ fn print_report<T: core::fmt::Display>(
 fn settled(state: &State) -> bool {
     (state.observer == Observer::RolledBack || (state.finished && !state.callback_running))
         && state.only_left()
+}
+
+pub fn exit(kill: &AktorKillSwitch) -> ! {
+    crate::report::flush_late(crate::report::reserve(kill.control.grace));
+
+    let failed = {
+        let mut state = kill.control.lock();
+        state.freeze_report().failed() || state.late_failure
+    };
+    std::process::exit(i32::from(failed));
 }
 
 pub fn terminate() -> ! {
@@ -332,14 +338,17 @@ impl AktorKillSwitch {
 }
 
 impl State {
-    /// Every thread still running belongs to an actor shutdown may leave behind.
-    fn watchdog_deadline(&self, policy: AktorGroupStuck) -> Instant {
+    fn watchdog_deadline(&self, process: AktorProcess, grace: Duration) -> Instant {
         let deadline = self.deadline.unwrap_or_else(Instant::now);
-        match policy {
-            AktorGroupStuck::AbortProcess => self
-                .hard_deadline
-                .map_or(deadline, |hard| hard.min(deadline)),
-            AktorGroupStuck::KeepRunning => deadline,
+        match process {
+            AktorProcess::End => {
+                let cut = self
+                    .hard_deadline
+                    .map_or(deadline, |hard| hard.min(deadline));
+
+                shutdown_deadline(cut, crate::report::callback_budget(grace))
+            }
+            AktorProcess::KeepRunning => deadline,
         }
     }
 
@@ -355,8 +364,7 @@ impl ThreadLife {
     pub fn reap<T: Send + 'static>(mut self, thread: std::thread::JoinHandle<T>) {
         let kill = self.kill.clone();
 
-        // Only a completed join can retire this entry. If spawn fails, dropping the handle
-        // detaches the thread and the group keeps counting it as unconfirmed.
+        // A failed spawn detaches the thread, so only a finished join can retire it.
         let name = self.name.take();
         let join = move || {
             self.name = name;
@@ -375,7 +383,10 @@ impl ThreadLife {
 
         // Even `is_finished()` can be true while a thread local destructor is still running.
         if let Err(error) = start_reaper(join) {
-            kill.fail(er_new!(crate::AktorFailureSource::GroupDriver, error).into());
+            kill.fail(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::GroupDriver,
+                error
+            )));
         }
     }
 }

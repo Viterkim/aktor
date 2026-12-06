@@ -1,6 +1,11 @@
 use super::*;
+use crate::AktorFailureInput;
 use crate::queue::Admission;
-use crate::{OwnerExit, panic::panic_tree, report::SHUTDOWN_CUT};
+use crate::{
+    OwnerExit,
+    panic::{Failure, dispose_with, panic_tree},
+    report::SHUTDOWN_CUT,
+};
 use core::sync::atomic::Ordering;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -38,14 +43,13 @@ impl Report {
     ) -> crate::Delivery {
         self.failed = true;
         self.kill.record_loss(
-            er_new!(self.source(phase), cause).into(),
+            AktorFailureInput::from_tree(er_new!(self.source(phase), cause)),
             true,
             Some(&self.admission.lost),
             before_stop,
         )
     }
 
-    /// Whether the actor's latest results should stop waiting for an end that won't come clean.
     pub fn went_wrong(&self) -> bool {
         self.failed || self.outcome.ran_past_grace
     }
@@ -56,7 +60,9 @@ impl Report {
 
     pub fn failed(&mut self, failure: ErTree<crate::AktorFailureSource<()>>) -> crate::Delivery {
         let crate::AktorFailureSource::Actor { phase, .. } = &failure.top else {
-            return self.kill.record_failure(failure.into(), false, |_| {});
+            return self
+                .kill
+                .record_failure(AktorFailureInput::from_tree(failure), false, |_| {});
         };
         self.failed = true;
         let cause = matches!(
@@ -67,7 +73,8 @@ impl Report {
                 | crate::AktorPhase::Background
         )
         .then_some(&self.admission.lost);
-        self.kill.record_loss(failure.into(), false, cause, |_| {})
+        self.kill
+            .record_loss(AktorFailureInput::from_tree(failure), false, cause, |_| {})
     }
 
     pub fn panicked(
@@ -82,13 +89,13 @@ impl Report {
                 if self.panic.is_none() {
                     self.panic = Some(panic.payload);
                 } else {
-                    self.dispose(panic.payload);
+                    self.dispose_panic(panic.payload);
                 }
                 return panic.delivery;
             }
             Err(payload) => payload,
         };
-        match payload.downcast::<crate::panic::Failure>() {
+        match payload.downcast::<Failure>() {
             Ok(failure) => {
                 let primary = self.panicked(phase, failure.payload);
                 for payload in failure.later {
@@ -111,17 +118,19 @@ impl Report {
         self.first_failure.get_or_insert(delivery.clone());
 
         match self.panic {
-            Some(_) => {
-                crate::panic::dispose_with(payload, |nested| {
-                    self.failed(er_new!(
-                        self.source(crate::AktorPhase::Drop),
-                        panic_tree(nested)
-                    ));
-                });
-            }
+            Some(_) => self.dispose_panic(payload),
             None => self.panic = Some(payload),
         }
         delivery
+    }
+
+    fn dispose_panic(&mut self, payload: Box<dyn Any + Send>) {
+        dispose_with(payload, |nested| {
+            self.failed(er_new!(
+                self.source(crate::AktorPhase::Drop),
+                panic_tree(nested)
+            ));
+        });
     }
 
     pub fn capture<T>(
@@ -174,8 +183,8 @@ impl Report {
 
         // A user's destructor can block. Run it on the actor before telling the group we're done.
         if let Some(payload) = self.panic.take() {
-            crate::group::shutdown::contain(
-                || drop(payload),
+            crate::group::shutdown::drop_panic(
+                payload,
                 &self.kill,
                 self.source(crate::AktorPhase::Drop),
             );
@@ -195,8 +204,9 @@ impl Drop for Report {
 
         self.outcome.retirement = OwnerExit::StillRunning;
 
-        let loss = (!std::thread::panicking())
-            .then(|| er_new!(self.source(crate::AktorPhase::Runner), OwnerGone).into());
+        let loss = (!std::thread::panicking()).then(|| {
+            AktorFailureInput::from_tree(er_new!(self.source(crate::AktorPhase::Runner), OwnerGone))
+        });
         self.send(loss);
     }
 }

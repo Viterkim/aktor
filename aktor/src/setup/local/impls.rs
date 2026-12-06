@@ -1,10 +1,11 @@
 use super::super::*;
 use super::Completion;
+use crate::AktorFailureInput;
 use crate::panic::panic_tree;
 use crate::setup::intervals::{LocalInterval, LocalIntervals};
 use crate::{
     AktorStuck, OwnerOutcome,
-    group::shutdown::contain_drop,
+    group::shutdown::{contain_drop, drop_panic},
     local::{self, Handle, hooks::CallHooks},
     message::LocalFuture,
     operation::Operation,
@@ -41,30 +42,29 @@ impl Drop for Completion {
     }
 }
 
-pub fn closed_local_handle<S: 'static, Clock: 'static, End>(
+pub fn closed_local_handle<S: 'static, Clock: 'static>(
     name: &str,
     group: &crate::AktorGroup,
     kind: crate::AktorExecution,
-) -> Handle<S, (), Clock, End> {
-    let (handle, owner) = local::closed_channel::<S, Clock, End>();
+) -> Handle<S, (), Clock> {
+    let (handle, owner) = local::closed_channel::<S, Clock>();
     let handle = handle.manage_on(name.into(), kind, group.killswitch());
     drop(owner);
     handle
 }
 
 type LocalReady<E> = oneshot::Receiver<Result<(), StartFailure<E>>>;
-type LocalLaunch<S, Clock, E, End> =
-    Result<(Handle<S, (), Clock, End>, LocalReady<E>), StartFailure<E>>;
+type LocalLaunch<S, Clock, E> = Result<(Handle<S, (), Clock>, LocalReady<E>), StartFailure<E>>;
 
 pub fn launch_local<S, Start, Kind, Clock, End, CM, E>(
     setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<crate::AktorGroup>,
     spawn: impl Fn(LocalFuture<'static, ()>),
     sleep: fn(Duration) -> LocalFuture<'static, ()>,
-) -> LocalLaunch<S, Clock, E, End::Error>
+) -> LocalLaunch<S, Clock, E>
 where
     S: 'static,
-    Clock: 'static,
+    Clock: local::clock::AktorGroupClock,
     Kind: crate::setup::kind::AktorMode<
             Each<S> = dyn FnMut(&mut S, Operation),
             Interval<S> = dyn AktorIntervalLogic<S>,
@@ -92,7 +92,7 @@ where
         scheduled: intervals,
         retained,
     } = LocalIntervals::new(intervals);
-    let (handle, mut owner) = local::channel::<S, End::Error, Clock>(capacity).er(|| {
+    let (handle, mut owner) = local::channel::<S, Clock>(capacity).er(|| {
         LaunchError::new(AktorStartReason::InvalidSetup(
             crate::AktorSetupError::InvalidCapacity(capacity),
         ))
@@ -103,6 +103,11 @@ where
         after_each,
         intervals: retained,
     };
+
+    #[cfg(aktor_browser_local)]
+    {
+        owner.page = Clock::EXECUTION == crate::AktorExecution::BrowserLocal;
+    }
 
     let kill = context.group.killswitch();
 
@@ -133,18 +138,15 @@ where
             Box::pin(async move {
                 outcome.await.unwrap_or_else(|_| {
                     observer.retirement_publisher_lost();
-                    observer.fail(
-                        er_new!(
-                            crate::AktorFailureSource::Actor {
-                                id: (),
-                                name: label.clone(),
-                                kind: Kind::EXECUTION,
-                                phase: crate::AktorPhase::Join,
-                            },
-                            er_new!(LocalOwnerErr::ObserverGone)
-                        )
-                        .into(),
-                    );
+                    observer.fail(AktorFailureInput::from_tree(er_new!(
+                        crate::AktorFailureSource::Actor {
+                            id: (),
+                            name: label.clone(),
+                            kind: Kind::EXECUTION,
+                            phase: crate::AktorPhase::Join,
+                        },
+                        er_new!(LocalOwnerErr::ObserverGone)
+                    )));
                     OwnerOutcome {
                         retirement: crate::OwnerExit::StillRunning,
                         init: crate::InitState::Unknown,
@@ -182,7 +184,7 @@ where
     let mailbox = handle.clone();
     spawn(Box::pin(async move {
         let _mailbox = mailbox;
-        let retained = owner.completion();
+        let retained = _mailbox.owner_completion();
         let mut driver = Box::pin(
             AssertUnwindSafe(owner.run_prepared(
                 async move || {
@@ -204,16 +206,7 @@ where
                     (result, ready)
                 },
                 async move |state| end.run_typed(state).await,
-                async |runner| {
-                    #[cfg(target_family = "wasm")]
-                    {
-                        local::serve_browser(runner).await
-                    }
-                    #[cfg(not(target_family = "wasm"))]
-                    {
-                        local::serve(runner).await
-                    }
-                },
+                local::serve,
             ))
             .catch_unwind(),
         );
@@ -239,20 +232,17 @@ where
         };
         if let Some(Err(payload)) = result {
             if !payload.is::<local::panic::Reported>() {
-                completion.kill.fail(
-                    er_new!(
-                        crate::AktorFailureSource::Actor {
-                            id: (),
-                            name: completion.name.clone(),
-                            kind: Kind::EXECUTION,
-                            phase: crate::AktorPhase::Runner,
-                        },
-                        panic_tree(&payload)
-                    )
-                    .into(),
-                );
+                completion.kill.fail(AktorFailureInput::from_tree(er_new!(
+                    crate::AktorFailureSource::Actor {
+                        id: (),
+                        name: completion.name.clone(),
+                        kind: Kind::EXECUTION,
+                        phase: crate::AktorPhase::Runner,
+                    },
+                    panic_tree(&payload)
+                )));
             }
-            contain_drop(
+            drop_panic(
                 payload,
                 &completion.kill,
                 crate::AktorFailureSource::Actor {
@@ -294,7 +284,7 @@ where
                             AktorStartReason::Init
                         }
                     ),
-                    error.without_data().er_save("owner", report)
+                    error.cause.without_data().er_save("owner", report)
                 ),
                 Ok(()) => er_new!(
                     LaunchError::new(AktorStartReason::Stopping),
@@ -327,9 +317,9 @@ pub async fn readiness<E: 'static>(
     }
 }
 
-fn schedule<S: 'static, Clock: 'static, End: 'static>(
+fn schedule<S: 'static, Clock: 'static>(
     interval: LocalInterval<S>,
-    handle: local::WeakHandle<S, (), Clock, End>,
+    handle: local::WeakHandle<S, (), Clock>,
     sleep: fn(Duration) -> LocalFuture<'static, ()>,
 ) -> LocalFuture<'static, ()> {
     let every = interval.every;

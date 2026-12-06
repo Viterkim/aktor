@@ -139,8 +139,7 @@ async fn reuse_received_frame() -> ErTest {
 async fn compressed() -> ErTest {
     use crate::{packet, wire::Message};
 
-    // Patterned like real traffic. A buffer of one repeated byte goes uncompressed, its ratio is
-    // past what a receiver accepts.
+    // Mix in random bytes so the ratio stays under MAX_RATIO, a flat buffer goes uncompressed.
     let mut seed = 17_u32;
     let value: Vec<u8> = (0..65536)
         .map(|index| {

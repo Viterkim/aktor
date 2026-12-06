@@ -1,6 +1,3 @@
-//! `latest` sessions on the shared mailbox. A session keeps the newest input, puts one message in
-//! the queue for it and keeps the newest output. Each kind's message only says how to run it.
-
 use super::{HandleInner, Phase};
 use crate::{delivery::RemoteOutcome, latest::SendLatest, operation::Operation};
 use core::{
@@ -53,7 +50,7 @@ pub struct Session<M, I, O> {
     handle: Arc<HandleInner<M>>,
     state: Mutex<Slot<I, O>>,
     pub operation: Operation,
-    /// Opening a task session defers this until the sender can prove the future is `Send`.
+    // Filled in later for task sessions once the sender has a Send future.
     message: OnceLock<Maker<M, I, O>>,
     this: Weak<Self>,
     phase_callback: Arc<dyn Fn(Phase) -> bool + Send + Sync>,
@@ -176,10 +173,7 @@ where
             let wake = if publication.is_err() {
                 slot.scheduled = false;
 
-                // Shutdown got here before this session heard about it. The input is as late as
-                // a send after close, so the stream just ends. A refused reschedule from inside
-                // the owner had its input waiting before `retire`, that's lost work like a
-                // discarded call.
+                // A send racing with shutdown just ends the stream, a failed drain reschedule is lost work.
                 if !draining && self.handle.admission.phase().is_closing() {
                     slot.phase = Phase::Closing;
                     dropped = slot.pending.take();
@@ -209,7 +203,6 @@ where
             gate();
         }
 
-        // A refused message never ran and isn't scheduled anymore, so its drop changes nothing.
         match publication {
             Ok(ready) => ready.wake(),
             Err(message) => drop(message),
@@ -257,7 +250,6 @@ where
         Some((slot.revision, input))
     }
 
-    /// The run finished, its output stays unless a newer input came in meanwhile.
     pub fn end(&self, revision: u64, output: O) {
         let mut slot = self.state.lock();
 
@@ -282,7 +274,6 @@ where
 }
 
 impl<M, I, O> Session<M, I, O> {
-    /// The message went without finishing, thrown out of the queue or cut while it ran.
     pub fn lost(&self) {
         let mut slot = self.state.lock();
 
@@ -419,14 +410,10 @@ where
             return Poll::Ready(Some(Ok(output)));
         }
 
+        let in_flight = slot.pending.is_some() || slot.running || slot.scheduled;
         let runner_ended = runner_closed.is_some_and(|closed| closed || slot.finished);
-        if runner_closed.is_some() && slot.senders == 0 && (runner_ended || slot.failed.is_some()) {
-            slot.receiver = false;
-            return Poll::Ready(None);
-        }
-
         let lost = slot.failed.take().or_else(|| {
-            (runner_ended
+            ((runner_ended && (slot.senders != 0 || in_flight))
                 || (slot.finished && (*self.handle.finished.borrow() || !slot.phase.is_closing())))
             .then(|| {
                 (
@@ -441,11 +428,7 @@ where
             return Poll::Ready(Some(Err(outcome)));
         }
 
-        if (slot.senders == 0 || slot.finished)
-            && slot.pending.is_none()
-            && !slot.running
-            && !slot.scheduled
-        {
+        if (slot.senders == 0 || slot.finished) && !in_flight {
             slot.receiver = false;
             return Poll::Ready(None);
         }
@@ -513,7 +496,6 @@ pub fn runner_results<O>(stream: Pin<Box<dyn Stream<Item = O> + Send>>) -> Lates
 
 impl<O> LatestResults<O> {
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-    /// Receive the latest outcome for a Unix remote peer.
     pub async fn forward(&mut self) -> Option<Result<O, crate::message::ForwardError>> {
         let result = match &mut self.source {
             ResultsSource::Session(session) => match session.failure.take() {

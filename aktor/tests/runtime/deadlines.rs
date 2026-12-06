@@ -29,8 +29,7 @@ async fn deadlines() -> ErTest {
     assert_eq!(call(&actor, async |s| s.clone()).await, vec!["accepted"]);
     assert_eq!(reply.await, 1);
 
-    app.close_now();
-    assert!(!app.wait_until_closed().await.failed());
+    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -55,8 +54,7 @@ async fn shutdown_deadline() -> ErTest {
 
     release.send(()).er_test()?;
     reply.await;
-    group.close_now();
-    assert!(!group.wait_until_closed().await.failed());
+    assert!(!group.close_now().await.failed());
 
     Ok(())
 }

@@ -180,7 +180,7 @@ async fn actor() -> ErResult<(aktor::AktorStarted<Aktor<State>>, Aktor<State>), 
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er(())?;
@@ -238,8 +238,7 @@ async fn network() -> ErTest {
         .await
         .er_test()?;
         restarted.shutdown().await.er_test()?;
-        actors.close_now();
-        actors.wait_until_closed().await;
+        actors.close_now().await;
     }
 
     Ok(())
@@ -272,8 +271,7 @@ async fn restarted_lock_permissions() -> ErTest {
             & 0o777,
         0o600
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
     Ok(())
 }
 
@@ -291,7 +289,7 @@ async fn preset() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -320,8 +318,7 @@ async fn preset() -> ErTest {
     assert_eq!(increment(&b, 7).await.er_test()?, Err(Rejected(88)));
     first.shutdown().await.er_test()?;
     second.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -344,8 +341,7 @@ async fn unavailable() -> ErTest {
     .er_test()?;
     assert_eq!(read(&client).await.er_test()?.1, 1);
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -380,8 +376,7 @@ async fn admission() -> ErTest {
     assert_eq!(sent.await.er_test()?.er_test()?, 11);
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -458,8 +453,7 @@ async fn conversion() -> ErTest {
     assert_eq!(error.0.outcome, AktorDeliveryOutcome::OutcomeUnknown);
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -535,8 +529,7 @@ async fn cast_outcome() -> ErTest {
             ..
         }]
     ));
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -630,8 +623,7 @@ async fn cast_after_failed_answer() -> ErTest {
         }
 
         forward.await??;
-        actors.close_now();
-        actors.wait_until_closed().await;
+        actors.close_now().await;
     }
     Ok(())
 }
@@ -687,8 +679,7 @@ async fn cast_conversion_lost_without_ack() -> ErTest {
 
     release.notify_one();
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
     Ok(())
 }
 
@@ -731,8 +722,7 @@ async fn unfinished_cast_at_shutdown() -> ErTest {
             ServerFailure::ShutdownTimeout,
         ]
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -745,7 +735,7 @@ async fn retains_every_failed_cast() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (actors, _) = actors.await.er_test()?;
@@ -776,8 +766,7 @@ async fn retains_every_failed_cast() -> ErTest {
             65
         ]
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -807,8 +796,7 @@ async fn roundtrip() -> ErTest {
     assert_eq!(read(&client).await.er_test()?.0, 0);
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -940,8 +928,7 @@ async fn lost_reply() -> ErTest {
         stop_forwarding(forwarding).await?;
         let _ = std::fs::remove_file(proxy);
         server.shutdown().await.er_test()?;
-        actors.close_now();
-        actors.wait_until_closed().await;
+        actors.close_now().await;
     }
 
     Ok(())
@@ -1016,8 +1003,7 @@ async fn retry_limit() -> ErTest {
     stop_forwarding(forwarding).await?;
     let value = read(&actor).await.0;
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     assert!(backoff.is_pending());
     let Poll::Ready(output) = output else {
@@ -1097,8 +1083,7 @@ async fn interrupted_write() -> ErTest {
     stop_forwarding(forwarding).await?;
     let (error, _) = er_assert_err!(server.shutdown().await);
     assert_eq!(failures(error), [ServerFailure::session(Cause::Connection)]);
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1149,8 +1134,7 @@ async fn reconnect() -> ErTest {
     assert_eq!(reply.er_test()?.er_test()?, 1);
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1181,8 +1165,7 @@ async fn cancellation() -> ErTest {
     assert_eq!(read(&client).await.er_test()?.0, 1);
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1214,8 +1197,7 @@ async fn deadline() -> ErTest {
     release.notify_one();
 
     server.shutdown().await.er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1283,8 +1265,7 @@ async fn publication() -> ErTest {
     );
     assert!(details.contains(&long[..128]));
     assert!(!details.contains(long.as_str()));
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1322,8 +1303,7 @@ async fn compatibility() -> ErTest {
         failures(error),
         vec![ServerFailure::session(Cause::Protocol); 2]
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1384,8 +1364,7 @@ async fn frame_limit() -> ErTest {
         failures(error),
         vec![ServerFailure::session(Cause::Codec); 2]
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
     Ok(())
 }
 
@@ -1443,8 +1422,7 @@ async fn pending_disconnect() -> ErTest {
         assert_eq!(read(&actor).await.0, 11);
 
         server.shutdown().await.er_test()?;
-        actors.close_now();
-        actors.wait_until_closed().await;
+        actors.close_now().await;
     }
 
     Ok(())
@@ -1472,8 +1450,7 @@ async fn listener_stop() -> ErTest {
         .er_test()?
         .er_test()?;
     release.notify_one();
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1512,8 +1489,7 @@ async fn stopping_admission() -> ErTest {
     running.await;
     queued.await.er_test()?;
     assert_eq!(read(&actor).await.0, 11);
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1588,8 +1564,7 @@ async fn protocol_deadlines() -> ErTest {
         failures(error),
         vec![ServerFailure::session(Cause::Timeout); 3]
     );
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1648,8 +1623,7 @@ async fn reordered_fields() -> ErTest {
     }
 
     er_assert_err!(server.shutdown().await);
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
     Ok(())
 }
 
@@ -1694,8 +1668,7 @@ async fn rejection() -> ErTest {
     let (_, details) = er_assert_err!(server.shutdown().await);
     assert!(details.contains(&incompatible[..128]));
     assert!(!details.contains(incompatible.as_str()));
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     Ok(())
 }
@@ -1711,8 +1684,7 @@ async fn owner_shutdown() -> ErTest {
     )
     .await
     .er_test()?;
-    actors.close_now();
-    actors.wait_until_closed().await;
+    actors.close_now().await;
 
     assert_eq!(
         failures(er_assert_err!(server.wait().await).0),

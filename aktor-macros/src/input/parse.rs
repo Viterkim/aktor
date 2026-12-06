@@ -82,8 +82,7 @@ pub fn state(input: &FnArg) -> syn::Result<State> {
     })
 }
 
-/// A lifetime in the state type. Function pointers and closure traits are left to rustc,
-/// `Box<dyn Fn(&str)>` borrows nothing from outside.
+// Skip fn pointers and closure traits, Box<dyn Fn(&str)> borrows nothing from outside.
 struct Borrowed(Option<syn::Lifetime>);
 impl<'a> Visit<'a> for Borrowed {
     fn visit_type_fn_ptr(&mut self, _: &'a syn::TypeFnPtr) {}

@@ -31,7 +31,7 @@ pub struct Socket {
     connecting: Semaphore,
 }
 
-/// Closing streams still need the socket to retransmit replies and acknowledge the peer's FIN.
+// Closing streams still need the socket to retransmit replies and ack the peer's FIN.
 struct Life {
     cancel: CancellationToken,
     unacked: AtomicUsize,
@@ -57,8 +57,7 @@ impl Drop for Life {
     }
 }
 
-/// A dropped stream whose last bytes may still need the socket. Dropping this takes it off the
-/// count, even when the runtime drops the close task without ever polling it.
+// Tracks closing streams so dropping the close task still decrements the count.
 struct Unacked(Arc<Life>);
 impl Unacked {
     fn new(life: &Arc<Life>) -> Self {

@@ -77,7 +77,7 @@ mod tests {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: aktor::AktorGroupStuck::KeepRunning,
+                process: aktor::AktorProcess::KeepRunning,
             },
         });
         let (db, _) = db.await.unwrap();
@@ -86,8 +86,7 @@ mod tests {
         assert_eq!(read(&db, "volume".into()).await.er_test()?, "0.7");
         er_assert_err!(read(&db, "absent".into()).await, StorageError::Missing(key) if key == "absent");
 
-        db.close_now();
-        db.wait_until_closed().await.into_result().er_test()?;
+        db.close_now().await.into_result().er_test()?;
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ fn closed_runtime() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(3),
-            stuck: AktorGroupStuck::KeepRunning,
+            process: AktorProcess::KeepRunning,
         },
     });
     let (started, _) = runtime.block_on(started).er_test()?;
@@ -46,8 +46,7 @@ fn closed_runtime() -> ErTest {
         control.block_on(runtime_id).er_test()?,
         control.handle().id()
     );
-    started.close_now();
-    assert!(!executor::block_on(started.wait_until_closed()).failed());
+    assert!(!executor::block_on(started.close_now()).failed());
 
     Ok(())
 }
@@ -111,12 +110,11 @@ fn application_error() -> ErTest {
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
-                stuck: AktorGroupStuck::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
         });
         let (started, _) = started.await.er_test()?;
-        started.close_now();
-        let closing = started.wait_until_closed();
+        let closing = started.close_now();
         assert!(send.send(started).is_ok());
         let report = closing.await;
         assert!(report.failed());

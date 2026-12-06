@@ -79,7 +79,7 @@ struct Control {
     completed: watch::Sender<Option<Arc<AktorShutdownReport>>>,
     grace: Duration,
     #[cfg(not(target_family = "wasm"))]
-    shutdown_policy: crate::AktorGroupStuck,
+    process: crate::AktorProcess,
     application_changed: watch::Sender<()>,
 }
 
@@ -89,10 +89,14 @@ struct State {
     report: crate::Recorder,
     observer: Observer,
     final_report: Option<Arc<AktorShutdownReport>>,
+    #[cfg(not(target_family = "wasm"))]
+    late_failure: bool,
     listening: bool,
     deadline: Option<Instant>,
     #[cfg(not(target_family = "wasm"))]
     hard_deadline: Option<Instant>,
+    #[cfg(not(target_family = "wasm"))]
+    aborting: bool,
     finished: bool,
     #[cfg(not(target_family = "wasm"))]
     callback_running: bool,
@@ -102,7 +106,6 @@ struct State {
     owner_deadlines: std::collections::BTreeMap<crate::ActorId, Option<Instant>>,
     registered: usize,
     #[cfg(not(target_family = "wasm"))]
-    /// Each thread with its actor's `stuck`, the watchdog only waits for the `Kill` ones.
     running: Vec<(crate::ActorId, Arc<String>, crate::AktorStuck)>,
 }
 
@@ -151,7 +154,6 @@ type Cancel = Box<dyn FnMut(bool) + Send>;
 #[cfg(target_family = "wasm")]
 type Cancel = Box<dyn FnMut(bool)>;
 
-/// Returns whether the owner is gone for sure afterwards, like a terminated browser worker.
 #[cfg(not(target_family = "wasm"))]
 type GiveUp = Box<dyn FnOnce() -> bool + Send>;
 #[cfg(target_family = "wasm")]
@@ -172,7 +174,6 @@ struct Entry {
     id: crate::ActorId,
     start: Option<Action>,
     cancel: Cancel,
-    /// Runs when shutdown gives up on the owner, for owners that can be stopped from outside.
     give_up: Option<GiveUp>,
     outcome: futures_util::future::Shared<CloseFuture<Option<OwnerOutcome>>>,
 }

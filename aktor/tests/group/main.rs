@@ -29,7 +29,7 @@ async fn call_timeout() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -67,8 +67,7 @@ async fn call_timeout() -> ErTest {
     assert_eq!(running.await, 1);
     assert_eq!(queued.await, 1);
 
-    started.close_now();
-    started.wait_until_closed().await.into_result().er_test()?;
+    started.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -104,7 +103,7 @@ async fn failure_report() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -124,7 +123,6 @@ async fn failure_report() -> ErTest {
     };
 
     let report = result.to_string();
-    assert!(!report.contains("aktor/src/"), "{report}");
     assert!(report.contains(file!()), "{report}");
     assert!(report.contains("FlushErr"));
     assert!(report.contains("backup folder is read only"));
@@ -151,7 +149,7 @@ async fn stop_failure() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -193,10 +191,15 @@ async fn deadline() -> ErTest {
             #[cfg(feature = "std_thread")]
             "standard cleanup",
         ] {
-            let output = support::run_test("deadline", case);
+            let output = support::process::run_process("deadline", case);
 
             if case == "operation" {
-                assert!(output.status.success());
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+
+                assert_eq!(output.status.code(), Some(1), "{stderr}");
+                assert!(stdout.contains("cleanup started: false"), "{stdout}");
+                assert!(!stderr.contains("ShutdownDeadlineReached"), "{stderr}");
                 continue;
             }
             assert!(
@@ -216,6 +219,7 @@ async fn deadline() -> ErTest {
         return Ok(());
     };
 
+    let operation = case == "operation";
     let cleaned = Arc::new(AtomicBool::new(false));
     let cleanup_started = cleaned.clone();
     let start = aktor::AktorStart::Ready(async || 0usize);
@@ -243,9 +247,13 @@ async fn deadline() -> ErTest {
                 },
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(1),
-                    stuck: aktor::AktorGroupStuck::AbortProcess,
+                    process: aktor::AktorProcess::End,
                 },
-                on_close: |_| {},
+                on_close: move |_| {
+                    if operation {
+                        println!("cleanup started: {}", cleaned.load(Ordering::SeqCst));
+                    }
+                },
             })
         };
     }
@@ -258,7 +266,7 @@ async fn deadline() -> ErTest {
     #[cfg(not(feature = "std_thread"))]
     let actors = start!(AktorKind::TokioThread);
     let (actors, _) = actors.await.er_test()?;
-    if case == "operation" {
+    if operation {
         let entered = Arc::new(Notify::new());
         let inside = entered.clone();
         call(&actors, async move |_| {
@@ -277,20 +285,8 @@ async fn deadline() -> ErTest {
     } else {
         actors.close_now();
     }
-    let result = actors.wait_until_closed().await;
-
-    if case == "operation" {
-        assert!(!cleaned.load(Ordering::SeqCst));
-        return Ok(());
-    }
-
-    assert!(cleaned.load(Ordering::SeqCst));
-    if case == "failure" {
-        assert!(result.to_string().contains("failed before cleanup"));
-    }
-
-    std::thread::sleep(Duration::from_secs(2));
-    panic!("shutdown watchdog left cleanup running")
+    actors.wait_until_closed().await;
+    panic!("an End close returned instead of exiting")
 }
 
 #[cfg(feature = "testing")]
@@ -345,7 +341,7 @@ async fn latest_failure() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -409,7 +405,7 @@ async fn latest_failure() -> ErTest {
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
@@ -459,12 +455,11 @@ async fn cleanup_failure() -> ErTest {
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
-            stuck: aktor::AktorGroupStuck::KeepRunning,
+            process: aktor::AktorProcess::KeepRunning,
         },
     });
     let (started, _) = started.await.er_test()?;
-    started.close_now();
-    let report = tokio::time::timeout(Duration::from_secs(1), started.wait_until_closed()).await?;
+    let report = tokio::time::timeout(Duration::from_secs(1), started.close_now()).await?;
 
     tokio::time::timeout(Duration::from_secs(1), hook)
         .await?

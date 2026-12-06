@@ -17,7 +17,7 @@ mod native;
 ))]
 pub use native::opened;
 
-/// Select an infallible or fallible initializer on an actor setup.
+/// Wraps an actor's start function, with or without an error or opened value.
 pub struct AktorStart<F, Args = ()>(pub(crate) F, core::marker::PhantomData<fn(Args)>);
 
 #[cfg(all(
@@ -195,7 +195,6 @@ impl crate::AktorGroupError {
 #[derive(Er)]
 #[non_exhaustive]
 pub struct LaunchError<E = core::convert::Infallible> {
-    /// The initializer error moves to the caller that owns this start.
     #[er(fmt_skip)]
     pub(crate) init: Option<E>,
     pub(crate) reason: AktorStartReason,

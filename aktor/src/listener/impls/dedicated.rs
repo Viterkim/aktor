@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::panic::{dispose_with, first_panic, panic_tree};
 #[cfg(feature = "tokio")]
 use tokio::task;
 
@@ -25,7 +26,7 @@ impl<T> OwnerThread<T> {
 }
 impl<T> Drop for OwnerThread<T> {
     fn drop(&mut self) {
-        // Nobody waited for the join. The group keeps counting the thread until it's really gone.
+        // Unjoined owner thread, hand it to the reaper so the group keeps counting it.
         if let (Some(thread), Some(life)) = (self.thread.take(), self.life.take()) {
             (self.reap)(thread, life);
         }
@@ -34,7 +35,6 @@ impl<T> Drop for OwnerThread<T> {
 
 #[cfg(not(target_family = "wasm"))]
 impl<S: Send + 'static> Dedicated<S> {
-    /// Starts an owner thread. The group counts it as running until the OS join returns.
     pub fn spawn(
         name: String,
         life: Option<ThreadLife>,
@@ -61,6 +61,17 @@ impl<S: Send + 'static> Dedicated<S> {
     }
 }
 
+#[derive(Er)]
+pub(crate) enum DedicatedJoinError {
+    Panic(ErPanic),
+    MissingState,
+    #[cfg(feature = "tokio")]
+    Join,
+    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+    Reaper,
+    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+    ReaperGone,
+}
 impl<S> Dedicated<S> {
     pub async fn wait(&mut self) {
         // Closing the last sender also means the owner is done.
@@ -69,19 +80,21 @@ impl<S> Dedicated<S> {
         }
     }
 
-    pub fn join(self) -> Result<S, DedicatedJoinError> {
+    pub fn join(self) -> ErResult<S, DedicatedJoinError> {
         match self.thread.join() {
             Ok(Some(state)) => Ok(state),
-            Err(payload) => Err(DedicatedJoinError::Panic(crate::report::user_report(
-                crate::panic::panic_tree(&payload).er_snapshot(),
-            ))),
-            Ok(None) => Err(DedicatedJoinError::MissingState),
+            Ok(None) => er_bail!(DedicatedJoinError::MissingState),
+            Err(payload) => {
+                let (panic, mut later) = first_panic(&payload);
+                dispose_with(payload, |payload| later.push(panic_tree(payload)));
+
+                er_bail!(DedicatedJoinError::panic(panic), later)
+            }
         }
     }
 
-    /// Join without blocking the async runtime.
     #[cfg(feature = "tokio")]
-    pub async fn join_async(mut self) -> Result<S, DedicatedJoinError>
+    pub async fn join_async(mut self) -> ErResult<S, DedicatedJoinError>
     where
         S: Send + 'static,
     {
@@ -89,12 +102,15 @@ impl<S> Dedicated<S> {
 
         match task::spawn_blocking(move || self.join()).await {
             Ok(joined) => joined,
-            Err(error) if error.is_panic() => {
-                Err(DedicatedJoinError::Panic(crate::report::user_report(
-                    crate::panic::panic_tree(&error.into_panic()).er_snapshot(),
-                )))
-            }
-            Err(error) => Err(DedicatedJoinError::Join(error)),
+            Err(error) => match error.try_into_panic() {
+                Ok(payload) => {
+                    let (panic, mut later) = first_panic(&payload);
+                    dispose_with(payload, |payload| later.push(panic_tree(payload)));
+
+                    er_bail!(DedicatedJoinError::panic(panic), later)
+                }
+                Err(error) => er_bail!(DedicatedJoinError::Join, error),
+            },
         }
     }
 }

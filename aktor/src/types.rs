@@ -13,18 +13,7 @@ pub mod output;
     )
 ))]
 pub(crate) use output::AktorCleanupError;
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) use output::AktorCleanupFailure;
 pub use output::AktorJobOutput;
 pub use output::AktorShutdownOutput;
@@ -33,6 +22,7 @@ pub use output::{AktorShutdownAsync, AktorShutdownSync};
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use alloc::string::String;
 use alloc::{boxed::Box, vec::Vec};
+use core::convert::Infallible;
 use er::*;
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -74,23 +64,29 @@ pub enum AktorJob {
     DropAtStop,
 }
 
-/// Which runtime or target an actor runs on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AktorExecution {
-    TokioThread,
-    TokioTask,
-    TokioLocal,
-    StdThread,
-    Local,
-    BrowserLocal,
-    BrowserThread,
-    BrowserWebWorker,
-    EmbassyLocal,
-    EmbassyCrossCore,
-    BevyLocal,
-    BevyTask,
-    Custom,
+// Kept inside a pub(crate) module so lib.rs's glob export leaves it under setup::AktorExecution.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub(crate) mod execution {
+    /// Which runtime or target an actor runs on.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum AktorExecution {
+        TokioThread,
+        TokioTask,
+        TokioLocal,
+        StdThread,
+        Local,
+        BrowserLocal,
+        BrowserThread,
+        BrowserWebWorker,
+        EmbassyLocal,
+        EmbassyCrossCore,
+        BevyLocal,
+        BevyTask,
+        Custom,
+    }
 }
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub(crate) use execution::AktorExecution;
 
 /// Write this once next to the worker's state. The page and worker use the same contract,
 /// so sending the wrong config or returning the wrong ready payload is a compile error.
@@ -107,12 +103,14 @@ pub trait AktorWorkerContract: 'static {
 #[non_exhaustive]
 pub struct AktorShutdownError;
 
-/// What a native group does if an actor outlives the hard shutdown deadline.
+/// What happens to the process when a native app closes.
 #[cfg(all(aktor_shared_group, not(target_family = "wasm")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AktorGroupStuck {
+pub enum AktorProcess {
+    /// Return the close report to anyone waiting and keep the process alive.
     KeepRunning,
-    AbortProcess,
+    /// The report goes to `on_close`, then the process exits and no code after the close runs.
+    End,
 }
 
 /// Final report returned by `on_close` and `wait_until_closed()`.
@@ -232,12 +230,12 @@ impl FailureId {
     }
 }
 
-/// Failure from a background job receipt (`handle.spawn(..)`).
+/// Failure from a background job receipt (`handle.spawn(..)`). A job that didn't finish is
+/// `Unfinished`, and panics or cuts show up in the close report.
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
-pub enum AktorJobError<E = ()> {
-    Failed,
+pub enum AktorJobError<E = Infallible> {
     Application(#[er(fmt_skip)] E),
-    Dropped,
+    Unfinished,
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -249,7 +247,8 @@ pub(crate) enum StopCause {
             any(feature = "tokio", feature = "std_thread"),
             not(target_family = "wasm")
         ),
-        feature = "bevy"
+        feature = "bevy",
+        aktor_browser_local
     ))]
     Retired(ActorId),
     Failure(FailureId),
@@ -263,9 +262,11 @@ pub(crate) struct Delivery(
     #[er(fmt_skip)] portable_atomic_util::Arc<Recorded>,
 );
 
+#[cfg_attr(not(any(aktor_shared_group, feature = "local")), derive(Clone, Copy))]
 pub(crate) enum Recorded {
     #[cfg(any(aktor_shared_group, feature = "local"))]
     Group(crate::report::Stored<AktorFailureSource<()>>),
+    #[cfg(feature = "local")]
     Owner(crate::report::Stored<AktorPhase>),
     #[cfg(feature = "local")]
     Local(crate::report::Stored<crate::local::OwnerError>),
@@ -281,16 +282,22 @@ pub(crate) enum Recorded {
 }
 
 impl Recorded {
-    #[cfg(any(aktor_shared_group, feature = "local"))]
-    pub fn report(&self) -> String {
-        crate::report::user_report(self.snapshot())
+    #[cfg(feature = "local")]
+    pub fn owner(error: ErTree<AktorPhase>) -> Self {
+        Self::Owner(error.into())
     }
 
-    #[cfg(any(not(target_has_atomic = "ptr"), aktor_shared_group, feature = "local"))]
+    #[cfg(any(aktor_shared_group, feature = "local"))]
+    pub fn report(&self) -> String {
+        self.snapshot().er_report()
+    }
+
+    #[cfg(any(aktor_shared_group, feature = "local"))]
     pub fn snapshot(&self) -> ErSnapshot {
         match self {
             #[cfg(any(aktor_shared_group, feature = "local"))]
             Recorded::Group(error) => error.er_snapshot(),
+            #[cfg(feature = "local")]
             Recorded::Owner(error) => error.er_snapshot(),
             #[cfg(feature = "local")]
             Recorded::Local(error) => error.er_snapshot(),
@@ -310,13 +317,20 @@ impl Recorded {
         &self,
         parent: E,
     ) -> ErTree<E> {
-        #[cfg(not(target_has_atomic = "ptr"))]
+        #[cfg(not(any(aktor_shared_group, feature = "local")))]
+        match (*self, parent) {}
+
+        #[cfg(all(
+            any(aktor_shared_group, feature = "local"),
+            not(target_has_atomic = "ptr")
+        ))]
         return parent.er_save("report", self.snapshot());
 
-        #[cfg(target_has_atomic = "ptr")]
+        #[cfg(all(any(aktor_shared_group, feature = "local"), target_has_atomic = "ptr"))]
         match self {
             #[cfg(any(aktor_shared_group, feature = "local"))]
             Self::Group(error) => parent.er_add(error.clone()),
+            #[cfg(feature = "local")]
             Self::Owner(error) => parent.er_add(error.clone()),
             #[cfg(feature = "local")]
             Self::Local(error) => parent.er_add(error.clone()),
@@ -330,12 +344,6 @@ impl Recorded {
             ))]
             Self::CrossCore(error) => parent.er_add(error.clone()),
         }
-    }
-}
-
-impl From<ErTree<AktorPhase>> for Recorded {
-    fn from(error: ErTree<AktorPhase>) -> Self {
-        Self::Owner(error.into())
     }
 }
 
@@ -354,7 +362,7 @@ impl Delivery {
         &self.1
     }
 
-    #[cfg(feature = "local")]
+    #[cfg(aktor_cross_core)]
     pub(crate) fn reported(
         receipt: Option<&Self>,
     ) -> (crate::delivery::AktorDeliveryError, alloc::string::String) {
@@ -362,9 +370,7 @@ impl Delivery {
             Some(receipt) => (crate::delivery::AktorDeliveryError, receipt.report()),
             None => (
                 crate::delivery::AktorDeliveryError,
-                crate::report::user_report(
-                    er_new!(crate::delivery::AktorDeliveryError).er_snapshot(),
-                ),
+                er_new!(crate::delivery::AktorDeliveryError).er_report(),
             ),
         }
     }
@@ -391,7 +397,7 @@ pub(crate) enum AktorFailureSource<Id = ActorId> {
         #[er(fmt_skip)]
         id: Id,
         name: String,
-        kind: AktorExecution,
+        kind: crate::AktorExecution,
         phase: AktorPhase,
     },
     #[cfg(any(aktor_dedicated, feature = "bevy"))]
@@ -419,15 +425,7 @@ pub(crate) enum AktorPhase {
     Runner,
     End,
     Drop,
-    #[cfg(any(
-        aktor_dedicated,
-        feature = "bevy",
-        all(
-            feature = "browser_local",
-            target_family = "wasm",
-            target_os = "unknown"
-        )
-    ))]
+    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
     Join,
     #[cfg(all(
         feature = "wasm_browser_workers",
@@ -436,9 +434,6 @@ pub(crate) enum AktorPhase {
     ))]
     Worker(AktorWorkerPhase),
 }
-
-#[cfg(not(any(aktor_shared_group, feature = "local")))]
-pub(crate) type AktorPhase = core::convert::Infallible;
 
 #[cfg(all(
     feature = "wasm_browser_workers",
@@ -471,7 +466,7 @@ pub(crate) enum OwnerExit {
     EndNotStarted,
 }
 
-/// What shutdown does with an actor that takes longer than its grace (`Kill` cuts it at the deadline, `Leave` waits up to the group deadline).
+/// What shutdown does if an actor runs past its grace (`Kill` cuts it at the deadline, `Leave` waits up to the group deadline).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorStuck {
     Kill,
@@ -492,7 +487,7 @@ pub(crate) struct AktorOutcome {
     pub id: ActorId,
     pub name: String,
     pub owner: Option<AktorOwnerOutcome>,
-    pub kind: AktorExecution,
+    pub kind: crate::AktorExecution,
     pub init: InitState,
 }
 
@@ -503,21 +498,7 @@ pub(crate) struct AktorOwnerOutcome {
     pub ran_past_grace: bool,
 }
 
-#[cfg(any(
-    feature = "local",
-    all(
-        any(
-            feature = "tokio",
-            all(feature = "std_thread", not(target_family = "wasm"))
-        ),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 mod prepared {
     use super::AktorShutdownReport;
     use crate::setup::{AktorMode, Member, group::AktorSetupGroup};
@@ -539,14 +520,6 @@ mod prepared {
         pub(crate) run: Box<Kind::Interval<S>>,
     }
 
-    /// Keeps the inferred cleanup signature on the setup so helpers don't need to box it.
-    pub trait EndCallback<End, Signature> {
-        type Function;
-    }
-    impl<End, Signature> EndCallback<End, Signature> for () {
-        type Function = End;
-    }
-
     /// Setup for one actor. Every field is required so `end` and `capacity` aren't skipped by accident.
     pub struct AktorNew<
         S: 'static,
@@ -560,12 +533,12 @@ mod prepared {
         pub name: String,
         pub kind: Kind,
         pub start: Start,
-        pub end: <() as EndCallback<End, Signature>>::Function,
+        pub end: <() as crate::setup::EndCallback<End, Signature>>::Function,
         pub hooks: AktorHooks<S, Kind, Before, After>,
         pub capacity: usize,
     }
 
-    /// Shutdown grace window and hard-deadline behavior for a native app.
+    /// Shutdown grace window and process policy for a native app.
     #[cfg(all(
         any(feature = "std_thread", feature = "tokio"),
         not(target_family = "wasm")
@@ -573,10 +546,9 @@ mod prepared {
     #[derive(Clone, Copy, Debug)]
     pub struct AktorGrace {
         pub duration: Duration,
-        pub stuck: crate::AktorGroupStuck,
+        pub process: crate::AktorProcess,
     }
 
-    /// Configuration passed to [`aktor_start`](crate::aktor_start).
     pub struct AktorSetup<Setups: Member<Inputs = ()>, Shutdown, ShutdownOutput>
     where
         Shutdown: FnOnce(AktorShutdownReport) -> ShutdownOutput,
@@ -593,21 +565,7 @@ mod prepared {
 
     pub use crate::setup::AktorStarted;
 }
-#[cfg(any(
-    feature = "local",
-    all(
-        any(
-            feature = "tokio",
-            all(feature = "std_thread", not(target_family = "wasm"))
-        ),
-        not(target_family = "wasm")
-    ),
-    all(
-        any(feature = "browser_local", feature = "wasm_browser_workers"),
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub use prepared::*;
 
-pub use crate::data::AktorData;
+pub use crate::data::{AktorData, AktorMsg};

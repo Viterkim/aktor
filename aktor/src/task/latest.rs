@@ -17,7 +17,6 @@ pub struct AktorTaskLatest<S, I, O, Fut> {
 }
 
 pin_project! {
-    /// Runs a task `latest` session's newest input against the lease.
     struct LatestJob<S, I, O, Fut> {
         session: Arc<TaskSession<S, I, O>>,
         factory: fn(AktorTaskState<S>, I) -> Fut,

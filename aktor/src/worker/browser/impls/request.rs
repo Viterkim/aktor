@@ -19,7 +19,7 @@ impl AdmitErr {
     }
 }
 impl<S, I, O: 'static, Role> WorkerRequest<S, I, O, Role> {
-    fn encode(&mut self, max_bytes: usize) -> Result<usize, WireFailure> {
+    fn encode(&mut self, max_bytes: usize) -> ErResult<usize, WorkerError> {
         let input = self
             .input
             .take()
@@ -165,7 +165,7 @@ impl<S, I, O: 'static, Role> WorkerRequest<S, I, O, Role> {
             let inner = sender.clone();
             let size = match self.encode(inner.options.max_outstanding_bytes) {
                 Ok(size) => size,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return Poll::Ready(Err(WireFailure::from_tree(error))),
             };
 
             self.admission = Some(Box::pin(async move {
@@ -174,16 +174,22 @@ impl<S, I, O: 'static, Role> WorkerRequest<S, I, O, Role> {
                 }
 
                 let closed = || WorkerError::new(WorkerCause::Closed);
-                let count = inner.count.clone().acquire_owned().await.er(closed)?;
+                let count = match inner.count.clone().acquire_owned().await.er(closed) {
+                    Ok(count) => count,
+                    Err(error) => return Err(WireFailure::from_tree(error)),
+                };
 
                 let bytes = inner
                     .bytes
                     .clone()
                     .acquire_many_owned(size as u32)
                     .await
-                    .er(closed)?;
+                    .er(closed);
 
-                Ok((count, bytes))
+                match bytes {
+                    Ok(bytes) => Ok((count, bytes)),
+                    Err(error) => Err(WireFailure::from_tree(error)),
+                }
             }));
         }
 
@@ -194,9 +200,13 @@ impl<S, I, O: 'static, Role> WorkerRequest<S, I, O, Role> {
         match admission.as_mut().poll(cx) {
             Poll::Ready(Ok((count, bytes))) => {
                 self.admission = None;
-                self.submit(count, bytes, wants_reply)
-                    .er_with(AdmitErr::worker_error)?;
-                Poll::Ready(Ok(()))
+                let submitted = self
+                    .submit(count, bytes, wants_reply)
+                    .er_with(AdmitErr::worker_error);
+                Poll::Ready(match submitted {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(WireFailure::from_tree(error)),
+                })
             }
             Poll::Ready(Err(error)) => {
                 self.admission = None;

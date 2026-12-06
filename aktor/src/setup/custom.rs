@@ -1,22 +1,25 @@
 use super::*;
 use crate::setup::arguments::LocalStart;
 use crate::{
-    AktorInbox,
+    AktorInbox, AktorJobOutput,
     local::{self, clock::AktorGroupClock},
 };
 use core::ops::AsyncFnOnce;
 
-impl<S: 'static, Args: 'static, Start, Clock, Runner, End, EM: 'static, E, X, Before, After> Member
+impl<S, Args, Start, Clock, Runner, RO, RE, End, EM, E, X, Before, After> Member
     for AktorNew<
         S,
         AktorStart<Start, Args>,
         kind::Custom<Clock, Runner>,
         End,
-        (EM, E),
+        (EM, E, RE),
         Before,
         After,
     >
 where
+    S: 'static,
+    Args: 'static,
+    EM: 'static,
     Before: crate::setup::closures::EachHook<
             <kind::Custom<Clock, Runner> as crate::setup::AktorMode>::Each<S>,
         >,
@@ -29,8 +32,8 @@ where
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
-    Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> Result<(), (local::RunnerError, String)>
-        + 'static,
+    Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RO + 'static,
+    RO: AktorJobOutput<RE, Value = ()>,
 {
     type Inputs = Args;
 
@@ -38,22 +41,25 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = local::AktorGroup<Clock>;
     type Error = E;
-    type Handles = local::Handle<S, (), Clock, End::Error>;
+    type Handles = local::Handle<S, (), Clock>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
-impl<S: 'static, Args: 'static, Start, Clock, Runner, End, EM: 'static, E, X, Before, After> Launch
+impl<S, Args, Start, Clock, Runner, RO, RE, End, EM, E, X, Before, After> Launch
     for AktorNew<
         S,
         AktorStart<Start, Args>,
         kind::Custom<Clock, Runner>,
         End,
-        (EM, E),
+        (EM, E, RE),
         Before,
         After,
     >
 where
+    S: 'static,
+    Args: 'static,
+    EM: 'static,
     Before: crate::setup::closures::EachHook<
             <kind::Custom<Clock, Runner> as crate::setup::AktorMode>::Each<S>,
         >,
@@ -66,8 +72,8 @@ where
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
-    Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> Result<(), (local::RunnerError, String)>
-        + 'static,
+    Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RO + 'static,
+    RO: AktorJobOutput<RE, Value = ()>,
 {
     fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
         crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
