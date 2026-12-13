@@ -41,7 +41,7 @@ fn cleanup_failure<E>(
 }
 
 impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorNew<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, E), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
@@ -50,7 +50,7 @@ where
     X: Into<(E, String)> + 'static,
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: Send + Sync + 'static,
+    End::Error: 'static,
 {
     type Inputs = Args;
 
@@ -58,13 +58,13 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::embassy::AktorGroup;
     type Error = E;
-    type Handles = cross_core::Handle<S>;
+    type Handles = cross_core::AktorCrossCore<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorNew<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, E), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
@@ -73,41 +73,9 @@ where
     X: Into<(E, String)> + 'static,
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: Send + Sync + 'static,
+    End::Error: 'static,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::embassy::AktorGroup,
-    ) -> ErResult<(), AktorStartReason> {
-        group.spawn_driver(self.kind.spawn.clone())
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,
@@ -249,7 +217,6 @@ where
                             })
                     });
 
-                    // Wake the owner on group stop even if its queue already closed.
                     let mut watch = core::pin::pin!(async {
                         stopping.wait_stopping().await;
                         watching.0.group_stopped();

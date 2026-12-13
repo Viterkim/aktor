@@ -1,5 +1,3 @@
-//! Where the actor runs.
-
 #[cfg(feature = "local")]
 use crate::{local::clock::AktorGroupClock, message::LocalFuture};
 #[cfg(feature = "local")]
@@ -39,9 +37,7 @@ pub struct BrowserLocal;
 pub(crate) type LocalSpawner = Rc<dyn Fn(LocalFuture<'static, ()>) -> ErResult<(), SpawnErr>>;
 
 #[cfg(feature = "embassy")]
-pub struct EmbassyLocal {
-    pub(crate) spawn: LocalSpawner,
-}
+pub struct EmbassyLocal;
 
 #[cfg(feature = "local")]
 use er::*;
@@ -51,15 +47,13 @@ pub(crate) struct SpawnErr;
 
 #[cfg(feature = "local")]
 pub struct Local<Clock: AktorGroupClock> {
-    pub(crate) spawn: LocalSpawner,
-    pub clock: PhantomData<fn() -> Clock>,
+    clock: PhantomData<fn() -> Clock>,
 }
 
 #[cfg(feature = "local")]
 pub struct Custom<Clock: AktorGroupClock, Runner> {
-    pub(crate) spawn: LocalSpawner,
     pub runner: Runner,
-    pub clock: PhantomData<fn() -> Clock>,
+    clock: PhantomData<fn() -> Clock>,
 }
 
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
@@ -88,17 +82,12 @@ pub use bevy::*;
     target_os = "unknown"
 ))]
 pub struct BrowserWebWorker<C: crate::AktorWorkerContract> {
-    pub stuck: crate::AktorStuck,
-    pub program: alloc::string::String,
     state: PhantomData<fn() -> C>,
 }
 
 #[cfg(feature = "embassy_cross_core")]
-pub struct EmbassyCrossCore {
-    pub(crate) spawn: LocalSpawner,
-}
+pub struct EmbassyCrossCore;
 
-/// The execution kind supplies the hook types and the label used in reports.
 pub trait AktorMode {
     type Each<S: 'static>: ?Sized;
     type Interval<S: 'static>: ?Sized;

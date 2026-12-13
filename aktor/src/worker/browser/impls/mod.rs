@@ -9,7 +9,7 @@ use super::*;
 use crate::dispatch::{OwnedState, ReadState, Transport, WriteState};
 
 pub fn opened<W: AktorWorkerContract>(
-    worker: &Worker<W>,
+    worker: &AktorWorker<W>,
 ) -> Result<W::Ready, crate::setup::StartFailure<W::StartError>> {
     use crate::{AktorStartReason, setup::LaunchError};
 
@@ -30,24 +30,7 @@ pub fn opened<W: AktorWorkerContract>(
         .er(|| LaunchError::new(AktorStartReason::WorkerHandshake))
 }
 
-pub fn retirement_signal<W: AktorWorkerContract>(
-    worker: &Worker<W>,
-) -> impl Future<Output = OwnerExit> + use<W> {
-    let mut retirement = worker.inner.retirement.subscribe();
-    let group = worker.inner.group.clone();
-
-    async move {
-        match retirement.wait_for(Option::is_some).await {
-            Ok(status) => status.unwrap_or(OwnerExit::StillRunning),
-            Err(_) => {
-                group.retirement_publisher_lost();
-                OwnerExit::StillRunning
-            }
-        }
-    }
-}
-
-impl<W: AktorWorkerContract> Worker<W> {
+impl<W: AktorWorkerContract> AktorWorker<W> {
     pub(crate) async fn observe_ready(
         &self,
     ) -> Result<(), crate::setup::StartFailure<W::StartError>> {
@@ -57,10 +40,9 @@ impl<W: AktorWorkerContract> Worker<W> {
         }
     }
 
-    pub(crate) fn control(&self) -> WorkerControl<W::EndError> {
+    pub(crate) fn control(&self) -> WorkerControl {
         WorkerControl {
             inner: self.inner.clone(),
-            data: PhantomData,
         }
     }
 
@@ -69,7 +51,6 @@ impl<W: AktorWorkerContract> Worker<W> {
         self.inner.executing.get()
     }
 
-    /// The number of outstanding calls and the bytes held for them.
     #[cfg(feature = "testing")]
     pub fn outstanding(&self) -> (usize, usize) {
         (
@@ -78,7 +59,7 @@ impl<W: AktorWorkerContract> Worker<W> {
         )
     }
 }
-impl<W: AktorWorkerContract> Clone for Worker<W> {
+impl<W: AktorWorkerContract> Clone for AktorWorker<W> {
     fn clone(&self) -> Self {
         Self {
             state: PhantomData,
@@ -89,14 +70,14 @@ impl<W: AktorWorkerContract> Clone for Worker<W> {
 }
 
 impl<S, I, O: 'static, Role, W: AktorWorkerContract<State = S, Role = Role>, C>
-    Transport<S, I, O, Role, C> for &Worker<W>
+    Transport<S, I, O, Role, C> for &AktorWorker<W>
 where
     C: Codec<I> + Codec<O>,
 {
-    type Request = WorkerRequest<S, I, O, Role>;
+    type Request = AktorWorkerRequest<S, I, O, Role>;
 
-    fn request(self, operation: Operation, input: I) -> Self::Request {
-        WorkerRequest {
+    fn request(self, operation: AktorOperation, input: I) -> Self::Request {
+        AktorWorkerRequest {
             sender: Some(self.inner.clone()),
             runner: self
                 .inner
@@ -116,19 +97,11 @@ where
     }
 }
 
-pub(crate) struct WorkerControl<E> {
+#[derive(Clone)]
+pub(crate) struct WorkerControl {
     inner: Rc<Inner>,
-    data: PhantomData<fn() -> E>,
 }
-impl<E> Clone for WorkerControl<E> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            data: PhantomData,
-        }
-    }
-}
-impl<E> WorkerControl<E> {
+impl WorkerControl {
     pub(crate) fn shutdown(&self) {
         self.inner.shutdown();
     }
@@ -148,6 +121,18 @@ impl<E> WorkerControl<E> {
         *self.inner.retirement.borrow() == Some(OwnerExit::Terminated)
     }
 
+    pub(crate) async fn retirement(&self) -> OwnerExit {
+        let mut retirement = self.inner.retirement.subscribe();
+
+        match retirement.wait_for(Option::is_some).await {
+            Ok(status) => status.unwrap_or(OwnerExit::StillRunning),
+            Err(_) => {
+                self.inner.group.retirement_publisher_lost();
+                OwnerExit::StillRunning
+            }
+        }
+    }
+
     pub(crate) fn init(&self) -> crate::InitState {
         match self.inner.ready.borrow().as_ref() {
             Some(Ok(())) => crate::InitState::Ready,
@@ -162,10 +147,10 @@ pub fn fatal(error: WireFailure) -> ! {
     wasm_bindgen::throw_str(&error.report)
 }
 
-impl<S: 'static, W: AktorWorkerContract<State = S>> ReadState<S, W::Role> for &Worker<W, S> {
+impl<S: 'static, W: AktorWorkerContract<State = S>> ReadState<S, W::Role> for &AktorWorker<W, S> {
     type Lease = OwnedState<W::State>;
 }
-impl<S: 'static, W: AktorWorkerContract<State = S>> WriteState<S, W::Role> for &Worker<W, S> {
+impl<S: 'static, W: AktorWorkerContract<State = S>> WriteState<S, W::Role> for &AktorWorker<W, S> {
     type Lease = OwnedState<W::State>;
 }
 
@@ -180,7 +165,7 @@ impl<S: 'static, W: AktorWorkerContract<State = S>> WriteState<S, W::Role> for &
         target_os = "unknown"
     )
 ))]
-impl<C: AktorWorkerContract> crate::start_context::Application for Worker<C> {
+impl<C: AktorWorkerContract> crate::start_context::Application for AktorWorker<C> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.inner.group.clone()
     }

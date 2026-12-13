@@ -1,5 +1,5 @@
 use crate::local;
-pub use crate::local::{AktorShutdownReport, LatestResults, LatestSender};
+pub use crate::local::{AktorLocalLatestResults, AktorLocalLatestSender, AktorShutdownReport};
 use crate::setup::{Member, group::Launch};
 
 pub type AktorGroup = local::AktorGroup<local::clock::Embassy>;
@@ -30,7 +30,8 @@ impl<T, Handle, E, Args, O, Path> AktorDefinition<Handle, E, Args, O, Path> for 
 {
 }
 
-pub type Handle<S, Role = (), Member = crate::ActorId> =
-    local::Handle<S, Role, local::clock::Embassy, Member>;
-pub type Request<'a, S, O, Role = ()> = local::Request<'a, S, O, Role, local::clock::Embassy>;
-pub type Reply<O> = local::Reply<O, local::clock::Embassy>;
+pub type AktorEmbassy<S, Role = (), Member = crate::ActorId> =
+    local::AktorLocal<S, Role, local::clock::Embassy, Member>;
+pub type AktorEmbassyRequest<'a, S, O, Role = ()> =
+    local::AktorLocalRequest<'a, S, O, Role, local::clock::Embassy>;
+pub type AktorEmbassyReply<O> = local::AktorLocalReply<O, local::clock::Embassy>;

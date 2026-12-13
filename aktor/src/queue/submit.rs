@@ -1,10 +1,6 @@
-use super::{Admission, HandleInner, mailbox};
+use super::{HandleInner, mailbox};
 use crate::message::consumed;
-use core::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use core::task::{Context, Poll};
 use std::sync::Arc;
 
 pub enum Submission<M> {
@@ -12,107 +8,76 @@ pub enum Submission<M> {
         sender: Arc<HandleInner<M>>,
         message: M,
     },
-    Waiting {
-        message: M,
-        admission: Reservation<M>,
-    },
+    Waiting(Box<mailbox::Waiting<M>>),
     Submitted,
     Closed,
     Consumed,
 }
 
-type Reservation<M> = Pin<
-    Box<
-        dyn Future<
-                Output = Result<
-                    (Arc<HandleInner<M>>, tokio::sync::OwnedSemaphorePermit),
-                    tokio::sync::AcquireError,
-                >,
-            > + Send,
-    >,
->;
-
 impl<M: Send + 'static> Submission<M> {
-    pub fn poll(&mut self, admission: &Admission, cx: &mut Context<'_>) -> Poll<bool> {
-        let pending = core::mem::replace(self, Submission::Consumed);
-        let (message, mut waiting) = match pending {
-            Submission::Unsent { sender, message } => {
-                #[cfg(feature = "tokio")]
-                if core::pin::pin!(tokio::task::coop::consume_budget())
-                    .poll(cx)
-                    .is_pending()
-                {
-                    if admission.calls_closed() {
-                        return self.submit(Err(message));
-                    }
-                    *self = Submission::Unsent { sender, message };
-                    return Poll::Pending;
-                }
-
-                match sender.sender.try_reserve() {
-                    Ok(permit) => {
-                        return self.submit(admission.admit(
-                            &sender.sender,
-                            mailbox::Permit::Borrowed(permit),
-                            message,
-                        ));
-                    }
-                    Err(tokio::sync::TryAcquireError::Closed) => return self.submit(Err(message)),
-                    Err(tokio::sync::TryAcquireError::NoPermits) => {}
-                }
-
-                if admission.calls_closed() {
-                    return self.submit(Err(message));
-                }
-
-                let waiting: Reservation<M> = Box::pin(async move {
-                    let permit = sender.sender.reserve().await?;
-                    Ok((sender, permit))
-                });
-                (message, waiting)
-            }
-            Submission::Waiting { message, admission } => (message, admission),
-            Submission::Submitted => {
-                *self = Submission::Submitted;
-                return Poll::Ready(true);
-            }
-            Submission::Closed => {
-                *self = Submission::Closed;
-                return Poll::Ready(false);
-            }
-            Submission::Consumed => consumed(),
+    pub fn push(self) -> Result<(), M> {
+        let Self::Unsent { sender, message } = self else {
+            consumed()
         };
 
-        match waiting.as_mut().poll(cx) {
-            Poll::Ready(Ok((sender, permit))) => self.submit(admission.admit(
-                &sender.sender,
-                mailbox::Permit::Owned(permit),
-                message,
-            )),
-            Poll::Ready(Err(_closed)) => {
-                *self = Submission::Closed;
-                Poll::Ready(false)
-            }
-            Poll::Pending => {
-                *self = Submission::Waiting {
-                    message,
-                    admission: waiting,
-                };
-                Poll::Pending
-            }
-        }
+        sender.admission.push(&sender.sender, message)
     }
 
-    fn submit(&mut self, result: Result<(), M>) -> Poll<bool> {
-        match result {
-            Ok(()) => {
-                *self = Submission::Submitted;
-                Poll::Ready(true)
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        match self {
+            Submission::Submitted => return Poll::Ready(true),
+            Submission::Closed => return Poll::Ready(false),
+            Submission::Consumed => consumed(),
+            Submission::Waiting(waiting) if waiting.is_closed() => return self.submitted(false),
+            Submission::Waiting(_) | Submission::Unsent { .. } => {}
+        }
+
+        #[cfg(feature = "tokio")]
+        let budget = match tokio::task::coop::poll_proceed(cx) {
+            Poll::Ready(budget) => budget,
+            Poll::Pending => {
+                if let Submission::Unsent { sender, .. } = self
+                    && sender.admission.is_closed()
+                {
+                    return self.submitted(false);
+                }
+
+                return Poll::Pending;
             }
-            Err(_refused) => {
-                *self = Submission::Closed;
-                Poll::Ready(false)
+        };
+
+        if let Submission::Unsent { .. } = self {
+            let Submission::Unsent { sender, message } =
+                core::mem::replace(self, Submission::Consumed)
+            else {
+                consumed()
+            };
+
+            #[cfg(feature = "tokio")]
+            budget.made_progress();
+
+            match mailbox::Sender::send(sender, message) {
+                Ok(sent) => return self.submitted(sent),
+                Err(waiting) => *self = Submission::Waiting(waiting),
             }
         }
+
+        let Submission::Waiting(waiting) = self else {
+            consumed()
+        };
+        let sent = core::task::ready!(waiting.poll(cx));
+
+        #[cfg(feature = "tokio")]
+        budget.made_progress();
+        self.submitted(sent)
+    }
+
+    fn submitted(&mut self, sent: bool) -> Poll<bool> {
+        *self = if sent {
+            Submission::Submitted
+        } else {
+            Submission::Closed
+        };
+        Poll::Ready(sent)
     }
 }

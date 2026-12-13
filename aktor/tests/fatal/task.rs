@@ -84,9 +84,9 @@ fn runtime() -> ErTest {
                 },
                 start: aktor::AktorStart::Ready(async || 0_u32),
                 end: (),
-                hooks,
-                capacity: 2,
-            },
+            }
+            .capacity(2)
+            .hooks(hooks),
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
@@ -159,8 +159,6 @@ async fn cancellation() -> ErTest {
             end: async move |state: u32| {
                 *saved.lock().unwrap() = Some(state);
             },
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {

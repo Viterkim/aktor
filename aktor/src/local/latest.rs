@@ -7,10 +7,10 @@ use core::pin::Pin;
 use core::task::Context;
 use core::{future::poll_fn, ops::AsyncFnOnce};
 
-pub struct LatestSender<I> {
+pub struct AktorLocalLatestSender<I> {
     input: Rc<dyn Input<I>>,
 }
-impl<I> Clone for LatestSender<I> {
+impl<I> Clone for AktorLocalLatestSender<I> {
     fn clone(&self) -> Self {
         self.input.clone_sender();
         Self {
@@ -18,27 +18,27 @@ impl<I> Clone for LatestSender<I> {
         }
     }
 }
-impl<I> Drop for LatestSender<I> {
+impl<I> Drop for AktorLocalLatestSender<I> {
     fn drop(&mut self) {
         self.input.close_sender();
     }
 }
-impl<I> SendLatest<I> for LatestSender<I> {
+impl<I> SendLatest<I> for AktorLocalLatestSender<I> {
     fn send(&self, input: I) {
         self.input.send(input);
     }
 }
 
-pub struct LatestResults<O> {
+pub struct AktorLocalLatestResults<O> {
     output: Rc<dyn Output<O>>,
     dead: Dead,
 }
-impl<O> LatestResults<O> {
+impl<O> AktorLocalLatestResults<O> {
     pub async fn next(&mut self) -> Option<O> {
         poll_fn(|cx| self.output.poll(cx, &mut self.dead)).await
     }
 }
-impl<O> futures_core::Stream for LatestResults<O> {
+impl<O> futures_core::Stream for AktorLocalLatestResults<O> {
     type Item = O;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<O>> {
@@ -46,7 +46,7 @@ impl<O> futures_core::Stream for LatestResults<O> {
         this.output.poll(cx, &mut this.dead)
     }
 }
-impl<O> Drop for LatestResults<O> {
+impl<O> Drop for AktorLocalLatestResults<O> {
     fn drop(&mut self) {
         self.output.close_receiver();
     }
@@ -64,22 +64,22 @@ trait Output<O> {
 }
 
 struct Shared<S, I, O, F, Role, Clock> {
-    handle: Handle<S, Role, Clock, ()>,
+    handle: AktorLocal<S, Role, Clock, ()>,
     state: RefCell<Slot<I, O>>,
     function: RefCell<F>,
-    operation: crate::operation::Operation,
+    operation: crate::operation::AktorOperation,
     this: Weak<Self>,
     wake_callback: Rc<dyn Fn() -> bool>,
 }
 
 struct Slot<I, O> {
-    revision: u64,
     pending: Option<I>,
     output: Option<O>,
     scheduled: bool,
     running: bool,
     senders: usize,
-    receiver: bool,
+    discard_output: bool,
+    ended: bool,
     failed: bool,
     wake: Option<Waker>,
 }
@@ -121,12 +121,7 @@ where
         let this = {
             let mut slot = self.state.borrow_mut();
 
-            if slot.scheduled
-                || slot.running
-                || !slot.receiver
-                || slot.failed
-                || slot.pending.is_none()
-            {
+            if slot.scheduled || slot.running || slot.failed || slot.pending.is_none() {
                 return;
             }
 
@@ -138,13 +133,17 @@ where
             this
         };
 
-        self.handle.inner.service(Message {
+        let message = Message {
             operation: self.operation,
             job: Box::new(LatestJob {
                 shared: this,
                 finished: false,
             }),
-        });
+        };
+
+        let inner = &self.handle.inner;
+        inner.services.borrow_mut().push_back(message);
+        inner.wake_owner();
     }
 }
 impl<S: 'static, I: 'static, O: 'static, Role: 'static, F, Clock: 'static> Input<I>
@@ -155,11 +154,9 @@ where
     fn send(&self, input: I) {
         let mut slot = self.state.borrow_mut();
 
-        if !slot.receiver || slot.failed || !self.handle.inner.jobs.is_open() {
+        if slot.ended || slot.failed || !self.handle.inner.jobs.is_open() {
             return;
         }
-
-        slot.revision = slot.revision.wrapping_add(1);
 
         let previous = slot.pending.replace(input);
         let unread = slot.output.take();
@@ -193,7 +190,7 @@ impl<S, I, O, F, Role, Clock> Output<O> for Shared<S, I, O, F, Role, Clock> {
         let replacement = cx.waker().clone();
         let mut slot = self.state.borrow_mut();
 
-        if !slot.receiver {
+        if slot.ended {
             return Poll::Ready(None);
         }
 
@@ -211,19 +208,25 @@ impl<S, I, O, F, Role, Clock> Output<O> for Shared<S, I, O, F, Role, Clock> {
             .as_ref()
             .map(Result::is_err);
 
-        // A cut job or failed owner leaves the input lost, so wait like a call to a closed actor.
-        if slot.failed || finished == Some(true) {
+        let completion = &self.handle.inner.jobs.completion;
+        let in_flight = slot.pending.is_some() || slot.running || slot.scheduled;
+        let drained = slot.senders == 0 && !in_flight;
+        let lost = finished == Some(true);
+        #[cfg(aktor_browser_local)]
+        let lost = if completion.runner.get() {
+            finished.is_some() && !drained
+        } else {
+            lost
+        };
+
+        if slot.failed || lost {
             slot.failed = true;
             drop(slot);
-            return self.handle.inner.jobs.completion.lost(dead, cx);
+            return completion.lost(dead, cx);
         }
 
-        if (slot.senders == 0 || finished.is_some())
-            && slot.pending.is_none()
-            && !slot.running
-            && !slot.scheduled
-        {
-            slot.receiver = false;
+        if drained || (finished.is_some() && !in_flight) {
+            slot.ended = true;
             return Poll::Ready(None);
         }
 
@@ -231,26 +234,21 @@ impl<S, I, O, F, Role, Clock> Output<O> for Shared<S, I, O, F, Role, Clock> {
 
         drop(slot);
         drop(previous);
+        #[cfg(aktor_browser_local)]
+        return completion.waiting(dead, cx);
+        #[cfg(not(aktor_browser_local))]
         Poll::Pending
     }
 
     fn close_receiver(&self) {
         let mut slot = self.state.borrow_mut();
 
-        slot.receiver = false;
+        slot.discard_output = true;
 
-        let pending = slot.pending.take();
         let output = slot.output.take();
         let wake = slot.wake.take();
-        let scheduled = slot.scheduled;
 
         drop(slot);
-        if scheduled {
-            self.handle
-                .inner
-                .cancel_service(self.this.as_ptr() as usize);
-        }
-        drop(pending);
         drop(output);
         drop(wake);
     }
@@ -261,26 +259,17 @@ impl<S: 'static, I: 'static, O: 'static, Role: 'static, F, Clock: 'static> Job<S
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + 'static,
 {
-    fn service_id(&self) -> Option<usize> {
-        Some(Rc::as_ptr(&self.shared) as usize)
-    }
-
     fn run<'a>(
         &'a mut self,
         state: &'a mut S,
         hooks: &'a mut hooks::CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
-            let (revision, input) = {
+            let input = {
                 let mut slot = self.shared.state.borrow_mut();
 
                 slot.scheduled = false;
-
-                if !slot.receiver {
-                    self.finished = true;
-                    return;
-                }
 
                 let Some(input) = slot.pending.take() else {
                     self.finished = true;
@@ -288,7 +277,7 @@ where
                 };
 
                 slot.running = true;
-                (slot.revision, input)
+                input
             };
 
             let (input, function) =
@@ -305,12 +294,17 @@ where
 
             slot.running = false;
 
-            let discarded = if slot.receiver && slot.revision == revision {
-                slot.output.replace(output)
-            } else {
-                Some(output)
-            };
+            if slot.pending.is_some() {
+                drop(slot);
+                self.shared.schedule();
+                return;
+            }
 
+            if slot.discard_output {
+                return;
+            }
+
+            let discarded = slot.output.replace(output);
             let wake = slot.wake.take();
 
             drop(slot);
@@ -318,7 +312,6 @@ where
                 self.shared.handle.inner.wake_one(wake);
             }
 
-            self.shared.schedule();
             drop(discarded);
         })
     }
@@ -330,14 +323,14 @@ impl<
     Role: 'static,
     Clock: 'static,
     Member: Copy + Send + Sync + 'static,
-> Session<S, I, O, Role> for &Handle<S, Role, Clock, Member>
+> Session<S, I, O, Role> for &AktorLocal<S, Role, Clock, Member>
 {
-    type Sender = LatestSender<I>;
-    type Results = LatestResults<O>;
+    type Sender = AktorLocalLatestSender<I>;
+    type Results = AktorLocalLatestResults<O>;
 
     fn session<F>(
         self,
-        operation: crate::operation::Operation,
+        operation: crate::operation::AktorOperation,
         function: F,
     ) -> (Self::Sender, Self::Results)
     where
@@ -346,13 +339,13 @@ impl<
         let shared = Rc::new_cyclic(|this: &Weak<Shared<S, I, O, F, Role, Clock>>| Shared {
             handle: self.with_membership(()),
             state: RefCell::new(Slot {
-                revision: 0,
                 pending: None,
                 output: None,
                 scheduled: false,
                 running: false,
                 senders: 1,
-                receiver: true,
+                discard_output: false,
+                ended: false,
                 failed: false,
                 wake: None,
             }),
@@ -378,10 +371,10 @@ impl<
 
         self.inner.register_session(&shared.wake_callback);
         (
-            LatestSender {
+            AktorLocalLatestSender {
                 input: shared.clone(),
             },
-            LatestResults {
+            AktorLocalLatestResults {
                 output: shared,
                 dead: Default::default(),
             },
@@ -390,7 +383,7 @@ impl<
 }
 
 impl<S: 'static, I, O, Lease, Role, Clock, Wire, Member: Copy + Send + Sync + 'static>
-    crate::latest::TypedSession<S, I, O, Lease, Role, Wire> for &Handle<S, Role, Clock, Member>
+    crate::latest::TypedSession<S, I, O, Lease, Role, Wire> for &AktorLocal<S, Role, Clock, Member>
 where
     Self: crate::latest::Session<S, I, O, Role>,
 {
@@ -399,7 +392,7 @@ where
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         _: fn(Lease, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)

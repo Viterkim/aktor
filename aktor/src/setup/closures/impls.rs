@@ -50,20 +50,20 @@ impl<T: ?Sized> EachHook<T> for () {
     }
 }
 
-impl<S, F> EachHook<dyn FnMut(&mut S, Operation) + Send> for F
+impl<S, F> EachHook<dyn FnMut(&mut S, AktorOperation) + Send> for F
 where
-    F: FnMut(&mut S, Operation) + Send + 'static,
+    F: FnMut(&mut S, AktorOperation) + Send + 'static,
 {
-    fn boxed(self) -> Option<Box<dyn FnMut(&mut S, Operation) + Send>> {
+    fn boxed(self) -> Option<Box<dyn FnMut(&mut S, AktorOperation) + Send>> {
         Some(Box::new(self))
     }
 }
 
-impl<S, F> EachHook<dyn FnMut(&mut S, Operation)> for F
+impl<S, F> EachHook<dyn FnMut(&mut S, AktorOperation)> for F
 where
-    F: FnMut(&mut S, Operation) + 'static,
+    F: FnMut(&mut S, AktorOperation) + 'static,
 {
-    fn boxed(self) -> Option<Box<dyn FnMut(&mut S, Operation)>> {
+    fn boxed(self) -> Option<Box<dyn FnMut(&mut S, AktorOperation)>> {
         Some(Box::new(self))
     }
 }

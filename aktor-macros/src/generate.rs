@@ -5,7 +5,7 @@ use syn::{FnArg, parse_quote};
 use syn::{visit::Visit, visit_mut::VisitMut};
 
 pub fn expand(options: input::Options, mut function: input::Function) -> syn::Result<TokenStream> {
-    if crate::worker::supports(&function)? {
+    if crate::worker::supports(&function) {
         return crate::worker::expand(options, function);
     }
 
@@ -47,17 +47,9 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         ));
     }
 
-    // Most functions never use `.latest()`, its sender, factory and session stay out of them.
     let mode = names::binding(&mut names.reserved, "__AktorMode");
     let with_latest = options.latest;
     let latest_factory = names::binding(&mut names.reserved, "__AktorLatestFactory");
-    let latest_state = names::binding(&mut names.reserved, "__AktorLatestState");
-    let latest_input = names::binding(&mut names.reserved, "__AktorLatestInput");
-    let latest_output = names::binding(&mut names.reserved, "__AktorLatestOutput");
-    let latest_role = names::binding(&mut names.reserved, "__AktorLatestRole");
-    let latest_lease = names::binding(&mut names.reserved, "__AktorLatestLease");
-    let latest_future = names::binding(&mut names.reserved, "__AktorLatestFuture");
-    let latest_inner = names::binding(&mut names.reserved, "__AktorLatestInner");
 
     signature::normalize(&mut function.signature, &mut names);
 
@@ -77,12 +69,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         } else {
             quote!(#aktor::dispatch::ReadCall)
         }
-    };
-
-    let lease_trait = if state.mutable {
-        quote!(#aktor::dispatch::WriteState<#state_type, #role, #mode>)
-    } else {
-        quote!(#aktor::dispatch::ReadState<#state_type, #role, #mode>)
     };
 
     let input_type = signature::inputs(&function.signature);
@@ -120,21 +106,20 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     };
 
     function.signature.asyncness = None;
-    function.signature.generics.params.push(parse_quote!(#mode));
-    function
-        .signature
-        .generics
-        .params
-        .push(parse_quote!(#target: #dispatch_type));
-
     function
         .signature
         .generics
         .make_where_clause()
         .predicates
         .push(parse_quote!(#state_type: 'static));
+    let latest_generics = with_latest.then(|| function.signature.generics.clone());
 
-    let latest_generics = function.signature.generics.clone();
+    function.signature.generics.params.push(parse_quote!(#mode));
+    function
+        .signature
+        .generics
+        .params
+        .push(parse_quote!(#target: #dispatch_type));
 
     {
         function
@@ -145,27 +130,34 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
         let predicates = &mut function.signature.generics.make_where_clause().predicates;
 
-        predicates.push(parse_quote!(<#target as #lease_trait>::Lease: #future_lifetime));
+        predicates.push(parse_quote!(#target::Lease: #future_lifetime));
         predicates.push(parse_quote!(#input_type: #future_lifetime));
     }
 
-    function.signature.output = if opaque_output.0 {
-        parse_quote!(-> #aktor::call::Call<
-            #target,
-            #input_type,
-            <#target as #dispatch_type>::Output<
-                impl ::core::future::Future<
-                    Output = (<#target as #lease_trait>::Lease, #output)
-                > + #future_lifetime
-            >
-        >)
+    let name = &function.signature.ident;
+    let future = quote!(impl ::core::future::Future<
+        Output = (#target::Lease, #output)
+    > + #future_lifetime);
+    let request = if opaque_output.0 {
+        quote!(#target::Output<#future>)
     } else {
-        parse_quote!(-> <#target as #dispatch_type>::Request<
-            impl ::core::future::Future<
-                Output = (<#target as #lease_trait>::Lease, #output)
-            > + #future_lifetime
-        >)
+        quote!(#target::Request<#future>)
     };
+    let factory = if let Some(generics) = &latest_generics {
+        let arguments = signature::arguments(generics);
+        quote!(, #name::#latest_factory<
+            #(#arguments,)*
+            #state_type, #input_type, #output, #role, #target::Lease, #future
+        >)
+    } else if opaque_output.0 {
+        quote!()
+    } else {
+        quote!(, #aktor::latest::AddAktorLatest)
+    };
+
+    function.signature.output = parse_quote!(-> #aktor::AktorCall<
+        #target, #input_type, #request #factory
+    >);
 
     for (index, argument) in function.signature.inputs.iter_mut().enumerate() {
         if let FnArg::Typed(argument) = argument {
@@ -177,44 +169,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                 *argument.pat = parse_quote!(#binding);
             }
         }
-    }
-
-    let mut factory_arguments = signature::arguments(&latest_generics);
-    factory_arguments.pop();
-    factory_arguments.pop();
-
-    let raw_output = function.signature.output.clone();
-
-    if !opaque_output.0 {
-        let name = &function.signature.ident;
-        let syn::ReturnType::Type(_, raw) = &raw_output else {
-            return Err(syn::Error::new_spanned(
-                &function.signature,
-                "missing actor output",
-            ));
-        };
-
-        let factory = match with_latest {
-            true => quote!(, #name::#latest_factory<
-                    #(#factory_arguments,)*
-                    #state_type,
-                    #input_type,
-                    #output,
-                    #role,
-                    <#target as #lease_trait>::Lease,
-                    impl ::core::future::Future<
-                        Output = (<#target as #lease_trait>::Lease, #output)
-                    > + #future_lifetime
-                >),
-            false => quote!(, #aktor::latest::AddAktorLatest),
-        };
-
-        function.signature.output = parse_quote!(-> #aktor::call::Call<
-            #target,
-            #input_type,
-            #raw
-            #factory
-        >);
     }
 
     let attributes = crate::input::attributes::wrapper(&function.attributes)?;
@@ -231,7 +185,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             .trim_start_matches("r#")
     );
     let signature = &function.signature;
-    let name = &signature.ident;
     let outer_invoke = quote!(#name::#invoke);
     let inner_bindings = &names.arguments;
     let state_reference = if state.mutable {
@@ -253,7 +206,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     };
 
     let factory = quote! {
-        |#lease_binding: <#target as #lease_trait>::Lease, #input_name: #input_type| async move {
+        |#lease_binding: #target::Lease, #input_name: #input_type| async move {
             let (#(#inner_bindings,)*) = #input_name;
             let #output_name = #outer_invoke(#lease_reference, #(#inner_bindings),*).await;
             (#state_name, #output_name)
@@ -261,7 +214,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     };
 
     let dispatch_body = quote! {
-        <#target as #dispatch_type>::dispatch(
+        #dispatch::dispatch(
             #parameter, #operation_name,
             async move |#state_name: #state_reference, #input_name: #input_type| {
                 let (#(#inner_bindings,)*) = #input_name;
@@ -272,7 +225,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         )
     };
 
-    let operation = quote!(#aktor::operation::Operation {
+    let operation = quote!(#aktor::AktorOperation {
         name: #name::NAME, caller: ::core::panic::Location::caller(),
     });
     let request_factory = if with_latest {
@@ -286,7 +239,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         #(#attributes)*
         #[track_caller]
         #visibility #signature {
-            #aktor::call::Call::new(
+            #aktor::AktorCall::new(
                 #parameter, (#(#bindings,)*), #operation,
                 |#parameter: #target, #input_name: #input_type, #operation_name| { #dispatch_body },
                 #request_factory,
@@ -297,52 +250,47 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let bindings = &names.arguments;
     let parameter = state_name;
 
-    let mut request = signature.clone();
-
     let mut scope =
-        signature::scope::NestedModule::new(&["NAME", "latest", "Sender"], &request.generics);
-
-    scope.visit_signature_mut(&mut request);
-
-    let mut state_type = state_type.clone();
-
-    scope.visit_type_mut(&mut state_type);
-
-    let mut input_type = input_type.clone();
-
-    scope.visit_type_mut(&mut input_type);
-
-    let mut role: syn::Type = syn::parse2(role)?;
-
-    scope.visit_type_mut(&mut role);
+        signature::scope::NestedModule::new(&["NAME", "latest", "Sender"], &signature.generics);
 
     let mut aktor: syn::Path = syn::parse2(aktor)?;
-
     scope.visit_path_mut(&mut aktor);
 
-    let lease_trait = if state.mutable {
-        quote!(#aktor::dispatch::WriteState<#state_type, #role, #mode>)
-    } else {
-        quote!(#aktor::dispatch::ReadState<#state_type, #role, #mode>)
-    };
+    let latest = if let Some(mut user_generics) = latest_generics {
+        let latest_state = names::binding(&mut names.reserved, "__AktorLatestState");
+        let latest_input = names::binding(&mut names.reserved, "__AktorLatestInput");
+        let latest_output = names::binding(&mut names.reserved, "__AktorLatestOutput");
+        let latest_role = names::binding(&mut names.reserved, "__AktorLatestRole");
+        let latest_lease = names::binding(&mut names.reserved, "__AktorLatestLease");
+        let latest_future = names::binding(&mut names.reserved, "__AktorLatestFuture");
+        let latest_inner = names::binding(&mut names.reserved, "__AktorLatestInner");
 
-    let factory = quote! {
-        |#lease_binding: <#target as #lease_trait>::Lease, #input_name: #input_type| async move {
-            let (#(#bindings,)*) = #input_name;
-            let #output_name = #invoke(#lease_reference, #(#bindings),*).await;
-            (#state_name, #output_name)
-        },
-    };
+        let mut request = signature.clone();
+        let mut state_type = state.ty;
+        let mut input_type = input_type;
+        let mut role: syn::Type = syn::parse2(role)?;
+        let mut session_output = output;
 
-    let latest = if !with_latest {
-        quote! {
-            #[doc(hidden)]
-            pub fn latest<#target: #aktor::latest::Marked>(_: #target) {}
-        }
-    } else {
-        let mut session_output = output.clone();
-
+        scope.visit_signature_mut(&mut request);
+        scope.visit_type_mut(&mut state_type);
+        scope.visit_type_mut(&mut input_type);
+        scope.visit_type_mut(&mut role);
         scope.visit_type_mut(&mut session_output);
+        scope.visit_generics_mut(&mut user_generics);
+
+        let lease_trait = if state.mutable {
+            quote!(#aktor::dispatch::WriteState<#state_type, #role, #mode>)
+        } else {
+            quote!(#aktor::dispatch::ReadState<#state_type, #role, #mode>)
+        };
+
+        let factory = quote! {
+            |#lease_binding: <#target as #lease_trait>::Lease, #input_name: #input_type| async move {
+                let (#(#bindings,)*) = #input_name;
+                let #output_name = #invoke(#lease_reference, #(#bindings),*).await;
+                (#state_name, #output_name)
+            },
+        };
 
         let input_types: Vec<_> = request
             .inputs
@@ -353,12 +301,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                 _ => None,
             })
             .collect();
-
-        let mut user_generics = latest_generics.clone();
-
-        scope.visit_generics_mut(&mut user_generics);
-        user_generics.params.pop();
-        user_generics.params.pop();
 
         let arguments = signature::arguments(&user_generics);
 
@@ -475,9 +417,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         predicates.push(parse_quote!(
             #latest_future: ::core::future::Future<Output = (#latest_lease, #session_output)>
         ));
-        let inner_sender = quote!(<#target as #aktor::latest::TypedSession<
-            #state_type, #input_type, #session_output, #latest_lease, #role
-        >>::Sender<#latest_future>);
+        let inner_sender = quote!(#target::Sender<#latest_future>);
         predicates.push(parse_quote!(#inner_sender: #aktor::latest::InstallSender<#input_type>));
         predicates.push(parse_quote!(#input_type: 'static));
         predicates.push(parse_quote!(#session_output: 'static));
@@ -487,17 +427,11 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         latest_signature.output = parse_quote!(-> (
             self::Sender<
                 #(#arguments,)*
-                <#target as #aktor::latest::TypedSession<
-                    #state_type, #input_type, #session_output, <#target as #lease_trait>::Lease, #role
-                >>::Sender<
-                    impl ::core::future::Future<
-                        Output = (<#target as #lease_trait>::Lease, #session_output)
-                    > + #future_lifetime
+                #target::Sender<
+                    impl ::core::future::Future<Output = (#target::Lease, #session_output)> + #future_lifetime
                 >
             >,
-            <#target as #aktor::latest::TypedSession<
-                #state_type, #input_type, #session_output, <#target as #lease_trait>::Lease, #role
-            >>::Results
+            #target::Results
         ));
 
         let factory_visibility = signature::scope::nested_visibility(visibility);
@@ -520,14 +454,12 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     #(#arguments,)*
                     <#inner_sender as #aktor::latest::InstallSender<#input_type>>::Stored
                 >;
-                type Results = <#target as #aktor::latest::TypedSession<
-                    #state_type, #input_type, #session_output, #latest_lease, #role
-                >>::Results;
+                type Results = #target::Results;
 
                 fn create(
                     self,
                     #parameter: #target,
-                    #operation_name: #aktor::operation::Operation
+                    #operation_name: #aktor::AktorOperation
                 ) -> (Self::Sender, Self::Results) {
 
                     let (#inner_name, #results_name) = #aktor::latest::TypedSession::session(
@@ -583,7 +515,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             pub #latest_signature {
                 let (#inner_name, #results_name) = #aktor::latest::TypedSession::session(
                     #parameter,
-                    #aktor::operation::Operation { name: #wire_name, caller: ::core::panic::Location::caller() },
+                    #aktor::AktorOperation { name: #wire_name, caller: ::core::panic::Location::caller() },
                     async move |#state_name: &mut #state_type, #input_name| {
                         let (#(#bindings,)*) = #input_name;
                         #invoke(#state_name, #(#bindings),*).await
@@ -592,6 +524,11 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                 );
                 (self::Sender { inner: #inner_name, marker: ::core::marker::PhantomData }, #results_name)
             }
+        }
+    } else {
+        quote! {
+            #[doc(hidden)]
+            pub fn latest<#target: #aktor::latest::Marked>(_: #target) {}
         }
     };
 

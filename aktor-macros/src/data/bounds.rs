@@ -12,6 +12,7 @@ struct ParameterUses<'a> {
     parameters: &'a HashSet<Ident>,
     module: Option<Module>,
     only_in: HashMap<Ident, Option<Module>>,
+    foreign: HashSet<Module>,
 }
 impl ParameterUses<'_> {
     fn record(&mut self, ident: &Ident) {
@@ -26,19 +27,24 @@ impl ParameterUses<'_> {
 }
 impl<'ast> Visit<'ast> for ParameterUses<'_> {
     fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
-        if self.module.is_none() && ty.qself.is_none() {
-            let path = &ty.path;
-            if path.is_ident("Self") {
-                return;
-            }
-            if path
+        let path = &ty.path;
+        if ty.qself.is_none()
+            && path
                 .segments
                 .last()
                 .is_some_and(|last| last.ident.unraw() == *self.name)
+        {
+            if self.module.is_none() && path.segments.len() == 1 {
+                return;
+            }
+
+            if path.leading_colon.is_none()
+                && path.segments.first().is_some_and(|first| {
+                    first.ident == "Self" || self.parameters.contains(&first.ident.unraw())
+                })
             {
-                if path.segments.len() == 1 {
-                    return;
-                }
+                self.foreign.insert(module(path));
+            } else if self.module.is_none() {
                 self.module = Some(module(path));
                 syn::visit::visit_type_path(self, ty);
                 self.module = None;
@@ -58,7 +64,6 @@ impl<'ast> Visit<'ast> for ParameterUses<'_> {
     fn visit_lifetime(&mut self, _: &'ast Lifetime) {}
 
     fn visit_macro(&mut self, _: &'ast syn::Macro) {
-        // Only rustc knows which types this expands to.
         for parameter in self.parameters {
             self.record(parameter);
         }
@@ -166,7 +171,6 @@ impl<'ast> FieldBounds<'_, 'ast> {
         syn::visit::visit_type(self, ty);
 
         if self.mentions != mentions && self.recursive == recursive {
-            // Keep C::Value as the bound in (C::Value, Box<Self>).
             self.bounds.truncate(before);
             self.bounds.push(ty);
         }
@@ -282,19 +286,25 @@ fn renamed_bounds<'a>(
 }
 
 pub fn add_bounds(generics: &mut Generics, name: &Ident, shapes: &[Shape], aktor: &TokenStream) {
-    let mut parameters: HashSet<_> = generics.type_params().map(|p| p.ident.unraw()).collect();
     let fields = || shapes.iter().flat_map(|shape| &shape.members);
+    if generics.params.is_empty() && fields().all(|field| !field.skip) {
+        return;
+    }
+
+    let mut parameters: HashSet<_> = generics.type_params().map(|p| p.ident.unraw()).collect();
     let name = name.unraw();
     let mut uses = ParameterUses {
         name: &name,
         parameters: &parameters,
         module: None,
         only_in: Default::default(),
+        foreign: HashSet::new(),
     };
     for field in fields() {
         uses.visit_type(&field.ty);
     }
-    let foreign = uses.only_in.into_values().flatten().collect();
+    let mut foreign = uses.foreign;
+    foreign.extend(uses.only_in.into_values().flatten());
     parameters.extend(generics.const_params().map(|p| p.ident.unraw()));
 
     let arguments = generics
@@ -345,7 +355,6 @@ pub fn add_bounds(generics: &mut Generics, name: &Ident, shapes: &[Shape], aktor
     };
     let mut limited = Vec::new();
     for field in fields().filter(|field| !field.skip) {
-        // The whole field can't be Self by value. Its arguments still can contain Self.
         walk.parts(&field.ty);
 
         if field.max_len.is_some()

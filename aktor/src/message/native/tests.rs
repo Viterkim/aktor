@@ -18,7 +18,7 @@ async fn admit_during_shutdown() -> ErTest {
     let handle = crate::listener::Handle::<()>::new(inner);
     let request = call_async(
         &handle,
-        crate::operation::Operation {
+        crate::operation::AktorOperation {
             name: "test",
             caller: std::panic::Location::caller(),
         },
@@ -39,34 +39,44 @@ async fn admit_during_shutdown() -> ErTest {
 
 use crate::queue::latest::SERVICE_GATE;
 
-#[test]
-fn cancelled_sessions() -> ErTest {
+#[tokio::test]
+async fn latest_without_results() -> ErTest {
     use crate::latest::{SendLatest, Session};
 
     let (inner, mailbox) = crate::queue::channel(1).unwrap();
-    let handle = crate::listener::Handle::<()>::new(inner);
-
-    let mut sessions = Vec::new();
-    for _ in 0..1000 {
-        let (sender, results) = (&handle).session(
-            crate::operation::Operation {
-                name: "cancelled",
-                caller: core::panic::Location::caller(),
-            },
-            async |_, input: u32| input,
-        );
-        sender.send(9);
-        sessions.push((sender, results));
-    }
-
-    while let Some(session) = sessions.pop() {
-        drop(session);
-    }
-
-    er_assert_err!(
-        mailbox.receiver.try_recv(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
+    let handle = crate::listener::Handle::<usize>::new(inner);
+    let (sender, results) = (&handle).session(
+        crate::operation::AktorOperation {
+            name: "update",
+            caller: core::panic::Location::caller(),
+        },
+        async |state, input| {
+            tokio::task::yield_now().await;
+            *state = input;
+        },
     );
+
+    sender.send(1);
+    let mut state = 0;
+    let mut hooks = CallHooks::NONE;
+    let mut first = mailbox.receiver.try_recv()?;
+
+    tokio::join!(
+        biased;
+        first.run(&mut state, &mut hooks),
+        async move {
+            sender.send(2);
+            drop(results);
+            sender.send(3);
+        }
+    );
+
+    mailbox
+        .receiver
+        .try_recv()?
+        .run(&mut state, &mut hooks)
+        .await;
+    assert_eq!(state, 3);
 
     Ok(())
 }
@@ -79,7 +89,7 @@ async fn latest_publication() -> ErTest {
     let (inner, mut mailbox) = crate::queue::channel(1).unwrap();
     let handle = crate::listener::Handle::<usize>::new(inner);
     let (sender, results) = (&handle).session(
-        crate::operation::Operation {
+        crate::operation::AktorOperation {
             name: "publication",
             caller: std::panic::Location::caller(),
         },
@@ -164,60 +174,31 @@ impl Drop for LockCheckingWake {
 fn operation(_: &mut (), _: ()) {}
 
 #[test]
-fn wake() -> ErTest {
-    let packet = Arc::new(TestPacket::new(operation, (), None));
-    let callbacks = Arc::new(AtomicUsize::new(0));
-    let waker = Waker::from(Arc::new(LockCheckingWake {
-        packet: Arc::downgrade(&packet),
-        callbacks: Arc::clone(&callbacks),
-    }));
+fn replace() {
+    let packet = Arc::new(TestPacket::new(operation, ()));
+    let register = |callbacks| {
+        let waker = Waker::from(Arc::new(LockCheckingWake {
+            packet: Arc::downgrade(&packet),
+            callbacks,
+        }));
 
-    packet.data.lock().completion = Completion::Waiting(Some(waker));
+        assert!(packet.poll(&mut Context::from_waker(&waker)).is_pending());
+    };
 
-    packet.finish(Ok(()));
-
-    assert_eq!(callbacks.load(Ordering::SeqCst), 2);
-
-    Ok(())
-}
-
-#[test]
-fn replace() -> ErTest {
-    let packet = Arc::new(TestPacket::new(operation, (), None));
-    let callbacks = Arc::new(AtomicUsize::new(0));
-    let first_waker = Waker::from(Arc::new(LockCheckingWake {
-        packet: Arc::downgrade(&packet),
-        callbacks: Arc::clone(&callbacks),
-    }));
-
-    assert!(
-        packet
-            .poll(&mut Context::from_waker(&first_waker))
-            .is_pending()
-    );
-    drop(first_waker);
-
-    assert!(
-        packet
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-
-    assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+    let first = Arc::new(AtomicUsize::new(0));
+    let replacement = Arc::new(AtomicUsize::new(0));
+    register(first.clone());
+    register(replacement.clone());
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    assert_eq!(replacement.load(Ordering::SeqCst), 0);
 
     packet.finish(Ok(()));
-
-    assert!(matches!(
-        packet.poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(()))
-    ));
-
-    Ok(())
+    assert_eq!(replacement.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn finish_during_waker_clone() {
-    let packet = TestPacket::new(operation, (), None);
+    let packet = TestPacket::new(operation, ());
     let result = packet.poll_with(Waker::noop(), |waker| {
         assert!(packet.data.try_lock().is_some());
         packet.finish(Ok(()));
@@ -242,7 +223,7 @@ fn close_after_wake_panics() {
         }
     }
 
-    let packet = Packet::new(async |_: &mut (), _: BrokenInput| (), BrokenInput, None);
+    let packet = Packet::new(async |_: &mut (), _: BrokenInput| (), BrokenInput);
     let waker = Waker::from(Arc::new(BrokenWake));
     assert!(packet.poll(&mut Context::from_waker(&waker)).is_pending());
 

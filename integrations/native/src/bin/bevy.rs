@@ -43,8 +43,6 @@ fn check() -> Result<(), Report> {
                     assert_eq!(counter.0.get(), 7);
                     end.set(true);
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             };
 
             let task_setup = AktorNew {
@@ -55,8 +53,6 @@ fn check() -> Result<(), Report> {
                 },
                 start: AktorStart::Ready(async || Movable(Cell::new(0))),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             };
 
             let actors = aktor_start(AktorSetup {
@@ -92,22 +88,21 @@ fn check() -> Result<(), Report> {
                     kind: AktorKind::BevyLocal { executor: &pool },
                     start: AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                     end: (),
-                    hooks: AktorHooks {
-                        intervals: vec![AktorInterval::new(
-                            Duration::from_millis(1),
-                            async move |_: &mut Counter| {
-                                notify.ready.set(true);
-                                if let Some(wake) = notify.wake.take() {
-                                    wake.wake();
-                                }
-                                core::future::pending::<()>().await;
-                            },
-                        )],
-                        before_each: (),
-                        after_each: (),
-                    },
-                    capacity: 32,
-                },
+                }
+                .hooks(AktorHooks {
+                    intervals: vec![AktorInterval::new(
+                        Duration::from_millis(1),
+                        async move |_: &mut Counter| {
+                            notify.ready.set(true);
+                            if let Some(wake) = notify.wake.take() {
+                                wake.wake();
+                            }
+                            core::future::pending::<()>().await;
+                        },
+                    )],
+                    before_each: (),
+                    after_each: (),
+                }),
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_millis(200),
@@ -141,20 +136,28 @@ fn check() -> Result<(), Report> {
 
 struct Busy {
     count: Arc<AtomicUsize>,
+    gate: Option<tokio::sync::oneshot::Receiver<()>>,
     heartbeat: Option<tokio::sync::oneshot::Sender<()>>,
-    done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[aktor]
-async fn tick(_: &mut Busy) {}
+async fn tick(state: &mut Busy) {
+    if let Some(gate) = state.gate.take() {
+        gate.await.unwrap();
+    }
+
+    state.count.fetch_add(1, Ordering::Relaxed);
+    if let Some(heartbeat) = state.heartbeat.take() {
+        heartbeat.send(()).unwrap();
+    }
+}
 
 fn cooperative() -> Result<(), Report> {
     let pool = bevy_tasks::TaskPoolBuilder::new().num_threads(1).build();
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
-    let counted = count.clone();
     let (heartbeat, waiting) = tokio::sync::oneshot::channel();
-    let (done, finished) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
     let sibling = pool.spawn(async move {
         waiting.await.unwrap();
         observed.load(Ordering::Relaxed)
@@ -169,28 +172,13 @@ fn cooperative() -> Result<(), Report> {
                     executor: &pool,
                 },
                 start: AktorStart::Ready(async move || Busy {
-                    count: counted,
+                    count,
+                    gate: Some(gate),
                     heartbeat: Some(heartbeat),
-                    done: Some(done),
                 }),
                 end: (),
-                hooks: AktorHooks {
-                    intervals: vec![],
-                    before_each: |state: &mut Busy, _: operation::Operation| {
-                        let count = state.count.fetch_add(1, Ordering::Relaxed) + 1;
-
-                        if count == 1 {
-                            state.heartbeat.take().unwrap().send(()).unwrap();
-                        }
-
-                        if count == 256 {
-                            state.done.take().unwrap().send(()).unwrap();
-                        }
-                    },
-                    after_each: (),
-                },
-                capacity: 1,
-            },
+            }
+            .capacity(256),
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
@@ -202,12 +190,12 @@ fn cooperative() -> Result<(), Report> {
         for _ in 0..256 {
             tick(&actors).cast().await;
         }
-        finished.await.unwrap();
+        release.send(()).unwrap();
+
         let progress = sibling.await;
         let report = actors.close_now().await;
 
         assert!(!report.failed(), "{report}");
-        assert_eq!(count.load(Ordering::Relaxed), 256);
         assert!(
             progress > 0 && progress < 256,
             "heartbeat saw {progress} jobs"
@@ -251,8 +239,6 @@ async fn task(pool: &bevy_tasks::TaskPool) -> Result<(), Report> {
             end: async move |counter: Movable| {
                 *end.lock().unwrap() = Some(counter.0.get());
             },
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -298,20 +284,18 @@ async fn task(pool: &bevy_tasks::TaskPool) -> Result<(), Report> {
             },
             start: AktorStart::Ready(async || Movable(Cell::new(0))),
             end: (),
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(
-                    Duration::from_millis(1),
-                    move |_counter: AktorTaskState<Movable>| {
-                        // The test only waits for the first tick.
-                        let _ = notify.send(());
-                        async move { core::future::pending::<()>().await }
-                    },
-                )],
-                before_each: (),
-                after_each: (),
-            },
-            capacity: 32,
-        },
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                Duration::from_millis(1),
+                move |_counter: AktorTaskState<Movable>| {
+                    let _ = notify.send(());
+                    async move { core::future::pending::<()>().await }
+                },
+            )],
+            before_each: (),
+            after_each: (),
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(200),

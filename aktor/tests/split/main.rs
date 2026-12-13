@@ -26,8 +26,6 @@ async fn modules() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || Database::default()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {

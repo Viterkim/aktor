@@ -1,4 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Aktor shared memory</title>
-<script>globalThis.aktorProofReady = async () => true;</script>
+<script>
+    window.threadProgram = new URL('./pkg/aktor_thread_proof.js', location.href).href;
+    window.waitForPageReady = async () => true;
+</script>

@@ -1,4 +1,5 @@
 use super::*;
+use crate::{message::consumed, waker};
 use core::{
     future::poll_fn,
     task::{Context, Poll},
@@ -6,176 +7,251 @@ use core::{
 
 impl Ready {
     pub fn wake(self) {
-        if let Some(waker) = self.0 {
-            waker.wake();
+        if !self.cancelled
+            && let Some(wake) = self.owner
+        {
+            wake.wake_by_ref();
         }
+    }
+}
+
+fn wake_with<M>(caller: Option<Waker>, message: M) -> M {
+    match caller {
+        Some(waker) => crate::panic::keep_during(message, || waker.wake()).0,
+        None => message,
     }
 }
 
 impl<M> Queue<M> {
-    fn wake(&self) {
-        let waiting = self.entries.lock().waiting.take();
+    // Taking the last message leaves a waker for the next receive. If a sender
+    // clears prepared first, the owner must check the queue. Otherwise wake it.
+    fn take_prepared(&self) -> bool {
+        self.prepared.load(Ordering::Acquire) && self.prepared.swap(false, Ordering::AcqRel)
+    }
 
-        Ready(waiting).wake();
+    fn take_waiting(&self, entries: &mut Entries<M>) -> Ready {
+        Ready {
+            owner: entries.waiting.take(),
+            cancelled: self.take_prepared(),
+        }
+    }
+
+    fn wake(&self) {
+        let waiting = self.take_waiting(&mut lock(&self.entries));
+
+        waiting.wake();
     }
 
     fn nudge(&self) {
         let (waiting, watching) = {
-            let mut entries = self.entries.lock();
+            let mut entries = lock(&self.entries);
 
             entries.nudged = true;
-            (entries.waiting.take(), entries.watching.take())
+            (self.take_waiting(&mut entries), entries.watching.take())
         };
 
-        Ready(waiting).wake();
-        Ready(watching).wake();
-    }
-
-    #[cfg(aktor_dedicated)]
-    pub fn retire(&self) {
-        let waiting = {
-            let mut entries = self.entries.lock();
-
-            entries.receiving = false;
-            entries.waiting.take()
-        };
-
-        self.permits.close();
-        Ready(waiting).wake();
-    }
-}
-
-impl<M> Default for Messages<M> {
-    fn default() -> Self {
-        Self {
-            slots: VecDeque::new(),
-            latest: HashMap::new(),
-            front: 0,
-            holes: 0,
+        let mut failure = None;
+        Failure::catch(&mut failure, || waiting.wake());
+        if let Some(wake) = watching {
+            Failure::catch(&mut failure, || wake.wake());
+        }
+        if let Some(failure) = failure {
+            failure.resume();
         }
     }
-}
-impl<M> Messages<M> {
-    fn push(&mut self, message: M, slot: Slot) {
-        if let Slot::Latest(id) = slot {
-            let position = self.front.wrapping_add(self.slots.len());
-            self.latest.insert(id, position);
-        }
-        self.slots.push_back(Some((message, slot)));
-    }
 
-    fn cancel(&mut self, id: usize) -> Option<(M, Slot)> {
-        let position = self.latest.remove(&id)?;
-        let message = self.slots[position.wrapping_sub(self.front)].take();
-        self.holes += 1;
-        self.trim();
-        message
-    }
-
-    fn pop(&mut self) -> Option<(M, Slot)> {
-        let (message, slot) = self.slots.pop_front()??;
-        self.front = self.front.wrapping_add(1);
-
-        if let Slot::Latest(id) = slot {
-            self.latest.remove(&id);
-        }
-        if self.holes != 0 {
-            self.trim();
-        }
-
-        Some((message, slot))
-    }
-
-    fn trim(&mut self) {
-        while let Some(None) = self.slots.front() {
-            self.slots.pop_front();
-            self.front = self.front.wrapping_add(1);
-            self.holes -= 1;
-        }
-        while let Some(None) = self.slots.back() {
-            self.slots.pop_back();
-            self.holes -= 1;
-        }
-
-        if self.holes > self.slots.len() - self.holes {
-            self.slots.retain(Option::is_some);
-            for (index, entry) in self.slots.iter().enumerate() {
-                if let Some((_, Slot::Latest(id))) = entry {
-                    self.latest.insert(*id, self.front.wrapping_add(index));
-                }
+    fn close(&self, retire: bool) {
+        let (waiting, callers) = {
+            let mut entries = lock(&self.entries);
+            self.admission
+                .receiver_closed
+                .store(true, Ordering::Release);
+            if retire {
+                entries.receiving = false;
             }
-            self.holes = 0;
+
+            (
+                self.take_waiting(&mut entries),
+                core::mem::take(&mut entries.callers),
+            )
+        };
+
+        let mut failure = None;
+        Failure::catch(&mut failure, || waiting.wake());
+        Failure::catch(&mut failure, || wake_callers(callers));
+        if let Some(failure) = failure {
+            failure.resume();
         }
     }
 }
 
-impl Permit<'_> {
-    pub fn commit<M>(
-        self,
-        sender: &Sender<M>,
-        message: M,
-        stop: &StopFlag,
-    ) -> Result<Ready, (Self, M)> {
-        let closed = || sender.0.permits.is_closed() || stop.is_stopping();
-        let ready = match sender.commit(message, Slot::Call, closed) {
-            Ok(ready) => ready,
-            Err(message) => return Err((self, message)),
+fn wake_callers(callers: BTreeMap<u128, Option<Waker>>) {
+    let mut failure = None;
+    for wake in callers.into_values().flatten() {
+        Failure::catch(&mut failure, || wake.wake());
+    }
+
+    if let Some(failure) = failure {
+        failure.resume();
+    }
+}
+
+impl<M> Entries<M> {
+    // Closing drains the waiting line. Earlier grants still belong to their callers.
+    fn release(&mut self) -> Option<Waker> {
+        if let Some((ticket, wake)) = self.callers.pop_first() {
+            self.granted = ticket;
+            return wake;
+        }
+
+        self.places += 1;
+        None
+    }
+}
+
+impl<M> Waiting<M> {
+    pub fn is_closed(&self) -> bool {
+        self.sender.admission.is_closed()
+    }
+
+    pub fn poll(&mut self, cx: &Context<'_>) -> Poll<bool> {
+        let wake = cx.waker().clone();
+        let queue = &self.sender.sender.0;
+        let mut entries = lock(&queue.entries);
+        if !entries.receiving || queue.admission.is_closed() {
+            return Poll::Ready(false);
+        }
+
+        if let Some(waiting) = entries.callers.get_mut(&self.ticket) {
+            let previous = waiting.replace(wake);
+            drop(entries);
+            drop(previous);
+            return Poll::Pending;
+        }
+
+        let message = self.message.take().unwrap_or_else(|| consumed());
+        entries.messages.push_back((message, Slot::Call));
+        let ready = queue.take_waiting(&mut entries);
+        drop(entries);
+        ready.wake();
+        Poll::Ready(true)
+    }
+}
+
+impl<M> Drop for Waiting<M> {
+    fn drop(&mut self) {
+        let Some(message) = self.message.take() else {
+            return;
         };
 
-        match self {
-            Self::Borrowed(permit) => permit.forget(),
-            Self::Owned(permit) => permit.forget(),
+        let queue = &self.sender.sender.0;
+        let mut entries = lock(&queue.entries);
+        let (caller, next) = if self.ticket <= entries.granted {
+            (None, entries.release())
+        } else {
+            (entries.callers.remove(&self.ticket), None)
+        };
+        drop(entries);
+
+        let mut failure = None;
+        if let Some(wake) = next {
+            Failure::catch(&mut failure, || wake.wake());
         }
-        Ok(ready)
+        Failure::catch(&mut failure, || drop(caller));
+        Failure::catch(&mut failure, || drop(message));
+
+        if let Some(failure) = failure {
+            if !std::thread::panicking() {
+                failure.resume();
+            }
+
+            if let Some(owner) = self.sender.admission.owner.get() {
+                owner.unwinding(Box::new(failure));
+            } else {
+                crate::panic::dispose_secondary(Box::new(failure));
+            }
+        }
     }
 }
 
 impl<M> Sender<M> {
-    pub fn cancel_service(&self, id: usize) {
-        let message = self.0.entries.lock().messages.cancel(id);
+    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<bool, Box<Waiting<M>>> {
+        let queue = &sender.sender.0;
+        let mut entries = lock(&queue.entries);
+        if !entries.receiving || queue.admission.is_closed() {
+            return Ok(false);
+        }
 
-        drop(message);
+        if entries.places == 0 {
+            let ticket = entries
+                .callers
+                .last_key_value()
+                .map_or(entries.granted, |(last, _)| *last)
+                + 1;
+            entries.callers.insert(ticket, None);
+            drop(entries);
+
+            return Err(Box::new(Waiting {
+                sender,
+                ticket,
+                message: Some(message),
+            }));
+        }
+
+        entries.places -= 1;
+        entries.messages.push_back((message, Slot::Call));
+        let ready = queue.take_waiting(&mut entries);
+        drop(entries);
+        ready.wake();
+        Ok(true)
     }
 
-    pub fn commit_service(&self, message: M, draining: bool) -> Result<Ready, M> {
-        self.commit(message, Slot::Interval, || {
-            !draining && self.0.permits.is_closed()
-        })
-    }
-
-    pub fn commit_latest(&self, message: M, id: usize, draining: bool) -> Result<Ready, M> {
-        self.commit(message, Slot::Latest(id), || {
-            !draining && self.0.permits.is_closed()
-        })
-    }
-
-    fn commit(&self, message: M, slot: Slot, closed: impl FnOnce() -> bool) -> Result<Ready, M> {
-        let mut entries = self.0.entries.lock();
-
-        if !entries.receiving || closed() {
+    pub fn commit_pushed(
+        &self,
+        message: M,
+        admission: &Admission,
+    ) -> Result<(Ready, Option<Stuck>), M> {
+        let mut entries = lock(&self.0.entries);
+        if !entries.receiving || admission.is_closed() {
             return Err(message);
         }
 
-        entries.messages.push(message, slot);
-        Ok(Ready(entries.waiting.take()))
+        entries.messages.push_back((message, Slot::Pushed));
+        let waiting = entries.messages.len() - entries.services;
+        let mut stuck = None;
+        if piled_up(waiting, self.0.capacity)
+            && let Some(owner) = admission.owner.get()
+        {
+            stuck = entries
+                .watch
+                .pushed_shared(waiting, owner.kill.grace(), &self.0.completed);
+            if stuck.is_some() {
+                entries.receiving = false;
+            }
+        }
+
+        Ok((self.0.take_waiting(&mut entries), stuck))
     }
 
-    pub async fn reserve(&self) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
-        self.0.permits.clone().acquire_owned().await
-    }
+    pub fn commit_service(&self, message: M, draining: bool) -> Result<Ready, M> {
+        let mut entries = lock(&self.0.entries);
+        if !entries.receiving || (!draining && self.0.admission.is_closed()) {
+            return Err(message);
+        }
 
-    pub fn try_reserve(&self) -> Result<SemaphorePermit<'_>, tokio::sync::TryAcquireError> {
-        self.0.permits.try_acquire()
+        entries.messages.push_back((message, Slot::Service));
+        entries.services += 1;
+        Ok(self.0.take_waiting(&mut entries))
     }
 
     #[cfg(aktor_dedicated)]
     pub fn is_closed(&self) -> bool {
-        self.0.permits.is_closed()
+        self.0.admission.is_closed()
     }
 
     #[cfg(aktor_dedicated)]
     pub fn capacity(&self) -> usize {
-        self.0.permits.available_permits()
+        lock(&self.0.entries).places
     }
 
     pub fn nudge(&self) {
@@ -190,13 +266,21 @@ impl<M> Drop for Sender<M> {
 }
 
 impl<M> Receiver<M> {
+    pub fn is_receiving(&self) -> bool {
+        lock(&self.queue.entries).receiving
+    }
+
+    pub fn finished(&self) {
+        self.queue.completed.store(true, Ordering::Release);
+    }
+
     #[cfg(aktor_dedicated)]
     pub(crate) fn retirer(&self) -> impl Fn() + 'static
     where
         M: 'static,
     {
-        let queue = self.0.clone();
-        move || queue.retire()
+        let queue = self.queue.clone();
+        move || queue.close(true)
     }
 
     #[cfg(test)]
@@ -206,7 +290,7 @@ impl<M> Receiver<M> {
 
         poll_fn(|cx| {
             loop {
-                return match self.poll_next(cx) {
+                return match self.poll_next(cx, |_| None) {
                     Poll::Ready(Received::Message(message)) => Poll::Ready(Some(message)),
                     Poll::Ready(Received::Closed) => Poll::Ready(None),
                     Poll::Ready(Received::Nudged) => continue,
@@ -217,76 +301,113 @@ impl<M> Receiver<M> {
         .await
     }
 
-    pub async fn next(&mut self) -> Received<M> {
+    pub async fn next<S>(&mut self) -> Received<M>
+    where
+        M: crate::serve::Mail<S>,
+    {
         #[cfg(feature = "tokio")]
         tokio::task::coop::consume_budget().await;
 
-        poll_fn(|cx| self.poll_next(cx)).await
+        poll_fn(|cx| self.poll_next(cx, |message| Some(message.operation()))).await
     }
 
-    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Received<M>> {
-        let result = {
-            let mut entries = self.0.entries.lock();
+    fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        operation: impl FnOnce(&M) -> Option<AktorOperation>,
+    ) -> Poll<Received<M>> {
+        let prepared = self.queue.take_prepared();
+        if self
+            .wake
+            .as_ref()
+            .is_none_or(|wake| !waker::same(wake, cx.waker()))
+        {
+            self.wake = Some(Arc::new(cx.waker().clone()));
+        } else if prepared
+            && self.queue.completed.load(Ordering::Acquire)
+            && !self.queue.admission.is_closed()
+            && !self.queue.senders_closed.load(Ordering::Acquire)
+        {
+            return Poll::Pending;
+        }
 
-            // Check nudges before the queue so a pending force stops the next call from starting.
-            if entries.nudged {
-                entries.nudged = false;
-                drop(entries);
+        let mut entries = lock(&self.queue.entries);
 
-                return Poll::Ready(Received::Nudged);
-            }
+        // Check nudges before the queue so a pending force stops the next call from starting.
+        if entries.nudged {
+            entries.nudged = false;
+            return Poll::Ready(Received::Nudged);
+        }
 
-            match self.pop(&mut entries) {
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    let previous = match &entries.waiting {
-                        Some(waiting) if waiting.will_wake(cx.waker()) => None,
-                        Some(_) | None => entries.waiting.replace(cx.waker().clone()),
-                    };
-
-                    drop(entries);
-                    drop(previous);
-
-                    #[cfg(test)]
-                    tests::after_empty();
-
-                    return Poll::Pending;
+        match self.pop(&mut entries) {
+            Ok((message, caller)) => {
+                if entries.messages.is_empty() && entries.waiting.is_none() {
+                    entries.waiting = self.wake.clone();
+                    self.queue.prepared.store(true, Ordering::Relaxed);
                 }
-                result => result,
-            }
-        };
 
-        Poll::Ready(match result {
-            Ok(entry) => Received::Message(self.counted(entry)),
-            Err(mpsc::error::TryRecvError::Disconnected) => Received::Closed,
-            Err(mpsc::error::TryRecvError::Empty) => Received::Nudged,
-        })
+                entries.watch.refresh(&self.queue.completed);
+                entries.watch.running = operation(&message);
+                drop(entries);
+                Poll::Ready(Received::Message(wake_with(caller, message)))
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                entries.watch.running = None;
+                let previous = entries.waiting.take();
+                drop(entries);
+                drop(previous);
+                Poll::Ready(Received::Closed)
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {
+                entries.watch.running = None;
+                let previous = core::mem::replace(&mut entries.waiting, self.wake.clone());
+                drop(entries);
+                drop(previous);
+
+                #[cfg(test)]
+                tests::after_empty();
+
+                Poll::Pending
+            }
+        }
     }
 
     pub fn poll_nudge(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let wake = cx.waker().clone();
         let previous = {
-            let mut entries = self.0.entries.lock();
+            let mut entries = lock(&self.queue.entries);
 
             if entries.nudged {
                 entries.nudged = false;
                 return Poll::Ready(());
             }
 
-            match &entries.watching {
-                Some(watching) if watching.will_wake(cx.waker()) => None,
-                Some(_) | None => entries.watching.replace(cx.waker().clone()),
-            }
+            entries.watching.replace(wake)
         };
 
         drop(previous);
         Poll::Pending
     }
 
-    fn pop(&self, entries: &mut Entries<M>) -> Result<(M, Slot), mpsc::error::TryRecvError> {
+    fn pop(
+        &self,
+        entries: &mut Entries<M>,
+    ) -> Result<(M, Option<Waker>), mpsc::error::TryRecvError> {
         if !entries.receiving {
             Err(mpsc::error::TryRecvError::Disconnected)
-        } else if let Some(entry) = entries.messages.pop() {
-            Ok(entry)
-        } else if self.0.permits.is_closed() || self.0.senders_closed.load(Ordering::Acquire) {
+        } else if let Some((message, slot)) = entries.messages.pop_front() {
+            let ready = match slot {
+                Slot::Call => entries.release(),
+                Slot::Service => {
+                    entries.services -= 1;
+                    None
+                }
+                Slot::Pushed => None,
+            };
+            Ok((message, ready))
+        } else if self.queue.admission.is_closed()
+            || self.queue.senders_closed.load(Ordering::Acquire)
+        {
             // The owner's last look. Nothing may land after it, it would never run.
             entries.receiving = false;
             Err(mpsc::error::TryRecvError::Disconnected)
@@ -295,51 +416,45 @@ impl<M> Receiver<M> {
         }
     }
 
-    fn counted(&self, (entry, slot): (M, Slot)) -> M {
-        if matches!(slot, Slot::Call) {
-            self.0.permits.add_permits(1);
-        }
-
-        entry
-    }
-
     #[cfg(test)]
     pub fn try_recv(&self) -> Result<M, mpsc::error::TryRecvError> {
-        let result = self.pop(&mut self.0.entries.lock());
+        let result = self.pop(&mut lock(&self.queue.entries));
 
         #[cfg(test)]
         if result.is_err() {
             tests::after_empty();
         }
 
-        result.map(|entry| self.counted(entry))
+        result.map(|(entry, caller)| wake_with(caller, entry))
     }
 
     pub(crate) fn take_queued(&mut self) -> VecDeque<M> {
         let messages = {
-            let mut entries = self.0.entries.lock();
+            let mut entries = lock(&self.queue.entries);
             entries.receiving = false;
-            std::mem::take(&mut entries.messages)
+            core::mem::take(&mut entries.messages)
         };
 
-        let counted = messages
-            .slots
-            .iter()
-            .flatten()
-            .filter(|(_, slot)| matches!(slot, Slot::Call))
-            .count();
-        self.0.permits.add_permits(counted);
-        messages
-            .slots
+        let mut places = 0;
+        let queued = messages
             .into_iter()
-            .flatten()
-            .map(|(message, _)| message)
-            .collect()
+            .map(|(message, slot)| {
+                if let Slot::Call = slot {
+                    places += 1;
+                }
+                message
+            })
+            .collect();
+
+        if places > 0 {
+            lock(&self.queue.entries).places += places;
+        }
+        queued
     }
 
     pub fn close(&mut self) {
-        self.0.permits.close();
-        self.0.wake();
+        self.queue.close(false);
+        self.wake = None;
     }
 }
 impl<M> Drop for Receiver<M> {
@@ -350,20 +465,45 @@ impl<M> Drop for Receiver<M> {
     }
 }
 
-pub fn channel<M>(permits: Arc<Semaphore>) -> (Sender<M>, Receiver<M>) {
-    let queue = Arc::new(Queue {
-        entries: Mutex::new(Entries {
-            receiving: true,
-            messages: Messages::default(),
-            waiting: None,
-            nudged: false,
-            watching: None,
-        }),
-        permits,
-        senders_closed: AtomicBool::new(false),
+pub fn channel<M: Send + 'static>(capacity: usize) -> (Sender<M>, Receiver<M>, Arc<Admission>) {
+    let queue = Arc::new_cyclic(|weak: &std::sync::Weak<Queue<M>>| {
+        let weak = weak.clone();
+        let admission = Arc::new(Admission::new(move || {
+            if let Some(queue) = weak.upgrade() {
+                let callers = core::mem::take(&mut lock(&queue.entries).callers);
+                wake_callers(callers);
+            }
+        }));
+
+        Queue {
+            entries: Mutex::new(Entries {
+                receiving: true,
+                places: capacity,
+                granted: 0,
+                callers: BTreeMap::new(),
+                messages: VecDeque::new(),
+                services: 0,
+                watch: Default::default(),
+                waiting: None,
+                nudged: false,
+                watching: None,
+            }),
+            capacity,
+            admission,
+            completed: false.into(),
+            prepared: AtomicBool::new(false),
+            senders_closed: AtomicBool::new(false),
+        }
     });
 
-    (Sender(queue.clone()), Receiver(queue))
+    (
+        Sender(queue.clone()),
+        Receiver {
+            queue: queue.clone(),
+            wake: None,
+        },
+        queue.admission.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -381,70 +521,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancelled_slots() {
-        let (sender, receiver) = super::channel(super::Arc::new(super::Semaphore::new(1)));
-
-        sender.commit_service(0, false).unwrap().wake();
-        for id in 1..=8 {
-            sender.commit_latest(id, id, false).unwrap().wake();
-        }
-        sender.commit_service(9, false).unwrap().wake();
-
-        for id in 2..=7 {
-            sender.cancel_service(id);
-        }
-        assert_eq!(receiver.0.entries.lock().messages.slots.len(), 4);
-
-        sender.cancel_service(8);
-        sender.cancel_service(1);
-        assert_eq!(receiver.try_recv(), Ok(0));
-        assert_eq!(receiver.0.entries.lock().messages.slots.len(), 1);
-        assert_eq!(receiver.try_recv(), Ok(9));
-    }
-
-    #[test]
-    fn cancel_drops_after_unlock() {
-        struct Check<'a> {
-            queue: std::sync::Weak<super::Queue<Check<'a>>>,
-            dropped: &'a std::cell::Cell<bool>,
-        }
-        impl Drop for Check<'_> {
-            fn drop(&mut self) {
-                assert!(self.queue.upgrade().unwrap().entries.try_lock().is_some());
-                self.dropped.set(true);
-            }
-        }
-
-        let dropped = std::cell::Cell::new(false);
-        let (sender, _receiver) = super::channel(super::Arc::new(super::Semaphore::new(1)));
-        let message = Check {
-            queue: super::Arc::downgrade(&sender.0),
-            dropped: &dropped,
-        };
-
-        sender.commit_latest(message, 1, false).ok().unwrap().wake();
-        sender.cancel_service(1);
-        assert!(dropped.get());
-    }
-
     #[tokio::test]
     async fn final_input() -> ErTest {
-        let (sender, mut receiver) = super::channel(super::Arc::new(super::Semaphore::new(1)));
+        let (sender, mut mailbox) = crate::queue::channel(1)?;
 
         EMPTY.with(|empty| {
             *empty.borrow_mut() = Some(Box::new(move || {
-                let permit = super::Permit::Borrowed(sender.try_reserve().unwrap());
-                let stop = crate::stopping::StopFlag::default();
-                let Ok(ready) = permit.commit(&sender, 85, &stop) else {
-                    panic!("queue closed");
-                };
-                ready.wake();
+                assert!(matches!(super::Sender::send(sender, 85), Ok(true)));
             }));
         });
 
-        assert_eq!(receiver.recv().await, Some(85));
-        assert_eq!(receiver.recv().await, None);
+        assert_eq!(mailbox.receiver.recv().await, Some(85));
+        assert_eq!(mailbox.receiver.recv().await, None);
 
         Ok(())
     }

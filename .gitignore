@@ -2,3 +2,6 @@
 /integrations/target/
 /integrations/worker/web/pkg/
 /integrations/threads/web/pkg/
+/extras/checks/target/
+/extras/target/
+/extras/workers/target/

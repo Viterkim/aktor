@@ -103,8 +103,10 @@ macro_rules! nested {
     ($first:ident, $($rest:ident),+) => { ($first, nested!($($rest),+)) };
 }
 
-// Pairs launch recursively. Give the caller the same flat positions as the handles.
 macro_rules! branch {
+    ($error:expr, $first:ident) => {
+        AktorBranch::$first($error)
+    };
     ($error:expr, $first:ident, $last:ident) => {
         match $error {
             AktorBranch::First(error) => AktorBranch::$first(error),
@@ -161,35 +163,35 @@ macro_rules! closed {
 }
 
 macro_rules! tuple {
-    ($first:ident: $first_value:ident: $first_case:ident $first_path:ident, $($type:ident: $value:ident: $case:ident $path:ident $indices:ident [$previous:ty]),+) => {
-        impl<$first: MainMembers, $($type: MainMembers),+> MainMembers for ($first, $($type,)+) {}
+    ($first:ident: $first_value:ident: $first_case:ident $first_path:ident, $($type:ident: $value:ident: $case:ident $path:ident $indices:ident $index:tt [$previous:ty]),*) => {
+        impl<$first: MainMembers, $($type: MainMembers),*> MainMembers for ($first, $($type,)*) {}
 
-        impl<$first: Member, $($type: Member<Group = $first::Group>),+>
-            Member for ($first, $($type,)+)
+        impl<$first: Member, $($type: Member<Group = $first::Group>),*>
+            Member for ($first, $($type,)*)
         {
             type Inputs = ();
 
-            type Dependency = ($first::Dependency, $($type::Dependency,)+);
-            type Membership = ($first::Membership, $($type::Membership,)+);
+            type Dependency = ($first::Dependency, $($type::Dependency,)*);
+            type Membership = ($first::Membership, $($type::Membership,)*);
             type Group = $first::Group;
-            type Error = AktorBranch<$first::Error, $($type::Error),+>;
-            type Handles = ($first::Handles, $($type::Handles,)+);
-            type Opened = ($first::Opened, $($type::Opened,)+);
-            type Pending = ($first::Pending, $($type::Pending,)+);
+            type Error = AktorBranch<$first::Error, $($type::Error),*>;
+            type Handles = ($first::Handles, $($type::Handles,)*);
+            type Opened = ($first::Opened, $($type::Opened,)*);
+            type Pending = ($first::Pending, $($type::Pending,)*);
         }
 
-        impl<$first_path, $first: Launch<$first_path>, $($path, $indices, $type: Launch<$path, Group = $first::Group>),+>
-            Launch<($first_path, $(($path, $indices),)+)> for ($first, $($type,)+)
-        where $first::Inputs: Select<(), ()>, $($type::Inputs: Select<$previous, $indices>,)+
+        impl<$first_path, $first: Launch<$first_path>, $($path, $indices, $type: Launch<$path, Group = $first::Group>),*>
+            Launch<($first_path, $(($path, $indices),)*)> for ($first, $($type,)*)
+        where $first::Inputs: Select<(), ()>, $($type::Inputs: Select<$previous, $indices>,)*
         {
             fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-                let ($first_value, $($value,)+) = self;
-                validate_members([$first_value.validate(GroupCreation), $($value.validate(GroupCreation)),+])
+                let ($first_value, $($value,)*) = self;
+                validate_members([$first_value.validate(GroupCreation), $($value.validate(GroupCreation)),*])
             }
 
             fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-                let ($first_value, $($value,)+) = self;
-                $first_value.needs_tokio_group(GroupCreation) $(|| $value.needs_tokio_group(GroupCreation))+
+                let ($first_value, $($value,)*) = self;
+                $first_value.needs_tokio_group(GroupCreation) $(|| $value.needs_tokio_group(GroupCreation))*
             }
 
             fn actor_name(&self, _: GroupCreation) -> &str {
@@ -197,43 +199,50 @@ macro_rules! tuple {
             }
 
             fn dependency(_: GroupCreation, pending: &<Self as Member>::Pending) -> <Self as Member>::Dependency {
-                let ($first_value, $($value,)+) = pending;
-                ($first::dependency(GroupCreation, $first_value), $($type::dependency(GroupCreation, $value),)+)
+                let ($first_value, $($value,)*) = pending;
+                ($first::dependency(GroupCreation, $first_value), $($type::dependency(GroupCreation, $value),)*)
             }
 
             fn opened(_: GroupCreation, handles: <Self as Member>::Pending) -> crate::setup::group::OpenResult<Self> {
-                let ($first_value, $($value,)+) = handles;
+                let ($first_value, $($value,)*) = handles;
                 let $first_value = project($first::opened(GroupCreation, $first_value), AktorBranch::$first_case)?;
-                $(let $value = project($type::opened(GroupCreation, $value), AktorBranch::$case)?;)+
-                Ok((($first_value.0, $($value.0,)+), ($first_value.1, $($value.1,)+)))
+                $(let $value = project($type::opened(GroupCreation, $value), AktorBranch::$case)?;)*
+                Ok((($first_value.0, $($value.0,)*), ($first_value.1, $($value.1,)*)))
+            }
+
+            #[cfg(feature = "std")]
+            fn discard_opened(group: &$first::Group, (handles, values): (Self::Handles, Self::Opened)) {
+                // Dropping the whole tuple would abort on a second panic.
+                $first::discard_opened(group, (handles.0, values.0));
+                $($type::discard_opened(group, (handles.$index, values.$index));)*
             }
 
             fn begin(&self, _: GroupCreation, group: &mut $first::Group) -> ErResult<(), AktorStartReason> {
-                let ($first_value, $($value,)+) = self;
+                let ($first_value, $($value,)*) = self;
 
                 $(if $value.needs_tokio_group(GroupCreation) {
                     return begin_member($value, group);
-                })+
+                })*
 
                 begin_member($first_value, group)
             }
 
             fn closed(_: GroupCreation, name: &str, group: &$first::Group) -> <Self as Member>::Pending {
-                ($first::closed(GroupCreation, name, group), $($type::closed(GroupCreation, name, group),)+)
+                ($first::closed(GroupCreation, name, group), $($type::closed(GroupCreation, name, group),)*)
             }
 
             fn launch(self, context: AktorStartContext<$first::Group>, (): ()) -> AktorLaunch<Self> {
-                let ($first_value, $($value,)+) = self;
-                let flat = |error| branch!(error, $first_case, $($case),+);
+                let ($first_value, $($value,)*) = self;
+                let flat = |error| branch!(error, $first_case $(, $case)*);
 
-                let (nested!($first_value, $($value),+), ready, owners) =
-                    match launch!(context, (), (); $first $first_value, $($type $value),+) {
+                let (nested!($first_value $(, $value)*), ready, owners) =
+                    match launch!(context, (), (); $first $first_value $(, $type $value)*) {
                         Ok(launched) => launched,
                         Err(error) => return Err(LaunchError::project(error, |init| init.map(flat))),
                     };
 
                 Ok((
-                    ($first_value, $($value,)+),
+                    ($first_value, $($value,)*),
                     $first::Group::map_ready(ready, flat),
                     owners,
                 ))
@@ -243,11 +252,12 @@ macro_rules! tuple {
 }
 
 macro_rules! tuples {
-    ([$($members:tt)*] $shape:ty; $ty:ident $value:ident $case:ident $path:ident $indices:ident $(, $rest:ident $tail:ident $variant:ident $next_path:ident $next_indices:ident)*) => {
-        tuple!($($members)*, $ty: $value: $case $path $indices [$shape]);
-        tuples!([$($members)*, $ty: $value: $case $path $indices [$shape]] ($ty, $shape); $($rest $tail $variant $next_path $next_indices),*);
+    ([$($members:tt)*] $shape:ty; $ty:ident $value:ident $case:ident $path:ident $indices:ident $index:tt $(, $rest:ident $tail:ident $variant:ident $next_path:ident $next_indices:ident $next_index:tt)*) => {
+        tuple!($($members)*, $ty: $value: $case $path $indices $index [$shape]);
+        tuples!([$($members)*, $ty: $value: $case $path $indices $index [$shape]] ($ty, $shape); $($rest $tail $variant $next_path $next_indices $next_index),*);
     };
     ([$($members:tt)*] $shape:ty;) => {};
 }
 
-tuples!([A: a: First PA] (A, ()); B b Second PB IB, C c Third PC IC, D d Fourth PD ID, E e Fifth PE IE, F f Sixth PF IF, G g Seventh PG IG, H h Eighth PH IH);
+tuple!(A: a: First PA,);
+tuples!([A: a: First PA] (A, ()); B b Second PB IB 1, C c Third PC IC 2, D d Fourth PD ID 3, E e Fifth PE IE 4, F f Sixth PF IF 5, G g Seventh PG IG 6, H h Eighth PH IH 7);

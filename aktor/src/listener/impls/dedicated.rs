@@ -26,7 +26,6 @@ impl<T> OwnerThread<T> {
 }
 impl<T> Drop for OwnerThread<T> {
     fn drop(&mut self) {
-        // Unjoined owner thread, hand it to the reaper so the group keeps counting it.
         if let (Some(thread), Some(life)) = (self.thread.take(), self.life.take()) {
             (self.reap)(thread, life);
         }
@@ -74,7 +73,6 @@ pub(crate) enum DedicatedJoinError {
 }
 impl<S> Dedicated<S> {
     pub async fn wait(&mut self) {
-        // Closing the last sender also means the owner is done.
         match self.finished.changed().await {
             Ok(()) | Err(_) => {}
         }

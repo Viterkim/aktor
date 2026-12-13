@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "std")]
 use crate::local::panic::{Payload, wake_each};
+use crate::waker;
 use alloc::collections::BTreeMap;
 use core::task::{Context, Waker};
 
@@ -65,7 +66,7 @@ impl Listener {
             waker
                 .borrow()
                 .as_ref()
-                .is_some_and(|wake| wake.will_wake(cx.waker()))
+                .is_some_and(|wake| waker::same(wake, cx.waker()))
         }) {
             return;
         }
@@ -119,9 +120,9 @@ mod tests {
         let mut replies = Vec::new();
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..1000 {
-            let call = Request::new(
+            let call = AktorCrossCoreRequest::new(
                 &actor,
-                Operation::INTERVAL,
+                AktorOperation::INTERVAL,
                 Box::new(request::ReadBody(async |_: &(), ()| {})),
                 (),
             );

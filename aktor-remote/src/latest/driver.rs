@@ -3,7 +3,7 @@ use super::*;
 pub async fn drive<I: Send + 'static, O: Send + 'static>(
     inner: Arc<Inner>,
     shared: Arc<Shared<I, O>>,
-    operation: Operation,
+    operation: AktorOperation,
     encode: fn(&I) -> CodecResult<Vec<u8>>,
     decode: fn(&[u8]) -> CodecResult<O>,
 ) {
@@ -42,7 +42,7 @@ pub struct Rejected {
 async fn run<I: Send, O: Send>(
     inner: &Inner,
     shared: &Shared<I, O>,
-    operation: Operation,
+    operation: AktorOperation,
     encode: fn(&I) -> CodecResult<Vec<u8>>,
     decode: fn(&[u8]) -> CodecResult<O>,
 ) {
@@ -183,7 +183,7 @@ struct NegotiateErr {
 async fn negotiate(
     active: &mut Active,
     inner: &Inner,
-    operation: Operation,
+    operation: AktorOperation,
     session: &mut Option<[u8; 16]>,
     generation: u64,
 ) -> ErResult<[u8; 16], NegotiateErr> {
@@ -338,32 +338,15 @@ async fn connected<I: Send, O: Send>(
 
                 match reply {
                     Message::LatestClosed => {
-                        if let Some(update) = shared.pending() {
-                            shared.publish(
-                                update.revision,
-                                Err(er_new!((
-                                    update.outcome,
-                                    Cause::Closed,
-                                    "actor closed before answering the update"
-                                ))),
-                            );
-                        } else {
-                            shared.finish();
-                        }
+                        shared.finish();
                         return ErOk::<_, ReadReplyErr>(());
                     }
                     Message::LatestSeen { revision } => acknowledge(shared, revision),
                     Message::LatestAnswer { revision, output } => {
                         acknowledge(shared, revision);
 
-                        if !shared
-                            .pending()
-                            .is_some_and(|update| update.revision == revision)
-                        {
-                            continue;
-                        }
-
                         let output = match output {
+                            Ok(_) if shared.discard_reply(revision) => continue,
                             Ok(bytes) => decode(&bytes)
                                 .map_err(aktor::data::DataError::into_parts)
                                 .er((
@@ -435,7 +418,6 @@ async fn connected<I: Send, O: Send>(
                     tokio::select! {
                         _ = shared.changed.notified() => continue,
                         _ = sleep_until(update.deadline) => {
-                            // A replacement can expire while the previous update still needs an acknowledgement.
                             shared.attempt(update.revision);
                             er_bail!(WriteUpdateErr::new(Cause::Timeout, "remote latest update timed out"));
                         },
@@ -502,7 +484,6 @@ async fn connected<I: Send, O: Send>(
         tokio::select! {
             result = reading => (result.er_with(|error: &ReadReplyErr| (error.cause, "receive latest reply", error.rejected)), false),
             result = writing => (result.er_with(|error: &WriteUpdateErr| (error.cause, "write latest update")), true),
-            _ = shared.cancel.notified() => (Ok(()), true),
         }
     };
     if abandoned {
@@ -516,7 +497,7 @@ async fn connected<I: Send, O: Send>(
         && let Some(receipt) = shared.receipt.upgrade()
     {
         let stream = reader.unsplit(writer);
-        *receipt.lock().unwrap() = Some(crate::receipt::confirm(
+        *receipt.lock() = Some(crate::receipt::confirm(
             stream,
             id,
             limit,

@@ -2,9 +2,8 @@ import init, {
     start_group_worker,
     start_role_worker,
     start_group_setup_worker,
-    start_rejected_worker,
     typed_setup_failed
-} from './pkg/aktor_worker_proof.js';
+} from './pkg/worker/aktor_worker_proof.js';
 
 await init();
 
@@ -20,8 +19,6 @@ if (parameters.has('bootstrap_result')) {
     } finally {
         result.close();
     }
-} else if (parameters.has('rollback')) {
-    await start_rejected_worker();
 } else if (parameters.has('configured')) {
     await start_group_setup_worker(parameters.get('mode') || '');
 } else if (parameters.has('fail_setup')) {

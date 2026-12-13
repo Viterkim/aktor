@@ -1,11 +1,15 @@
 use super::*;
 use crate::AktorFailureInput;
-use crate::{message::consumed, queue, serve::Mail};
+use crate::{group::shutdown::catch_panics, message::consumed, queue, serve::Mail};
 use core::ops::{Deref, DerefMut};
 use er::*;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 impl<S, Role> AktorTask<S, Role> {
-    pub(crate) fn closed_handle(#[cfg(aktor_dedicated)] name: &str, kill: AktorKillSwitch) -> Self {
+    pub(crate) fn closed_handle(#[cfg(aktor_dedicated)] name: &str, kill: AktorKillSwitch) -> Self
+    where
+        S: 'static,
+    {
         let (inner, mailbox) = queue::closed_channel();
 
         #[cfg(aktor_dedicated)]
@@ -36,8 +40,6 @@ impl<S, Role> AktorTask<S, Role> {
         }
     }
 
-    /// Run a job beside this actor's calls. During close, the job is dropped and its receipt
-    /// resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,
@@ -63,87 +65,120 @@ impl<S> Deref for AktorTaskState<S> {
     type Target = S;
 
     fn deref(&self) -> &S {
-        self.guard.as_ref().unwrap_or_else(|| consumed())
+        self.value.as_deref().unwrap_or_else(|| consumed())
     }
 }
 impl<S> DerefMut for AktorTaskState<S> {
     fn deref_mut(&mut self) -> &mut S {
-        self.guard.as_mut().unwrap_or_else(|| consumed())
+        self.value.as_deref_mut().unwrap_or_else(|| consumed())
+    }
+}
+
+impl<S> Drop for AktorTaskState<S> {
+    fn drop(&mut self) {
+        let Some(value) = self.value.take() else {
+            return;
+        };
+        let previous = core::mem::replace(&mut *lock(&self.owner.slot), Slot::Returned(value));
+
+        if let Slot::Away(Some(waiting)) = previous {
+            waiting.wake();
+        }
+    }
+}
+
+impl<S> Drop for ReturnSlot<S> {
+    fn drop(&mut self) {
+        let slot = core::mem::replace(&mut *lock(&self.slot), Slot::Away(None));
+
+        catch_panics(
+            || drop(slot),
+            |payload| {
+                let owner = &self.job_owner;
+                let admission = owner.admission.upgrade();
+                let failure = er_new!(
+                    owner.source(crate::AktorPhase::Drop),
+                    crate::panic::panic_tree(payload)
+                );
+                owner.kill.record_loss(
+                    AktorFailureInput::from_tree(failure),
+                    false,
+                    admission.as_ref().map(|mailbox| &mailbox.lost),
+                    |_| {},
+                );
+            },
+        );
+    }
+}
+
+impl<S> Slot<S> {
+    fn recover(owner: &Owner<S>, cx: &Context<'_>) -> Poll<AktorTaskState<S>> {
+        let wake = cx.waker().clone();
+        let mut slot = lock(&owner.slot);
+
+        match &mut *slot {
+            Self::Away(waiting) => {
+                let previous = waiting.replace(wake);
+                drop(slot);
+                drop(previous);
+                Poll::Pending
+            }
+            Self::Returned(_) => {
+                let Self::Returned(value) = core::mem::replace(&mut *slot, Self::Away(None)) else {
+                    consumed()
+                };
+                Poll::Ready(AktorTaskState {
+                    value: Some(value),
+                    owner: owner.clone(),
+                })
+            }
+        }
     }
 }
 
 impl<S> Leased<S> {
-    pub async fn into_inner(self) -> Option<S> {
-        match self.lease {
-            Some(mut lease) => lease.guard.take(),
-            None => self.owner.lock().await.take(),
-        }
+    pub async fn into_inner(self) -> S {
+        let mut lease = match self.lease {
+            Some(lease) => lease,
+            None => poll_fn(|cx| Slot::recover(&self.owner, cx)).await,
+        };
+
+        *lease.value.take().unwrap_or_else(|| consumed())
+    }
+}
+
+impl<S> Message<S> {
+    pub(super) fn new(operation: AktorOperation, job: impl Job<S> + Send + 'static) -> Self {
+        let named = Box::pin(Named { operation, job });
+        Self(named)
     }
 }
 
 impl<S: Send + 'static> Mail<S> for Message<S> {
     type State = Leased<S>;
 
-    fn operation(&self) -> Operation {
-        self.operation
+    fn operation(&self) -> AktorOperation {
+        self.0.operation
     }
 
-    fn run<'a>(
-        &'a mut self,
-        state: &'a mut Leased<S>,
-        hooks: &'a mut CallHooks<S>,
-    ) -> impl Future<Output = ()> + 'a {
-        let (lease, waiting) = match state.lease.take() {
-            Some(lease) => (Some(lease), None),
-            None => match state.owner.clone().try_lock_owned() {
-                Ok(guard) => (Some(AktorTaskState { guard }), None),
-                Err(_) => (
-                    None,
-                    Some(Box::pin(state.owner.clone().lock_owned()) as AktorTaskFuture<'static, _>),
-                ),
-            },
-        };
-
-        Running {
-            job: self.job.as_mut(),
-            state,
-            lease,
-            waiting,
-            hooks,
-            operation: self.operation,
-        }
-    }
-}
-
-impl<S: Send + 'static> Future for Running<'_, S> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-
-        if this.lease.is_some() {
-            #[cfg(feature = "tokio")]
-            core::task::ready!(core::pin::pin!(tokio::task::coop::consume_budget()).poll(cx));
-        } else if let Some(waiting) = &mut this.waiting {
-            let guard = core::task::ready!(waiting.as_mut().poll(cx));
-
-            this.waiting = None;
-            this.lease = Some(AktorTaskState { guard });
+    async fn run<'a>(&'a mut self, state: &'a mut Leased<S>, hooks: &'a mut CallHooks<S>) {
+        let mut lease = state.lease.take();
+        if lease.is_none() {
+            lease = Some(poll_fn(|cx| Slot::recover(&state.owner, cx)).await);
         }
 
-        let lease = core::task::ready!(this.job.as_mut().poll(
-            cx,
-            this.lease.take(),
-            &this.state.owner,
-            this.hooks,
-            this.operation
-        ));
+        let returned = poll_fn(|cx| {
+            let named = self.0.as_mut().project();
+            named
+                .job
+                .poll(cx, lease.take(), &state.owner, hooks, *named.operation)
+        })
+        .await;
 
         // A manually built request can return another actor's state.
-        this.state.lease = lease
-            .filter(|lease| Arc::ptr_eq(OwnedMutexGuard::mutex(&lease.guard), &this.state.owner));
-
-        Poll::Ready(())
+        if Arc::ptr_eq(&returned.owner, &state.owner) {
+            state.lease = Some(returned);
+        }
     }
 }
 
@@ -153,7 +188,7 @@ impl<I, Fut> CallState<I, Fut> {
         mut state: AktorTaskState<S>,
         factory: fn(AktorTaskState<S>, I) -> Fut,
         hooks: &mut CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) {
         // Keep the input in the job until a panicking before hook has unwound.
         hooks.before(&mut state, operation);
@@ -168,9 +203,9 @@ impl<I, Fut> CallState<I, Fut> {
     pub fn poll<S, O>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        owner: &Arc<Mutex<Option<S>>>,
+        owner: &Owner<S>,
         hooks: &mut CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) -> Poll<(AktorTaskState<S>, O)>
     where
         Fut: Future<Output = (AktorTaskState<S>, O)>,
@@ -182,7 +217,7 @@ impl<I, Fut> CallState<I, Fut> {
 
         let (output, ()) = crate::panic::keep_during(output, || {
             self.set(Self::Done);
-            if Arc::ptr_eq(OwnedMutexGuard::mutex(&state.guard), owner) {
+            if Arc::ptr_eq(&state.owner, owner) {
                 hooks.after(&mut state, operation);
             }
         });
@@ -202,10 +237,10 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
-        owner: &Arc<Mutex<Option<S>>>,
+        owner: &Owner<S>,
         hooks: &mut CallHooks<S>,
-        operation: Operation,
-    ) -> Poll<Option<AktorTaskState<S>>> {
+        operation: AktorOperation,
+    ) -> Poll<AktorTaskState<S>> {
         let mut this = self.project();
 
         if let Some(state) = state {
@@ -220,7 +255,7 @@ where
             let _ = reply.send(output);
         }
 
-        Poll::Ready(Some(state))
+        Poll::Ready(state)
     }
 }
 
@@ -229,38 +264,35 @@ impl<S: Send + 'static> Job<S> for IntervalJob<S> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
-        owner: &Arc<Mutex<Option<S>>>,
+        owner: &Owner<S>,
         hooks: &mut CallHooks<S>,
-        operation: Operation,
-    ) -> Poll<Option<AktorTaskState<S>>> {
+        operation: AktorOperation,
+    ) -> Poll<AktorTaskState<S>> {
         let this = self.get_mut();
 
         if let Some(mut state) = state {
             hooks.before(&mut state, operation);
-            this.future = Some(this.run.lock().run(state));
+
+            let mut run = lock(&this.run).take().unwrap_or_else(|| consumed());
+            let future = catch_unwind(AssertUnwindSafe(|| run.run(state)));
+            let previous = lock(&this.run).replace(run);
+            drop(previous);
+
+            this.future = Some(match future {
+                Ok(future) => future,
+                Err(payload) => resume_unwind(payload),
+            });
         }
 
         if let Some(future) = &mut this.future {
-            core::task::ready!(future.as_mut().poll(cx));
-
+            ready!(future.as_mut().poll(cx));
             this.future = None;
-            this.relock = Some(Box::pin(owner.clone().lock_owned()));
         }
 
-        let Some(relock) = &mut this.relock else {
-            return Poll::Ready(None);
-        };
-        let mut state = AktorTaskState {
-            guard: core::task::ready!(relock.as_mut().poll(cx)),
-        };
+        let mut state = ready!(Slot::recover(owner, cx));
+        hooks.after(&mut state, operation);
 
-        this.relock = None;
-
-        if state.guard.is_some() {
-            hooks.after(&mut state, operation);
-        }
-
-        Poll::Ready(Some(state))
+        Poll::Ready(state)
     }
 }
 
@@ -288,7 +320,6 @@ impl TaskOwner {
 
     pub async fn run(mut self) {
         use futures_util::FutureExt;
-        use std::panic::AssertUnwindSafe;
 
         if let Some(future) = self.future.as_mut()
             && let Err(payload) = AssertUnwindSafe(future).catch_unwind().await
@@ -307,7 +338,6 @@ impl TaskOwner {
 }
 impl Drop for TaskOwner {
     fn drop(&mut self) {
-        // If the runtime drops the task before its first poll, record any drop panic on the actor.
         let future = self.future.take();
         crate::group::shutdown::contain_with(
             || drop(future),

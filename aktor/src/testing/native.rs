@@ -2,9 +2,9 @@ use super::*;
 use crate::setup::{Member, group::Launch};
 use crate::start_context::{AktorStartContext, GroupCreation};
 use crate::{
-    Aktor, AktorGroup, AktorHooks, AktorKind, AktorNew, AktorStartReason, AktorStuck,
+    Aktor, AktorGroup, AktorKind, AktorNew, AktorStartReason, AktorStuck,
     dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState},
-    operation::Operation,
+    operation::AktorOperation,
     setup::{AktorThreadFuture, InvalidMember, group::AktorLaunch},
 };
 use core::{future::Future, ops::AsyncFnOnce};
@@ -22,7 +22,6 @@ pub async fn drive<H, F: core::future::IntoFuture>(
     }
 }
 
-/// A test actor with its own queue and handlers, without constructing the production resource.
 pub struct Mock<S, Role = ()> {
     actor: Aktor<Handlers>,
     state: PhantomData<fn() -> (S, Role)>,
@@ -124,8 +123,6 @@ fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -
                 kind: AktorKind::StdThread(AktorStuck::Kill),
                 start,
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             context,
             (),
@@ -143,8 +140,6 @@ fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -
             kind: kind(AktorStuck::Kill),
             start: crate::AktorStart::Ready(async move || handlers),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         context,
         (),
@@ -153,7 +148,6 @@ fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -
 
 impl<S, Role> Mock<S, Role> {
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-    /// The remote test server receives its mock operations on this queue.
     pub fn handler_queue(&self) -> crate::listener::Handle<Handlers> {
         self.actor.handle.clone()
     }
@@ -176,11 +170,11 @@ impl<S: 'static, Role> WriteState<S, Role> for &Mock<S, Role> {
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
     for &Mock<S, Role>
 {
-    type Request<Fut> = crate::message::Request<Handlers, O>;
+    type Request<Fut> = crate::message::AktorRequest<Handlers, O>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -195,11 +189,11 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, R
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
     for &Mock<S, Role>
 {
-    type Request<Fut> = crate::message::Request<Handlers, O>;
+    type Request<Fut> = crate::message::AktorRequest<Handlers, O>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -215,12 +209,12 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, 
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role, C>
     crate::latest::TypedSession<S, I, O, OwnedState<S>, Role, C> for &Mock<S, Role>
 {
-    type Sender<Fut> = crate::message::LatestSender<I>;
-    type Results = crate::message::LatestResults<O>;
+    type Sender<Fut> = crate::message::AktorLatestSender<I>;
+    type Results = crate::message::AktorLatestResults<O>;
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         _: fn(OwnedState<S>, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)
@@ -241,7 +235,7 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role, C>
 async fn invoke<I: Send + 'static, O: Send + 'static>(
     handlers: &mut Handlers,
     body: TypeId,
-    operation: Operation,
+    operation: AktorOperation,
     input: I,
 ) -> O {
     let output = handlers
@@ -256,9 +250,9 @@ async fn invoke<I: Send + 'static, O: Send + 'static>(
 fn request<I: Send + 'static, O: Send + 'static>(
     handle: &crate::listener::Handle<Handlers>,
     body: TypeId,
-    operation: Operation,
+    operation: AktorOperation,
     input: I,
-) -> crate::message::Request<Handlers, O> {
+) -> crate::message::AktorRequest<Handlers, O> {
     crate::message::call_async(
         handle,
         operation,

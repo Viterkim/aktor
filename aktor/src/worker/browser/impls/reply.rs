@@ -5,7 +5,7 @@ use core::{
     task::{Context, Poll},
 };
 
-impl<O> WorkerReply<O> {
+impl<O> AktorWorkerReply<O> {
     pub(in crate::worker::browser) fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<O> {
         let runner = self.runner.as_ref().map(|(group, name)| (group, &**name));
 
@@ -17,7 +17,10 @@ impl<O> WorkerReply<O> {
             ReplyStatus::Taken => crate::message::consumed(),
         }
 
-        let received = match Pin::new(&mut self.response).poll(cx) {
+        let Some((_, response)) = &mut self.response else {
+            return self.dead.pending_in_group(cx, runner);
+        };
+        let received = match Pin::new(response).poll(cx) {
             Poll::Ready(received) => received,
             Poll::Pending => {
                 return self.dead.waiting_in_group(cx, runner);
@@ -35,12 +38,12 @@ impl<O> WorkerReply<O> {
         }
     }
 
-    /// Take a ready output once. A pending reply can still be awaited.
     pub fn try_take(&mut self) -> Option<O> {
         if self.status != ReplyStatus::Waiting {
             return None;
         }
-        match self.response.try_recv() {
+        let (_, response) = self.response.as_mut()?;
+        match response.try_recv() {
             Ok(value) => {
                 self.status = ReplyStatus::Taken;
                 Some(value)
@@ -57,25 +60,29 @@ impl<O> WorkerReply<O> {
         crate::AktorTimeout::browser(self, duration)
     }
 }
-impl<O> WorkerReply<O> {
+impl<O> AktorWorkerReply<O> {
     fn abandon(&self) {
-        if let Some(inner) = self.inner.upgrade() {
+        if let Some((id, _)) = &self.response
+            && let Some(inner) = self.inner.upgrade()
+        {
             let answer = inner
                 .outstanding
                 .borrow_mut()
-                .get_mut(&self.id)
+                .get_mut(id)
                 .and_then(|work| work.answer.take());
 
             drop(answer);
         }
     }
 }
-impl<O> Drop for WorkerReply<O> {
+impl<O> Drop for AktorWorkerReply<O> {
     fn drop(&mut self) {
-        self.abandon();
+        if self.status != ReplyStatus::Taken {
+            self.abandon();
+        }
     }
 }
-impl<O> Future for WorkerReply<O> {
+impl<O> Future for AktorWorkerReply<O> {
     type Output = O;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {

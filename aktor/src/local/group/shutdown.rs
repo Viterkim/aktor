@@ -95,7 +95,6 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
             );
 
             *owners.borrow_mut() = entries;
-            // One wait per owner, Embassy keeps a dropped timer's waker until its deadline so the slot stays Busy.
             current = Some((index, Clock::wait(until), false));
             poll_owners(&owners, cx, &kill.control);
         }
@@ -121,6 +120,15 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
         super::driver::poll_final_hook(&kill.control, cx)
     })
     .await;
+
+    drop(changed);
+
+    #[cfg(feature = "embassy")]
+    if Clock::EXECUTION == crate::AktorExecution::EmbassyLocal {
+        // Embassy can't reuse a task while a wake is queued, so finish on a fresh poll.
+        event::yield_now().await;
+    }
+
     kill.control.publish().clone()
 }
 

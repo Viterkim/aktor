@@ -1,25 +1,26 @@
 use super::*;
 use crate::{
-    AktorCleanupFailure, AktorExecution, AktorFailureInput, AktorGroup, AktorKillSwitch,
-    AktorPhase, AktorSetupError, AktorStartReason, AktorStuck, OwnerExit, OwnerOutcome,
-    executor::Driver,
+    AktorCleanupFailure, AktorExecution, AktorFailureInput, AktorGroup, AktorPhase,
+    AktorSetupError, AktorStartReason, AktorStuck, OwnerExit, OwnerOutcome,
+    executor::{Driver, Spawner},
     group::shutdown::drop_panic,
     message::Message,
     operation::hooks::CallHooks,
-    owner_tasks::LocalWork,
+    owner_tasks::{JobOwner, LocalWork},
     panic::panic_tree,
     serve::{self, Interval, Registered, Serve, Served, Started},
 };
-use core::future::Future;
+use core::{future::Future, ops::AsyncFnOnce};
 use tokio::sync::mpsc;
 
-type ThreadStarted<E> = ErResult<Started<E>, DriverErr>;
+pub type ThreadStarted<E> = ErResult<Started<E>, DriverErr>;
 
 #[derive(Er)]
 pub(crate) struct DriverErr;
 
 pub(crate) struct Launched<S, E> {
     pub actor: Aktor<S>,
+    pub owner: Arc<JobOwner>,
     pub started: oneshot::Receiver<ThreadStarted<E>>,
 }
 
@@ -44,7 +45,7 @@ pub struct ThreadSetup<S> {
 pub(crate) struct LaunchErr {
     pub reason: AktorStartReason,
 }
-pub(crate) fn launch<S, E, Start, StartFuture, End, EndFuture>(
+pub(crate) fn launch<S, E, Start, End, EndFuture>(
     group: &mut AktorGroup,
     ThreadSetup {
         name,
@@ -60,140 +61,75 @@ pub(crate) fn launch<S, E, Start, StartFuture, End, EndFuture>(
 where
     S: 'static,
     E: Send + 'static,
-    Start: FnOnce() -> StartFuture + Send + 'static,
-    StartFuture: Future<Output = Result<S, (E, String)>>,
+    Start: AsyncFnOnce() -> Result<S, (E, String)> + Send + 'static,
     End: FnOnce(S) -> EndFuture + Send + 'static,
     EndFuture: Future<Output = Result<(), AktorCleanupFailure>>,
 {
-    let kind = match backend {
-        #[cfg(feature = "std_thread")]
-        ThreadBackend::Std => AktorExecution::StdThread,
-        #[cfg(feature = "tokio")]
-        ThreadBackend::Tokio => AktorExecution::TokioThread,
-    };
+    let (kind, spawner) = prepare(group, backend, &name)?;
     let kill = group.killswitch();
-
-    let spawner = match group.spawner(backend) {
-        Ok(spawner) => spawner,
-        Err(cause) => {
-            let reason = cause.top.start_reason();
-            let failure = cause.er_share();
-            kill.fail_startup(AktorFailureInput::from_tree(er_new!(
-                crate::AktorFailureSource::actor((), name, kind, crate::AktorPhase::Start),
-                failure.clone()
-            )));
-            er_bail!(LaunchErr::new(reason), failure);
-        }
-    };
-
     let (handle, mailbox) = crate::queue::channel(capacity).er(AktorStartReason::InvalidSetup(
         AktorSetupError::InvalidCapacity(capacity),
     ))?;
 
-    let Registered { force, served, .. } =
-        serve::register(group, name.clone(), kind, &handle, stuck).er_with(|error| error.reason)?;
-    let (owner_served, mut thread_served) = mpsc::unbounded_channel();
+    let Registered {
+        force,
+        job_owner,
+        served,
+        ..
+    } = serve::register(group, name.clone(), kind, &handle, stuck).er_with(|error| error.reason)?;
+
+    let (owner_served, thread_served) = mpsc::unbounded_channel();
     let (tell, started) = oneshot::channel();
-    let life = kill.track_thread(name.clone(), stuck);
-    let owner = handle.clone();
-    let owner_kill = kill.clone();
-    let owner_name = name.clone();
+    let life = kill.track_thread(stuck);
     let (joining, thread) = oneshot::channel();
-    let observer_kill = kill.clone();
-    let observer_name = name.clone();
-    let observer_served = served.clone();
+    observe(&spawner, &job_owner, served, thread_served, thread)?;
 
-    // Join the thread as soon as the actor finishes, and catch panics before observer_served drops.
-    let observing = spawner.spawn_named("aktor observer", async move {
-        use futures_util::FutureExt;
-
-        let observe = async {
-            let outcome = thread_served.recv().await?;
-            let Ok(thread) = thread.await else {
-                return Some(outcome);
-            };
-
-            Some(ThreadJoin::wait(thread, &observer_kill, &observer_name, kind, outcome).await)
+    let owner = handle.clone();
+    let registered = job_owner.clone();
+    let owner_served_outer = owner_served.clone();
+    let dedicated = Dedicated::spawn(name, Some(life), handle.finished.clone(), move || {
+        let driver = match Driver::new(backend) {
+            Ok(driver) => driver,
+            Err(cause) => {
+                let error = cause.er_share();
+                never_ran(&owner_served, &job_owner, error.clone());
+                let _ = tell.send(Err(er_new!(DriverErr, error)));
+                return Some(());
+            }
         };
 
-        match std::panic::AssertUnwindSafe(observe).catch_unwind().await {
-            Ok(Some(served)) => {
-                let _ = observer_served.send(served);
-            }
-            Ok(None) => {}
-            Err(payload) => {
-                let source = |phase| {
-                    crate::AktorFailureSource::actor((), observer_name.clone(), kind, phase)
-                };
-
-                observer_kill.fail(AktorFailureInput::from_tree(er_new!(
-                    source(AktorPhase::Join),
-                    panic_tree(&payload)
-                )));
-                drop_panic(payload, &observer_kill, source(AktorPhase::Drop));
-            }
-        }
-    });
-
-    if let Err(error) = observing {
-        let error = error.er_share();
-        never_ran(&served, name, kind, &kill, error.clone());
-        er_bail!(LaunchErr::new(AktorStartReason::SpawnFailed), error);
-    }
-
-    let owner_served_outer = owner_served.clone();
-    let dedicated = Dedicated::spawn(
-        name.clone(),
-        Some(life),
-        handle.finished.clone(),
-        move || {
-            let driver = match Driver::new(backend) {
-                Ok(driver) => driver,
-                Err(cause) => {
-                    let error = cause.er_share();
-                    never_ran(&owner_served, owner_name, kind, &owner_kill, error.clone());
-                    let _ = tell.send(Err(er_new!(DriverErr, error)));
-                    return Some(());
-                }
-            };
-
-            driver.block_on(serve::serve::<S, Message<S>, LocalWork, E, _, _, _, _>(
-                Serve {
-                    report: serve::Report::new(
-                        owner_served,
-                        owner_name.clone(),
-                        kind,
-                        owner_kill.clone(),
-                        mailbox.admission.clone(),
-                    ),
-                    name: owner_name,
-                    kind,
-                    kill: owner_kill,
-                    mailbox,
-                    handle: Arc::downgrade(&owner),
-                    force,
-                    start: async move { start().await },
-                    end,
-                    hooks,
-                    intervals,
-                    stuck,
-                    clock: driver.clock(),
-                    yields: false,
-                    ready: move |started| {
-                        let _ = tell.send(Ok(started));
-                    },
+        driver.block_on(serve::serve::<S, Message<S>, LocalWork, E, _, _, _, _>(
+            Serve {
+                report: serve::Report::new(
+                    owner_served,
+                    job_owner.clone(),
+                    mailbox.admission.clone(),
+                ),
+                mailbox,
+                handle: Arc::downgrade(&owner),
+                force,
+                job_owner,
+                start: async move { start().await },
+                end,
+                hooks,
+                intervals,
+                stuck,
+                clock: driver.clock(),
+                yields: false,
+                ready: move |started| {
+                    let _ = tell.send(Ok(started));
                 },
-            ));
+            },
+        ));
 
-            Some(())
-        },
-    );
+        Some(())
+    });
 
     let dedicated = match dedicated {
         Ok(dedicated) => dedicated,
         Err(error) => {
             let error = er_new!(error).er_share();
-            never_ran(&owner_served_outer, name, kind, &kill, error.clone());
+            never_ran(&owner_served_outer, &registered, error.clone());
             er_bail!(LaunchErr::new(AktorStartReason::SpawnFailed), error);
         }
     };
@@ -208,21 +144,97 @@ where
             handle: Handle::new(handle),
             kill,
         },
+        owner: registered,
         started,
     })
 }
 
+fn prepare(
+    group: &AktorGroup,
+    backend: ThreadBackend,
+    name: &str,
+) -> ErResult<(AktorExecution, Spawner), LaunchErr> {
+    let kind = match backend {
+        #[cfg(feature = "std_thread")]
+        ThreadBackend::Std => AktorExecution::StdThread,
+        #[cfg(feature = "tokio")]
+        ThreadBackend::Tokio => AktorExecution::TokioThread,
+    };
+
+    match group.spawner(backend) {
+        Ok(spawner) => Ok((kind, spawner)),
+        Err(cause) => {
+            let reason = cause.top.start_reason();
+            let failure = cause.er_share();
+            group
+                .killswitch()
+                .fail_startup(AktorFailureInput::from_tree(er_new!(
+                    crate::AktorFailureSource::actor((), name, kind, AktorPhase::Start),
+                    failure.clone()
+                )));
+            er_bail!(LaunchErr::new(reason), failure);
+        }
+    }
+}
+
+fn observe(
+    spawner: &Spawner,
+    owner: &Arc<JobOwner>,
+    served: mpsc::UnboundedSender<Served>,
+    mut thread_served: mpsc::UnboundedReceiver<Served>,
+    thread: oneshot::Receiver<ThreadJoin>,
+) -> ErResult<(), LaunchErr> {
+    let observer = owner.clone();
+    let observer_served = served.clone();
+
+    // Join the thread as soon as the actor finishes, and catch panics before observer_served drops.
+    let observing = spawner.spawn_named("aktor observer", async move {
+        use futures_util::FutureExt;
+
+        let observe = async {
+            let outcome = thread_served.recv().await?;
+            let Ok(thread) = thread.await else {
+                return Some(outcome);
+            };
+
+            Some(thread.wait(&observer, outcome).await)
+        };
+
+        match std::panic::AssertUnwindSafe(observe).catch_unwind().await {
+            Ok(Some(served)) => {
+                let _ = observer_served.send(served);
+            }
+            Ok(None) => {}
+            Err(payload) => {
+                observer.kill.fail(AktorFailureInput::from_tree(er_new!(
+                    observer.source(AktorPhase::Join),
+                    panic_tree(&payload)
+                )));
+                drop_panic(payload, &observer.kill, observer.source(AktorPhase::Drop));
+            }
+        }
+    });
+
+    if let Err(error) = observing {
+        let error = error.er_share();
+        never_ran(&served, owner, error.clone());
+        er_bail!(LaunchErr::new(AktorStartReason::SpawnFailed), error);
+    }
+
+    Ok(())
+}
+
 fn never_ran<E: core::error::Error + Send + Sync + 'static>(
     served: &mpsc::UnboundedSender<Served>,
-    actor: String,
-    kind: AktorExecution,
-    kill: &AktorKillSwitch,
+    owner: &JobOwner,
     error: ErSharedTree<E>,
 ) {
-    kill.fail_startup(AktorFailureInput::from_tree(er_new!(
-        crate::AktorFailureSource::actor((), actor, kind, crate::AktorPhase::Start),
-        error
-    )));
+    owner
+        .kill
+        .fail_startup(AktorFailureInput::from_tree(er_new!(
+            owner.source(AktorPhase::Start),
+            error
+        )));
 
     let _ = served.send(Served {
         #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
@@ -236,27 +248,14 @@ fn never_ran<E: core::error::Error + Send + Sync + 'static>(
 }
 
 impl ThreadJoin {
-    async fn wait(
-        self,
-        kill: &AktorKillSwitch,
-        name: &str,
-        kind: AktorExecution,
-        mut served: Served,
-    ) -> Served {
+    async fn wait(self, owner: &JobOwner, mut served: Served) -> Served {
         let joined = self.spawner.join(self.thread).await;
-        served.outcome.after_thread_join(kill);
+        served.outcome.after_thread_join(&owner.kill);
 
         if let Err(cause) = joined {
-            let failure = AktorFailureInput::from_tree(er_new!(
-                crate::AktorFailureSource::actor(
-                    (),
-                    String::from(name),
-                    kind,
-                    crate::AktorPhase::Join
-                ),
-                cause
-            ));
-            kill.record_failure(failure, false, |_| {});
+            let failure =
+                AktorFailureInput::from_tree(er_new!(owner.source(AktorPhase::Join), cause));
+            owner.kill.record_failure(failure, false, |_| {});
         }
 
         served

@@ -11,12 +11,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 er = { workspace = true, features = ["macros"] }
-aktor = { workspace = true, features = ["testing", "macros", "wasm_browser_worker_server", "tokio", "browser_local", "bevy"] }
+aktor = { workspace = true, features = ["testing", "macros"] }
 serde.workspace = true
-futures-util = { workspace = true, default-features = true }
-rusqlite.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+aktor = { workspace = true, features = ["tokio"] }
 rusqlite = { workspace = true, features = ["bundled"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
@@ -25,14 +24,25 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 gloo-timers.workspace = true
-bevy_tasks.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-sqlite-wasm-rs.workspace = true
-sqlite-wasm-vfs.workspace = true
-serde_json.workspace = true
+bevy_tasks = { workspace = true, optional = true }
+futures-util = { workspace = true, default-features = true, optional = true }
+tokio = { workspace = true, features = ["macros", "sync"], optional = true }
+serde_json = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+sqlite-wasm-rs = { workspace = true, optional = true }
+sqlite-wasm-vfs = { workspace = true, optional = true }
 
 [features]
-wrong-role = []
+default = ["page"]
+page = [
+    "aktor/wasm_browser_workers", "aktor/browser_local", "aktor/bevy",
+    "dep:bevy_tasks", "dep:futures-util", "dep:tokio", "dep:serde_json",
+]
+worker = [
+    "aktor/wasm_browser_worker_server",
+    "dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs",
+]
+wrong-role = ["page"]
 
 [lints]
 workspace = true

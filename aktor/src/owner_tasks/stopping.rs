@@ -1,5 +1,5 @@
 use super::{Admission, Arc, JobOwner};
-use crate::{AktorFailureSource, AktorPhase};
+use crate::AktorPhase;
 use std::sync::Weak;
 
 #[derive(Clone)]
@@ -23,7 +23,12 @@ impl NativeStopping {
         self.admission.stop.is_stopping()
     }
 
-    pub async fn stopped(&mut self) {
+    #[cfg(all(feature = "remote", unix, aktor_dedicated))]
+    pub fn budget(&self) -> core::time::Duration {
+        crate::report::callback_budget(self.owner.kill.grace())
+    }
+
+    pub async fn stopped(&self) {
         self.admission.stop.stopped().await;
     }
 
@@ -31,12 +36,7 @@ impl NativeStopping {
         let owner = self.owner.clone();
         let contained = Box::new(move || {
             crate::group::shutdown::contain_with(callback, &owner.kill, || {
-                AktorFailureSource::Actor {
-                    id: (),
-                    name: owner.name.clone(),
-                    kind: owner.kind,
-                    phase: AktorPhase::Background,
-                }
+                owner.source(AktorPhase::Background)
             });
         });
 
@@ -60,12 +60,7 @@ impl Drop for NativeStopGuard {
             crate::group::shutdown::contain_with(
                 || drop(removed),
                 &self.owner.kill,
-                || AktorFailureSource::Actor {
-                    id: (),
-                    name: self.owner.name.clone(),
-                    kind: self.owner.kind,
-                    phase: AktorPhase::Drop,
-                },
+                || self.owner.source(AktorPhase::Drop),
             );
         }
     }

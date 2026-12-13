@@ -8,7 +8,7 @@ async fn packets() -> ErTest {
     let server = Server::listen(
         Address::Udp("127.0.0.1:0".parse().er_test()?),
         &actor,
-        server_options(),
+        limits(),
     )
     .await
     .er_test()?;

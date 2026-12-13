@@ -16,7 +16,12 @@ use wasm_bindgen::prelude::*;
 
 type Job = Box<dyn FnOnce() -> LocalFuture<'static, ErResult<(), OwnerError>> + Send>;
 
-static JOBS: lock::Mutex<RefCell<BTreeMap<u32, Job>>> =
+enum Start {
+    Pending(Job),
+    Cancelled,
+}
+
+static JOBS: lock::Mutex<RefCell<BTreeMap<u32, Start>>> =
     lock::Mutex::new(RefCell::new(BTreeMap::new()));
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
@@ -35,24 +40,25 @@ pub(crate) fn insert(job: Job) -> u32 {
             }
         };
 
-        jobs.insert(id, job);
+        jobs.insert(id, Start::Pending(job));
         id
     })
 }
 
-// Replace with a no-op so a cancelled start ends clean when the worker picks it up.
-pub(crate) fn take_back(id: u32) -> bool {
-    let job = JOBS.lock(|jobs| {
-        let nothing: Job = Box::new(|| Box::pin(async { Ok(()) }));
-
+pub(crate) fn cancel(id: u32) -> bool {
+    let start = JOBS.lock(|jobs| {
         jobs.borrow_mut()
             .get_mut(&id)
-            .map(|job| core::mem::replace(job, nothing))
+            .map(|start| core::mem::replace(start, Start::Cancelled))
     });
-    let taken = job.is_some();
 
-    drop(job);
-    taken
+    match start {
+        Some(Start::Pending(job)) => {
+            drop(job);
+            true
+        }
+        Some(Start::Cancelled) | None => false,
+    }
 }
 
 pub(crate) fn remove(id: u32) -> bool {
@@ -66,9 +72,20 @@ pub(crate) fn remove(id: u32) -> bool {
 #[wasm_bindgen]
 #[doc(hidden)]
 pub async fn __aktor_thread_start(id: u32) -> Result<(), JsValue> {
-    let job = JOBS
-        .lock(|jobs| jobs.borrow_mut().remove(&id))
-        .ok_or_else(|| JsValue::from_str("shared actor startup job is missing"))?;
+    let start = JOBS.lock(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        match jobs.get(&id)? {
+            Start::Pending(_) => jobs.remove(&id),
+            // The monitor still needs to know that the worker never entered the job.
+            Start::Cancelled => Some(Start::Cancelled),
+        }
+    });
+
+    let job = match start {
+        Some(Start::Pending(job)) => job,
+        Some(Start::Cancelled) => return Ok(()),
+        None => return Err(JsValue::from_str("shared actor startup job is missing")),
+    };
     let (abort, registration) = AbortHandle::new_pair();
 
     ACTIVE.with(|active| *active.borrow_mut() = Some((id, abort)));

@@ -9,7 +9,5 @@ fn database() -> impl AktorDefinition<Aktor<Result<u32, Error>>, Error> {
             Err::<u32, _>((Error::other("open failed"), "open failed".into()))
         }),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     }
 }

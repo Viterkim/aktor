@@ -5,14 +5,14 @@ use crate::{
     message::RequestSend,
 };
 use alloc::boxed::Box;
-use core::{
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
+use core::time::Duration;
 
 trait Prepared<S, I, O, Role> {
-    fn request(self: Box<Self>, handle: &Handle<S, Role>, operation: Operation) -> Request<S, O>
+    fn request(
+        self: Box<Self>,
+        handle: &Handle<S, Role>,
+        operation: AktorOperation,
+    ) -> AktorRequest<S, O>
     where
         O: Send;
 }
@@ -21,7 +21,11 @@ impl<S: 'static, I: Send + 'static, O: 'static, Role, F> Prepared<S, I, O, Role>
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
 {
-    fn request(self: Box<Self>, handle: &Handle<S, Role>, operation: Operation) -> Request<S, O>
+    fn request(
+        self: Box<Self>,
+        handle: &Handle<S, Role>,
+        operation: AktorOperation,
+    ) -> AktorRequest<S, O>
     where
         O: Send,
     {
@@ -33,14 +37,13 @@ where
 #[doc(hidden)]
 pub struct Queued<'a, S, I, O, Role = ()> {
     handle: &'a Handle<S, Role>,
-    pending: Option<Box<dyn Prepared<S, I, O, Role> + Send>>,
-    operation: Operation,
-    running: Option<Request<S, O>>,
+    pending: Box<dyn Prepared<S, I, O, Role> + Send>,
+    operation: AktorOperation,
 }
 impl<'a, S: 'static, I: Send + 'static, O: 'static, Role> Queued<'a, S, I, O, Role> {
     pub(crate) fn read<F>(
         handle: &'a Handle<S, Role>,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
     ) -> Self
@@ -57,7 +60,7 @@ impl<'a, S: 'static, I: Send + 'static, O: 'static, Role> Queued<'a, S, I, O, Ro
 
     pub(crate) fn write<F>(
         handle: &'a Handle<S, Role>,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
     ) -> Self
@@ -66,57 +69,36 @@ impl<'a, S: 'static, I: Send + 'static, O: 'static, Role> Queued<'a, S, I, O, Ro
     {
         Self {
             handle,
-            pending: Some(Box::new((function, input))),
+            pending: Box::new((function, input)),
             operation,
-            running: None,
         }
     }
 }
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Queued<'a, S, I, O, Role> {
-    fn take_request(&mut self) -> Request<S, O> {
-        if let Some(request) = self.running.take() {
-            return request;
-        }
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> IntoFuture
+    for Queued<'_, S, I, O, Role>
+{
+    type Output = O;
+    type IntoFuture = AktorRequest<S, O>;
 
-        self.pending
-            .take()
-            .unwrap_or_else(|| crate::message::consumed())
-            .request(self.handle, self.operation)
+    fn into_future(self) -> Self::IntoFuture {
+        self.pending.request(self.handle, self.operation)
     }
 }
-
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> SendRequest
-    for Queued<'a, S, I, O, Role>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> SendRequest
+    for Queued<'_, S, I, O, Role>
 {
     type Send = RequestSend<S, O>;
 
-    fn send(mut self) -> Self::Send {
-        self.take_request().send()
+    fn send(self) -> Self::Send {
+        self.into_future().send()
     }
 }
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> TimeoutRequest
-    for Queued<'a, S, I, O, Role>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> TimeoutRequest
+    for Queued<'_, S, I, O, Role>
 {
-    type Timed = AktorTimeout<Request<S, O>>;
+    type Timed = AktorTimeout<AktorRequest<S, O>>;
 
-    fn timeout(mut self, duration: Duration) -> Self::Timed {
-        self.take_request().timeout(duration)
-    }
-}
-
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future for Queued<'_, S, I, O, Role> {
-    type Output = O;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-
-        if this.running.is_none() {
-            this.running = Some(this.take_request());
-        }
-
-        match &mut this.running {
-            Some(request) => Pin::new(request).poll(cx),
-            None => crate::message::consumed(),
-        }
+    fn timeout(self, duration: Duration) -> Self::Timed {
+        self.into_future().timeout(duration)
     }
 }

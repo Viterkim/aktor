@@ -27,13 +27,13 @@ impl<T, E, X: Into<(E, String)>> CallResult<Result<T, X>, Result<T, (E, String)>
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Operation {
+pub struct AktorOperation {
     pub name: &'static str,
     pub caller: &'static Location<'static>,
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
-impl Operation {
+impl AktorOperation {
     pub(crate) const INTERVAL: Self = Self {
         name: "interval",
         caller: Location::caller(),

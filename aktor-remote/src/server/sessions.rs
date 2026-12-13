@@ -1,10 +1,11 @@
 use crate::{Cause, Rejection};
 use er::*;
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 #[derive(Default)]
 pub struct Sessions {
@@ -14,7 +15,7 @@ pub struct Sessions {
 struct Session {
     identity: [u8; 16],
     entries: Weak<Mutex<HashMap<[u8; 16], Weak<Session>>>>,
-    generation: AsyncMutex<Generation>,
+    generation: Mutex<Generation>,
     _slot: OwnedSemaphorePermit,
 }
 impl Drop for Session {
@@ -22,7 +23,7 @@ impl Drop for Session {
         let Some(entries) = self.entries.upgrade() else {
             return;
         };
-        let mut entries = entries.lock().unwrap_or_else(|error| error.into_inner());
+        let mut entries = entries.lock();
         if let std::collections::hash_map::Entry::Occupied(entry) = entries.entry(self.identity)
             && entry.get().strong_count() == 0
         {
@@ -34,7 +35,14 @@ impl Drop for Session {
 struct Generation {
     number: u64,
     cancel: watch::Sender<bool>,
-    finished: watch::Receiver<()>,
+    running: watch::Receiver<()>,
+}
+
+pub enum Claimed {
+    Running(Claim),
+    /// A newer connection came while this one waited for its turn.
+    Replaced,
+    Expired,
 }
 
 pub struct Claim {
@@ -74,15 +82,12 @@ impl Sessions {
         identity: Option<[u8; 16]>,
         number: u64,
         slot: &mut Option<OwnedSemaphorePermit>,
-    ) -> ErResult<Option<Claim>, ClaimSessionErr> {
+    ) -> ErResult<Claimed, ClaimSessionErr> {
         let (identity, record) = match identity {
             Some(identity) => {
-                let entries = self
-                    .entries
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let Some(record) = entries.get(&identity).and_then(Weak::upgrade) else {
-                    return Ok(None);
+                let Some(record) = self.entries.lock().get(&identity).and_then(Weak::upgrade)
+                else {
+                    return Ok(Claimed::Expired);
                 };
                 (identity, record)
             }
@@ -94,40 +99,55 @@ impl Sessions {
                 let record = Arc::new(Session {
                     identity,
                     entries: Arc::downgrade(&self.entries),
-                    generation: AsyncMutex::new(Generation {
+                    generation: Mutex::new(Generation {
                         number: 0,
                         cancel: watch::channel(false).0,
-                        finished: watch::channel(()).1,
+                        running: watch::channel(()).1,
                     }),
                     _slot: slot,
                 });
-                let mut entries = self
-                    .entries
+                self.entries
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                entries.insert(identity, Arc::downgrade(&record));
+                    .insert(identity, Arc::downgrade(&record));
                 (identity, record)
             }
         };
         drop(slot.take());
-        let mut generation = record.generation.lock().await;
-        if number <= generation.number {
-            er_bail!(ClaimSessionErr::generation(generation.number, number));
+
+        let (cancel, cancelled) = watch::channel(false);
+
+        {
+            let mut generation = record.generation.lock();
+            if number <= generation.number {
+                er_bail!(ClaimSessionErr::generation(generation.number, number));
+            }
+
+            generation.number = number;
+            generation.cancel.send_replace(true);
+            generation.cancel = cancel;
         }
 
-        generation.cancel.send_replace(true);
-        // Acknowledging retirement waits until the old results receiver has been dropped.
-        let _ = generation.finished.changed().await;
-        let (cancel, cancelled) = watch::channel(false);
-        let (life, finished) = watch::channel(());
-        *generation = Generation {
-            number,
-            cancel,
-            finished,
-        };
-        drop(generation);
+        let life = loop {
+            let mut running = {
+                let mut generation = record.generation.lock();
+                if generation.number != number {
+                    return Ok(Claimed::Replaced);
+                }
 
-        Ok(Some(Claim {
+                if generation.running.has_changed().is_err() {
+                    let (life, running) = watch::channel(());
+                    generation.running = running;
+
+                    break life;
+                }
+
+                generation.running.clone()
+            };
+
+            let _ = running.changed().await;
+        };
+
+        Ok(Claimed::Running(Claim {
             session: identity,
             cancel: cancelled,
             _record: record,
@@ -140,17 +160,27 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    fn running(claimed: Claimed) -> Result<Claim, ErTestFailure> {
+        match claimed {
+            Claimed::Running(claim) => Ok(claim),
+            Claimed::Replaced | Claimed::Expired => None.er_test(),
+        }
+    }
+
     #[tokio::test]
     async fn retired() -> ErTest {
         let sessions = Sessions::default();
         let capacity = Arc::new(tokio::sync::Semaphore::new(1));
         let mut slot = Some(capacity.clone().try_acquire_owned().er_test()?);
-        let claim = sessions.claim(None, 1, &mut slot).await?.er_test()?;
+        let claim = running(sessions.claim(None, 1, &mut slot).await?)?;
         let session = claim.session;
         drop(claim);
 
-        assert!(sessions.entries.lock().unwrap().is_empty());
-        assert!(sessions.claim(Some(session), 2, &mut None).await?.is_none());
+        assert!(sessions.entries.lock().is_empty());
+        assert!(matches!(
+            sessions.claim(Some(session), 2, &mut None).await?,
+            Claimed::Expired
+        ));
 
         Ok(())
     }
@@ -160,7 +190,7 @@ mod tests {
         let sessions = Sessions::default();
         let capacity = Arc::new(tokio::sync::Semaphore::new(1));
         let mut slot = Some(capacity.clone().try_acquire_owned().er_test()?);
-        let mut first = sessions.claim(None, 1, &mut slot).await?.er_test()?;
+        let mut first = running(sessions.claim(None, 1, &mut slot).await?)?;
         let mut next_slot = None;
         let replacement = sessions.claim(Some(first.session), 2, &mut next_slot);
         tokio::pin!(replacement);
@@ -172,7 +202,7 @@ mod tests {
 
         drop(first);
         assert_eq!(capacity.available_permits(), 0);
-        let replacement = replacement.await?.er_test()?;
+        let replacement = running(replacement.await?)?;
         assert_eq!(capacity.available_permits(), 0);
         drop(replacement);
         assert_eq!(capacity.available_permits(), 1);

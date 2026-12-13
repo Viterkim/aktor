@@ -1,10 +1,28 @@
 use super::*;
+#[cfg(all(
+    feature = "wasm_threads",
+    target_family = "wasm",
+    target_os = "unknown",
+    target_feature = "atomics"
+))]
+use crate::threads::lock::guard;
 use core::{
     pin::Pin,
     sync::atomic::Ordering,
     task::{Context, Poll},
 };
-use std::sync::PoisonError;
+
+#[cfg(not(all(
+    feature = "wasm_threads",
+    target_family = "wasm",
+    target_os = "unknown",
+    target_feature = "atomics"
+)))]
+fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 impl AktorStopping {
     pub fn is_stopping(&self) -> bool {
@@ -16,8 +34,8 @@ impl AktorStopping {
         }
     }
 
-    pub async fn stopped(&mut self) {
-        match &mut self.0 {
+    pub async fn stopped(&self) {
+        match &self.0 {
             #[cfg(any(aktor_dedicated, feature = "bevy"))]
             Stop::Native(native) => native.stopped().await,
             #[cfg(feature = "local")]
@@ -95,7 +113,6 @@ impl StopFlag {
     }
 
     pub fn close(&self) -> Option<Vec<Waker>> {
-        // Closed stays closed, so a second close needs no lock.
         if self.is_stopping() {
             return None;
         }
@@ -123,13 +140,28 @@ impl StopFlag {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Waits> {
-        // Nothing runs user code while the lock is held, a poisoned lock still has the waits.
-        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+        guard(&self.waits)
     }
 }
 
 #[cfg(feature = "local")]
 impl LocalStop {
+    #[cfg(all(aktor_browser, feature = "wasm_browser_worker_server"))]
+    pub fn stop_worker(self: &Arc<Self>) {
+        let Some(waiting) = self.flag.close() else {
+            return;
+        };
+
+        WORKER.sync_scope(self.clone(), || {
+            while let Some(callback) = self.flag.next_callback() {
+                self.contain(callback);
+            }
+            for waker in waiting {
+                self.contain(|| waker.wake());
+            }
+        });
+    }
+
     pub fn contain(&self, action: impl FnOnce()) {
         let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) else {
             return;
@@ -173,8 +205,7 @@ impl LocalStop {
     }
 
     fn caught(&self) -> std::sync::MutexGuard<'_, Caught> {
-        // Nothing runs user code while the lock is held, a poisoned lock still has the panics.
-        self.caught.lock().unwrap_or_else(PoisonError::into_inner)
+        guard(&self.caught)
     }
 }
 

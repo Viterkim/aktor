@@ -45,7 +45,6 @@ impl AktorWorkerContract for State {
     type Config = ();
     type Ready = ();
     type StartError = ();
-    type EndError = ();
 }
 
 #[cfg(target_family = "wasm")]
@@ -56,7 +55,7 @@ async fn local_count(value: &mut u32) -> u32 {
 }
 
 #[cfg(target_family = "wasm")]
-pub async fn call_page(worker: &worker::Worker<State>, input: Update) {
+pub async fn call_page(worker: &AktorWorker<State>, input: Update) {
     assert_eq!(local_count(&mut 0).await, 1);
     let (sender, _) = update(worker, input).latest();
     let sender: update::Sender = sender;
@@ -69,7 +68,7 @@ pub async fn call_page(worker: &worker::Worker<State>, input: Update) {
 
 #[cfg(target_family = "wasm")]
 pub async fn update_runner(
-    runner: &AktorRunner<worker::Worker<State>>,
+    runner: &AktorRunner<AktorWorker<State>>,
     input: Update,
 ) -> Result<Update, AktorRunnerEnded> {
     update(runner, input).await
@@ -119,8 +118,6 @@ async fn main() -> ErMain {
             },
             start: actor::AktorStart::Ready(async || State::default()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: actor::AktorGrace {

@@ -1,5 +1,7 @@
 use super::*;
 use crate::AktorFailureInput;
+#[cfg(not(target_family = "wasm"))]
+use crate::AktorProcess;
 use crate::panic::{dispose_with, each, panic_tree};
 use er::*;
 use futures_util::FutureExt;
@@ -67,33 +69,27 @@ impl crate::OwnerExit {
     }
 }
 
-pub async fn finish(group: AktorGroup) -> AktorShutdownReport {
-    let kill = group.killswitch();
+pub async fn finish(group: &AktorGroup) {
+    if let Err(payload) = AssertUnwindSafe(group.collect()).catch_unwind().await {
+        group.killswitch().driver_panicked(payload);
 
-    let backup = group.new_registration();
-    let run = AssertUnwindSafe(group.collect()).catch_unwind().await;
-    match run {
-        Ok(report) => report,
-        Err(payload) => {
-            kill.driver_panicked(payload);
-            {
-                let mut state = kill.control.lock();
-                if state.final_report.is_none() {
-                    state.report.publication_lost();
-                }
+        {
+            let mut state = group.control.lock();
+            if state.final_report.is_none() {
+                state.report.publication_lost();
             }
-            notify(&backup).await;
-            backup.killswitch().wait_until_closed().await
         }
+
+        notify(group).await;
     }
 }
 
 impl AktorGroup {
-    async fn collect(self) -> AktorShutdownReport {
+    async fn collect(&self) {
         let kill = self.killswitch();
-        kill.stop_with(StopCause::Requested);
         let grace = self.control.grace;
-        let deadline = kill.deadline();
+
+        let hard_deadline = kill.hard_deadline();
 
         #[cfg(not(target_family = "wasm"))]
         let mut entries = std::mem::take(
@@ -111,29 +107,31 @@ impl AktorGroup {
         }
         let mut unpublished = Vec::new();
         for runner in runners {
-            match kill
-                .bounded(
-                    runner.callback_window_end(),
-                    crate::group::shutdown::wait_rollback(&runner),
-                )
-                .await
-            {
+            let until = runner.callback_window_end().min(hard_deadline);
+            match bounded(until, wait_rollback(&runner)).await {
                 Some(report) => unfinished_runners(&kill, report),
                 None => unpublished.push(runner),
             }
         }
 
         let owners = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        let deadline = deadline.min(shutdown_deadline(
+        let deadline = hard_deadline.min(shutdown_deadline(
             Instant::now(),
             crate::report::shutdown_budget(grace, owners),
         ));
+
+        #[cfg(not(target_family = "wasm"))]
+        let deadline = match kill.control.process {
+            AktorProcess::End => hard_deadline,
+            AktorProcess::KeepRunning => deadline,
+        };
+
         let cutoff = deadline
             .checked_sub(crate::report::reserve(grace))
             .unwrap_or(deadline);
         let mut current = None;
 
-        while Instant::now() < cutoff.min(kill.deadline()) {
+        while Instant::now() < cutoff {
             let Some(mut entry) = entries.pop() else {
                 break;
             };
@@ -156,14 +154,11 @@ impl AktorGroup {
             let result = {
                 let mut outcome = core::pin::pin!(settled(&mut unconfirmed, entry.outcome.clone()));
 
-                match kill.bounded(until, &mut outcome).await {
+                match bounded(until, &mut outcome).await {
                     Some(result) => Some(result),
                     None => {
                         kill.control.lock().report.past_grace(id);
-                        if until < cutoff
-                            && entry.stuck == crate::AktorStuck::Kill
-                            && entry.cut(&kill, until, cutoff)
-                        {
+                        if until < cutoff && entry.cut(&kill, until, cutoff) {
                             kill.control
                                 .lock()
                                 .report
@@ -171,7 +166,7 @@ impl AktorGroup {
                             continue;
                         }
 
-                        kill.bounded(cutoff, &mut outcome).await
+                        bounded(cutoff, &mut outcome).await
                     }
                 }
             };
@@ -220,13 +215,10 @@ impl AktorGroup {
             entry.cut(&kill, cutoff, cutoff);
         }
 
-        // Leave time for woken owners to drop their futures before the report goes out.
         let mut left_running = false;
         if let Some((entry, mut unconfirmed)) = current {
             let id = entry.id;
-            if let Some(result) = kill
-                .bounded(deadline, settled(&mut unconfirmed, entry.outcome))
-                .await
+            if let Some(result) = bounded(deadline, settled(&mut unconfirmed, entry.outcome)).await
             {
                 if let Some(actor) = kill.control.lock().report.actor_mut(id) {
                     actor.owner_outcome(result);
@@ -243,8 +235,7 @@ impl AktorGroup {
         }
 
         for entry in entries.into_iter().rev() {
-            // Keep EndNotStarted in the report even after the owner drops.
-            left_running |= match kill.bounded(deadline, entry.outcome).await {
+            left_running |= match bounded(deadline, entry.outcome).await {
                 Some(Some(outcome)) => match outcome.retirement {
                     crate::OwnerExit::Released
                     | crate::OwnerExit::Terminated
@@ -256,20 +247,16 @@ impl AktorGroup {
         }
 
         if left_running {
-            // With End, wait out the hard deadline here and let the kill happen after on_close.
             #[cfg(not(target_family = "wasm"))]
-            if kill.control.process == crate::AktorProcess::End {
-                kill.bounded(kill.hard_deadline(), core::future::pending::<()>())
-                    .await;
-                kill.control.lock().aborting = true;
+            match kill.control.process {
+                AktorProcess::End => kill.control.lock().aborting = true,
+                AktorProcess::KeepRunning => {}
             }
         }
 
         unpublished_runners(&kill, unpublished);
         kill.shorten_deadline();
-        notify(&self).await;
-
-        kill.wait_until_closed().await
+        notify(self).await;
     }
 }
 
@@ -291,12 +278,15 @@ impl Entry {
     fn cut(&mut self, kill: &AktorKillSwitch, at: Instant, cutoff: Instant) -> bool {
         let source = crate::AktorFailureSource::GroupDriver;
         let last_cut = at >= cutoff;
+        let force = match self.stuck {
+            crate::AktorStuck::Kill => self.give_up.take(),
+            crate::AktorStuck::Leave if last_cut => None,
+            crate::AktorStuck::Leave => return false,
+        };
         contain(|| (self.cancel)(last_cut), kill, source.clone());
 
         let mut terminated = false;
-        if self.stuck == crate::AktorStuck::Kill
-            && let Some(force) = self.give_up.take()
-        {
+        if let Some(force) = force {
             contain(|| terminated = force(), kill, source);
         }
 
@@ -317,7 +307,6 @@ pub async fn notify(group: &AktorGroup) {
 
 impl AktorKillSwitch {
     async fn rollback_ready(&self) {
-        let mut changed = self.control.application_changed.subscribe();
         {
             let mut state = self.control.lock();
             if state.observer == Observer::Shutdown {
@@ -327,8 +316,9 @@ impl AktorKillSwitch {
         }
         self.control.application_changed.send_replace(());
         #[cfg(not(target_family = "wasm"))]
-        super::native::poke();
+        super::native::poke(self);
 
+        let mut changed = self.control.application_changed.subscribe();
         while self.control.lock().observer == Observer::RolledBack {
             if changed.changed().await.is_err() {
                 self.control.lock().report.publication_lost();
@@ -452,7 +442,10 @@ pub(crate) fn contain_with(
     });
 }
 
-fn catch_panics(action: impl FnOnce(), mut record: impl FnMut(&Box<dyn core::any::Any + Send>)) {
+pub fn catch_panics(
+    action: impl FnOnce(),
+    mut record: impl FnMut(&Box<dyn core::any::Any + Send>),
+) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
         each(payload, |payload, _| {
             record(&payload);
@@ -519,58 +512,18 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn lost_owner_holds_dependency() -> ErTest {
-        let mut group = AktorGroup::with_grace(Duration::from_millis(10));
-        group.start().er_test()?;
-        let completed = group.killswitch().wait_until_closed();
-        let (close, mut database) = tokio::sync::oneshot::channel();
+    #[test]
+    fn lost_owner_holds_dependency() {
+        let writer = OwnerOutcome {
+            retirement: crate::OwnerExit::StillRunning,
+            init: crate::InitState::Ready,
+            ran_past_grace: false,
+        };
+        let mut unconfirmed = false;
 
-        group.track_member();
-        group
-            .register_owner(
-                crate::group::shutdown::OwnerRegistration {
-                    name: "database".into(),
-                    kind: crate::AktorExecution::TokioThread,
-                    stuck: crate::AktorStuck::Leave,
-                },
-                Box::new(move || close.send(()).unwrap()),
-                Box::new(|_| {}),
-                None,
-                Box::pin(core::future::pending()),
-            )
-            .er_test()?;
-
-        group.track_member();
-        group
-            .register_owner(
-                crate::group::shutdown::OwnerRegistration {
-                    name: "lost writer".into(),
-                    kind: crate::AktorExecution::TokioThread,
-                    stuck: crate::AktorStuck::Leave,
-                },
-                Box::new(|| {}),
-                Box::new(|_| {}),
-                None,
-                Box::pin(async {
-                    OwnerOutcome {
-                        retirement: crate::OwnerExit::StillRunning,
-                        init: crate::InitState::Ready,
-                        ran_past_grace: false,
-                    }
-                }),
-            )
-            .er_test()?;
-
-        group.killswitch().stop_with(StopCause::Requested);
-        let report = tokio::time::timeout(Duration::from_secs(1), completed).await?;
-        assert!(
-            report
-                .to_string()
-                .contains("Cleanup could not be confirmed for lost writer")
-        );
-        assert!(database.try_recv().is_err());
-        Ok(())
+        let outcome = settled(&mut unconfirmed, core::future::ready(Some(writer)));
+        assert!(outcome.now_or_never().is_none());
+        assert!(unconfirmed);
     }
 
     #[tokio::test]

@@ -1,4 +1,6 @@
 use super::*;
+use aktor::executor::block_on;
+use core::time::Duration;
 use er::*;
 
 type DbResult<T> = Result<T, QueryError>;
@@ -51,6 +53,100 @@ async fn composed_task() -> ErTest {
     Ok(())
 }
 
+#[test]
+fn push_order() -> ErTest {
+    let (db, app) = thread_actor(Db::default());
+    let staged = insert(&db, "c".into()).into_future();
+    let first = insert(&db, "a".into()).push();
+    let second = insert(&db, "b".into()).push();
+    drop(db);
+
+    let third = staged.push();
+    let positions = block_on(async { [third.await, second.await, first.await] });
+    assert_eq!(positions, [2, 1, 0]);
+
+    block_on(app.close_now()).into_result().er_test()
+}
+
+#[tokio::test]
+async fn burst_after_idle() -> ErTest {
+    let grace = Duration::from_millis(100);
+    let (app, _) = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "db".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
+            },
+            start: AktorStart::Ready(async || Db::default()),
+            end: (),
+        },
+        grace: AktorGrace {
+            duration: grace,
+            process: AktorProcess::KeepRunning,
+        },
+        on_close: |_| {},
+    })
+    .await
+    .er_test()?;
+
+    tokio::time::sleep(grace * 2).await;
+    for _ in 0..100 {
+        drop(insert(&*app, String::new()).push());
+    }
+
+    let position = insert(&*app, String::new())
+        .timeout(Duration::from_secs(2))
+        .await?;
+    assert_eq!(position, 100);
+    app.close_now().await.into_result().er_test()
+}
+
+#[tokio::test]
+async fn stuck_runner() -> ErTest {
+    #[aktor]
+    async fn block(_: &Db, entered: tokio::sync::oneshot::Sender<()>) {
+        entered.send(()).unwrap();
+        aktor_stopping().stopped().await;
+    }
+
+    let (_, app) = start(());
+    let grace = Duration::from_millis(50);
+    let (runner, _) = aktor_run(
+        &app,
+        AktorRunnerSetup {
+            actors: AktorNew {
+                name: "db".into(),
+                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                start: AktorStart::Ready(async || Db::default()),
+                end: (),
+            },
+            grace,
+            on_close: |_| {},
+        },
+    )
+    .await
+    .er_test()?;
+
+    let (entered, busy) = tokio::sync::oneshot::channel();
+    let blocked = block(&runner, entered).send().await;
+    busy.await?;
+
+    let queued = insert(&runner, String::new()).push();
+    for _ in 0..64 {
+        drop(insert(&runner, String::new()).push());
+    }
+
+    tokio::time::sleep(grace * 2).await;
+    drop(insert(&runner, String::new()).push());
+
+    let answer = tokio::time::timeout(Duration::from_secs(2), queued).await?;
+    assert_eq!(answer, Err(AktorRunnerEnded));
+    assert_eq!(blocked.await, Err(AktorRunnerEnded));
+
+    app.close_now().await.into_result().er_test()
+}
+
 #[tokio::test]
 async fn typed() -> ErTest {
     let (db, app) = thread_actor(Db::default());
@@ -61,7 +157,7 @@ async fn typed() -> ErTest {
     assert_eq!(row.as_deref(), Some("BingoManden"));
     assert_eq!(fail(&db).await, Err(QueryError));
 
-    let reply: Reply<DbResult<usize>> = aliased(&db).send().await;
+    let reply: AktorReply<DbResult<usize>> = aliased(&db).send().await;
 
     assert_eq!(reply.await, Ok(1));
 

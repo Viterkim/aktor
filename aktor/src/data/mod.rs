@@ -1,24 +1,3 @@
-//! Compact worker data in aktor's own format.
-//!
-//! The [`AktorData`] trait, [`Reader`] and [`Writer`] are available in every build. The
-//! `macros` feature (on by default) supplies the derive, so a struct or enum shared with a
-//! worker can keep its derive even in a build without `transport`. `#[aktor(skip)]` leaves
-//! a field local and restores its default when receiving the value.
-//!
-//! A nested type with the same name as yours can look like a recursive reference.
-//! If the derive misses a bound on `wire::Packet<T>`, import it as `WirePacket`.
-//!
-//! The derive can't see through type aliases either, `type Link<T> = Option<Box<Node<T>>>`
-//! inside `Node<T>` sends it in circles, and so do two generic types holding each other like
-//! `Expr<M>` and `Stmt<M>`. You find out with an "overflow evaluating" error at first use.
-//! Write the bounds yourself with `#[aktor(bound = "T: AktorData")]`, on both types for the
-//! pair, and the derive uses only those.
-//!
-//! A message can build about 256 bytes of values for every byte it carries, plus 8 MiB.
-//! That keeps a small message full of `Box<()>` or empty variants of a big enum from
-//! claiming gigabytes on the receiver. The encoder checks the same, so the sender hears
-//! about it first.
-
 mod bits;
 mod decode;
 mod encode;
@@ -52,7 +31,6 @@ pub const fn opaque_size<T>() -> usize {
     core::mem::size_of::<T>().saturating_mul(8 / core::mem::size_of::<usize>())
 }
 
-// Match layout padding across targets using each field's size, capped at 16 unless T aligns higher.
 #[doc(hidden)]
 pub const fn aggregate_size<T>(variants: &[&[usize]]) -> usize {
     let align = core::mem::align_of::<T>();
@@ -109,7 +87,6 @@ fn value_budget(bytes: usize) -> usize {
     bytes.saturating_mul(64).saturating_add(512)
 }
 
-/// Memory limit for decoded values, so tiny inputs of `Box<()>` or empty variants can't build gigabytes.
 #[cfg(feature = "transport")]
 pub fn memory_budget(bytes: usize) -> usize {
     bytes.saturating_mul(256).saturating_add(8 << 20)
@@ -152,7 +129,6 @@ fn charge(size: usize) -> bool {
                 left.set(rest);
                 true
             }
-            // Nothing got built, so nothing comes off. The flag says why it stopped.
             None => {
                 OVER.with(|over| over.set(true));
                 false
@@ -186,6 +162,19 @@ pub trait AktorMaxLen: sealed::Sealed + AktorData {
 // The derive trusts `decode_max` to check the length, so only aktor's own types get to say yes.
 mod sealed {
     pub trait Sealed {}
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn field<T>(
+    result: Result<T, DataError>,
+    ty: &'static str,
+    field: &'static str,
+) -> Result<T, DataError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.field(ty, field)),
+    }
 }
 
 #[doc(hidden)]
@@ -232,7 +221,6 @@ pub fn write_packed<T: AktorData + PackedField>(
     writer.write(&field)
 }
 
-// A nested decode spends from the outer budget, an encode inside a decoder gets its own.
 #[cfg(feature = "transport")]
 struct Counting {
     limit: usize,

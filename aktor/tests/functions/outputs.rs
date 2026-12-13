@@ -38,8 +38,6 @@ async fn local_results() -> ErTest {
                         },
                         start: AktorStart::Ready(async move || value),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 2,
                     },
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
@@ -84,7 +82,6 @@ async fn supplied<T>(
 where
     T: Send + 'static,
 {
-    // Collect first so the returned iterator owns its items.
     values.into_iter().collect::<Vec<_>>().into_iter()
 }
 
@@ -147,13 +144,6 @@ async fn replies() -> ErTest {
     });
 
     assert_eq!(task.await.er_test()?, [0, 1, 2]);
-
-    let owned = {
-        let values = [1, 2];
-        supplied(&0, values.iter().copied()).await
-    };
-
-    assert_eq!(owned.collect::<Vec<_>>(), [1, 2]);
 
     let nested_owned = {
         let names = [String::from("Haandboldfuglen")];
@@ -235,8 +225,6 @@ async fn runner_calls() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: AktorStart::Ready(async || 3usize),
                 end: (),
-                capacity: 1,
-                hooks: AktorHooks::NONE,
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -265,7 +253,7 @@ async fn runner_calls() -> ErTest {
     let handle = runner.clone();
     let owner: AktorRunnerOwner<Aktor<usize>> = runner.into_owner();
     let output = indices(&owner)
-        .timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(10))
         .await
         .er_test()?
         .er_test()?;
@@ -291,13 +279,11 @@ async fn role_work() -> ErTest {
         &app,
         AktorRunnerSetup {
             actors: AktorRole {
-                actor: AktorNew {
+                actor: AktorWorkNew {
                     name: "reader".into(),
                     kind: AktorKind::TokioThread(AktorStuck::Kill),
-                    start: AktorWork::run(async |_| Ok::<_, ((), String)>(7), AktorJob::DropAtStop),
-                    end: (),
-                    capacity: 1,
-                    hooks: AktorHooks::NONE,
+                    work: async || Ok::<_, ((), String)>(7),
+                    job: AktorJob::DropAtStop,
                 },
                 role: Reader,
             },

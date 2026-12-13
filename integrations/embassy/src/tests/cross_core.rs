@@ -44,8 +44,8 @@ fn run<F: Future>(future: F) -> F::Output {
             return result;
         }
 
-        assert!(Instant::now() < deadline, "shared caller lost its wake");
         thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        assert!(Instant::now() < deadline, "shared caller lost its wake");
     }
 }
 
@@ -80,34 +80,34 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
     let log = before.clone();
     let setup = AktorNew {
         name: "shared sensor".into(),
-        kind: AktorKind::EmbassyCrossCore(move |future| {
-            spawner.spawn(setup_driver(future).er(())?);
-            Ok::<(), (crate::SpawnDriverErr, String)>(())
-        }),
+        kind: AktorKind::EmbassyCrossCore,
         start: aktor::AktorStart::Ready(async || Sensor {
             readings: Rc::new(RefCell::new(Vec::new())),
         }),
         end: async move |sensor: Sensor| {
             *cleaned.borrow_mut() = sensor.readings.borrow().clone();
         },
-        hooks: AktorHooks {
-            intervals: vec![AktorInterval::new(
-                Duration::from_millis(1),
-                async move |_: &mut Sensor| {
-                    ticks.set(ticks.get() + 1);
-                    ticked.signal(());
-                },
-            )],
-            before_each: move |_: &mut Sensor, _: operation::Operation| log.set(log.get() + 1),
-            after_each: (),
-        },
-        capacity: 1,
-    };
+    }
+    .capacity(1)
+    .hooks(AktorHooks {
+        intervals: vec![AktorInterval::new(
+            Duration::from_millis(1),
+            async move |_: &mut Sensor| {
+                ticks.set(ticks.get() + 1);
+                ticked.signal(());
+            },
+        )],
+        before_each: move |_: &mut Sensor, _: AktorOperation| log.set(log.get() + 1),
+        after_each: (),
+    });
 
     let actors = aktor_start(AktorSetup {
         actors: setup,
         on_close: |_| {},
-        grace: Duration::from_secs(5),
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(5),
+            spawn: move |driver| spawn_driver(spawner, driver),
+        },
     });
     let (actors, _) = actors.await.unwrap();
 
@@ -122,7 +122,7 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
     let entered = Arc::new(Signal::new());
     let released = Arc::new(Signal::new());
     let prepared: SharedGate = Arc::new(Signal::new());
-    let caller = cross_core::Handle::clone(&actors);
+    let caller = AktorCrossCore::clone(&actors);
     let in_call = entered.clone();
     let release = released.clone();
     let queued = prepared.clone();
@@ -172,53 +172,13 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
     assert_eq!(*stored.borrow(), [4, 5, 1, 11, 2]);
     assert!(before.get() >= 6);
 
-    let (handle, owner) = cross_core::channel::<Sensor>(1).unwrap();
-    let (input, mut output) = record::latest(&handle);
-
-    assert!(output.next().now_or_never().is_none());
-    drop(owner);
-    assert!(matches!(
-        handle.completion().await,
-        Err((cross_core::OwnerError::Completion, _))
-    ));
-    assert!(matches!(
-        output.next().await,
-        Some(Err((aktor::cross_core::AktorDeliveryError, _)))
-    ));
-    assert!(output.next().await.is_none());
-    drop(input);
-    assert!(handle.downgrade().upgrade().is_none());
-
-    let (handle, owner) = cross_core::channel::<Sensor>(1).unwrap();
-    let mut request = record(&handle, 85).into_future();
-
-    assert!(support::poll(&mut request).is_pending());
-
-    let reply = request.send().await.unwrap();
-    let completion = handle.shutdown();
-
-    owner
-        .run_with(
-            async || {
-                Ok(Sensor {
-                    readings: Rc::new(RefCell::new(Vec::new())),
-                })
-            },
-            async |sensor| {
-                assert_eq!(*sensor.readings.borrow(), [85]);
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(reply.await.er(())?.er(())?, 1);
-    assert!(completion.await.is_ok());
-
     let actors = aktor_start(AktorSetup {
-        actors: (shared_sensor_setup(spawner), sensor_setup(spawner)),
+        actors: (shared_sensor_setup(), sensor_setup()),
         on_close: |_| {},
-        grace: Duration::from_secs(5),
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(5),
+            spawn: move |driver| spawn_driver(spawner, driver),
+        },
     });
     let (actors, _) = actors.await.unwrap();
 
@@ -268,6 +228,47 @@ pub async fn check(spawner: Spawner) -> ErResult<(), CheckErr> {
     Ok(())
 }
 
+async fn start_sensor(
+    capacity: usize,
+    readings: Rc<RefCell<Vec<u32>>>,
+    intervals: Vec<AktorInterval<Sensor, AktorKind::EmbassyCrossCore>>,
+) -> (
+    AktorStarted<AktorCrossCore<Sensor>, aktor::embassy::AktorGroup>,
+    LocalFuture<'static, ()>,
+) {
+    let driver = Rc::new(Cell::new(None));
+    let scheduled = driver.clone();
+    let opening = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "shared sensor".into(),
+            kind: AktorKind::EmbassyCrossCore,
+            start: AktorStart::Ready(async move || Sensor { readings }),
+            end: (),
+        }
+        .capacity(capacity)
+        .hooks(AktorHooks {
+            intervals,
+            before_each: (),
+            after_each: (),
+        }),
+        on_close: |_| {},
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(5),
+            spawn: move |future| scheduled.set(Some(future)),
+        },
+    });
+    let mut opening = core::pin::pin!(opening);
+    let mut running = driver.take().unwrap();
+    let (app, _) = poll_fn(|cx| {
+        assert!(running.as_mut().poll(cx).is_pending());
+        opening.as_mut().poll(cx)
+    })
+    .await
+    .unwrap();
+
+    (app, running)
+}
+
 async fn shutdown_timeout() {
     fn expired(
         future: impl Future<
@@ -286,23 +287,18 @@ async fn shutdown_timeout() {
         };
     }
 
-    async fn held<M: Copy + Send + Sync + 'static>(
-        handle: &cross_core::Handle<Sensor, (), M>,
-        mut running: aktor::message::LocalFuture<'static, ()>,
-        stop: impl FnOnce(),
-        reply_only: bool,
-    ) {
-        assert!(support::poll(&mut running).is_pending());
-
+    for reply_only in [false, true] {
+        let readings = Rc::new(RefCell::new(Vec::new()));
+        let (app, mut running) = start_sensor(1, readings.clone(), vec![]).await;
         let entered = Arc::new(Signal::new());
         let released = Arc::new(Signal::new());
-        let mut request = hold_shared(handle, entered.clone(), released.clone()).into_future();
+        let mut request = hold_shared(&app, entered.clone(), released.clone()).into_future();
 
         assert!(support::poll(&mut request).is_pending());
         assert!(support::poll(&mut running).is_pending());
         entered.wait().await;
 
-        stop();
+        let closed = app.close_now();
 
         if reply_only {
             expired(request.send().await.unwrap().timeout(Duration::ZERO))
@@ -310,73 +306,15 @@ async fn shutdown_timeout() {
             expired(request.timeout(Duration::ZERO))
         }
 
-        let completed = handle.completion();
-
         released.signal(());
         running.await;
-        completed.await.unwrap();
+        closed.await.into_result().unwrap();
+        assert_eq!(*readings.borrow(), [1]);
 
-        let waiting = record(handle, 0).send();
         assert!(matches!(
-            waiting.await,
+            record(&app, 0).send().await,
             Err((aktor::cross_core::AktorDeliveryError, _))
         ));
-    }
-
-    for managed in [false, true] {
-        for reply_only in [false, true] {
-            let readings = Rc::new(RefCell::new(Vec::new()));
-            let stored = readings.clone();
-            if managed {
-                let driver = Rc::new(RefCell::new(None));
-                let scheduled = driver.clone();
-                let setup = AktorNew {
-                    name: "closing sensor".into(),
-                    kind: AktorKind::EmbassyCrossCore(move |future| {
-                        *scheduled.borrow_mut() = Some(future);
-                        Ok::<(), ((), String)>(())
-                    }),
-                    start: AktorStart::Ready(async move || Sensor { readings: stored }),
-                    end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
-                };
-                let mut opening = core::pin::pin!(aktor_start(AktorSetup {
-                    actors: setup,
-                    on_close: |_| {},
-                    grace: Duration::from_secs(5),
-                }));
-                let mut running = driver.borrow_mut().take().unwrap();
-                let (app, _) = poll_fn(|cx| {
-                    assert!(running.as_mut().poll(cx).is_pending());
-                    opening.as_mut().poll(cx)
-                })
-                .await
-                .unwrap();
-                held(
-                    &app,
-                    running,
-                    || {
-                        app.close_now();
-                    },
-                    reply_only,
-                )
-                .await;
-            } else {
-                let (handle, owner) = cross_core::channel::<Sensor>(1).unwrap();
-                let running: aktor::message::LocalFuture<'static, ()> = Box::pin(async move {
-                    owner
-                        .run_with(
-                            async move || Ok(Sensor { readings: stored }),
-                            async |_| Ok(()),
-                        )
-                        .await
-                        .unwrap();
-                });
-                held(&handle, running, || drop(handle.shutdown()), reply_only).await;
-            }
-            assert_eq!(*readings.borrow(), [1]);
-        }
     }
 }
 
@@ -384,31 +322,18 @@ async fn interval_delay() {
     let ticks = Rc::new(Cell::new(0));
     let tick = ticks.clone();
     let every = Duration::from_millis(100);
-    let (handle, mut owner) = cross_core::channel::<Sensor>(1).unwrap();
+    let intervals = vec![AktorInterval::new(every, async move |_: &mut Sensor| {
+        tick.set(tick.get() + 1)
+    })];
+    let (app, mut running) = start_sensor(1, Rc::default(), intervals).await;
 
-    owner.set_intervals(vec![AktorInterval::new(
-        every,
-        async move |_: &mut Sensor| tick.set(tick.get() + 1),
-    )]);
-
-    let mut running = Box::pin(owner.run_with(
-        async || {
-            Ok(Sensor {
-                readings: Rc::new(RefCell::new(Vec::new())),
-            })
-        },
-        async |_| Ok(()),
-    ));
-
-    assert!(support::poll(&mut running).is_pending());
     Timer::after(embassy_time::Duration::from_millis(100)).await;
     assert!(support::poll(&mut running).is_pending());
     assert_eq!(ticks.get(), 1);
 
     let entered = Arc::new(Signal::new());
     let released = Arc::new(Signal::new());
-    let mut request =
-        Box::pin(hold_shared(&handle, entered.clone(), released.clone()).into_future());
+    let mut request = Box::pin(hold_shared(&app, entered.clone(), released.clone()).into_future());
 
     assert!(support::poll(&mut request).is_pending());
     assert!(support::poll(&mut running).is_pending());
@@ -420,10 +345,9 @@ async fn interval_delay() {
     assert!(support::poll(&mut running).is_pending());
     assert_eq!(ticks.get(), 2);
 
-    let completed = handle.shutdown();
-
-    running.await.unwrap();
-    completed.await.unwrap();
+    let closed = app.close_now();
+    running.await;
+    closed.await.into_result().unwrap();
 }
 
 async fn cancellation() {
@@ -433,24 +357,22 @@ async fn cancellation() {
     let cleanup = cleaned.clone();
     let setup = AktorNew {
         name: "cancelled shared sensor".into(),
-        kind: AktorKind::EmbassyCrossCore(move |future| {
-            *stored.borrow_mut() = Some(future);
-            Ok::<(), ((), String)>(())
-        }),
+        kind: AktorKind::EmbassyCrossCore,
         start: aktor::AktorStart::Ready(async || Sensor {
             readings: Rc::new(RefCell::new(Vec::new())),
         }),
         end: async move |_: Sensor| {
             cleanup.set(true);
         },
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     };
 
     let actors = aktor_start(AktorSetup {
         actors: setup,
         on_close: |_| {},
-        grace: Duration::from_secs(5),
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(5),
+            spawn: move |future| *stored.borrow_mut() = Some(future),
+        },
     });
     let mut ready = Box::pin(actors);
 
@@ -468,6 +390,8 @@ async fn cancellation() {
     drop(ready);
 
     let (input, mut output) = record::latest(&actors);
+    assert!(output.next().now_or_never().is_none());
+
     let entered = Arc::new(Signal::new());
     let reply = hold_shared(&actors, entered.clone(), Arc::new(Signal::new()))
         .send()
@@ -491,6 +415,11 @@ async fn cancellation() {
     assert!(report.failed());
     assert!(!cleaned.get());
     assert!(matches!(
+        actors.completion().await,
+        Err((cross_core::OwnerError::Completion, _))
+    ));
+    assert!(actors.downgrade().upgrade().is_none());
+    assert!(matches!(
         reply.await,
         Err((aktor::cross_core::AktorDeliveryError, _))
     ));
@@ -506,7 +435,7 @@ async fn cancellation() {
 struct CallbacksErr;
 async fn callbacks() -> ErResult<(), CallbacksErr> {
     struct Reenter {
-        input: record::Sender<cross_core::LatestSender<(u32,)>>,
+        input: record::Sender<cross_core::AktorCrossCoreLatestSender<(u32,)>>,
         sent: std::sync::atomic::AtomicBool,
     }
     impl Wake for Reenter {
@@ -521,10 +450,9 @@ async fn callbacks() -> ErResult<(), CallbacksErr> {
         }
     }
     struct DropSender {
-        _input: record::Sender<cross_core::LatestSender<(u32,)>>,
+        _input: record::Sender<cross_core::AktorCrossCoreLatestSender<(u32,)>>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
     }
-    // This waker tests destruction, including the sender it owns.
     #[allow(clippy::manual_noop_waker)]
     impl Wake for DropSender {
         fn wake(self: Arc<Self>) {}
@@ -536,23 +464,13 @@ async fn callbacks() -> ErResult<(), CallbacksErr> {
         }
     }
 
-    let (handle, owner) = cross_core::channel::<Sensor>(1).unwrap();
-    let (input, mut output) = record::latest(&handle);
+    let readings = Rc::new(RefCell::new(Vec::new()));
+    let (app, mut running) = start_sensor(1, readings.clone(), vec![]).await;
+    let (input, mut output) = record::latest(&app);
     let waker = Waker::from(Arc::new(Reenter {
         input: input.clone(),
         sent: std::sync::atomic::AtomicBool::new(false),
     }));
-    let mut running = Box::pin(owner.run_with(
-        async || {
-            Ok(Sensor {
-                readings: Rc::new(RefCell::new(Vec::new())),
-            })
-        },
-        async |sensor| {
-            assert_eq!(*sensor.readings.borrow(), [85]);
-            Ok(())
-        },
-    ));
 
     assert!(
         running
@@ -585,10 +503,10 @@ async fn callbacks() -> ErResult<(), CallbacksErr> {
     );
     assert_eq!(output.next().await.er(())?.er(())?.er(())?, 1);
 
-    let complete = handle.shutdown();
-
-    running.await.unwrap();
-    complete.await.unwrap();
+    let closed = app.close_now();
+    running.await;
+    closed.await.into_result().er(())?;
+    assert_eq!(*readings.borrow(), [85]);
 
     Ok(())
 }
@@ -596,9 +514,13 @@ async fn callbacks() -> ErResult<(), CallbacksErr> {
 #[derive(Er)]
 struct ReplyWakeErr;
 async fn reply_wake() -> ErResult<(), ReplyWakeErr> {
-    let (handle, owner) = cross_core::channel::<Sensor>(1).unwrap();
-    let mut reply = record(&handle, 1).send().await.unwrap();
+    let readings = Rc::new(RefCell::new(Vec::new()));
+    let (app, mut running) = start_sensor(1, readings.clone(), vec![]).await;
+    let mut request = record(&app, 85).into_future();
 
+    assert!(support::poll(&mut request).is_pending());
+
+    let mut reply = request.send().await.unwrap();
     assert!(reply.try_take().is_none());
 
     let count = std::sync::Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
@@ -611,27 +533,20 @@ async fn reply_wake() -> ErResult<(), ReplyWakeErr> {
     );
     assert!(reply.try_take().is_none());
 
-    let completed = handle.shutdown();
-
-    owner
-        .run_with(
-            async || {
-                Ok(Sensor {
-                    readings: Rc::new(RefCell::new(Vec::new())),
-                })
-            },
-            async |_| Ok(()),
-        )
-        .await
-        .unwrap();
-
+    // Closing also wakes the reply, so check the answer's wake first.
+    assert!(support::poll(&mut running).is_pending());
     assert!(
         count.0.load(Ordering::Relaxed) > 0,
         "try_take replaced the shared reply waker"
     );
+
+    let closed = app.close_now();
+    running.await;
+    closed.await.into_result().er(())?;
+
     assert_eq!(reply.try_take().er(())?.er(())?.er(())?, 1);
     assert!(reply.try_take().is_none());
-    completed.await.unwrap();
+    assert_eq!(*readings.borrow(), [85]);
 
     Ok(())
 }
@@ -642,31 +557,18 @@ async fn interval_fairness() -> ErResult<(), IntervalCheckErr> {
     let every = Duration::from_millis(1);
     let ticks = Rc::new(Cell::new(0));
     let tick = ticks.clone();
-    let (handle, mut owner) = cross_core::channel::<Sensor>(4).unwrap();
-
-    owner.set_intervals(vec![AktorInterval::new(
-        every,
-        async move |_: &mut Sensor| tick.set(tick.get() + 1),
-    )]);
+    let intervals = vec![AktorInterval::new(every, async move |_: &mut Sensor| {
+        tick.set(tick.get() + 1)
+    })];
+    let (app, mut running) = start_sensor(4, Rc::default(), intervals).await;
 
     let entered = Arc::new(Signal::new());
     let release = Arc::new(Signal::new());
-    let mut running = Box::pin(owner.run_with(
-        async || {
-            Ok(Sensor {
-                readings: Rc::new(RefCell::new(Vec::new())),
-            })
-        },
-        async |_| Ok(()),
-    ));
-
-    assert!(support::poll(&mut running).is_pending());
-
     let mut replies = Vec::new();
 
     for _ in 0..4 {
         replies.push(
-            hold_shared(&handle, entered.clone(), release.clone())
+            hold_shared(&app, entered.clone(), release.clone())
                 .send()
                 .await
                 .unwrap(),
@@ -675,7 +577,7 @@ async fn interval_fairness() -> ErResult<(), IntervalCheckErr> {
 
     assert!(support::poll(&mut running).is_pending());
 
-    let (input, mut results) = record(&handle, 2).latest();
+    let (input, mut results) = record(&app, 2).latest();
     let mut ran_latest = false;
 
     for index in 0..4 {
@@ -704,21 +606,20 @@ async fn interval_fairness() -> ErResult<(), IntervalCheckErr> {
         }
     }
 
-    let completed = handle.shutdown();
-
+    let closed = app.close_now();
     poll_fn(|cx| {
         release.signal(());
         running.as_mut().poll(cx)
     })
-    .await
-    .unwrap();
+    .await;
 
     for reply in replies {
         reply.await.unwrap();
     }
 
     drop(input);
-    completed.await.unwrap();
+    closed.await.into_result().er(())?;
+
     assert!(
         ran_latest,
         "intervals starved latest until the ordinary queue drained"
@@ -727,28 +628,14 @@ async fn interval_fairness() -> ErResult<(), IntervalCheckErr> {
 
     let ticks = Rc::new(Cell::new(0));
     let tick = ticks.clone();
-    let (handle, mut owner) = cross_core::channel::<Sensor>(1).unwrap();
+    let intervals = vec![AktorInterval::new(every, async move |_: &mut Sensor| {
+        tick.set(tick.get() + 1)
+    })];
+    let (app, mut running) = start_sensor(1, Rc::default(), intervals).await;
 
-    owner.set_intervals(vec![AktorInterval::new(
-        every,
-        async move |_: &mut Sensor| {
-            tick.set(tick.get() + 1);
-        },
-    )]);
-
-    let mut running = Box::pin(owner.run_with(
-        async || {
-            Ok(Sensor {
-                readings: Rc::new(RefCell::new(Vec::new())),
-            })
-        },
-        async |_| Ok(()),
-    ));
-
-    assert!(support::poll(&mut running).is_pending());
     Timer::after(embassy_time::Duration::from_millis(2)).await;
 
-    let (input, _results) = record::latest(&handle);
+    let (input, _results) = record::latest(&app);
 
     for value in 0..3 {
         input.send(value);
@@ -759,8 +646,10 @@ async fn interval_fairness() -> ErResult<(), IntervalCheckErr> {
         ticks.get() > 0,
         "continuous latest work starved the due interval"
     );
-    drop(handle.shutdown());
-    running.await.unwrap();
+
+    let closed = app.close_now();
+    running.await;
+    closed.await.into_result().er(())?;
 
     Ok(())
 }
@@ -776,14 +665,13 @@ async fn stopping_startup(finish: bool) {
     let end = cleaned.clone();
     let spawn = move |future| {
         *stored.borrow_mut() = Some(future);
-        Ok::<(), ((), String)>(())
     };
     let report = Rc::new(Cell::new(None));
     let observed = report.clone();
     let started = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "stopping shared setup".into(),
-            kind: AktorKind::EmbassyCrossCore(spawn),
+            kind: AktorKind::EmbassyCrossCore,
             start: aktor::AktorStart::Ready(async move || {
                 begin.signal(());
                 gate.wait().await;
@@ -792,11 +680,12 @@ async fn stopping_startup(finish: bool) {
             end: async move |_: u32| {
                 end.set(end.get() + 1);
             },
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: move |r| observed.set(Some(r)),
-        grace: Duration::from_millis(20),
+        grace: AktorLocalGrace {
+            duration: Duration::from_millis(20),
+            spawn,
+        },
     });
     let mut ready = Box::pin(started);
 
@@ -827,7 +716,6 @@ async fn startup_origin() {
             name: "earlier owner".into(),
             kind: AktorKind::Custom(
                 local::clock::Embassy,
-                |_| Err::<(), _>(((), String::from("unexpected extra driver"))),
                 async move |inbox: aktor::AktorInbox<'_, ()>| {
                     if runtime_failure {
                         fault.wait().await;
@@ -840,22 +728,18 @@ async fn startup_origin() {
             ),
             start: aktor::AktorStart::Ready(async || ()),
             end: (),
-            capacity: 1,
-            hooks: AktorHooks::NONE,
         };
         let (spawned, mut driver) = super::manual::launch(
             (
                 sibling,
                 AktorNew {
                     name: "bad settings".into(),
-                    kind: AktorKind::EmbassyCrossCore(|_| Ok::<(), ((), String)>(())),
+                    kind: AktorKind::EmbassyCrossCore,
                     start: aktor::AktorStart::Try(async move || {
                         gate.wait().await;
                         Err::<u32, _>(((), String::from("invalid settings")))
                     }),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
             ),
             Duration::from_secs(5),
@@ -897,30 +781,28 @@ async fn stuck_call_end(spawner: Spawner) {
     let cleaned = ended.clone();
     let setup = AktorNew {
         name: "stuck sensor".into(),
-        kind: AktorKind::EmbassyCrossCore(move |future| {
-            spawner.spawn(setup_driver(future).er(())?);
-            Ok::<(), (crate::SpawnDriverErr, String)>(())
-        }),
+        kind: AktorKind::EmbassyCrossCore,
         start: aktor::AktorStart::Ready(async || Sensor {
             readings: Rc::new(RefCell::new(Vec::new())),
         }),
         end: async move |_: Sensor| {
             cleaned.set(true);
         },
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     };
 
     let actors = aktor_start(AktorSetup {
         actors: setup,
         on_close: |_| {},
-        grace: Duration::from_millis(10),
+        grace: AktorLocalGrace {
+            duration: Duration::from_millis(10),
+            spawn: move |driver| spawn_driver(spawner, driver),
+        },
     });
     let (actors, _) = actors.await.unwrap();
 
     let entered = Arc::new(Signal::new());
     let never: SharedGate = Arc::new(Signal::new());
-    let caller = cross_core::Handle::clone(&actors);
+    let caller = AktorCrossCore::clone(&actors);
     let in_call = entered.clone();
     let caller = thread::spawn(move || {
         run(async move {

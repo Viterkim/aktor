@@ -23,7 +23,7 @@ use error::WireFailure;
 pub use error::{Cause, Rejection};
 pub use latest::{LatestResults, LatestSender};
 pub use request::{AktorRetryOptions, Reply, Request};
-pub use server::{Server, ServerError, ServerFailure, ServerOptions};
+pub use server::{ListenError, ServerOptions, listen};
 
 pub use aktor::message::{
     RemoteDeliveryError as AktorDeliveryError, RemoteOutcome as AktorDeliveryOutcome,

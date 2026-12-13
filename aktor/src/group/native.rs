@@ -39,7 +39,12 @@ fn watched() -> std::sync::MutexGuard<'static, Watched> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-pub fn poke() {
+pub fn poke(kill: &AktorKillSwitch) {
+    match kill.control.process {
+        AktorProcess::KeepRunning => return,
+        AktorProcess::End => {}
+    }
+
     let mut watched = watched();
 
     if watched.groups.is_empty() {
@@ -62,16 +67,18 @@ fn start_watchdog() -> ErResult<(), StartWatchdogErr> {
 }
 
 pub fn watchdog(kill: &AktorKillSwitch) {
+    match kill.control.process {
+        AktorProcess::KeepRunning => return,
+        AktorProcess::End => {}
+    }
+
     let started = {
         let mut watched = watched();
 
         watched.groups.push(Watch {
             kill: kill.clone(),
             guarding: true,
-            reporting: match kill.control.process {
-                AktorProcess::End => true,
-                AktorProcess::KeepRunning => false,
-            },
+            reporting: true,
         });
         watched.poked = true;
 
@@ -98,22 +105,22 @@ pub fn watchdog(kill: &AktorKillSwitch) {
         crate::AktorFailureSource::GroupDriver,
         error
     )));
+
     let (report, deadline) = {
         let mut state = kill.control.lock();
         (state.snapshot(), state.deadline)
     };
 
-    if kill.control.process == AktorProcess::End {
-        let printing = print_report(move || report);
-        // If the printer can't start, writing to stderr here could block the kill.
-        if let Ok(printed) = printing {
-            let remaining = deadline.map_or(Duration::ZERO, |at| {
-                at.saturating_duration_since(Instant::now())
-            });
-            let _ = printed.recv_timeout(remaining.min(crate::report::reserve(kill.control.grace)));
-        }
-        terminate();
+    let printing = print_report(move || report);
+    // If the printer can't start, writing to stderr here could block the kill.
+    if let Ok(printed) = printing {
+        let remaining = deadline.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+
+        let _ = printed.recv_timeout(remaining.min(crate::report::reserve(kill.control.grace)));
     }
+    terminate();
 }
 
 fn watch() {
@@ -185,27 +192,18 @@ fn guard(kill: &AktorKillSwitch) -> Option<Instant> {
     let control = &kill.control;
     let state = control.lock();
 
-    if settled(&state)
-        || (control.process == AktorProcess::KeepRunning
-            && state.finished
-            && !state.callback_running)
-    {
+    if settled(&state) {
         return None;
     }
 
-    let deadline = state.watchdog_deadline(control.process, control.grace);
+    let deadline = state.watchdog_deadline(control.grace);
 
     if Instant::now() < deadline {
         return Some(deadline);
     }
 
-    if control.process == AktorProcess::End {
-        drop(state);
-        terminate();
-    }
-
     drop(state);
-    None
+    terminate()
 }
 
 #[derive(Er)]
@@ -219,7 +217,7 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
         return None;
     }
 
-    let deadline = state.watchdog_deadline(AktorProcess::End, kill.control.grace);
+    let deadline = state.watchdog_deadline(kill.control.grace);
     let reporting_at = deadline.checked_sub(reserve / 8).unwrap_or(deadline);
 
     if Instant::now() < reporting_at {
@@ -227,7 +225,6 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
     }
 
     let report = state.snapshot();
-    // A close past the hard deadline kills right after `on_close` had its window.
     let callback_running = state.callback_running || state.aborting;
 
     drop(state);
@@ -274,8 +271,8 @@ fn settled(state: &State) -> bool {
         && state.only_left()
 }
 
-pub fn exit(kill: &AktorKillSwitch) -> ! {
-    crate::report::flush_late(crate::report::reserve(kill.control.grace));
+pub async fn exit(kill: &AktorKillSwitch) -> ! {
+    crate::report::flush_late(crate::report::reserve(kill.control.grace)).await;
 
     let failed = {
         let mut state = kill.control.lock();
@@ -306,7 +303,7 @@ impl OwnerOutcome {
             .lock()
             .running
             .iter()
-            .any(|(id, _, _)| *id == actor);
+            .any(|(id, _)| *id == actor);
 
         self.retirement = match (running, self.retirement) {
             (true, _) => OwnerExit::StillRunning,
@@ -323,39 +320,31 @@ impl OwnerOutcome {
 }
 
 impl AktorKillSwitch {
-    pub(crate) fn track_thread(&self, name: String, stuck: crate::AktorStuck) -> ThreadLife {
-        let name = Arc::new(name);
+    pub(crate) fn track_thread(&self, stuck: crate::AktorStuck) -> ThreadLife {
+        self.control.lock().running.push((self.actor_id(), stuck));
 
-        self.control
-            .lock()
-            .running
-            .push((self.actor_id(), name.clone(), stuck));
         ThreadLife {
             kill: self.clone(),
-            name: Some(name),
+            armed: true,
         }
     }
 }
 
 impl State {
-    fn watchdog_deadline(&self, process: AktorProcess, grace: Duration) -> Instant {
+    fn watchdog_deadline(&self, grace: Duration) -> Instant {
         let deadline = self.deadline.unwrap_or_else(Instant::now);
-        match process {
-            AktorProcess::End => {
-                let cut = self
-                    .hard_deadline
-                    .map_or(deadline, |hard| hard.min(deadline));
+        let cut = self
+            .hard_deadline
+            .map_or(deadline, |hard| hard.min(deadline));
 
-                shutdown_deadline(cut, crate::report::callback_budget(grace))
-            }
-            AktorProcess::KeepRunning => deadline,
-        }
+        shutdown_deadline(cut, crate::report::callback_budget(grace))
     }
 
     pub fn only_left(&self) -> bool {
-        self.running
-            .iter()
-            .all(|(_, _, stuck)| *stuck == crate::AktorStuck::Leave)
+        self.running.iter().all(|(_, stuck)| match stuck {
+            crate::AktorStuck::Leave => true,
+            crate::AktorStuck::Kill => false,
+        })
     }
 }
 
@@ -365,9 +354,9 @@ impl ThreadLife {
         let kill = self.kill.clone();
 
         // A failed spawn detaches the thread, so only a finished join can retire it.
-        let name = self.name.take();
+        self.armed = false;
         let join = move || {
-            self.name = name;
+            self.armed = true;
             match thread.join() {
                 Ok(state) => {
                     super::shutdown::contain_drop(
@@ -407,15 +396,16 @@ fn start_reaper(join: impl FnOnce() + Send + 'static) -> ErResult<(), StartReape
 
 impl Drop for ThreadLife {
     fn drop(&mut self) {
-        let Some(name) = self.name.take() else { return };
-        let mut state = self.kill.control.lock();
+        if !self.armed {
+            return;
+        }
 
-        state
-            .running
-            .retain(|(_, running, _)| !Arc::ptr_eq(running, &name));
+        let actor = self.kill.actor_id();
+        let mut state = self.kill.control.lock();
+        state.running.retain(|(id, _)| *id != actor);
 
         drop(state);
-        poke();
+        poke(&self.kill);
     }
 }
 
@@ -427,7 +417,7 @@ mod tests {
     fn rejected_reaper_leaves_owner_running() -> ErTest {
         let group = AktorGroup::with_grace(Duration::from_secs(1));
         let kill = group.killswitch();
-        let life = kill.track_thread("blocked".into(), crate::AktorStuck::Leave);
+        let life = kill.track_thread(crate::AktorStuck::Leave);
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let owner = crate::listener::Dedicated::spawn(
             "blocked".into(),

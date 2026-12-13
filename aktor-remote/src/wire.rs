@@ -5,7 +5,8 @@ use aktor::{
     worker::Operations,
 };
 use er::*;
-use std::{borrow::Cow, io, sync::Mutex, time::Duration};
+use parking_lot::Mutex;
+use std::{borrow::Cow, io, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -22,7 +23,6 @@ pub type Message<'a> = Envelope<'a, Payload<'a>>;
 pub enum Envelope<'a, P> {
     Hello {
         version: u32,
-        build: String,
         operations: Operations,
         max_frame: u32,
     },
@@ -63,7 +63,6 @@ pub enum Envelope<'a, P> {
         revision: u64,
         output: Result<P, WireFailure>,
     },
-    // Server only sends Admitted for a cast, freeing the connection while the actor runs it.
     Cast {
         id: u64,
         operation: Cow<'a, str>,
@@ -91,12 +90,10 @@ impl<'a, P> Envelope<'a, P> {
         match self {
             Self::Hello {
                 version,
-                build,
                 operations,
                 max_frame,
             } => Envelope::Hello {
                 version,
-                build,
                 operations,
                 max_frame,
             },
@@ -350,7 +347,6 @@ struct FrameSizeErr {
 
 #[derive(Default)]
 pub struct FrameReader {
-    // Keep one allocation within the default frame limit, even when a peer can send larger frames.
     cached: Mutex<Vec<u8>>,
 }
 #[derive(Er)]
@@ -473,12 +469,7 @@ impl FrameReader {
                 .er((Cause::Connection, "read frame"))?;
             bytes
         } else {
-            large = std::mem::take(
-                &mut *self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            );
+            large = std::mem::take(&mut *self.cached.lock());
 
             while large.len() < length {
                 let remaining = length - large.len();
@@ -534,10 +525,7 @@ impl FrameReader {
         if large.capacity() != 0 && large.capacity() <= MAX_FRAME {
             large.clear();
 
-            let mut cached = self
-                .cached
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut cached = self.cached.lock();
 
             if large.capacity() > cached.capacity() {
                 std::mem::swap(&mut large, &mut cached);

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.16
+
+`AktorNew` is now `{ name, kind, start, end }` with optional `.capacity(n)` (64 without it) and `.hooks(..)`. `AktorWork::run` is now `AktorWorkNew { name, kind, work, job }`. For `AktorStart::Opened` and `TryOpened`, return `AktorReady { state, ready }` from `start`.
+
+Added `.push()` to queue calls in order from sync code and `app.close_with(result)` to include errors in the close report. Dropping a `latest` receiver doesn't drop the waiting input anymore, it still runs.
+
+Calls, requests and replies now have `Aktor` names at the crate root (`AktorCall`, `AktorOperation`, `AktorRequest`, `AktorReply`, `AktorLatestSender`, `AktorLatestResults`). `local::Handle`, `cross_core::Handle`, `embassy::Handle` and `worker::Worker` are now `AktorLocal`, `AktorCrossCore`, `AktorEmbassy` and `AktorWorker`.
+
+For `Local`, `Custom` and Embassy, move the spawner to `grace: AktorLocalGrace { duration, spawn }`. Use `aktor_start` instead of `cross_core::channel` and `run_with`.
+
+Replace `AktorKind::BrowserWebWorker` with `program` and `stuck` on `AktorWorkerNew`. `worker::Options.capacity` is now `AktorWorkerOptions.max_outstanding_calls` and `AktorWorkerContract::EndError` is gone. Use `TryOpened` for workers returning a ready value and rebuild both sides. `AktorData` length limits must be constant expressions.
+
+In `aktor-remote`, `Server::listen` is now `listen` and you call it in the `start` of its own actor, so the app closes it for you (no more `server.shutdown()`, `server.wait()` or `shutdown_timeout`). Errors from a single client go to `on_client_error`. `build` is gone, the handshake already compares your types. For an `AktorData` impl written by hand there's `VERSION`.
+
+For shared Wasm memory (`BrowserThread`), use stable Rust with `RUSTC_BOOTSTRAP=1` instead of nightly.
+
+Plus faster task calls, casts and `AktorData`, and a pile of shutdown and report fixes.
+
 ## 0.0.15
 
 `AktorGroupStuck` is now `AktorProcess` and `AktorGrace.stuck` is `process`. `AktorProcess::End` (was `AbortProcess`) exits the process after `on_close`, with exit code 1 if something failed, so `main` can call actors directly. `close_now()` returns the close future, so closing and waiting is `app.close_now().await`. Use `KeepRunning` for tests and servers that do more after the close.

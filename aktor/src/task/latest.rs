@@ -1,17 +1,16 @@
 use super::*;
 use crate::{
     latest::{InstallSender, SendLatest, TypedSession},
-    queue::latest::{self, LatestResults, LatestSender},
+    queue::latest::{self, AktorLatestResults, AktorLatestSender},
 };
 use core::ops::AsyncFnOnce;
 
 type TaskSession<S, I, O> = latest::Session<Message<S>, I, O>;
 
-pub type AktorTaskResults<O> = LatestResults<O>;
+pub type AktorTaskResults<O> = AktorLatestResults<O>;
 
-/// Sends to a task actor's `latest` session. Sending or storing it checks that the operation's future is `Send`.
 pub struct AktorTaskLatest<S, I, O, Fut> {
-    sender: LatestSender<I>,
+    sender: AktorLatestSender<I>,
     session: Arc<TaskSession<S, I, O>>,
     factory: fn(AktorTaskState<S>, I) -> Fut,
 }
@@ -20,7 +19,6 @@ pin_project! {
     struct LatestJob<S, I, O, Fut> {
         session: Arc<TaskSession<S, I, O>>,
         factory: fn(AktorTaskState<S>, I) -> Fut,
-        revision: u64,
         finished: bool,
         #[pin]
         state: CallState<I, Fut>,
@@ -45,16 +43,15 @@ where
         session: Arc<TaskSession<S, I, O>>,
         factory: fn(AktorTaskState<S>, I) -> Fut,
     ) -> Message<S> {
-        Message {
-            operation: session.operation,
-            job: Box::pin(Self {
+        Message::new(
+            session.operation,
+            Self {
                 session,
                 factory,
-                revision: 0,
                 finished: false,
                 state: CallState::Done,
-            }),
-        }
+            },
+        )
     }
 }
 
@@ -69,19 +66,18 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
-        owner: &Arc<Mutex<Option<S>>>,
+        owner: &Owner<S>,
         hooks: &mut CallHooks<S>,
-        operation: Operation,
-    ) -> Poll<Option<AktorTaskState<S>>> {
+        operation: AktorOperation,
+    ) -> Poll<AktorTaskState<S>> {
         let mut this = self.project();
 
         if let Some(state) = state {
-            let Some((revision, input)) = this.session.begin() else {
+            let Some(input) = this.session.begin() else {
                 *this.finished = true;
-                return Poll::Ready(Some(state));
+                return Poll::Ready(state);
             };
 
-            *this.revision = revision;
             this.state.set(CallState::Queued { input });
             this.state
                 .as_mut()
@@ -91,9 +87,9 @@ where
         let (state, output) = core::task::ready!(this.state.poll(cx, owner, hooks, operation));
 
         *this.finished = true;
-        this.session.end(*this.revision, output);
+        this.session.end(output);
 
-        Poll::Ready(Some(state))
+        Poll::Ready(state)
     }
 }
 
@@ -126,7 +122,7 @@ where
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    type Stored = LatestSender<I>;
+    type Stored = AktorLatestSender<I>;
 
     fn install(self) -> Self::Stored {
         self.install_job();
@@ -154,7 +150,7 @@ impl<S: Send + 'static, I: Send + 'static, O: Send + 'static, Role, Wire>
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         factory: fn(AktorTaskState<S>, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)

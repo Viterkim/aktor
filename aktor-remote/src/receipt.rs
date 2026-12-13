@@ -4,10 +4,11 @@ use crate::{
 };
 use aktor::FailureId;
 use er::*;
+use parking_lot::Mutex;
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -40,7 +41,6 @@ pub fn confirm(
                 .await
                 .ok()
         };
-        // The caller already has the owner's report if the connection dies during confirmation.
         let _ = timeout(budget, exchange).await;
     });
     Confirmation {
@@ -50,7 +50,7 @@ pub fn confirm(
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Readers(Arc<parking_lot::Mutex<tokio::task::JoinSet<()>>>);
+pub(crate) struct Readers(Arc<Mutex<tokio::task::JoinSet<()>>>);
 impl Readers {
     pub fn spawn(&self, budget: Duration, reader: impl Future<Output = ()> + Send + 'static) {
         let mut readers = self.0.lock();
@@ -114,7 +114,7 @@ impl Receipt {
     ) -> Poll<Result<O, (crate::AktorDeliveryError, String)>> {
         let result = ready!(answer(cx));
         if result.is_err()
-            && let Some(confirmation) = self.pending.lock().unwrap().take()
+            && let Some(confirmation) = self.pending.lock().take()
         {
             confirmation.send();
         }

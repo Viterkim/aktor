@@ -1,4 +1,4 @@
-use super::types::DataReason;
+use super::types::{DataReason, Values};
 use super::{
     AktorData, AktorMaxLen, DataError, Reader, Writer, bits, charge, fixed, sealed::Sealed,
 };
@@ -16,6 +16,40 @@ use core::hash::{BuildHasher, Hash};
 use er::*;
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
+
+impl Default for Values {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            limit: super::value_budget(0),
+        }
+    }
+}
+
+impl Values {
+    #[inline]
+    pub fn enter(&mut self, bytes: usize) -> Result<(), DataError> {
+        // Bytes already consumed can only raise the limit. Recount at the boundary.
+        if self.count >= self.limit {
+            return self.extend(bytes);
+        }
+
+        self.count += 1;
+        Ok(())
+    }
+
+    #[cold]
+    fn extend(&mut self, bytes: usize) -> Result<(), DataError> {
+        self.limit = super::value_budget(bytes);
+        self.count = self.count.checked_add(1).ok_or(DataReason::CountOverflow)?;
+
+        if self.count > self.limit {
+            return Err(DataReason::Values(self.limit).into());
+        }
+
+        Ok(())
+    }
+}
 
 pub struct WireShape {
     pub hash: u64,
@@ -37,6 +71,16 @@ impl WireShape {
         self.byte(0xff);
     }
 
+    pub fn unit_variants(&mut self, names: &[&str]) {
+        self.name("enum");
+
+        for name in names {
+            self.name("variant");
+            self.name(name);
+            self.name("");
+        }
+    }
+
     pub fn usize(&mut self, value: usize) {
         self.byte(3);
         for byte in (value as u64).to_le_bytes() {
@@ -45,19 +89,25 @@ impl WireShape {
     }
 
     pub fn ty<T: AktorData>(&mut self) {
-        let name = type_name::<T>();
+        if let Some(depth) = self.enter(type_name::<T>()) {
+            self.usize(T::VERSION);
+            T::wire_shape(self);
+            self.active.truncate(depth);
+            self.byte(2);
+        }
+    }
+
+    fn enter(&mut self, name: &'static str) -> Option<usize> {
         self.byte(0);
         self.name(name);
         if self.active.contains(&name) {
             self.byte(1);
-            return;
+            return None;
         }
 
         let depth = self.active.len();
         self.active.push(name);
-        T::wire_shape(self);
-        self.active.truncate(depth);
-        self.byte(2);
+        Some(depth)
     }
 
     fn byte(&mut self, byte: u8) {
@@ -67,7 +117,6 @@ impl WireShape {
 }
 
 impl DataError {
-    /// Keep the original cause from a handwritten codec.
     #[cold]
     pub fn new(error: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self {
         DataReason::External {
@@ -88,7 +137,6 @@ impl DataError {
         .into()
     }
 
-    /// The reason the codec refused the value, including failures inside derived fields.
     pub fn reason(&self) -> &DataReason {
         let mut reason = self.reason.as_ref();
         while let DataReason::Field { error, .. } = reason {
@@ -97,7 +145,6 @@ impl DataError {
         reason
     }
 
-    /// Separate this cause from a report supplied by a handwritten codec.
     pub fn into_parts(mut self) -> (Self, String) {
         let mut reason = self.reason.as_mut();
         let report = loop {
@@ -143,6 +190,7 @@ impl From<core::convert::Infallible> for DataError {
     }
 }
 impl From<core::str::Utf8Error> for DataError {
+    #[cold]
     fn from(error: core::str::Utf8Error) -> Self {
         Self {
             reason: Box::new(DataReason::Utf8(error)),
@@ -151,6 +199,7 @@ impl From<core::str::Utf8Error> for DataError {
 }
 
 impl From<DataReason> for DataError {
+    #[cold]
     fn from(reason: DataReason) -> Self {
         Self {
             reason: Box::new(reason),
@@ -192,10 +241,43 @@ pub fn decode_vec<T: AktorData>(reader: &mut Reader<'_>, max: usize) -> Result<V
     let count = reader.length()?;
     super::within(count, max, "values")?;
 
+    read_elements(reader, count)
+}
+
+fn read_elements<T: AktorData>(reader: &mut Reader<'_>, count: usize) -> Result<Vec<T>, DataError> {
     let mut values = Vec::new();
 
     for _ in 0..count {
         values.push(reader.read()?);
+    }
+
+    Ok(values)
+}
+
+// Only for builtins with no memory charge or nested reads. A nested decoder
+// could spend the same remaining budget while the reservation is still live.
+fn decode_leaves<T: AktorData>(reader: &mut Reader<'_>, max: usize) -> Result<Vec<T>, DataError> {
+    const { assert!(T::MEMORY == 0 && T::INLINE != 0 && size_of::<T>() != 0) }
+
+    let count = reader.length()?;
+    super::within(count, max, "values")?;
+
+    let available = reader.rest.len();
+    #[cfg(feature = "transport")]
+    let available = available.min(super::LEFT.get());
+
+    if count > available / size_of::<T>()
+        || reader.depth >= super::MAX_DEPTH
+        || count > reader.values.limit.saturating_sub(reader.values.count)
+    {
+        return read_elements(reader, count);
+    }
+
+    let mut values = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        reader.values.count += 1;
+        values.push(T::decode_data(reader)?);
     }
 
     Ok(values)
@@ -262,6 +344,10 @@ macro_rules! unsigned {
                 Ok(Self::try_from(reader.unsigned()?)?)
             }
 
+            fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
+                decode_leaves(reader, max)
+            }
+
             fn decode_array<const N: usize>(reader: &mut Reader<'_>) -> Result<[Self; N], DataError> {
                 copy_array(reader)
             }
@@ -285,6 +371,10 @@ macro_rules! signed {
             #[inline]
             fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
                 Ok(Self::try_from(reader.signed()?)?)
+            }
+
+            fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
+                decode_leaves(reader, max)
             }
 
             fn decode_array<const N: usize>(reader: &mut Reader<'_>) -> Result<[Self; N], DataError> {
@@ -524,12 +614,18 @@ impl AktorData for String {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         decode_str(reader).map(String::from)
     }
+
+    fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
+        decode_leaves(reader, max)
+    }
 }
 
+#[inline]
 fn decode_str<'a>(reader: &mut Reader<'a>) -> Result<&'a str, DataError> {
     decode_str_max(reader, usize::MAX)
 }
 
+#[inline]
 fn decode_str_max<'a>(reader: &mut Reader<'a>, max: usize) -> Result<&'a str, DataError> {
     let bytes = reader.slice()?;
     super::within(bytes.len(), max, "bytes")?;
@@ -622,9 +718,12 @@ impl AktorData for Box<str> {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         decode_str(reader).map(Box::from)
     }
+
+    fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
+        decode_leaves(reader, max)
+    }
 }
 
-// Any lifetime works because decoding always produces `Cow::Owned`.
 impl AktorData for Cow<'_, str> {
     const INLINE: usize = 24;
     const MEMORY: usize = 0;
@@ -636,6 +735,10 @@ impl AktorData for Cow<'_, str> {
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         decode_str(reader).map(|text| Cow::Owned(text.into()))
+    }
+
+    fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
+        decode_leaves(reader, max)
     }
 }
 
@@ -774,7 +877,6 @@ impl<T: AktorData, E: AktorData> AktorData for Result<T, E> {
     }
 }
 
-// The box's own allocation counts too, the pointer was already counted by whoever holds it.
 impl<T: AktorData> AktorData for Box<T> {
     const INLINE: usize = 8;
 

@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::spawn_local;
 
 struct Counter {
     value: Rc<Cell<u32>>,
@@ -45,38 +46,35 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
     let count = value.clone();
     let before = Rc::new(Cell::new(0));
     let log = before.clone();
-    let cleaned = Rc::new(Cell::new(false));
-    let end = cleaned.clone();
-    let interval = Rc::new(Cell::new(false));
+    let in_order = Rc::new(Cell::new(false));
+    let end = in_order.clone();
+    let interval = Rc::new(tokio::sync::Notify::new());
     let tick = interval.clone();
+    let runner_ended = Rc::new(Cell::new(false));
+    let runner_done = runner_ended.clone();
     let (closed, closing) = tokio::sync::oneshot::channel();
-    let hook_cleaned = cleaned.clone();
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "browser counter".into(),
             kind: AktorKind::BrowserLocal,
             start: AktorStart::Ready(async move || Counter { value: count }),
             end: async move |_: Counter| {
-                end.set(true);
+                end.set(runner_ended.get());
             },
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(
-                    Duration::from_millis(5),
-                    async move |_: &mut Counter| {
-                        tick.set(true);
-                    },
-                )],
-                before_each: move |_: &mut Counter, _: operation::Operation| {
-                    log.set(log.get() + 1);
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                Duration::from_millis(5),
+                async move |_: &mut Counter| {
+                    tick.notify_one();
                 },
-                after_each: (),
+            )],
+            before_each: move |_: &mut Counter, _: AktorOperation| {
+                log.set(log.get() + 1);
             },
-            capacity: 32,
-        },
-        on_close: move |report| {
-            assert!(hook_cleaned.get());
-            closed.send(report).unwrap();
-        },
+            after_each: (),
+        }),
+        on_close: move |report| closed.send((report, in_order.get())).unwrap(),
         grace: Duration::from_secs(5),
     });
     let (actors, _) = actors.await.er("start browser counter")?;
@@ -117,33 +115,49 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
         er_bail!("browser timeout did not expire after admission");
     }
 
-    if add(&actors, 0).await.get() != 8 || !interval.get() || before.get() < 4 {
+    interval.notified().await;
+    if add(&actors, 0).await.get() != 8 || before.get() < 4 {
         er_bail!("timed operation or owner hooks did not run");
     }
 
-    let report = actors.close_now().await;
-    let notified = closing.await.er("close notification")?;
+    let (runner, _) = aktor_run(
+        &actors,
+        AktorRunnerSetup {
+            actors: AktorNew {
+                name: "live page runner".into(),
+                kind: AktorKind::BrowserLocal,
+                start: AktorStart::Ready(async || ()),
+                end: async move |()| runner_done.set(true),
+            },
+            grace: Duration::from_secs(5),
+            on_close: |_| {},
+        },
+    )
+    .await
+    .er("start live runner")?;
 
-    if report.to_string() != notified.to_string() || report.failed() || !cleaned.get() {
-        er_bail!("browser local cleanup");
+    let report = actors.close_now().await;
+    drop(runner);
+    let (notified, ordered) = closing.await.er("close notification")?;
+
+    if report.to_string() != notified.to_string() || report.failed() || !ordered {
+        er_bail!("browser runner and main cleanup");
     }
 
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "supplied browser executor".into(),
-            kind: AktorKind::Local::<local::clock::Browser, _, _>(|future| {
-                wasm_bindgen_futures::spawn_local(future);
-                Ok::<(), ((), String)>(())
-            }),
+            kind: AktorKind::Local::<local::clock::Browser>(),
             start: AktorStart::Ready(async || Counter {
                 value: Rc::new(Cell::new(0)),
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
-        grace: Duration::from_secs(5),
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(5),
+            spawn: spawn_local,
+        },
     });
     let (actors, _) = actors.await.er("start supplied executor")?;
 
@@ -166,23 +180,17 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "custom browser executor".into(),
-            kind: AktorKind::Custom(
-                local::clock::Browser,
-                |future| {
-                    wasm_bindgen_futures::spawn_local(future);
-                    Ok::<(), ((), String)>(())
-                },
-                local::serve,
-            ),
+            kind: AktorKind::Custom(local::clock::Browser, local::serve),
             start: AktorStart::Ready(async || Counter {
                 value: Rc::new(Cell::new(0)),
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
-        grace: Duration::from_secs(5),
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(5),
+            spawn: spawn_local,
+        },
     });
     let (actors, _) = actors.await.er("start custom executor")?;
 
@@ -195,7 +203,7 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
     Ok(!report.failed())
 }
 
-#[aktor]
+#[aktor(latest)]
 async fn echo(_: &mut (), value: u32) -> u32 {
     value
 }
@@ -218,23 +226,17 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
     .await
     .er("start app")?;
 
-    // Return an Rc to prove page runner results don't need Send.
     let (capture, ()) = aktor_run(
         &app,
         AktorRunnerSetup {
-            actors: AktorNew {
+            actors: AktorWorkNew {
                 name: "capture".into(),
                 kind: AktorKind::BrowserLocal,
-                start: AktorWork::run(
-                    async move |_| {
-                        aktor_stopping().stopped().await;
-                        Ok::<_, ((), String)>(Rc::new(7_u32))
-                    },
-                    AktorJob::FinishBeforeEnd,
-                ),
-                end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
+                work: async move || {
+                    aktor_stopping().stopped().await;
+                    Ok::<_, ((), String)>(Rc::new(7_u32))
+                },
+                job: AktorJob::FinishBeforeEnd,
             },
             grace: Duration::from_secs(5),
             on_close: |_| {},
@@ -245,6 +247,17 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
 
     if echo(&capture, 7).await != Ok(7) {
         er_bail!("page runner call");
+    }
+
+    let (input, mut results) = echo(&capture, 7).latest();
+    if results.next().await != Some(Ok(7)) {
+        er_bail!("page runner latest");
+    }
+
+    let (last, mut drained) = echo(&capture, 8).latest();
+    drop(last);
+    if drained.next().await != Some(Ok(8)) {
+        er_bail!("page runner lost its last input");
     }
 
     let ran = Rc::new(Cell::new(false));
@@ -266,6 +279,15 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
 
     closing.await.into_result().er("page runner cleanup")?;
 
+    if drained.next().await.is_some() {
+        er_bail!("drained page session reported a runner failure");
+    }
+
+    if results.next().await != Some(Err(AktorRunnerEnded)) || results.next().await.is_some() {
+        er_bail!("live page session missed the runner ending");
+    }
+    drop(input);
+
     let product = capture.result().await;
 
     if !matches!(&product, Ok(Ok(value)) if **value == 7) {
@@ -276,20 +298,15 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
         er_bail!("page runner call after it ended");
     }
 
-    let (failing, ()) = aktor_run(
+    let (failing, ((),)) = aktor_run(
         &app,
         AktorRunnerSetup {
-            actors: AktorNew {
+            actors: (AktorWorkNew {
                 name: "failing".into(),
                 kind: AktorKind::BrowserLocal,
-                start: AktorWork::run(
-                    async move |_| Err::<u32, _>((7_u32, String::from("page work failed"))),
-                    AktorJob::FinishBeforeEnd,
-                ),
-                end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
-            },
+                work: async move || Err::<u32, _>((7_u32, String::from("page work failed"))),
+                job: AktorJob::FinishBeforeEnd,
+            },),
             grace: Duration::from_secs(5),
             on_close: |_| {},
         },
@@ -299,7 +316,7 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
 
     let report = failing.wait_until_closed().await.to_string();
 
-    if !report.contains("page work failed") || failing.result().await != Ok(Err(7)) {
+    if !report.contains("page work failed") || failing.result().await != Ok((Err(7),)) {
         er_bail!(PageRunnerErr::new("failed work report").er_save("report", report));
     }
 
@@ -335,7 +352,7 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
             let cleanup = cleaned.clone();
             let (started, entered) = tokio::sync::oneshot::channel();
             let mut started = Some(started);
-            let before = move |_: &mut Cell<u32>, _: operation::Operation| {
+            let before = move |_: &mut Cell<u32>, _: AktorOperation| {
                 counted.fetch_add(1, Ordering::Relaxed);
 
                 if let Some(started) = started.take() {
@@ -353,22 +370,22 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
             };
 
             macro_rules! check {
-                ($kind:expr) => {{
+                ($kind:expr, $grace:expr) => {{
                     let actors = aktor_start(AktorSetup {
                         actors: AktorNew {
                             name: "browser budget".into(),
                             kind: $kind,
                             start: AktorStart::Ready(async || (Cell::new(0))),
                             end,
-                            hooks: AktorHooks {
-                                intervals: vec![],
-                                before_each: before,
-                                after_each: (),
-                            },
-                            capacity: 4096,
-                        },
+                        }
+                        .capacity(4096)
+                        .hooks(AktorHooks {
+                            intervals: vec![],
+                            before_each: before,
+                            after_each: (),
+                        }),
                         on_close: |_| {},
-                        grace: Duration::from_secs(5),
+                        grace: $grace,
                     });
                     let (actors, _) = actors.await.er(run)?;
 
@@ -386,17 +403,24 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
                 }};
             }
 
+            let duration = Duration::from_secs(5);
             let observed = match mode {
-                0 => check!(AktorKind::BrowserLocal),
-                1 => check!(AktorKind::BevyLocal { executor: &pool }),
-                2 => check!(AktorKind::BevyTask {
-                    stuck: AktorStuck::Kill,
-                    executor: &pool
-                }),
-                _ => check!(AktorKind::Local::<local::clock::Browser, _, _>(|future| {
-                    wasm_bindgen_futures::spawn_local(future);
-                    Ok::<(), ((), String)>(())
-                })),
+                0 => check!(AktorKind::BrowserLocal, duration),
+                1 => check!(AktorKind::BevyLocal { executor: &pool }, duration),
+                2 => check!(
+                    AktorKind::BevyTask {
+                        stuck: AktorStuck::Kill,
+                        executor: &pool
+                    },
+                    duration
+                ),
+                _ => check!(
+                    AktorKind::Local::<local::clock::Browser>(),
+                    AktorLocalGrace {
+                        duration,
+                        spawn: spawn_local,
+                    }
+                ),
             };
 
             if observed == 4096 {
@@ -483,8 +507,6 @@ async fn bevy_setup() -> ErResult<bool, BevySetupErr> {
             value: Rc::new(Cell::new(0)),
         }),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     };
 
     let task_setup = AktorNew {
@@ -501,8 +523,6 @@ async fn bevy_setup() -> ErResult<bool, BevySetupErr> {
                 Err(((), String::from("Bevy task lost admitted work")))
             }
         },
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     };
 
     let actors = aktor_start(AktorSetup {

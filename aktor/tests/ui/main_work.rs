@@ -3,13 +3,11 @@ use std::time::Duration;
 
 fn main() {
     drop(aktor_start(AktorSetup {
-        actors: AktorNew {
+        actors: AktorWorkNew {
             name: "finite".into(),
             kind: AktorKind::TokioThread(AktorStuck::Leave),
-            start: AktorWork::run(async |_| (), AktorJob::DropAtStop),
-            end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
+            work: async || (),
+            job: AktorJob::DropAtStop,
         },
         grace: AktorGrace {
             duration: Duration::from_secs(1),

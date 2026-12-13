@@ -14,7 +14,7 @@ macro_rules! dispatch {
             fn request<F, Fut>(
                 self,
                 input: I,
-                operation: Operation,
+                operation: AktorOperation,
                 function: F,
                 factory: fn(Self::Lease, I) -> Fut,
             ) -> Self::Request<Fut>
@@ -34,7 +34,7 @@ macro_rules! dispatch {
             fn request<F, Fut>(
                 self,
                 input: I,
-                operation: Operation,
+                operation: AktorOperation,
                 function: F,
                 factory: fn(Self::Lease, I) -> Fut,
             ) -> Self::Request<Fut>
@@ -56,7 +56,7 @@ macro_rules! dispatch {
             fn request<F, Fut>(
                 self,
                 input: I,
-                operation: Operation,
+                operation: AktorOperation,
                 _: F,
                 _: fn(Self::Lease, I) -> Fut,
             ) -> Self::Request<Fut>
@@ -88,7 +88,7 @@ where
     fn request<F, Fut>(
         self,
         input: I,
-        _: Operation,
+        _: AktorOperation,
         _: F,
         factory: fn(Self::Lease, I) -> Fut,
     ) -> Self::Request<Fut>

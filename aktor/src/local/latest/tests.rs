@@ -1,28 +1,30 @@
 use super::*;
-use alloc::vec::Vec;
 use er::*;
 
 #[test]
-fn cancelled() -> ErTest {
-    let (handle, _owner) = crate::local::channel::<(), ()>(1).unwrap();
+fn queued_input() -> ErTest {
+    let (handle, mut owner) = crate::local::channel::<u32, ()>(1).unwrap();
+    let (sender, results) = (&handle).session(AktorOperation::INTERVAL, async |state, input| {
+        *state = input;
+    });
 
-    let mut sessions = Vec::new();
-    for _ in 0..1000 {
-        let (sender, results) = (&handle).session(
-            crate::operation::Operation {
-                name: "cancelled",
-                caller: core::panic::Location::caller(),
-            },
-            async |_, input: u32| input,
-        );
-        sender.send(9);
-        sessions.push((sender, results));
-    }
-    while let Some(session) = sessions.pop() {
-        drop(session);
-    }
+    sender.send(1);
+    drop(results);
+    sender.send(2);
+    drop(sender);
 
-    assert!(handle.inner.services.borrow().is_empty());
+    let mut message = handle.inner.services.borrow_mut().pop_front().er_test()?;
+    let mut state = 0;
+    let mut call = message
+        .job
+        .run(&mut state, &mut owner.hooks, message.operation);
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(()) = call.as_mut().poll(&mut cx) else {
+        panic!("queued update stalled");
+    };
+
+    drop(call);
+    assert_eq!(state, 2);
 
     Ok(())
 }

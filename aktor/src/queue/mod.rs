@@ -1,6 +1,7 @@
 pub type CallLoss = (crate::delivery::RemoteOutcome, Option<crate::Delivery>);
 
 pub mod latest;
+pub mod lock;
 pub mod mailbox;
 pub mod submit;
 
@@ -9,15 +10,13 @@ mod impls;
 #[cfg(any(not(target_family = "wasm"), feature = "bevy"))]
 pub use impls::{channel, closed_channel};
 
+use crate::group::watch;
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
 use er::*;
-use parking_lot::ReentrantMutex;
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
-use tokio::sync::watch;
 
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
 pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::ForwardError {
@@ -28,11 +27,7 @@ pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::Fo
     };
     let reported = match receipt {
         Some(receipt) => (error, receipt.report()),
-        None => {
-            let tree = er_new!(error);
-            let text = tree.er_report();
-            (tree.top, text)
-        }
+        None => er_new!(error).into(),
     };
     (reported, id)
 }
@@ -40,7 +35,6 @@ pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::Fo
 pub struct HandleInner<M> {
     pub sender: mailbox::Sender<M>,
     pub(crate) jobs: Weak<crate::owner_tasks::External>,
-    // Turns true on failure, closes once the actor is gone.
     pub finished: watch::Receiver<bool>,
     pub admission: Arc<Admission>,
 }
@@ -53,12 +47,14 @@ pub struct Mailbox<M> {
 }
 
 pub struct Admission {
+    pub owner: std::sync::OnceLock<Arc<crate::owner_tasks::JobOwner>>,
     pub(crate) lost: std::sync::OnceLock<crate::Delivery>,
     pub(crate) terminal: std::sync::OnceLock<crate::Delivery>,
     #[cfg(aktor_dedicated)]
     actor: std::sync::OnceLock<Actor>,
-    permits: Arc<tokio::sync::Semaphore>,
-    state: ReentrantMutex<RefCell<AdmissionState>>,
+    receiver_closed: std::sync::atomic::AtomicBool,
+    close_mailbox: Box<dyn Fn() + Send + Sync>,
+    state: lock::Mutex<AdmissionState>,
     pub stop: crate::stopping::StopFlag,
 }
 
@@ -84,9 +80,9 @@ pub enum Phase {
     Closing,
 }
 
-pub enum JobAdmission {
+pub enum JobAdmission<F> {
     Queued,
-    Closing,
+    Closing(F),
 }
 
 #[derive(Clone, Copy)]

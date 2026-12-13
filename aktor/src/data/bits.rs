@@ -45,7 +45,6 @@ pub fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<bool>, Data
         .ok_or_else(|| DataError::from(super::DataReason::CountOverflow))?;
     super::within(count, max, "values")?;
 
-    // try_reserve_exact refuses cleanly on OOM or 32 bit counts past isize::MAX.
     let mut values = Vec::new();
     if let Err(error) = values.try_reserve_exact(count) {
         return Err(super::DataReason::BooleanAllocation { count, error }.into());

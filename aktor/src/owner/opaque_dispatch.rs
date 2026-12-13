@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     dispatch::{CallOutput, Queued, ReadOpaque, WriteOpaque},
-    operation::Operation,
+    operation::AktorOperation,
 };
 use core::{future::Future, ops::AsyncFnOnce};
 
@@ -13,7 +13,7 @@ impl<'a, S: 'static, I: Send + 'static, Role> ReadOpaque<S, I, Role> for &'a Akt
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -35,7 +35,7 @@ impl<'a, S: 'static, I: Send + 'static, Role> WriteOpaque<S, I, Role> for &'a Ak
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,

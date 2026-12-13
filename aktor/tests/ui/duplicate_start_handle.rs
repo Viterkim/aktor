@@ -7,8 +7,6 @@ fn counter(name: &str) -> impl AktorDefinition<Aktor<u32>> {
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async || 0_u32),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     }
 }
 
@@ -23,8 +21,6 @@ async fn start() {
                     kind: AktorKind::TokioThread(AktorStuck::Kill),
                     start: AktorStart::Ready(async |counter: Aktor<u32>| counter),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
             ),
             on_close: |_| {},

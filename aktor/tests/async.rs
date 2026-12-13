@@ -49,9 +49,12 @@ async fn wait(
 
 #[aktor]
 async fn finish(state: &mut State) -> usize {
-    state.timer.as_mut().await;
+    let before = state.values.borrow().len();
 
-    append(state, 2).await
+    state.timer.as_mut().await;
+    append(state, 2).await;
+
+    before
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -77,8 +80,6 @@ async fn ownership() -> ErTest {
             assert_eq!(thread::current().id(), state.owner);
             *observed.lock() = Some(state.values.borrow().clone());
         },
-        hooks: AktorHooks::NONE,
-        capacity: 2,
     });
     let (actors, _) = actors.await.er_test()?;
     let database = &actors;
@@ -90,17 +91,11 @@ async fn ownership() -> ErTest {
 
     running.await.er_test()?;
 
-    let mut second = finish(database).send().await;
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), &mut second)
-            .await
-            .is_err()
-    );
-
+    let second = finish(database).send().await;
     release.send(()).er_test()?;
+
     assert_eq!(first.await.er_test()?, 1);
-    assert_eq!(second.await, 2);
+    assert_eq!(second.await, 1);
 
     assert!(!actors.close_now().await.failed());
 
@@ -134,8 +129,6 @@ async fn panic_after_await() -> ErTest {
 
             Err::<(), _>(((), String::from("cleanup failed too")))
         },
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     });
     let (actors, _) = actors.await.er_test()?;
     let database = &actors;
@@ -159,8 +152,6 @@ async fn completion() -> ErTest {
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async || 0usize),
         end: async |_| Err::<(), _>(((), String::from("database connection stayed open"))),
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     });
     let (actors, _) = actors.await.er_test()?;
 

@@ -121,6 +121,8 @@ pub fn implementation(
     let implementation = quote! {
         impl #operation::#name {
             #(#attributes)*
+            // Older clippy doesn't know the last one.
+            #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
             #[doc(hidden)]
             pub #implementation #body
         }

@@ -20,7 +20,6 @@ use utp::{SocketOpts, UtpSocketUdp, UtpStream};
 
 const ACKED: Duration = Duration::from_secs(5);
 
-// Leave time for retransmission without spending the whole shutdown budget on a dead peer.
 const SETTLE: Duration = Duration::from_secs(1);
 
 const FIN: Duration = Duration::from_secs(1);
@@ -173,7 +172,6 @@ impl Drop for Stream {
         runtime.spawn(async move {
             let _ = tokio::time::timeout(ACKED, stream.flush()).await;
 
-            // Dropping both halves wakes uTP to send FIN once the final reply has drained.
             drop(stream);
             drop(unacked);
         });

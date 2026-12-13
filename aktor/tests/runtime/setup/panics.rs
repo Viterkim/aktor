@@ -41,21 +41,20 @@ async fn hook_and_value_panic() -> ErTest {
                             kind: $kind,
                             start: AktorStart::Ready(async || ()),
                             end: (),
-                            hooks: AktorHooks {
-                                before_each: move |_: &mut (), _| {
-                                    if before {
-                                        panic!("hook failed");
-                                    }
-                                },
-                                after_each: move |_: &mut (), _| {
-                                    if !before {
-                                        panic!("hook failed");
-                                    }
-                                },
-                                intervals: vec![],
+                        }
+                        .hooks(AktorHooks {
+                            before_each: move |_: &mut (), _| {
+                                if before {
+                                    panic!("hook failed");
+                                }
                             },
-                            capacity: 1,
-                        },
+                            after_each: move |_: &mut (), _| {
+                                if !before {
+                                    panic!("hook failed");
+                                }
+                            },
+                            intervals: vec![],
+                        }),
                         on_close: |_| {},
                         grace: AktorGrace {
                             duration: Duration::from_secs(2),
@@ -138,8 +137,6 @@ async fn local_late_cleanup() -> ErTest {
                     kind: AktorKind::TokioLocal { executor: &local },
                     start: AktorStart::Ready(async || 0_u32),
                     end: async move |_| Err::<(), _>((cleanup, String::from("late flush"))),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -187,8 +184,6 @@ async fn local_job_drop() -> ErTest {
                     kind: AktorKind::TokioLocal { executor: &local },
                     start: AktorStart::Ready(async || ()),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -228,15 +223,14 @@ async fn native_cleanup_primary() -> ErTest {
                     kind: $kind(AktorStuck::Kill),
                     start: aktor::AktorStart::Ready(async || ()),
                     end: async |_| Err::<(), _>(((), String::from("cleanup refused"))),
-                    hooks: AktorHooks {
-                        intervals: vec![],
-                        before_each: move |_: &mut (), _| {
-                            let _retained = &hook;
-                        },
-                        after_each: (),
-                    },
-                    capacity: 32,
                 }
+                .hooks(AktorHooks {
+                    intervals: vec![],
+                    before_each: move |_: &mut (), _| {
+                        let _retained = &hook;
+                    },
+                    after_each: (),
+                })
             };
         }
 
@@ -261,9 +255,9 @@ async fn native_cleanup_primary() -> ErTest {
         };
         let (group, _) = group.await.er_test()?;
 
-        let report = group.close_now().await;
-
-        assert!(report.to_string().contains("hook drop died"));
+        let report = group.close_now().await.to_string();
+        assert!(report.contains("cleanup refused"), "{report}");
+        assert!(report.contains("hook drop died"), "{report}");
     }
 
     Ok(())
@@ -290,8 +284,6 @@ async fn native() -> ErTest {
                         kind: $kind(AktorStuck::Kill),
                         start,
                         end,
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
@@ -322,7 +314,6 @@ async fn native() -> ErTest {
                 .count(),
             1
         );
-        assert!(report.to_string().contains("primary operation sentinel"));
         if !report.to_string().contains("secondary cleanup sentinel") {
             missing.push(format!(
                 "standard={standard}: missing secondary cleanup panic"
@@ -345,8 +336,6 @@ async fn native() -> ErTest {
                                 count.fetch_add(1, Ordering::SeqCst);
                                 Err(((), format!("{}", FormatPanic(false))))
                             },
-                            hooks: AktorHooks::NONE,
-                            capacity: 32,
                         },
                         AktorNew {
                             name: "failed setup".into(),
@@ -356,8 +345,6 @@ async fn native() -> ErTest {
                                 Err::<(), _>(((), format!("{}", FormatPanic(false))))
                             }),
                             end: (),
-                            hooks: AktorHooks::NONE,
-                            capacity: 32,
                         },
                     ),
                     on_close: |_| {},
@@ -404,8 +391,6 @@ async fn native() -> ErTest {
                     Err::<(), _>(((), format!("{error}")))
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {
@@ -454,8 +439,6 @@ async fn siblings() -> ErTest {
                         kind: $kind,
                         start: aktor::AktorStart::Ready(async || 0u32),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     }
                 };
             }
@@ -470,8 +453,6 @@ async fn siblings() -> ErTest {
                         kind: $kind,
                         start: aktor::AktorStart::Ready(async || ()),
                         end: move |()| closing.notify_one(),
-                        capacity: 1,
-                        hooks: AktorHooks::NONE,
                     },
                 ),
                 on_close: |_| {},
@@ -512,7 +493,6 @@ async fn siblings() -> ErTest {
                 .await
                 .unwrap();
 
-            assert!(report.to_string().contains("first actor sentinel"));
             assert_eq!(
                 report.to_string().matches("first actor sentinel").count(),
                 1
@@ -589,8 +569,6 @@ fn closures() -> ErTest {
                 end: async move |_| {
                     std::hint::black_box(&cleanup);
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {
@@ -601,6 +579,7 @@ fn closures() -> ErTest {
 
         let (_, report) = er_assert_err!(attempt.await);
         assert_eq!(dropped.get(), 1);
+        assert!(report.contains("initialization refused"), "{report}");
         assert!(report.contains("cleanup capture sentinel"), "{report}");
         ErTest::Ok(())
     }))?;
@@ -631,8 +610,6 @@ async fn cleanup_error_drop_panic_keeps_report() -> ErTest {
                     end: async |_| {
                         Err::<(), _>((DropPanicError, String::from("original cleanup sentinel")))
                     },
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -653,8 +630,6 @@ async fn cleanup_error_drop_panic_keeps_report() -> ErTest {
                     end: async |_| {
                         Err::<(), _>((DropPanicError, String::from("original cleanup sentinel")))
                     },
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {

@@ -1,10 +1,11 @@
-use super::StorageError;
+use super::{Connection, StorageError};
 use aktor::*;
-use er::*;
-use rusqlite::{Connection, OptionalExtension};
 
-#[aktor(latest)]
+#[aktor(worker, latest)]
 pub async fn read(db: &Connection, key: String) -> Result<String, (StorageError, String)> {
+    use er::*;
+    use rusqlite::OptionalExtension;
+
     db.query_row(
         "SELECT value FROM preferences WHERE key = ?1",
         [&key],

@@ -10,10 +10,10 @@ use core::{
     task::{Context, Poll},
 };
 
-pub struct LatestSender<I> {
+pub struct AktorCrossCoreLatestSender<I> {
     input: Arc<dyn Input<I>>,
 }
-impl<I> Clone for LatestSender<I> {
+impl<I> Clone for AktorCrossCoreLatestSender<I> {
     fn clone(&self) -> Self {
         self.input.clone_sender();
         Self {
@@ -21,30 +21,30 @@ impl<I> Clone for LatestSender<I> {
         }
     }
 }
-impl<I> Drop for LatestSender<I> {
+impl<I> Drop for AktorCrossCoreLatestSender<I> {
     fn drop(&mut self) {
         self.input.close_sender();
     }
 }
-impl<I> SendLatest<I> for LatestSender<I> {
+impl<I> SendLatest<I> for AktorCrossCoreLatestSender<I> {
     fn send(&self, input: I) {
         self.input.send(input);
     }
 }
-impl<I> LatestSender<I> {
+impl<I> AktorCrossCoreLatestSender<I> {
     pub fn send(&self, input: I) {
         self.input.send(input);
     }
 }
 
-pub struct LatestResults<O> {
+pub struct AktorCrossCoreLatestResults<O> {
     output: Box<dyn Output<O>>,
     ended: bool,
     status: Arc<Status>,
     changed: Listener,
     completed: Listener,
 }
-impl<O> LatestResults<O> {
+impl<O> AktorCrossCoreLatestResults<O> {
     pub async fn next(
         &mut self,
     ) -> Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>> {
@@ -80,7 +80,7 @@ impl<O> LatestResults<O> {
         }
     }
 }
-impl<O> futures_core::Stream for LatestResults<O> {
+impl<O> futures_core::Stream for AktorCrossCoreLatestResults<O> {
     type Item = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
     fn poll_next(
         self: Pin<&mut Self>,
@@ -89,7 +89,7 @@ impl<O> futures_core::Stream for LatestResults<O> {
         self.get_mut().poll(cx)
     }
 }
-impl<O> Drop for LatestResults<O> {
+impl<O> Drop for AktorCrossCoreLatestResults<O> {
     fn drop(&mut self) {
         self.output.close_receiver();
     }
@@ -106,22 +106,21 @@ trait Output<O>: Send + Sync {
 }
 
 struct Shared<S, I, O, F, Role> {
-    handle: Handle<S, Role, ()>,
+    handle: AktorCrossCore<S, Role, ()>,
     slot: Lock<Slot<I, O>>,
     function: Lock<Option<F>>,
     changed: Arc<Event>,
-    operation: Operation,
+    operation: AktorOperation,
     this: Weak<Self>,
 }
 
 struct Slot<I, O> {
-    revision: u64,
     pending: Option<I>,
     output: Option<O>,
     scheduled: bool,
     running: bool,
     senders: usize,
-    receiver: bool,
+    discard_output: bool,
     failed: Option<Option<crate::Delivery>>,
 }
 
@@ -140,7 +139,6 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
         let discarded = self.shared.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
 
-            // Refused before queueing, so nothing was lost.
             if !slot.scheduled && !slot.running {
                 return None;
             }
@@ -172,25 +170,20 @@ where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
 {
     fn schedule(&self, slot: &mut Slot<I, O>) -> Scheduled<S, I> {
-        if slot.scheduled
-            || slot.running
-            || !slot.receiver
-            || slot.failed.is_some()
-            || slot.pending.is_none()
-        {
+        if slot.scheduled || slot.running || slot.failed.is_some() || slot.pending.is_none() {
             return None;
         }
 
         let this = self.this.upgrade()?;
-        let committed = self.handle.inner.commit_service(Message {
+        let message = Message {
             operation: self.operation,
             job: Box::new(LatestJob {
                 shared: this,
                 finished: false,
             }),
-        });
+        };
+        let committed = self.handle.inner.commit_service(message);
 
-        // The owner only refuses while closing, so drop the late input and let the stream end cleanly.
         slot.scheduled = committed.is_ok();
         Some(match committed {
             Ok(wake) => Ok(wake),
@@ -219,14 +212,9 @@ where
         let transition = self.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
 
-            if !slot.receiver
-                || slot.failed.is_some()
-                || !self.handle.inner.queue.lock(|queue| queue.borrow().open)
-            {
+            if slot.failed.is_some() || !self.handle.inner.queue.lock(|queue| queue.borrow().open) {
                 return None;
             }
-
-            slot.revision = slot.revision.wrapping_add(1);
 
             let old = (
                 core::mem::replace(&mut slot.pending, input.take()),
@@ -258,21 +246,21 @@ impl<S, I: Send, O: Send, F: Send, Role> Output<O> for Arc<Shared<S, I, O, F, Ro
         self.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
 
-            if slot.failed.is_none()
-                && let Some(output) = slot.output.take()
-            {
+            if let Some(failure) = &mut slot.failed {
+                return Err(failure.take());
+            }
+
+            if let Some(output) = slot.output.take() {
                 return Ok(Poll::Ready(Some(output)));
             }
 
-            if completed == Some(true) || slot.failed.is_some() {
-                return Err(slot.failed.take().unwrap_or_else(|| {
-                    self.handle.inner.status.state.lock(|s| {
-                        let state = s.borrow();
-                        state
-                            .lost
-                            .clone()
-                            .or_else(|| state.returned.first().cloned())
-                    })
+            if completed == Some(true) {
+                return Err(self.handle.inner.status.state.lock(|s| {
+                    let state = s.borrow();
+                    state
+                        .lost
+                        .clone()
+                        .or_else(|| state.returned.first().cloned())
                 }));
             }
 
@@ -289,17 +277,12 @@ impl<S, I: Send, O: Send, F: Send, Role> Output<O> for Arc<Shared<S, I, O, F, Ro
     }
 
     fn close_receiver(&self) {
-        let (discarded, scheduled) = self.slot.lock(|slot| {
+        let discarded = self.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
-            slot.receiver = false;
-            ((slot.pending.take(), slot.output.take()), slot.scheduled)
+            slot.discard_output = true;
+            slot.output.take()
         });
 
-        if scheduled {
-            self.handle
-                .inner
-                .cancel_service(self.this.as_ptr() as usize);
-        }
         drop(discarded);
     }
 }
@@ -309,15 +292,11 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, F, Role: 'static> Job<S>
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
 {
-    fn service_id(&self) -> Option<usize> {
-        Some(Arc::as_ptr(&self.shared) as usize)
-    }
-
     fn run<'a>(
         &'a mut self,
         state: &'a mut S,
         hooks: &'a mut CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
             let request = self.shared.slot.lock(|slot| {
@@ -325,17 +304,13 @@ where
 
                 slot.scheduled = false;
 
-                if !slot.receiver {
-                    return None;
-                }
-
                 let input = slot.pending.take()?;
 
                 slot.running = true;
-                Some((slot.revision, input))
+                Some(input)
             });
 
-            let Some((revision, input)) = request else {
+            let Some(input) = request else {
                 self.finished = true;
                 return;
             };
@@ -363,13 +338,15 @@ where
 
                 slot.running = false;
 
-                let discarded = if slot.receiver && slot.revision == revision {
-                    slot.output.replace(output)
-                } else {
-                    Some(output)
-                };
+                if slot.pending.is_some() {
+                    return (Some(output), self.shared.schedule(&mut slot));
+                }
 
-                (discarded, self.shared.schedule(&mut slot))
+                if slot.discard_output {
+                    (Some(output), None)
+                } else {
+                    (slot.output.replace(output), None)
+                }
             });
 
             self.shared.publish(committed);
@@ -384,25 +361,24 @@ impl<
     O: Send + 'static,
     Role: 'static,
     Member: Copy + Send + Sync + 'static,
-> Session<S, I, O, Role> for &Handle<S, Role, Member>
+> Session<S, I, O, Role> for &AktorCrossCore<S, Role, Member>
 {
-    type Sender = LatestSender<I>;
-    type Results = LatestResults<O>;
+    type Sender = AktorCrossCoreLatestSender<I>;
+    type Results = AktorCrossCoreLatestResults<O>;
 
-    fn session<F>(self, operation: Operation, function: F) -> (Self::Sender, Self::Results)
+    fn session<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
     {
         let shared = Arc::new_cyclic(|this| Shared {
             handle: self.with_membership(()),
             slot: Mutex::new(RefCell::new(Slot {
-                revision: 0,
                 pending: None,
                 output: None,
                 scheduled: false,
                 running: false,
                 senders: 1,
-                receiver: true,
+                discard_output: false,
                 failed: None,
             })),
             function: Mutex::new(RefCell::new(Some(function))),
@@ -412,10 +388,10 @@ impl<
         });
 
         (
-            LatestSender {
+            AktorCrossCoreLatestSender {
                 input: Arc::from(Box::new(shared.clone()) as Box<dyn Input<I>>),
             },
-            LatestResults {
+            AktorCrossCoreLatestResults {
                 changed: Event::listen(&shared.changed),
                 completed: Event::listen(&shared.handle.inner.status.changed),
                 status: shared.handle.inner.status.clone(),
@@ -432,14 +408,14 @@ impl<
     Role: 'static,
     Wire,
     Member: Copy + Send + Sync + 'static,
-> TypedSession<S, I, O, OwnedState<S>, Role, Wire> for &Handle<S, Role, Member>
+> TypedSession<S, I, O, OwnedState<S>, Role, Wire> for &AktorCrossCore<S, Role, Member>
 {
-    type Sender<Fut> = LatestSender<I>;
-    type Results = LatestResults<O>;
+    type Sender<Fut> = AktorCrossCoreLatestSender<I>;
+    type Results = AktorCrossCoreLatestResults<O>;
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         _: fn(OwnedState<S>, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)

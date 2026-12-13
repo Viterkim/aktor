@@ -70,20 +70,5 @@ fn filter_meta(meta: &Meta, keep: fn(&Meta) -> bool) -> syn::Result<Option<Meta>
         );
     }
 
-    let meta = expect_as_allow(meta);
-
-    Ok(keep(&meta).then_some(meta))
-}
-
-// A lint may only fire on one generated item, so expect would fail as unfulfilled on the rest.
-fn expect_as_allow(meta: &Meta) -> Meta {
-    let mut meta = meta.clone();
-
-    if let Meta::List(list) = &mut meta
-        && list.path.is_ident("expect")
-    {
-        list.path = parse_quote!(allow);
-    }
-
-    meta
+    Ok(keep(meta).then(|| meta.clone()))
 }

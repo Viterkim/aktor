@@ -29,7 +29,6 @@ impl<A: Member, Rest: Handles> Handles for (A, Rest) {
     type Types = (A::Dependency, Rest::Types);
 }
 
-// Each earlier member we skip adds one tuple layer to the index Rust infers.
 impl<A: Member, Rest: Earlier, Tail> At<(), A::Dependency, (A::Dependency, Tail)> for (A, Rest) {
     fn handle<'a>(view: Self::View<'a>, prerequisites: &mut Vec<ActorId>) -> A::Dependency
     where

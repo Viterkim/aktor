@@ -4,8 +4,6 @@ use std::time::Duration;
 #[cfg(feature = "embassy_cross_core")]
 #[tokio::test]
 async fn cleanup_primary() -> ErTest {
-    use futures_util::FutureExt;
-    use std::panic::AssertUnwindSafe;
     struct Hook;
     impl Drop for Hook {
         fn drop(&mut self) {
@@ -13,30 +11,40 @@ async fn cleanup_primary() -> ErTest {
         }
     }
 
-    let (handle, mut owner) = cross_core::channel::<u32>(1).unwrap();
-    let hook = Hook;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let hook = Hook;
+            let (app, _) = aktor_start(AktorSetup {
+                actors: AktorNew {
+                    name: "cleanup".into(),
+                    kind: AktorKind::EmbassyCrossCore,
+                    start: AktorStart::Ready(async || 7_u32),
+                    end: async |_: u32| -> Result<(), ((), String)> { panic!("cleanup died") },
+                }
+                .hooks(AktorHooks {
+                    before_each: move |_: &mut u32, _: AktorOperation| {
+                        std::hint::black_box(&hook);
+                    },
+                    after_each: (),
+                    intervals: Vec::new(),
+                }),
+                grace: AktorLocalGrace {
+                    duration: Duration::from_secs(1),
+                    spawn: |future| {
+                        tokio::task::spawn_local(future);
+                    },
+                },
+                on_close: |_| {},
+            })
+            .await
+            .er_test()?;
 
-    owner.hooks.before_each = Some(Box::new(move |_, _| {
-        std::hint::black_box(&hook);
-    }));
-    drop(handle.shutdown());
-
-    let result = er_assert_err!(
-        AssertUnwindSafe(owner.run_with(
-            async || Ok(7),
-            async |_| -> Result<(), _> { panic!("cleanup died") },
-        ))
-        .catch_unwind()
+            let report = app.close_now().await.to_string();
+            let (_, after_end) = report.split_once("cleanup died").er_test()?;
+            assert!(after_end.contains("hook drop died"), "{report}");
+            ErTest::Ok(())
+        })
         .await
-    );
-
-    assert_eq!(result.downcast_ref::<&str>(), Some(&"cleanup died"));
-    er_assert_err!(
-        handle.completion().await,
-        cross_core::OwnerError::Completion
-    );
-
-    Ok(())
 }
 
 #[cfg(feature = "local")]
@@ -64,8 +72,6 @@ async fn queued_drop_primary() -> ErTest {
                     },
                     start: aktor::AktorStart::Ready(async || 7_u32),
                     end: async move |_| cleanup.set(cleanup.get() + 1),
-                    hooks: AktorHooks::NONE,
-                    capacity: 2,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -75,12 +81,12 @@ async fn queued_drop_primary() -> ErTest {
             })
             .await
             .er_test()?;
-            let operation = operation::Operation {
+            let operation = AktorOperation {
                 name: "panic",
                 caller: std::panic::Location::caller(),
             };
 
-            local::Request::new(
+            AktorLocalRequest::new(
                 &*app,
                 operation,
                 async |_: &mut u32, ()| panic!("operation died"),
@@ -89,7 +95,7 @@ async fn queued_drop_primary() -> ErTest {
             .cast()
             .await;
 
-            local::Request::new(
+            AktorLocalRequest::new(
                 &*app,
                 operation,
                 async |_: &mut u32, _: QueuedDrop| {},
@@ -107,9 +113,6 @@ async fn queued_drop_primary() -> ErTest {
 
     #[cfg(feature = "embassy_cross_core")]
     {
-        use futures_util::FutureExt;
-        use std::panic::AssertUnwindSafe;
-
         #[aktor]
         async fn crash(_: &mut u32) {
             panic!("operation died");
@@ -117,22 +120,35 @@ async fn queued_drop_primary() -> ErTest {
         #[aktor]
         async fn discard(_: &mut u32, _: QueuedDrop) {}
 
-        let (handle, owner) = cross_core::channel::<u32>(2).unwrap();
-
-        crash(&handle).cast().await.er_test()?;
-        discard(&handle, QueuedDrop).cast().await.er_test()?;
-
-        let payload = er_assert_err!(
-            AssertUnwindSafe(owner.run_with(async || Ok(7), async |_| Ok(())))
-                .catch_unwind()
+        executor
+            .run_until(async {
+                let (app, _) = aktor_start(AktorSetup {
+                    actors: AktorNew {
+                        name: "queued drop".into(),
+                        kind: AktorKind::EmbassyCrossCore,
+                        start: AktorStart::Ready(async || 7_u32),
+                        end: (),
+                    },
+                    grace: AktorLocalGrace {
+                        duration: Duration::from_secs(1),
+                        spawn: |future| {
+                            tokio::task::spawn_local(future);
+                        },
+                    },
+                    on_close: |_| {},
+                })
                 .await
-        );
+                .er_test()?;
 
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"operation died"));
-        er_assert_err!(
-            handle.completion().await,
-            cross_core::OwnerError::Completion
-        );
+                crash(&app).cast().await.er_test()?;
+                discard(&app, QueuedDrop).cast().await.er_test()?;
+
+                let report = app.wait_until_closed().await.to_string();
+                let (_, after_call) = report.split_once("operation died").er_test()?;
+                assert!(after_call.contains("queued input drop died"), "{report}");
+                ErTest::Ok(())
+            })
+            .await?;
     }
 
     Ok(())
@@ -153,8 +169,6 @@ async fn data() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: aktor::AktorStart::Ready(async || 17_u32),
                 end: async |_: u32| Err(((), String::from("cleanup data"))),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             AktorNew {
                 name: "ordinary cleanup".into(),
@@ -169,8 +183,6 @@ async fn data() -> ErTest {
                         ],
                     )
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
         ),
         on_close: |_| {},
@@ -201,8 +213,6 @@ async fn data() -> ErTest {
                     counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Err(((), String::from("rollback cleanup refused")))
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             AktorNew {
                 name: "failed".into(),
@@ -212,8 +222,6 @@ async fn data() -> ErTest {
                     Err::<u32, _>(((), String::from("setup data")))
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
         ),
         on_close: |_| {},
@@ -250,8 +258,6 @@ async fn diagnostic() -> ErTest {
                             },
                             start: aktor::AktorStart::Ready(async || ()),
                             end: async |_: ()| Err(((), String::from("cleanup refused"))),
-                            hooks: AktorHooks::NONE,
-                            capacity: 32,
                         },
                         AktorNew {
                             name: "sibling".into(),
@@ -266,8 +272,6 @@ async fn diagnostic() -> ErTest {
                                 }
                             }),
                             end: (),
-                            hooks: AktorHooks::NONE,
-                            capacity: 32,
                         },
                     ),
                     on_close: |_| {},
@@ -277,11 +281,13 @@ async fn diagnostic() -> ErTest {
                     },
                 });
 
-                let report = match actors.await {
-                    Err((_, text)) => text,
-                    Ok((actors, _)) => actors.close_now().await.to_string(),
+                let report = if rollback {
+                    er_assert_err!(actors.await).1
+                } else {
+                    let (actors, _) = actors.await.er_test()?;
+                    actors.close_now().await.to_string()
                 };
-                assert_eq!(report.to_string().matches("cleanup refused").count(), 1);
+                assert_eq!(report.matches("cleanup refused").count(), 1);
             }
 
             ErTest::Ok(())
@@ -295,17 +301,17 @@ async fn diagnostic() -> ErTest {
             let started = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "driven cleanup only".into(),
-                    kind: AktorKind::Local::<local::clock::Tokio, _, _>(move |future| {
-                        spawn.spawn_local(future);
-                        Ok::<(), ((), String)>(())
-                    }),
+                    kind: AktorKind::Local::<local::clock::Tokio>(),
                     start: aktor::AktorStart::Ready(async || ()),
                     end: async |_| Err::<(), _>(((), String::from("cleanup refused"))),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
-                grace: Duration::from_secs(5),
+                grace: AktorLocalGrace {
+                    duration: Duration::from_secs(5),
+                    spawn: move |future| {
+                        spawn.spawn_local(future);
+                    },
+                },
             });
             let (started, _) = started.await.er_test()?;
 
@@ -344,8 +350,6 @@ async fn initialization() -> ErTest {
                             tokio::task::yield_now().await;
                             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     AktorNew {
                         name: "panicked setup".into(),
@@ -356,8 +360,6 @@ async fn initialization() -> ErTest {
                             panic!("local initialization sentinel")
                         }),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                 ),
                 on_close: |_| {},
@@ -379,14 +381,6 @@ async fn initialization() -> ErTest {
             assert!(!failed_report.contains("before cleanup completed"));
 
             assert!(matches!(failed, AktorStartError::Failed));
-            let wrapped = std::fmt::Error.er_save("startup", failed_report);
-            assert_eq!(
-                wrapped
-                    .er_report()
-                    .matches("local initialization sentinel")
-                    .count(),
-                1
-            );
 
             ErTest::Ok(())
         })

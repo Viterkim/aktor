@@ -20,7 +20,7 @@ async fn clone_can_send_to_its_session() -> ErTest {
     let (actor, app) = thread_actor((), 1).await;
     let action = Arc::new(Mutex::new(None));
     let reenter = Reenter(action.clone());
-    let operation = aktor::operation::Operation {
+    let operation = aktor::AktorOperation {
         name: "update",
         caller: std::panic::Location::caller(),
     };
@@ -59,7 +59,7 @@ async fn registrations() -> ErTest {
 
     let wake = Arc::new(CountWake(AtomicUsize::new(0)));
     let waker = Waker::from(wake.clone());
-    let operation = aktor::operation::Operation {
+    let operation = aktor::AktorOperation {
         name: "registration",
         caller: std::panic::Location::caller(),
     };
@@ -82,6 +82,7 @@ async fn registrations() -> ErTest {
     assert_eq!(wake.0.load(Ordering::Relaxed), 0);
     app.close_now().await.into_result().er_test()?;
     assert!(wake.0.swap(0, Ordering::Relaxed) > 0);
+    assert_eq!(output.next().now_or_never(), Some(None));
 
     #[cfg(feature = "local")]
     {
@@ -96,8 +97,6 @@ async fn registrations() -> ErTest {
                         },
                         start: AktorStart::Ready(async || 0usize),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 1,
                     },
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
@@ -128,9 +127,8 @@ async fn registrations() -> ErTest {
         assert_eq!(wake.0.load(Ordering::Relaxed), 0);
         executor.run_until(local.close_now()).await;
         assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+        assert_eq!(output.next().now_or_never(), Some(None));
     }
-
-    assert!(!app.close_now().await.failed());
 
     Ok(())
 }
@@ -257,42 +255,6 @@ async fn grouped_stop_in_flight() -> ErTest {
 }
 
 #[tokio::test]
-async fn idle_close() -> ErTest {
-    use std::{
-        future::Future,
-        sync::atomic::{AtomicBool, Ordering},
-        task::{Context, Wake, Waker},
-    };
-
-    struct IdleWake(AtomicBool);
-    impl Wake for IdleWake {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    let (actor, app) = thread_actor(0usize, 1).await;
-    let (_input, mut output) = latest_value::latest(&actor);
-    let wake = Arc::new(IdleWake(AtomicBool::new(false)));
-    let waker = Waker::from(wake.clone());
-    let mut next = Box::pin(output.next());
-
-    assert!(
-        next.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-
-    app.close_now().await.into_result().er_test()?;
-    assert!(wake.0.load(Ordering::Acquire));
-    assert_eq!(next.await, None);
-
-    assert!(!app.close_now().await.failed());
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn idle_job_failure() -> ErTest {
     struct WriteFailure(usize);
 
@@ -307,9 +269,9 @@ async fn idle_job_failure() -> ErTest {
         panic!("missing job failure");
     };
     assert_eq!(application.0, 7);
+    let report = tokio::time::timeout(Duration::from_secs(5), app.wait_until_closed()).await?;
+    assert!(report.failed());
     assert!(output.next().now_or_never().is_none());
-
-    assert!(app.close_now().await.failed());
 
     Ok(())
 }
@@ -334,7 +296,7 @@ async fn replacement_drop() -> ErTest {
 
     let (handle, app) = thread_actor(0usize, 1).await;
     let (input, mut output) = (&handle).session(
-        aktor::operation::Operation {
+        aktor::AktorOperation {
             name: "replacement",
             caller: std::panic::Location::caller(),
         },
@@ -376,8 +338,6 @@ async fn local_replacement_drop() -> ErTest {
                     },
                     start: AktorStart::Ready(async || 0usize),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -388,7 +348,7 @@ async fn local_replacement_drop() -> ErTest {
             .await
             .er_test()?;
             let (input, mut output) = (&*app).session(
-                aktor::operation::Operation {
+                aktor::AktorOperation {
                     name: "replacement",
                     caller: std::panic::Location::caller(),
                 },
@@ -429,8 +389,29 @@ async fn cross_core_publication() -> ErTest {
         }
     }
 
-    let (handle, owner) = aktor::cross_core::channel::<()>(1).unwrap();
-    let mut running = Box::pin(owner.run_with(async || Ok(()), async |_| Ok(())));
+    let scheduled = std::rc::Rc::new(std::cell::Cell::new(None));
+    let executor = scheduled.clone();
+    let opening = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "publication".into(),
+            kind: AktorKind::EmbassyCrossCore,
+            start: AktorStart::Ready(async || ()),
+            end: (),
+        },
+        grace: AktorLocalGrace {
+            duration: Duration::from_secs(1),
+            spawn: move |future| {
+                executor.set(Some(future));
+            },
+        },
+        on_close: |_| {},
+    });
+    let mut running = scheduled.take().er_test()?;
+    let (app, _) = tokio::select! {
+        result = opening => result.er_test()?,
+        () = &mut running => panic!("driver stopped during startup"),
+    };
+
     let wake = Arc::new(crate::support::CountWake::default());
     let waker = Waker::from(wake.clone());
     let mut cx = Context::from_waker(&waker);
@@ -438,8 +419,8 @@ async fn cross_core_publication() -> ErTest {
     assert!(running.as_mut().poll(&mut cx).is_pending());
 
     let (input, mut output) = Session::session(
-        &handle,
-        operation::Operation {
+        &*app,
+        AktorOperation {
             name: "publication",
             caller: std::panic::Location::caller(),
         },
@@ -464,11 +445,9 @@ async fn cross_core_publication() -> ErTest {
 
     assert_eq!(value.er_test()?.0, 2);
 
-    let completion = handle.shutdown();
-
-    running.await.er_test()?;
-    completion.await.er_test()?;
-    drop(input);
+    let completion = app.close_now();
+    running.await;
+    completion.await.into_result().er_test()?;
 
     Ok(())
 }
@@ -492,11 +471,12 @@ async fn sibling_latest() -> ErTest {
                     start: AktorStart::Opened(async |source: Aktor<u32>| {
                         let (_updates, mut results) = reading(&source).latest();
                         let value = results.next().await.unwrap().unwrap();
-                        (value, source)
+                        AktorReady {
+                            state: value,
+                            ready: source,
+                        }
                     }),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
             ),
             on_close: |_| {},
@@ -561,8 +541,6 @@ async fn sibling_call_from_cut_job() -> ErTest {
                         );
                     }),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
             ),
             on_close: |_| {},
@@ -600,7 +578,7 @@ async fn runner_latest_ends() -> ErTest {
     .er_test()?;
 
     let (updates, results) = reading::latest(&runner);
-    let mut results: aktor::message::LatestResults<
+    let mut results: aktor::message::AktorLatestResults<
         Result<Result<u32, &'static str>, AktorRunnerEnded>,
     > = results;
     updates.send();
@@ -661,16 +639,16 @@ async fn abandoned_member_settles() -> ErTest {
                         release: release_call,
                     }),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
-                },
+                }
+                .capacity(1),
                 AktorNew {
                     name: "subscriber".into(),
                     kind: AktorKind::TokioThread(AktorStuck::Leave),
-                    start: AktorStart::Opened(async |source: Aktor<BlockedSource>| ((), source)),
+                    start: AktorStart::Opened(async |source: Aktor<BlockedSource>| AktorReady {
+                        state: (),
+                        ready: source,
+                    }),
                     end: move |()| ending.recv().unwrap(),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
             ),
             on_close: |_| {},

@@ -3,14 +3,13 @@ use crate::setup::arguments::LocalStart;
 use crate::setup::{Member, group::Launch};
 use crate::start_context::GroupCreation;
 use crate::{
-    AktorNew,
-    local::{self, Handle},
-    setup::{AktorLaunch, AktorStartContext, AktorStartReason, InvalidMember, kind::TokioLocal},
+    AktorConfigured, AktorStart,
+    local::{self, AktorLocal},
+    setup::{AktorLaunch, AktorStartContext, InvalidMember, kind::TokioLocal},
 };
-use er::*;
 
 impl<'a, S, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorNew<S, crate::AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, E), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
@@ -27,13 +26,13 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
     type Error = E;
-    type Handles = Handle<S, (), local::clock::Tokio>;
+    type Handles = AktorLocal<S, (), local::clock::Tokio>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 impl<'a, S, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorNew<S, crate::AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, E), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
@@ -44,39 +43,7 @@ where
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        true
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::AktorGroup,
-    ) -> ErResult<(), AktorStartReason> {
-        group.start().er_with(|error| error.start_reason())
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,
@@ -108,7 +75,7 @@ where
 
         let completion = crate::group::shutdown::wait_rollback(&context.group.killswitch());
         let (handle, ready) = launch_local(this, context, spawn, |duration| {
-            Box::pin(::tokio::time::sleep(duration))
+            crate::group::shutdown::timer(duration)
         })?;
 
         Ok((

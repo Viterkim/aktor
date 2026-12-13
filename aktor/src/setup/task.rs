@@ -4,7 +4,7 @@ use crate::{AktorTask, task};
 use kind::TokioTask;
 
 impl<S, Args: 'static + Send, Start, Fut, End, EM: 'static, E, X, Before, After> Member
-    for AktorNew<S, AktorStart<Start, Args>, TokioTask, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioTask, End, (EM, E), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
@@ -27,7 +27,7 @@ where
 }
 
 impl<S, Args: 'static + Send, Start, Fut, End, EM: 'static, E, X, Before, After> Launch
-    for AktorNew<S, AktorStart<Start, Args>, TokioTask, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioTask, End, (EM, E), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
@@ -38,39 +38,7 @@ where
     E: Send + 'static,
     End: crate::setup::closures::AktorSendEnd<S, EM>,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        true
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::AktorGroup,
-    ) -> ErResult<(), AktorStartReason> {
-        group.start().er_with(|error| error.start_reason())
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,

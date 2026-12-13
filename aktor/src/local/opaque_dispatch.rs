@@ -3,16 +3,16 @@ use crate::dispatch::{CallOutput, ReadOpaque, WriteOpaque};
 use core::ops::AsyncFnOnce;
 
 impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    ReadOpaque<S, I, Role> for &'a Handle<S, Role, Clock, Member>
+    ReadOpaque<S, I, Role> for &'a AktorLocal<S, Role, Clock, Member>
 {
     type Output<Fut: Future>
-        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
+        = AktorLocalRequest<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
     where
         Fut::Output: CallOutput;
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -22,7 +22,7 @@ impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'stat
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Request::new(
+        AktorLocalRequest::new(
             self,
             operation,
             async move |state: &mut S, input| function(state, input).await,
@@ -32,16 +32,16 @@ impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'stat
 }
 
 impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    WriteOpaque<S, I, Role> for &'a Handle<S, Role, Clock, Member>
+    WriteOpaque<S, I, Role> for &'a AktorLocal<S, Role, Clock, Member>
 {
     type Output<Fut: Future>
-        = Request<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
+        = AktorLocalRequest<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
     where
         Fut::Output: CallOutput;
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -51,6 +51,6 @@ impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'stat
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Request::new(self, operation, function, input)
+        AktorLocalRequest::new(self, operation, function, input)
     }
 }

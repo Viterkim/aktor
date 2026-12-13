@@ -11,11 +11,17 @@ use crate::{
     connection::{Address, BufferedStream, ListenAddress, Listener, Stream},
     wire::{self, Message},
 };
-use aktor::{Aktor, listener::Handle, message::call_async, operation::Operation, worker::Registry};
+use aktor::{
+    Aktor, AktorJob, AktorOperation, aktor_spawn, aktor_stopping, listener::Handle,
+    message::call_async, worker::Registry,
+};
 use er::*;
-use failures::Failures;
-pub use failures::{ServerError, ServerFailure};
+pub use failures::{Failures, ServerError, ServerFailure};
+#[cfg(test)]
+pub use impls::{Endpoint, open};
+pub use impls::{ListenError, listen};
 use service::Service;
+use sessions::Claimed;
 use std::{
     borrow::Cow,
     fs::File,
@@ -31,32 +37,31 @@ use tokio::{
     time::timeout,
 };
 
-#[derive(Clone, Debug)]
-pub struct ServerOptions {
-    pub build: String,
+pub struct ServerOptions<OnClientError: Fn(String)> {
     pub max_frame: usize,
     pub max_connections: core::num::NonZeroUsize,
-    pub shutdown_timeout: Duration,
     /// Time limit for handshakes, frames already started, reply writes and delivery confirmations.
     /// Quiet connections stay open.
     pub io_timeout: Duration,
+    /// Gets the report when something goes wrong with one client, like garbage, a wrong version or a
+    /// cast that couldn't run. The app's own report only has what goes wrong with the socket.
+    pub on_client_error: OnClientError,
 }
 
-/// Owns the listener and its client sessions. The actor belongs to its existing group.
-pub struct Server {
+#[derive(Clone)]
+pub struct Limits {
+    pub max_frame: usize,
+    pub max_connections: core::num::NonZeroUsize,
+    pub io_timeout: Duration,
+}
+
+pub struct Listening<S, Role> {
     pub address: Address,
-    stop: watch::Sender<bool>,
-    task: tokio::sync::Mutex<ListenerTask>,
-    failures: Failures,
-    #[cfg(test)]
-    pub pending: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
-    pub cancelled: Arc<tokio::sync::Notify>,
-}
-
-enum ListenerTask {
-    Running(tokio::task::JoinHandle<()>),
-    Finished(Result<(), (ServerError, String)>),
+    listener: Listener,
+    socket: Option<SocketPath>,
+    handle: Handle<S, Role>,
+    service: Arc<Service<S>>,
+    options: Limits,
 }
 
 struct SocketPath {

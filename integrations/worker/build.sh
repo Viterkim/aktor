@@ -11,7 +11,16 @@ case "$profile" in
     *) printf 'Unknown worker build profile: %s\n' "$profile" >&2; exit 1 ;;
 esac
 
-cargo build --manifest-path "$worker_dir/Cargo.toml" -p aktor-worker-proof --target wasm32-unknown-unknown \
-    --target-dir "$target_dir" "${build_flags[@]}"
+build_module() {
+    local feature=$1 output=$2
+    local target="$target_dir/$feature"
 
-wasm-bindgen "$target_dir/wasm32-unknown-unknown/$profile/aktor_worker_proof.wasm" --target web --out-dir "$worker_dir/web/pkg"
+    cargo build --manifest-path "$worker_dir/Cargo.toml" -p aktor-worker-proof --target wasm32-unknown-unknown \
+        --no-default-features --features "$feature" --target-dir "$target" "${build_flags[@]}"
+
+    wasm-bindgen "$target/wasm32-unknown-unknown/$profile/aktor_worker_proof.wasm" \
+        --target web --out-dir "$output"
+}
+
+build_module page "$worker_dir/web/pkg"
+build_module worker "$worker_dir/web/pkg/worker"

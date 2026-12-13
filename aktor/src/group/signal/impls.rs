@@ -62,6 +62,13 @@ impl<T> Clone for Receiver<T> {
     }
 }
 impl<T> Receiver<T> {
+    #[cfg(feature = "bevy")]
+    pub fn borrow(&self) -> Ref<'_, T> {
+        Ref {
+            state: self.shared.state.guard(),
+        }
+    }
+
     pub fn borrow_and_update(&mut self) -> Ref<'_, T> {
         let state = self.shared.state.guard();
         self.revision = state.revision;

@@ -12,18 +12,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 impl Report {
     pub fn new(
         served: mpsc::UnboundedSender<Served>,
-        name: String,
-        kind: AktorExecution,
-        kill: AktorKillSwitch,
+        owner: Arc<JobOwner>,
         admission: Arc<Admission>,
     ) -> Self {
         Self {
             admission,
             served: Some(served),
             first_failure: None,
-            kill,
-            name,
-            kind,
+            owner,
             outcome: OwnerOutcome {
                 retirement: OwnerExit::StillRunning,
                 init: crate::InitState::NeverEntered,
@@ -39,14 +35,14 @@ impl Report {
         &mut self,
         phase: crate::AktorPhase,
         cause: ErSharedTree<crate::AktorStartReason>,
-        before_stop: impl FnOnce(crate::FailureId),
+        before_stop: &mut dyn FnMut(crate::FailureId, ErSharedTree<crate::AktorStartReason>),
     ) -> crate::Delivery {
         self.failed = true;
-        self.kill.record_loss(
-            AktorFailureInput::from_tree(er_new!(self.source(phase), cause)),
+        self.owner.kill.record_loss(
+            AktorFailureInput::from_tree(er_new!(self.source(phase), cause.clone())),
             true,
             Some(&self.admission.lost),
-            before_stop,
+            |id| before_stop(id, cause),
         )
     }
 
@@ -55,14 +51,16 @@ impl Report {
     }
 
     pub fn source(&self, phase: crate::AktorPhase) -> crate::AktorFailureSource<()> {
-        crate::AktorFailureSource::actor((), self.name.clone(), self.kind, phase)
+        self.owner.source(phase)
     }
 
     pub fn failed(&mut self, failure: ErTree<crate::AktorFailureSource<()>>) -> crate::Delivery {
         let crate::AktorFailureSource::Actor { phase, .. } = &failure.top else {
-            return self
-                .kill
-                .record_failure(AktorFailureInput::from_tree(failure), false, |_| {});
+            return self.owner.kill.record_failure(
+                AktorFailureInput::from_tree(failure),
+                false,
+                |_| {},
+            );
         };
         self.failed = true;
         let cause = matches!(
@@ -73,7 +71,8 @@ impl Report {
                 | crate::AktorPhase::Background
         )
         .then_some(&self.admission.lost);
-        self.kill
+        self.owner
+            .kill
             .record_loss(AktorFailureInput::from_tree(failure), false, cause, |_| {})
     }
 
@@ -151,13 +150,10 @@ impl Report {
         self.capture(crate::AktorPhase::Drop, || drop(value));
     }
 
-    pub fn cut(&mut self) {
+    pub fn cut(&mut self, phase: crate::AktorPhase) {
         if !self.cut {
             self.cut = true;
-            let receipt = self.failed(er_new!(
-                self.source(crate::AktorPhase::Runner),
-                SHUTDOWN_CUT
-            ));
+            let receipt = self.failed(er_new!(self.source(phase), SHUTDOWN_CUT));
             self.first_failure.get_or_insert(receipt);
         }
     }
@@ -178,19 +174,18 @@ impl Report {
         };
 
         if let Some(failure) = loss {
-            self.kill.fail(failure);
+            self.owner.kill.fail(failure);
         }
 
         // A user's destructor can block. Run it on the actor before telling the group we're done.
         if let Some(payload) = self.panic.take() {
             crate::group::shutdown::drop_panic(
                 payload,
-                &self.kill,
+                &self.owner.kill,
                 self.source(crate::AktorPhase::Drop),
             );
         }
 
-        // The group can finish before this owner does.
         let _ = served.send(outcome);
     }
 }

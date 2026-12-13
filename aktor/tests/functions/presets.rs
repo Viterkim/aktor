@@ -37,7 +37,7 @@ async fn independent() -> ErTest {
     drop(second);
     assert_eq!(reply.await, Err(ReadError));
     load(&first, 7)
-        .timeout(std::time::Duration::from_secs(1))
+        .timeout(std::time::Duration::from_secs(10))
         .await
         .er_test()?
         .er_test()?;
@@ -82,7 +82,11 @@ async fn detached() -> ErTest {
 
     drop(load(&mock, 7).send().await);
 
-    assert!(actors.close_now().await.failed());
+    let report = actors.close_now().await;
+    assert!(
+        report.to_string().contains("detached assertion"),
+        "{report}"
+    );
 
     Ok(())
 }

@@ -4,7 +4,7 @@ mod latest;
 #[cfg(test)]
 mod tests;
 
-pub use crate::queue::latest::{LatestResults, LatestSender};
+pub use crate::queue::latest::{AktorLatestResults, AktorLatestSender};
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
 pub use call::call_async;
 #[cfg(not(all(feature = "remote", unix, not(target_family = "wasm"))))]
@@ -23,17 +23,16 @@ use core::{
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Nothing is sent just by constructing it.
-#[must_use = "await the request, or explicitly send or cast it"]
-pub struct Request<S, O> {
+#[must_use = "await the request, push it, send it or cast it"]
+pub struct AktorRequest<S, O> {
     state: RequestState<S, O>,
-    reply: Reply<O>,
+    reply: AktorReply<O>,
 }
 
 enum RequestState<S, O> {
     Fresh {
         sender: Arc<crate::queue::HandleInner<Message<S>>>,
-        operation: crate::operation::Operation,
+        operation: crate::operation::AktorOperation,
         packet: Arc<dyn Prepared<S, O>>,
     },
     Active(Submission<Message<S>>),
@@ -42,9 +41,8 @@ enum RequestState<S, O> {
 trait Prepared<S, O>: Job<S> + Answer<O> {}
 impl<S, O, P: Job<S> + Answer<O>> Prepared<S, O> for P {}
 
-/// A reply to await later. Only handles keep the actor alive.
 #[must_use = "await the reply to receive the operation's result"]
-pub struct Reply<O> {
+pub struct AktorReply<O> {
     admission: Arc<crate::queue::Admission>,
     answer: Option<Arc<dyn Answer<O>>>,
     status: crate::turn::ReplyStatus,
@@ -52,13 +50,13 @@ pub struct Reply<O> {
 }
 
 trait Answer<O>: Send + Sync {
-    fn try_take(&self) -> Option<Result<O, crate::queue::CallLoss>>;
-    fn poll(&self, context: &mut Context<'_>) -> Poll<Result<O, crate::queue::CallLoss>>;
+    fn try_take(&self) -> Option<Result<O, CallLoss>>;
+    fn poll(&self, context: &mut Context<'_>) -> Poll<Result<O, CallLoss>>;
     fn abandon(&self);
 }
 
 pub(crate) struct Message<S> {
-    pub operation: crate::operation::Operation,
+    pub operation: crate::operation::AktorOperation,
     job: Arc<dyn Job<S>>,
     finished: bool,
     reply: bool,
@@ -69,13 +67,14 @@ trait Job<S>: Send + Sync {
         &'a self,
         state: &'a mut S,
         hooks: &'a mut crate::operation::hooks::CallHooks<S>,
-        operation: crate::operation::Operation,
+        operation: crate::operation::AktorOperation,
         reply: bool,
     ) -> LocalFuture<'a, ()>;
     fn close(&self, reply: bool);
 }
 
 struct Packet<F, I, O> {
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     admission: Option<Arc<crate::queue::Admission>>,
     data: Mutex<Data<F, I, O>>,
 }
@@ -85,9 +84,14 @@ struct Data<F, I, O> {
     completion: Completion<O>,
 }
 
+#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+type CallLoss = crate::queue::CallLoss;
+#[cfg(not(all(feature = "remote", unix, not(target_family = "wasm"))))]
+type CallLoss = ();
+
 enum Completion<O> {
     Waiting(Option<Waker>),
-    Ready(Result<O, crate::queue::CallLoss>),
+    Ready(Result<O, CallLoss>),
     Abandoned,
     Consumed,
 }

@@ -3,7 +3,6 @@ use er::*;
 use std::borrow::Cow;
 
 const MIN_SIZE: usize = 2048;
-// Transport enums use small variant tags. 255 marks a compressed envelope.
 const COMPRESSED: u8 = 255;
 // LZ4 can expand a payload 255 times before the message decoder even sees it.
 const MAX_RATIO: usize = 32;
@@ -90,7 +89,6 @@ pub fn decode(bytes: &[u8], limit: usize) -> ErResult<Cow<'_, [u8]>, DecodePacke
 }
 
 fn compressible(frame: &Frame<'_>) -> bool {
-    // Look for repeated words and byte pairs before paying for LZ4.
     let mut words = [0u8; 256];
     let mut following = [0u8; 256];
     let mut repeats = 0;

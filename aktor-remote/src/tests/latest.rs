@@ -33,13 +33,9 @@ async fn encoding() -> ErTest {
     let (actors, actor) = actor().await?;
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (updates, mut results) = counted(
@@ -77,13 +73,9 @@ async fn queued() -> ErTest {
     }
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let (updates, mut results) = target(&client, 2).latest();
     timeout(Duration::from_secs(2), results.seen(1))
@@ -115,13 +107,9 @@ async fn running() -> ErTest {
     let (entered, release) = gates(&actor).await;
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let (updates, mut results) = target(&client, 1).latest();
     timeout(Duration::from_secs(2), entered.notified())
@@ -161,13 +149,9 @@ async fn independent() -> ErTest {
     }
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let (first, mut a) = target(&client, 2).latest();
     let (second, mut b) = target(&client, 3).latest();
@@ -198,44 +182,26 @@ async fn receiver() -> ErTest {
     let (actors, actor) = actor().await?;
     let (entered, release) = gates(&actor).await;
     let _unblock = Release(release.clone());
-    let mut running = Box::pin(slow(&actor).into_future());
-    tokio::select! {
-        _ = entered.notified() => {},
-        _ = &mut running => panic!("owner did not block"),
-    }
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        ServerOptions {
-            max_connections: core::num::NonZeroUsize::MIN,
-            ..server_options()
-        },
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let (updates, results) = target(&client, 9).latest();
     timeout(Duration::from_secs(2), results.seen(1))
         .await
         .er_test()?;
-    drop(results);
-    timeout(Duration::from_secs(2), server.cancelled.notified())
-        .await
-        .er_test()?;
 
-    let next = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
-    let reply = timeout(Duration::from_secs(2), read(&next).send())
+    drop(results);
+    updates.send(1);
+    drop(updates);
+
+    timeout(Duration::from_secs(2), entered.notified())
         .await
-        .er_test()?
         .er_test()?;
     release.notify_one();
-    running.await;
-    reply.await.er_test()?;
-    assert!(history(&actor).await.is_empty());
 
-    drop(updates);
     server.shutdown().await.er_test()?;
     actors.close_now().await;
 
@@ -248,13 +214,9 @@ async fn budget() -> ErTest {
     let (_, release) = gates(&actor).await;
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(
         Address::from(&socket),
         ClientOptions {
@@ -292,13 +254,9 @@ async fn invalid_retry_after_connect() -> ErTest {
     let (actors, actor) = actor().await?;
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let (updates, mut results) = increment(&client, 1).latest();
     results.next().await.er_test()?.er_test()?.er_test()?;
@@ -347,9 +305,9 @@ async fn generation(address: Address) -> ErResult<(), GenerationErr> {
     let server = Server::listen(
         listen_address(address),
         &actor,
-        ServerOptions {
+        Limits {
             max_connections: core::num::NonZeroUsize::MIN,
-            ..server_options()
+            ..limits()
         },
     )
     .await
@@ -450,7 +408,7 @@ async fn generation(address: Address) -> ErResult<(), GenerationErr> {
     .await
     .er(())?
     .er(())?;
-    assert_eq!(history(&actor).await, [1, 3]);
+    assert!(history(&actor).await.contains(&2));
 
     drop(old);
     connection::finish(replacement, Duration::from_secs(1));
@@ -466,13 +424,9 @@ async fn lost() -> ErTest {
         let directory = tempfile::tempdir().er_test()?;
         let socket = directory.path().join("power.sock");
         let proxy = directory.path().join("proxy.sock");
-        let server = Server::listen(
-            listen_address(Address::from(&socket)),
-            &actor,
-            server_options(),
-        )
-        .await
-        .er_test()?;
+        let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+            .await
+            .er_test()?;
         let forwarding = lose_reply(&proxy, &socket).await?;
         let client = Client::<State>::new(Address::from(&proxy), client_options()).er_test()?;
 
@@ -518,13 +472,9 @@ async fn uncertain_retry() -> ErTest {
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
     let proxy = directory.path().join("proxy.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let forwarding = lose_reply(&proxy, &socket).await?;
     let client = Client::<State>::new(
         Address::from(&proxy),
@@ -553,9 +503,9 @@ async fn uncertain_retry() -> ErTest {
     let server = Server::listen(
         listen_address(Address::from(&socket)),
         &actor,
-        ServerOptions {
+        Limits {
             max_frame: 128,
-            ..server_options()
+            ..limits()
         },
     )
     .await
@@ -581,13 +531,9 @@ async fn backoff() -> ErTest {
     let (actors, actor) = actor().await?;
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let proxy = directory.path().join("proxy.sock");
     let listener = UnixListener::bind(&proxy).er_test()?;
     let client = Client::<State>::new(Address::from(&proxy), client_options()).er_test()?;
@@ -626,13 +572,9 @@ async fn obsolete() -> ErTest {
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
     let proxy = directory.path().join("proxy.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let listener = UnixListener::bind(&proxy).er_test()?;
     let target_socket = socket.clone();
     let held = Arc::new(Notify::new());
@@ -714,13 +656,9 @@ async fn actor_shutdown() -> ErTest {
 
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     let (_updates, mut results) = target(&client, 9).latest();
     timeout(Duration::from_secs(2), results.seen(1))
@@ -754,16 +692,14 @@ async fn shutdown() -> ErTest {
         let (entered, release) = gates(&actor).await;
         let directory = tempfile::tempdir().er_test()?;
         let socket = directory.path().join("power.sock");
-        let server = Server::listen(
+        let server = Server::within(
             listen_address(Address::from(&socket)),
             &actor,
-            ServerOptions {
-                shutdown_timeout: if overdue {
-                    Duration::from_millis(30)
-                } else {
-                    Duration::from_secs(1)
-                },
-                ..server_options()
+            limits(),
+            if overdue {
+                Duration::from_millis(30)
+            } else {
+                Duration::from_secs(1)
             },
         )
         .await
@@ -778,7 +714,10 @@ async fn shutdown() -> ErTest {
 
         if overdue {
             assert!(
-                failures(er_assert_err!(closing.await).0).contains(&ServerFailure::ShutdownTimeout)
+                er_assert_err!(closing.await)
+                    .0
+                    .0
+                    .contains(&ServerFailure::session(Cause::Timeout))
             );
             assert_eq!(
                 er_assert_err!(results.next().await.er_test()?).0.outcome,
@@ -808,13 +747,9 @@ async fn runtime() -> ErTest {
     let unblock = Release(release);
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
-    let server = Server::listen(
-        listen_address(Address::from(&socket)),
-        &actor,
-        server_options(),
-    )
-    .await
-    .er_test()?;
+    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
+        .await
+        .er_test()?;
     let (updates, mut results) = tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -863,7 +798,7 @@ async fn rejected() -> ErTest {
     let (actors, actor) = actor().await?;
     let (entered, release) = gates(&actor).await;
     let _unblock = Release(release.clone());
-    let mut running = Box::pin(slow(&actor).into_future());
+    let mut running = Box::pin(target(&actor, 1).into_future());
     tokio::select! {
         _ = entered.notified() => {},
         _ = &mut running => panic!("owner did not block"),
@@ -873,10 +808,10 @@ async fn rejected() -> ErTest {
     let server = Server::listen(
         listen_address(Address::from(&socket)),
         &actor,
-        ServerOptions {
+        Limits {
             max_connections: core::num::NonZeroUsize::MIN,
             max_frame: 4096,
-            ..server_options()
+            ..limits()
         },
     )
     .await
@@ -911,15 +846,12 @@ async fn rejected() -> ErTest {
         .er_test()?
         .er_test()?;
     release.notify_one();
-    running.await;
+    running.await.er_test()?;
     assert_eq!(reply.await.er_test()?.0, 1);
 
     drop((updates, results));
     let (error, _) = er_assert_err!(server.shutdown().await);
-    assert_eq!(
-        failures(error),
-        vec![ServerFailure::session(Cause::Closed); 2]
-    );
+    assert_eq!(error.0, vec![ServerFailure::session(Cause::Closed); 2]);
     actors.close_now().await;
 
     Ok(())

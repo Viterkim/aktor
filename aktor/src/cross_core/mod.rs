@@ -14,9 +14,10 @@ pub(crate) use impls::RunErr;
     target_feature = "atomics"
 ))]
 pub(crate) use impls::browser_channel;
-pub use impls::channel;
+#[cfg(any(feature = "embassy_cross_core", test))]
+pub(crate) use impls::channel;
 pub(crate) use impls::closed_channel;
-pub use latest::{LatestResults, LatestSender};
+pub use latest::{AktorCrossCoreLatestResults, AktorCrossCoreLatestSender};
 pub use request::{RequestCast, RequestSend};
 
 #[cfg(all(
@@ -25,7 +26,11 @@ pub use request::{RequestCast, RequestSend};
     target_feature = "atomics"
 ))]
 use crate::threads::lock::Mutex;
-use crate::{local::hooks::CallHooks, message::LocalFuture, operation::Operation};
+use crate::{
+    local::{Calls, hooks::CallHooks},
+    message::LocalFuture,
+    operation::AktorOperation,
+};
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, string::String, vec::Vec};
 use core::{cell::RefCell, marker::PhantomData, task::Waker};
 #[cfg(not(all(
@@ -36,6 +41,7 @@ use core::{cell::RefCell, marker::PhantomData, task::Waker};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use er::*;
 use event::{Event, Listener};
+use portable_atomic::{AtomicBool, Ordering};
 use portable_atomic_util::{Arc, Weak};
 
 #[cfg(not(all(
@@ -51,8 +57,7 @@ type Lock<T> = Mutex<CriticalSectionRawMutex, RefCell<T>>;
 ))]
 type Lock<T> = Mutex<RefCell<T>>;
 
-/// Callers can transfer this handle. State and operation futures stay on the owner.
-pub struct Handle<S, Role = (), Member = crate::ActorId> {
+pub struct AktorCrossCore<S, Role = (), Member = crate::ActorId> {
     membership: Member,
     inner: Arc<Inner<S>>,
     role: PhantomData<fn() -> Role>,
@@ -67,56 +72,7 @@ pub struct WeakHandle<S, Role = (), Member = crate::ActorId> {
 pub(crate) struct Control<S> {
     inner: Arc<Inner<S>>,
 }
-impl<S> Clone for Control<S> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-impl<S> Control<S> {
-    pub(crate) fn shutdown(&self) {
-        self.inner.close();
-    }
 
-    pub(crate) fn cancel_calls(&self) {
-        self.inner.cancel_calls();
-    }
-
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_os = "unknown",
-        target_feature = "atomics"
-    ))]
-    pub(crate) fn completion(&self) -> Completion {
-        Completion {
-            status: self.inner.status.clone(),
-        }
-    }
-
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_os = "unknown",
-        target_feature = "atomics"
-    ))]
-    pub(crate) fn finish_failed(&self, failure: ErTree<RunErr>, delivery: crate::Delivery) {
-        let failure = failure.into();
-
-        // Teardown panics are already recorded, don't unwind before the page monitor retires.
-        #[cfg(feature = "std")]
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.inner.teardown(Err(failure), Some(delivery))
-        })) {
-            crate::panic::dispose_with(payload, |nested| self.inner.status.secondary(nested));
-        }
-        #[cfg(not(feature = "std"))]
-        self.inner.teardown(Err(failure), Some(delivery));
-    }
-}
-
-/// The host runs this end of a cross core mailbox.
 pub struct Owner<S> {
     pub hooks: CallHooks<S>,
     inner: Arc<Inner<S>>,
@@ -137,24 +93,23 @@ pub enum OwnerError {
 type OwnerFailure = crate::report::Stored<impls::RunErr>;
 
 #[derive(Clone)]
-/// The result of a cross core owner finishing.
 pub struct Completion {
     status: Arc<Status>,
 }
 
-#[must_use = "await the request, or explicitly send or cast it"]
-pub struct Request<'a, S, I, O, Role = ()> {
+#[must_use = "await the request, push it, send it or cast it"]
+pub struct AktorCrossCoreRequest<'a, S, I, O, Role = ()> {
     inner: &'a Inner<S>,
     role: PhantomData<fn() -> Role>,
-    operation: Operation,
+    operation: AktorOperation,
     pending: Option<Box<request::Call<S, I, O>>>,
-    reply: Option<Reply<O>>,
+    reply: Option<AktorCrossCoreReply<O>>,
     changed: Option<Listener>,
     submitted: bool,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
-pub struct Reply<O> {
+pub struct AktorCrossCoreReply<O> {
     closed: Option<Listener>,
     answer: Arc<Answer<O>>,
     taken: bool,
@@ -164,7 +119,7 @@ struct Inner<S> {
     #[cfg(aktor_host_producer)]
     producer: core::num::NonZeroU128,
     queue: Lock<Queue<S>>,
-    capacity: usize,
+    completed: AtomicBool,
     space: Arc<Event>,
     status: Arc<Status>,
 }
@@ -174,8 +129,16 @@ struct Queue<S> {
     open: bool,
     cancelled: bool,
     handles: usize,
-    ordinary: VecDeque<Message<S>>,
-    services: crate::local::services::Services<Message<S>>,
+    grace: Option<core::time::Duration>,
+    stuck: Option<crate::report::Stuck>,
+    #[cfg(all(
+        feature = "wasm_threads",
+        target_family = "wasm",
+        target_feature = "atomics"
+    ))]
+    thread: Option<(String, crate::AktorKillSwitch)>,
+    ordinary: Calls<Message<S>>,
+    services: VecDeque<Message<S>>,
 }
 
 #[derive(Clone)]
@@ -217,24 +180,20 @@ struct State {
 #[derive(Clone)]
 enum Activity {
     Phase(crate::AktorPhase),
-    Call(Operation),
+    Call(AktorOperation),
 }
 
 struct Message<S> {
-    operation: Operation,
+    operation: AktorOperation,
     job: Box<dyn Job<S>>,
 }
 
 trait Job<S>: Send {
-    fn service_id(&self) -> Option<usize> {
-        None
-    }
-
     fn run<'a>(
         &'a mut self,
         state: &'a mut S,
         hooks: &'a mut CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) -> LocalFuture<'a, ()>;
 }
 
@@ -262,12 +221,12 @@ enum Work<S> {
     Interval(usize),
 }
 
-impl<S, Role, Member> Handle<S, Role, Member> {
-    fn with_membership<T>(&self, membership: T) -> Handle<S, Role, T> {
+impl<S, Role, Member> AktorCrossCore<S, Role, Member> {
+    fn with_membership<T>(&self, membership: T) -> AktorCrossCore<S, Role, T> {
         self.inner
             .queue
             .lock(|queue| queue.borrow_mut().handles += 1);
-        Handle {
+        AktorCrossCore {
             inner: self.inner.clone(),
             membership,
             role: PhantomData,

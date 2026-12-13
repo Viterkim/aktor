@@ -29,5 +29,6 @@ pub struct Function {
     pub visibility: syn::Visibility,
     pub signature: Signature,
     pub body: Group,
+    pub state: State,
     pub inputs: Vec<Argument>,
 }

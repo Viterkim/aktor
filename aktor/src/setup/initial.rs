@@ -1,30 +1,17 @@
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 use super::arguments::CallStart;
 use super::arguments::LocalStart;
-use crate::AktorStartReason;
+use crate::{AktorReady, AktorStartReason};
 use alloc::string::String;
 use core::convert::Infallible;
 use er::*;
 
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 mod native;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
-pub use native::opened;
 
-/// Wraps an actor's start function, with or without an error or opened value.
 pub struct AktorStart<F, Args = ()>(pub(crate) F, core::marker::PhantomData<fn(Args)>);
 
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
-pub struct OpenedInit<F, Args>(pub(super) F, core::marker::PhantomData<fn(Args)>);
+pub struct OpenedInit<F, Args>(pub F, core::marker::PhantomData<fn(Args)>);
 
 pub struct ReadyInit<F>(pub F);
 
@@ -32,36 +19,19 @@ type ReadyResult<S> = Result<S, (Infallible, String)>;
 
 #[allow(non_snake_case)]
 impl<F> AktorStart<F> {
-    /// Open the actor state and move its other value back to the startup caller.
-    #[cfg(all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ))]
-    pub fn Opened<Args, S, R, Fut>(
-        start: F,
-    ) -> OpenedInit<impl FnOnce(Args) -> ReadyState<Fut>, Args>
+    /// Return [`AktorReady`] to send a value back to whoever started the actor.
+    pub fn Opened<Args, S, R>(start: F) -> OpenedInit<ReadyInit<F>, Args>
     where
-        F: CallStart<Args, Future = Fut>,
-        Fut: Future<Output = (S, R)>,
+        F: LocalStart<Args, Output = AktorReady<S, R>>,
     {
-        OpenedInit(
-            move |args| ReadyState {
-                future: start.call(args),
-            },
-            core::marker::PhantomData,
-        )
+        OpenedInit(ReadyInit(start), core::marker::PhantomData)
     }
 
-    #[cfg(all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ))]
-    pub fn TryOpened<Args, S, R, X, Fut>(start: F) -> OpenedInit<impl FnOnce(Args) -> Fut, Args>
+    pub fn TryOpened<Args, S, R, X>(start: F) -> OpenedInit<F, Args>
     where
-        F: CallStart<Args, Future = Fut>,
-        Fut: Future<Output = Result<(S, R), X>>,
+        F: LocalStart<Args, Output = Result<AktorReady<S, R>, X>>,
     {
-        OpenedInit(move |args| start.call(args), core::marker::PhantomData)
+        OpenedInit(start, core::marker::PhantomData)
     }
 
     pub fn Try<Args>(start: F) -> AktorStart<F, Args>
@@ -118,11 +88,10 @@ impl<F: core::future::Future> core::future::Future for ReadyState<F> {
     }
 }
 
-/// Which actor in a setup tuple returned its initializer error, in the same order as the handles.
 #[derive(Debug)]
 pub enum AktorBranch<
     A,
-    B,
+    B = Infallible,
     C = Infallible,
     D = Infallible,
     E = Infallible,

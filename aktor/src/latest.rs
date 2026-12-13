@@ -1,20 +1,18 @@
-use crate::operation::Operation;
+use crate::operation::AktorOperation;
 use core::ops::AsyncFnOnce;
 
-/// Opens a latest session for an `#[aktor(latest)]` function.
 #[diagnostic::on_unimplemented(
     message = "`latest` needs `#[aktor(latest)]` on this function",
     label = "this function wasn't marked `latest`",
-    note = "in a generic helper that forwards a `Call`, add `L: aktor::latest::Factory<T, I>` to the helper instead"
+    note = "in a generic helper that forwards an `AktorCall`, add `L: aktor::latest::Factory<T, I>` to the helper instead"
 )]
 pub trait Factory<T, I> {
     type Sender: SendLatest<I>;
     type Results;
 
-    fn create(self, target: T, operation: Operation) -> (Self::Sender, Self::Results);
+    fn create(self, target: T, operation: AktorOperation) -> (Self::Sender, Self::Results);
 }
 
-// Placeholder factory for unmarked functions so .latest() shows Factory's error.
 #[doc(hidden)]
 pub struct AddAktorLatest;
 
@@ -31,7 +29,7 @@ pub trait Marked {}
     target_os = "unknown"
 ))]
 #[doc(hidden)]
-pub type DefaultSender<I> = crate::worker::LatestSender<I>;
+pub type DefaultSender<I> = crate::worker::AktorWorkerLatestSender<I>;
 
 #[cfg(all(
     not(all(
@@ -42,7 +40,7 @@ pub type DefaultSender<I> = crate::worker::LatestSender<I>;
     any(aktor_dedicated, feature = "bevy")
 ))]
 #[doc(hidden)]
-pub type DefaultSender<I> = crate::queue::latest::LatestSender<I>;
+pub type DefaultSender<I> = crate::queue::latest::AktorLatestSender<I>;
 
 #[cfg(all(
     not(all(
@@ -54,7 +52,7 @@ pub type DefaultSender<I> = crate::queue::latest::LatestSender<I>;
     feature = "local"
 ))]
 #[doc(hidden)]
-pub type DefaultSender<I> = crate::local::LatestSender<I>;
+pub type DefaultSender<I> = crate::local::AktorLocalLatestSender<I>;
 
 #[cfg(all(
     not(all(
@@ -68,7 +66,6 @@ pub type DefaultSender<I> = crate::local::LatestSender<I>;
 #[doc(hidden)]
 pub type DefaultSender<I> = core::marker::PhantomData<I>;
 
-/// Update one ongoing operation.
 pub trait SendLatest<I> {
     fn send(&self, input: I);
 }
@@ -93,9 +90,9 @@ macro_rules! installed_sender {
 }
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
-installed_sender!(crate::queue::latest::LatestSender<I>);
+installed_sender!(crate::queue::latest::AktorLatestSender<I>);
 #[cfg(feature = "local")]
-installed_sender!(crate::local::LatestSender<I>);
+installed_sender!(crate::local::AktorLocalLatestSender<I>);
 #[cfg(any(
     feature = "embassy_cross_core",
     all(
@@ -104,20 +101,19 @@ installed_sender!(crate::local::LatestSender<I>);
         target_feature = "atomics"
     )
 ))]
-installed_sender!(crate::cross_core::LatestSender<I>);
+installed_sender!(crate::cross_core::AktorCrossCoreLatestSender<I>);
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
     target_os = "unknown"
 ))]
-installed_sender!(crate::worker::LatestSender<I>);
+installed_sender!(crate::worker::AktorWorkerLatestSender<I>);
 
-/// Open a session with a custom operation on actor state.
 pub trait Session<S, I, O, Role = (), Codec = crate::dispatch::DataCodec> {
     type Sender: SendLatest<I>;
     type Results;
 
-    fn session<F>(self, operation: Operation, function: F) -> (Self::Sender, Self::Results)
+    fn session<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static;
 }
@@ -129,7 +125,7 @@ pub trait TypedSession<S, I, O, Lease, Role = (), Codec = crate::dispatch::DataC
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         factory: fn(Lease, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)
@@ -138,9 +134,8 @@ pub trait TypedSession<S, I, O, Lease, Role = (), Codec = crate::dispatch::DataC
         Fut: core::future::Future<Output = (Lease, O)>;
 }
 
-/// A worker opens a session by operation name. The page has no local function to pass.
 pub trait WorkerSession<S, I, O, Role, Codec> {
     type Sender: SendLatest<I>;
     type Results;
-    fn open_session(self, operation: Operation) -> (Self::Sender, Self::Results);
+    fn open_session(self, operation: AktorOperation) -> (Self::Sender, Self::Results);
 }

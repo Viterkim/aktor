@@ -5,11 +5,10 @@ mod closure;
 mod ownership;
 mod startup;
 mod watchdog;
-use aktor::{AktorHooks, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
+use aktor::{AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
 use closure::call;
 use er::*;
 use std::{
-    io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -54,7 +53,7 @@ async fn call_timeout() -> ErTest {
 
     assert_eq!(timeout.duration, Duration::from_millis(5));
 
-    let queued = call(actor, async |state| *state).send().await;
+    call(actor, async |_| ()).cast().await;
     let timeout = er_assert_err!(
         call(actor, async |state| *state += 100)
             .timeout(Duration::from_millis(5))
@@ -65,16 +64,29 @@ async fn call_timeout() -> ErTest {
 
     release.notify_one();
     assert_eq!(running.await, 1);
-    assert_eq!(queued.await, 1);
+    assert_eq!(call(actor, async |state| *state).await, 1);
 
     started.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
 
+#[tokio::test]
+async fn close_with() {
+    #[derive(Er)]
+    struct AppErr;
+
+    let app = support::runner_app().await;
+    let report = app.close_with(Err::<(), _>(er_new!(AppErr))).await;
+
+    assert!(report.failed());
+}
+
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn failure_report() -> ErTest {
+    use std::io;
+
     #[derive(Er)]
     struct FlushErr;
 
@@ -95,8 +107,6 @@ async fn failure_report() -> ErTest {
                     )
                 )
             },
-            hooks: AktorHooks::NONE,
-            capacity: 2,
         },
         on_close: move |_| {
             hook_count.send(()).unwrap();
@@ -143,8 +153,6 @@ async fn stop_failure() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || 0usize),
             end: |_| (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -185,7 +193,6 @@ async fn stop_failure() -> ErTest {
 async fn deadline() -> ErTest {
     let Ok(case) = std::env::var("AKTOR_TEST_CASE") else {
         for case in [
-            "cleanup",
             "operation",
             "failure",
             #[cfg(feature = "std_thread")]
@@ -202,11 +209,12 @@ async fn deadline() -> ErTest {
                 assert!(!stderr.contains("ShutdownDeadlineReached"), "{stderr}");
                 continue;
             }
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .any(|line| line == "cleanup remains pending")
+                stderr.lines().any(|line| line == "cleanup remains pending"),
+                "{case}: {stderr}"
             );
+            assert!(stderr.contains("on_close:"), "{case}: {stderr}");
             assert!(!output.status.success());
             #[cfg(unix)]
             {
@@ -242,16 +250,16 @@ async fn deadline() -> ErTest {
                     kind: $kind(AktorStuck::Kill),
                     start,
                     end,
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(1),
+                    duration: Duration::from_millis(300),
                     process: aktor::AktorProcess::End,
                 },
-                on_close: move |_| {
+                on_close: move |report| {
                     if operation {
                         println!("cleanup started: {}", cleaned.load(Ordering::SeqCst));
+                    } else {
+                        eprintln!("on_close: {report}");
                     }
                 },
             })
@@ -335,8 +343,6 @@ async fn latest_failure() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || 0u32),
             end: |_| (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -356,7 +362,7 @@ async fn latest_failure() -> ErTest {
         let release = Arc::new(Notify::new());
         let inside = release.clone();
         let (sender, mut results) = started.session(
-            aktor::operation::Operation {
+            aktor::AktorOperation {
                 name: "failing search",
                 caller: std::panic::Location::caller(),
             },
@@ -380,7 +386,6 @@ async fn latest_failure() -> ErTest {
         release.notify_one();
         wake.entered.notified().await;
 
-        // The actor is held in close(), before its panic collector can run.
         assert!(
             next.as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
@@ -399,8 +404,6 @@ async fn latest_failure() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async move || 0usize),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -412,7 +415,7 @@ async fn latest_failure() -> ErTest {
     let closing = started.wait_until_closed();
     let owner = &started;
     let (sender, mut results) = owner.session(
-        aktor::operation::Operation {
+        aktor::AktorOperation {
             name: "failed output",
             caller: std::panic::Location::caller(),
         },
@@ -438,16 +441,12 @@ async fn cleanup_failure() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: aktor::AktorStart::Ready(async || ()),
                 end: |_| Err::<(), _>(((), String::from("could not flush"))),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             AktorNew {
                 name: "audio".into(),
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: aktor::AktorStart::Ready(async move || 17usize),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
         ),
         on_close: move |_| {

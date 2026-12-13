@@ -1,1 +1,3 @@
 An actor on another thread needs Send + 'static arguments and results.
+input(counter, Rc::new(1)).await;
+output(counter).await;

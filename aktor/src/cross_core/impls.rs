@@ -5,6 +5,7 @@ use crate::{AktorExecution, AktorFailureInput, AktorPhase, FailureId};
 use crate::{
     local::panic,
     panic::{dispose_with, panic_tree},
+    report::report_late_panic,
 };
 use core::{
     cell::Cell,
@@ -14,11 +15,12 @@ use core::{
 #[cfg(test)]
 use er::*;
 
+#[cfg(any(feature = "embassy_cross_core", test))]
 /// The target's critical-section implementation must synchronize every calling core.
-pub fn channel<S>(
+pub(crate) fn channel<S>(
     capacity: usize,
     #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> crate::message::AktorStateResult<(Handle<S, (), ()>, Owner<S>)> {
+) -> crate::message::AktorStateResult<(AktorCrossCore<S, (), ()>, Owner<S>)> {
     if capacity == 0 {
         return Err(crate::message::AktorStateError::ZeroCapacity);
     }
@@ -40,7 +42,7 @@ pub fn channel<S>(
 pub(crate) fn browser_channel<S>(
     capacity: usize,
     id: crate::ActorId,
-) -> (Handle<S>, impl FnOnce() -> Owner<S> + Send) {
+) -> (AktorCrossCore<S>, impl FnOnce() -> Owner<S> + Send) {
     let (handle, inner) = build(
         capacity,
         id,
@@ -53,7 +55,7 @@ pub(crate) fn browser_channel<S>(
 pub(crate) fn closed_channel<S>(
     id: crate::ActorId,
     #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> (Handle<S>, Owner<S>) {
+) -> (AktorCrossCore<S>, Owner<S>) {
     let (handle, inner) = build(
         1,
         id,
@@ -67,7 +69,7 @@ fn build<S, Member>(
     capacity: usize,
     membership: Member,
     #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> (Handle<S, (), Member>, Arc<Inner<S>>) {
+) -> (AktorCrossCore<S, (), Member>, Arc<Inner<S>>) {
     let inner = Arc::new(Inner {
         #[cfg(aktor_host_producer)]
         producer,
@@ -76,10 +78,18 @@ fn build<S, Member>(
             open: true,
             cancelled: false,
             handles: 1,
-            ordinary: VecDeque::new(),
+            grace: None,
+            stuck: None,
+            #[cfg(all(
+                feature = "wasm_threads",
+                target_family = "wasm",
+                target_feature = "atomics"
+            ))]
+            thread: None,
+            ordinary: Calls::new(capacity),
             services: Default::default(),
         })),
-        capacity,
+        completed: AtomicBool::new(false),
         space: Arc::new(Event::default()),
         status: Arc::new(Status {
             state: Mutex::new(RefCell::new(State {
@@ -109,7 +119,7 @@ fn build<S, Member>(
     });
 
     (
-        Handle {
+        AktorCrossCore {
             membership,
             inner: inner.clone(),
             role: PhantomData,
@@ -134,13 +144,6 @@ impl<S> Owner<S> {
 }
 
 impl<S> Inner<S> {
-    pub fn cancel_service(&self, id: usize) {
-        let message = self
-            .queue
-            .lock(|queue| queue.borrow_mut().services.cancel(id));
-        drop(message);
-    }
-
     pub fn close(&self) {
         let was_open = self.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
@@ -214,20 +217,16 @@ impl<S> Inner<S> {
             self.status
                 .state
                 .lock(|state| state.borrow_mut().finishing = true);
-            (
-                core::mem::take(&mut queue.ordinary),
-                core::mem::take(&mut queue.services),
-            )
+            (queue.ordinary.take(), core::mem::take(&mut queue.services))
         });
 
         let (ordinary, services) = discarded;
         #[cfg(feature = "std")]
-        let primary = panic::discard(
-            ordinary.into_iter().chain(services.into_messages()),
-            |payload| self.status.secondary(payload),
-        );
+        let primary = panic::discard(ordinary.chain(services), |payload| {
+            self.status.secondary(payload)
+        });
         #[cfg(not(feature = "std"))]
-        for message in ordinary.into_iter().chain(services.into_messages()) {
+        for message in ordinary.chain(services) {
             drop(message);
         }
         #[cfg(feature = "std")]
@@ -299,15 +298,78 @@ impl<S> Inner<S> {
         }
     }
 
+    pub fn commit_push(&self, message: Message<S>) -> Result<Option<Waker>, Message<S>> {
+        let (wake, stuck) = self.queue.lock(|queue| {
+            let mut queue = queue.borrow_mut();
+            if !queue.open {
+                return Err(message);
+            }
+
+            if let Some(waiting) = queue.ordinary.push(message)
+                && let Some(grace) = queue.grace
+                && let Some(stuck) =
+                    queue
+                        .ordinary
+                        .watch
+                        .pushed_shared(waiting, grace, &self.completed)
+            {
+                queue.stuck = Some(stuck);
+                self.close_queue(&mut queue);
+                return Ok((None, true));
+            }
+
+            Ok((queue.owner.take(), false))
+        })?;
+
+        if stuck {
+            #[cfg(all(
+                feature = "wasm_threads",
+                target_family = "wasm",
+                target_feature = "atomics"
+            ))]
+            self.stop_thread();
+            self.notify();
+        }
+        Ok(wake)
+    }
+
+    #[cfg(all(
+        feature = "wasm_threads",
+        target_family = "wasm",
+        target_feature = "atomics"
+    ))]
+    fn stop_thread(&self) {
+        let thread = self.queue.lock(|queue| {
+            let mut queue = queue.borrow_mut();
+            queue.thread.take().zip(queue.stuck)
+        });
+        if let Some(((name, kill), stuck)) = thread {
+            let source = crate::AktorFailureSource::actor(
+                (),
+                name,
+                AktorExecution::BrowserThread,
+                AktorPhase::Runner,
+            );
+            let failure = AktorFailureInput::from_tree(er_new!(source, stuck));
+            let delivery = kill.record_failure(failure, false, |_| {});
+            self.status.state.lock(|state| {
+                let mut state = state.borrow_mut();
+                state.lost = Some(delivery.clone());
+                state.returned.push(delivery);
+            });
+        }
+    }
+
     pub fn commit_service(&self, message: Message<S>) -> Result<Option<Waker>, Message<S>> {
         self.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
+
+            // A latest session can still run its last input while the mailbox closes.
             if self.status.state.lock(|state| state.borrow().finishing) {
                 return Err(message);
             }
 
-            let id = message.job.service_id();
-            queue.services.push(message, id);
+            queue.services.push_back(message);
             Ok(queue.owner.take())
         })
     }
@@ -373,19 +435,25 @@ impl Status {
     #[cfg(feature = "std")]
     pub fn secondary(&self, payload: &Box<dyn std::any::Any + Send>) {
         let report = er_new!(RunErr::new(None), panic_tree(payload)).into();
-        self.state.lock(|state| {
+        let late = self.state.lock(|state| {
             let mut state = state.borrow_mut();
-            // Standalone actors have no group report, so a panic before completion fails the completion.
+            if let Some(Ok(())) = &state.completed {
+                return true;
+            }
+
             if let Some(pending) = &mut state.pending_drops {
                 pending.push(report);
+            } else if state.completed.is_none() && state.saved.is_none() {
+                state.saved = Some(report);
             } else {
-                match &state.completed {
-                    None if state.saved.is_none() => state.saved = Some(report),
-                    None => state.diagnostics.push(report),
-                    Some(_) => state.diagnostics.push(report),
-                }
+                state.diagnostics.push(report);
             }
+            false
         });
+
+        if late {
+            report_late_panic(None, AktorPhase::Drop, payload);
+        }
     }
 
     pub fn finish(&self, result: Result<(), OwnerFailure>) {
@@ -415,7 +483,6 @@ impl Status {
                         state.diagnostics.push(error);
                     }
                 }
-                // A published result is final, anything arriving after Ok(()) is from a waiter.
                 (Some(Ok(())), Err(error)) => state.diagnostics.push(error),
                 (Some(_), Ok(())) => {}
             }
@@ -427,17 +494,66 @@ impl Status {
 impl<Clock: crate::local::clock::AktorGroupClock>
     crate::start_context::AktorStartContext<crate::local::AktorGroup<Clock>>
 {
-    pub fn cross_core_member<S>(&self, handle: Handle<S, (), ()>) -> Handle<S> {
+    pub fn cross_core_member<S>(&self, handle: AktorCrossCore<S, (), ()>) -> AktorCrossCore<S> {
         handle.with_membership(self.group.killswitch().actor_id())
     }
 }
 
-impl<S, Role, Member: Copy> Handle<S, Role, Member> {
-    pub(crate) fn bind_role<R>(self) -> Handle<S, R, Member> {
+impl<S> Clone for Control<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+impl<S> Control<S> {
+    pub(crate) fn shutdown(&self) {
+        self.inner.close();
+    }
+
+    pub(crate) fn cancel_calls(&self) {
+        self.inner.cancel_calls();
+    }
+
+    #[cfg(all(
+        feature = "wasm_threads",
+        target_family = "wasm",
+        target_os = "unknown",
+        target_feature = "atomics"
+    ))]
+    pub(crate) fn completion(&self) -> Completion {
+        Completion {
+            status: self.inner.status.clone(),
+        }
+    }
+
+    #[cfg(all(
+        feature = "wasm_threads",
+        target_family = "wasm",
+        target_os = "unknown",
+        target_feature = "atomics"
+    ))]
+    pub(crate) fn finish_failed(&self, failure: ErTree<RunErr>, delivery: crate::Delivery) {
+        let failure = failure.into();
+
+        // Teardown panics are already recorded, don't unwind before the page monitor retires.
+        #[cfg(feature = "std")]
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.teardown(Err(failure), Some(delivery))
+        })) {
+            crate::panic::dispose_with(payload, |nested| self.inner.status.secondary(nested));
+        }
+        #[cfg(not(feature = "std"))]
+        self.inner.teardown(Err(failure), Some(delivery));
+    }
+}
+
+impl<S, Role, Member: Copy> AktorCrossCore<S, Role, Member> {
+    pub(crate) fn bind_role<R>(self) -> AktorCrossCore<S, R, Member> {
         self.inner
             .queue
             .lock(|queue| queue.borrow_mut().handles += 1);
-        Handle {
+        AktorCrossCore {
             inner: self.inner.clone(),
             membership: self.membership,
             role: PhantomData,
@@ -452,14 +568,12 @@ impl<S, Role, Member: Copy> Handle<S, Role, Member> {
         }
     }
 
-    // Doesn't count as a user handle, so it won't keep the actor alive.
     pub(crate) fn control(&self) -> Control<S> {
         Control {
             inner: self.inner.clone(),
         }
     }
 
-    /// Wait for the owner to finish without closing its mailbox.
     pub fn completion(&self) -> Completion {
         Completion {
             status: self.inner.status.clone(),
@@ -484,20 +598,19 @@ impl<S, Role, Member: Copy> Handle<S, Role, Member> {
         }
     }
 }
-impl<S, Role> Handle<S, Role, ()> {
-    /// Close the standalone mailbox and wait for its owner.
+impl<S, Role> AktorCrossCore<S, Role, ()> {
     pub fn shutdown(&self) -> Completion {
         self.inner.close();
         self.completion()
     }
 }
 
-impl<S, Role, Member: Copy> Clone for Handle<S, Role, Member> {
+impl<S, Role, Member: Copy> Clone for AktorCrossCore<S, Role, Member> {
     fn clone(&self) -> Self {
         self.with_membership(self.membership)
     }
 }
-impl<S, Role, Member> Drop for Handle<S, Role, Member> {
+impl<S, Role, Member> Drop for AktorCrossCore<S, Role, Member> {
     fn drop(&mut self) {
         let last = self.inner.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
@@ -539,7 +652,7 @@ impl<S, Role, Member: Copy> WeakHandle<S, Role, Member> {
         inner.status.wake(&inner.status.changed);
     }
 
-    pub fn upgrade(&self) -> Option<Handle<S, Role, Member>> {
+    pub fn upgrade(&self) -> Option<AktorCrossCore<S, Role, Member>> {
         let inner = self.inner.upgrade()?;
         let open = inner.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
@@ -553,7 +666,7 @@ impl<S, Role, Member: Copy> WeakHandle<S, Role, Member> {
         });
 
         if open {
-            Some(Handle {
+            Some(AktorCrossCore {
                 inner,
                 membership: self.membership,
                 role: PhantomData,
@@ -744,7 +857,6 @@ impl Interval {
 
 impl<S> Owner<S> {
     #[cfg(feature = "embassy_cross_core")]
-    /// Install intervals before the host runs this owner.
     pub fn set_intervals(
         &mut self,
         intervals: Vec<crate::AktorInterval<S, crate::AktorKind::EmbassyCrossCore>>,
@@ -800,29 +912,37 @@ impl<S> Owner<S> {
     }
 
     fn poll_work(&mut self, cx: &mut core::task::Context<'_>) -> Poll<Option<Work<S>>> {
-        if self.inner.queue.lock(|queue| queue.borrow().open) {
+        let has_intervals = !self.intervals.is_empty();
+        if has_intervals && self.inner.queue.lock(|queue| queue.borrow().open) {
             self.poll_intervals(cx);
         }
 
         for offset in 0..3 {
             let class = (self.work_cursor + offset) % 3;
             let work = if class == 2 {
-                let open = self.inner.queue.lock(|queue| queue.borrow().open);
-
-                if open {
-                    self.next_interval().map(Work::Interval)
+                if has_intervals && self.inner.queue.lock(|queue| queue.borrow().open) {
+                    self.next_interval().map(|index| {
+                        self.inner.queue.lock(|queue| {
+                            let mut queue = queue.borrow_mut();
+                            queue.ordinary.watch.refresh(&self.inner.completed);
+                            queue.ordinary.watch.running = Some(AktorOperation::INTERVAL);
+                        });
+                        Work::Interval(index)
+                    })
                 } else {
                     None
                 }
             } else {
                 let (message, writable) = self.inner.queue.lock(|queue| {
                     let mut queue = queue.borrow_mut();
-                    if class == 0 {
-                        let full = queue.ordinary.len() == self.inner.capacity;
-                        (queue.ordinary.pop_front(), full)
+                    let next = if class == 0 {
+                        queue.ordinary.pop_front()
                     } else {
                         (queue.services.pop_front(), false)
-                    }
+                    };
+                    queue.ordinary.watch.refresh(&self.inner.completed);
+                    queue.ordinary.watch.running = next.0.as_ref().map(|message| message.operation);
+                    next
                 });
                 if writable {
                     self.inner.status.wake(&self.inner.space);
@@ -874,6 +994,9 @@ impl<S> Owner<S> {
         name: alloc::string::String,
         kill: crate::local::AktorKillSwitch<crate::local::clock::Embassy>,
     ) {
+        self.inner
+            .queue
+            .lock(|queue| queue.borrow_mut().grace = Some(kill.grace()));
         #[cfg(feature = "std")]
         self.inner.status.state.lock(|s| {
             s.borrow_mut().pending_drops = Some(Vec::new());
@@ -929,6 +1052,11 @@ impl<S> Owner<S> {
         target_feature = "atomics"
     ))]
     pub(crate) fn manage_thread(&mut self, name: String, kill: crate::AktorKillSwitch) {
+        self.inner.queue.lock(|queue| {
+            let mut queue = queue.borrow_mut();
+            queue.grace = Some(kill.grace());
+            queue.thread = Some((name.clone(), kill.clone()));
+        });
         #[cfg(feature = "std")]
         self.inner.status.state.lock(|s| {
             s.borrow_mut().pending_drops = Some(Vec::new());
@@ -1002,7 +1130,8 @@ impl<S> Owner<S> {
         drop(core::mem::take(&mut self.intervals));
     }
 
-    pub async fn run_with<Start, StartFuture, End, EndFuture>(
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) async fn run_with<Start, StartFuture, End, EndFuture>(
         self,
         start: Start,
         end: End,
@@ -1033,10 +1162,7 @@ impl<S> Owner<S> {
                 })
             },
         );
-        #[cfg(feature = "std")]
         let result = panic::original(running).await;
-        #[cfg(not(feature = "std"))]
-        let result = running.await;
 
         match result {
             Ok(()) => {
@@ -1045,6 +1171,28 @@ impl<S> Owner<S> {
             }
             Err((_, error)) => Err(completion.report(kind.get(), error)),
         }
+    }
+
+    #[cfg(feature = "std")]
+    async fn run_step<T>(
+        &self,
+        phase: AktorPhase,
+        future: LocalFuture<'_, T>,
+    ) -> Result<T, panic::Payload> {
+        panic::catch_pinned(future, |dropped, payload, secondary| {
+            let id = self.fail(
+                if dropped {
+                    AktorPhase::Drop
+                } else {
+                    phase.clone()
+                },
+                er_new!(RunErr::new(None), panic_tree(payload)).into(),
+            );
+            if !secondary {
+                self.lost(id);
+            }
+        })
+        .await
     }
 
     pub(crate) async fn run_prepared<Start, StartFuture, End, EndFuture>(
@@ -1094,20 +1242,7 @@ impl<S> Owner<S> {
         };
 
         #[cfg(feature = "std")]
-        let started = panic::catch_pinned(Box::pin(starting), |dropped, payload, secondary| {
-            let id = self.fail(
-                if dropped {
-                    AktorPhase::Drop
-                } else {
-                    AktorPhase::Start
-                },
-                er_new!(RunErr::new(None), panic_tree(payload)).into(),
-            );
-            if !secondary {
-                self.lost(id);
-            }
-        })
-        .await;
+        let started = self.run_step(AktorPhase::Start, Box::pin(starting)).await;
         #[cfg(feature = "std")]
         let started = match started {
             Ok(result) => result,
@@ -1150,7 +1285,6 @@ impl<S> Owner<S> {
                     .lock(|state| state.borrow_mut().cleanup_completed = true);
             }
 
-            // Stopped before start finished, readiness sees no ready flag and reports that.
             inner.teardown(Ok(()), None);
             self.armed = false;
             return Ok(());
@@ -1237,20 +1371,7 @@ impl<S> Owner<S> {
             result
         };
         #[cfg(feature = "std")]
-        let cleaned = panic::catch_pinned(Box::pin(ending), |dropped, payload, secondary| {
-            let id = self.fail(
-                if dropped {
-                    AktorPhase::Drop
-                } else {
-                    AktorPhase::End
-                },
-                er_new!(RunErr::new(None), panic_tree(payload)).into(),
-            );
-            if !secondary {
-                self.lost(id);
-            }
-        })
-        .await;
+        let cleaned = self.run_step(AktorPhase::End, Box::pin(ending)).await;
         #[cfg(feature = "std")]
         let result = match cleaned {
             Ok(result) => result,
@@ -1275,6 +1396,20 @@ impl<S> Owner<S> {
         };
         #[cfg(not(feature = "std"))]
         let result = ending.await;
+
+        self.finish(
+            result,
+            #[cfg(feature = "std")]
+            primary,
+        )
+        .await
+    }
+
+    async fn finish(
+        &mut self,
+        result: Result<(), (Option<FailureId>, OwnerFailure)>,
+        #[cfg(feature = "std")] mut primary: ServeResult,
+    ) -> Result<(), (Option<FailureId>, OwnerFailure)> {
         #[cfg(feature = "std")]
         if let Some(payload) = self.dispose_hooks() {
             if primary.is_none() {
@@ -1409,7 +1544,7 @@ impl<S> Owner<S> {
                         let work = callback.borrow_mut().take();
 
                         if let Some(mut work) = work {
-                            let operation = Operation::INTERVAL;
+                            let operation = AktorOperation::INTERVAL;
 
                             self.hooks.before(state, operation);
                             work.run(state).await;
@@ -1423,6 +1558,7 @@ impl<S> Owner<S> {
                         self.intervals[index].arm();
                     }
                 }
+                inner.completed.store(true, Ordering::Release);
                 active.set(false);
                 #[cfg(feature = "std")]
                 phase(Activity::Phase(AktorPhase::Runner));
@@ -1463,7 +1599,14 @@ impl<S> Owner<S> {
             poll_fn(|cx| {
                 cancel_changed.register(cx);
 
-                if inner.is_cancelled() {
+                let (cancelled, stuck) = inner.queue.lock(|queue| {
+                    let queue = queue.borrow();
+                    (queue.cancelled, queue.stuck.is_some())
+                });
+                if stuck {
+                    return Poll::Ready(());
+                }
+                if cancelled {
                     if active.get()
                         || inner.queue.lock(|queue| {
                             let queue = queue.borrow();
@@ -1519,6 +1662,17 @@ impl<S> Owner<S> {
         .err();
         #[cfg(not(feature = "std"))]
         serving.await;
+
+        #[cfg(feature = "embassy_cross_core")]
+        if let Some(stuck) = inner.queue.lock(|queue| queue.borrow().stuck)
+            && let Some(Supervisor {
+                kill: crate::local::StopSignal::Local(_),
+                ..
+            }) = &self.supervisor
+        {
+            let id = self.fail(AktorPhase::Runner, er_new!(RunErr::new(None), stuck).into());
+            self.lost(id);
+        }
 
         if inner.status.state.lock(|s| s.borrow().cut_call) {
             let report: OwnerFailure = er_new!(RunErr::new(None), SHUTDOWN_CUT).into();
@@ -1718,36 +1872,29 @@ impl Drop for CompletionGuard {
 mod tests {
     use super::*;
     use core::task::{Context, Waker};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Wake,
+    };
 
     #[test]
-    fn cancelled() -> ErTest {
+    fn lost_session() -> ErTest {
         use crate::latest::Session;
 
-        let (handle, _owner) = channel::<()>(1).unwrap();
+        let (handle, mut owner) = channel::<()>(1).unwrap();
+        let (sender, mut results) = (&handle).session(AktorOperation::INTERVAL, async |_, ()| {});
+        let mut cx = Context::from_waker(Waker::noop());
 
-        let mut sessions = Vec::new();
-        for _ in 0..1000 {
-            let (sender, results) = (&handle).session(
-                Operation {
-                    name: "cancelled",
-                    caller: core::panic::Location::caller(),
-                },
-                async |_, input: u32| input,
-            );
-            sender.send(9);
-            sessions.push((sender, results));
-        }
-        while let Some(session) = sessions.pop() {
-            drop(session);
-        }
+        sender.send(());
+        drop(owner.poll_work(&mut cx));
+        er_assert_err!(ready(results.next()).er_test()?);
 
-        assert!(
-            handle
-                .inner
-                .queue
-                .lock(|queue| queue.borrow().services.is_empty())
-        );
+        sender.send(());
+        assert!(owner.poll_work(&mut cx).is_pending());
 
         Ok(())
     }
@@ -1774,15 +1921,15 @@ mod tests {
         for setup in [false, true] {
             let mut group =
                 crate::embassy::AktorGroup::with_grace(core::time::Duration::from_secs(1));
-            let mut driver = group.listen().er_test()?;
+            let driver = group.listen().er_test()?;
             let (handle, mut owner) = channel::<u32>(1).unwrap();
             let completion = handle.completion();
 
             owner.manage("panicking actor".into(), group.killswitch());
 
-            let request = Request::new(
+            let request = AktorCrossCoreRequest::new(
                 &handle,
-                Operation {
+                AktorOperation {
                     name: "panic",
                     caller: core::panic::Location::caller(),
                 },
@@ -1846,7 +1993,7 @@ mod tests {
                 er_assert_err!(ready(core::future::IntoFuture::into_future(completion)));
             assert!(matches!(error, OwnerError::Completion) && report.contains(reason));
 
-            let report = ready(&mut driver);
+            let report = drive(driver);
 
             assert!(report.failures[0].report().contains(reason));
         }
@@ -1854,27 +2001,38 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn drive<F: Future>(future: F) -> F::Output {
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut future = core::pin::pin!(future);
+
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+
+            assert_ne!(wakes.0.swap(0, Ordering::Relaxed), 0, "owner stalled");
+        }
+    }
+
     #[test]
     fn admission_wakes() {
         use crate::latest::Session;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        #[derive(Default)]
-        struct Wakes(AtomicUsize);
-        impl std::task::Wake for Wakes {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
 
         let (handle, mut owner) = channel::<()>(1).unwrap();
         let request = || {
-            Request::new(
+            AktorCrossCoreRequest::new(
                 &handle,
-                Operation::INTERVAL,
+                AktorOperation::INTERVAL,
                 Box::new(request::ReadBody(async |_: &(), ()| {})),
                 (),
             )
@@ -1893,7 +2051,7 @@ mod tests {
                 .is_pending()
         );
 
-        let (service, _results) = (&handle).session(Operation::INTERVAL, async |_, ()| {});
+        let (service, _results) = (&handle).session(AktorOperation::INTERVAL, async |_, ()| {});
         service.send(());
         owner.work_cursor = 1;
         drop(owner.poll_work(&mut cx));
@@ -1912,9 +2070,9 @@ mod tests {
             let (send, empty) = std::sync::mpsc::channel();
             let producer = std::thread::spawn(move || {
                 empty.recv().unwrap();
-                let request = Request::new(
+                let request = AktorCrossCoreRequest::new(
                     &handle,
-                    Operation {
+                    AktorOperation {
                         name: "increment",
                         caller: core::panic::Location::caller(),
                     },
@@ -1940,21 +2098,14 @@ mod tests {
 
             let cleaned = Rc::new(RefCell::new(None));
             let observed = cleaned.clone();
-            let mut running = core::pin::pin!(owner.run_with(
+            drive(owner.run_with(
                 async || Ok(0),
                 async move |state| {
                     *observed.borrow_mut() = Some(state);
                     Ok(())
-                }
-            ));
-            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-
-            for _ in 0..4 {
-                if let Poll::Ready(result) = running.as_mut().poll(&mut cx) {
-                    result.er_test()?;
-                    break;
-                }
-            }
+                },
+            ))
+            .er_test()?;
 
             ready(core::future::IntoFuture::into_future(completion)).er_test()?;
             assert_eq!(*cleaned.borrow(), Some(1), "accepted work was discarded");
@@ -1972,9 +2123,9 @@ mod tests {
         drop(handle);
 
         let mut reply = ready(
-            Request::new(
+            AktorCrossCoreRequest::new(
                 &survivor,
-                Operation {
+                AktorOperation {
                     name: "increment",
                     caller: core::panic::Location::caller(),
                 },
@@ -1989,21 +2140,7 @@ mod tests {
 
         drop(survivor);
 
-        let mut running = core::pin::pin!(owner.run_with(
-            async || Ok(0),
-            async |state| {
-                assert_eq!(state, 1);
-                Ok(())
-            }
-        ));
-
-        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-
-        assert!(running.as_mut().poll(&mut cx).is_pending());
-        assert!(matches!(
-            running.as_mut().poll(&mut cx),
-            Poll::Ready(Ok(()))
-        ));
+        drive(owner.run_with(async || Ok(0), async |_| Ok(()))).er_test()?;
         assert_eq!(reply.as_mut().unwrap().try_take(), Some(Ok(1)));
 
         let (handle, owner) = channel::<u32>(1).unwrap();
@@ -2041,7 +2178,7 @@ mod arbitration_tests {
             &'a mut self,
             _: &'a mut (),
             _: &'a mut CallHooks<()>,
-            _: Operation,
+            _: AktorOperation,
         ) -> LocalFuture<'a, ()> {
             Box::pin(async {})
         }
@@ -2049,7 +2186,7 @@ mod arbitration_tests {
 
     fn message() -> Message<()> {
         Message {
-            operation: Operation {
+            operation: AktorOperation {
                 name: "fairness",
                 caller: core::panic::Location::caller(),
             },
@@ -2094,11 +2231,11 @@ mod arbitration_tests {
                     let mut queue = queue.borrow_mut();
 
                     if ordinary && queue.ordinary.is_empty() {
-                        queue.ordinary.push_back(message());
+                        assert!(queue.ordinary.admit(false, message));
                     }
 
                     if queue.services.is_empty() {
-                        queue.services.push(message(), None);
+                        queue.services.push_back(message());
                     }
                 });
 

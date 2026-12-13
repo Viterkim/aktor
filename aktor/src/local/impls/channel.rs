@@ -32,14 +32,13 @@ fn build<S, Clock>(
     #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
 ) -> Channel<S, Clock> {
     let inner = Rc::new(Inner {
-        queue: RefCell::new(VecDeque::new()),
+        queue: RefCell::new(Calls::new(capacity)),
         services: Default::default(),
         prefer_service: Cell::new(false),
         sessions: RefCell::new(alloc::vec::Vec::new()),
         prune_at: Cell::new(64),
         cancelled: Cell::new(false),
         handles: Cell::new(1),
-        capacity,
         jobs: Rc::new(jobs::Jobs {
             queued: Default::default(),
             closed: Event::default(),
@@ -51,6 +50,8 @@ fn build<S, Clock>(
                 #[cfg(aktor_host_producer)]
                 producer,
                 group: RefCell::new(None),
+                #[cfg(aktor_shared_group)]
+                runner: Cell::new(false),
                 lost: Default::default(),
                 cleanup_completed: Cell::new(false),
                 init: Cell::new(crate::InitState::NeverEntered),
@@ -62,7 +63,7 @@ fn build<S, Clock>(
                 changed: Event::default(),
             }),
         }),
-        owner_waker: RefCell::new(None),
+        owner_waker: Cell::new(None),
         space: Event::default(),
     });
 
@@ -71,7 +72,7 @@ fn build<S, Clock>(
         later: RefCell::new(alloc::vec::Vec::new()),
     });
     (
-        Handle {
+        AktorLocal {
             membership: (),
             result: result.clone(),
             inner: inner.clone(),

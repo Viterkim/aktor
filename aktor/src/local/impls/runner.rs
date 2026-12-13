@@ -1,9 +1,14 @@
 use super::*;
+#[cfg(feature = "std")]
+use crate::turn::{Turn, poll_turn};
 use crate::{
     AktorJobOutput,
     report::{DISCARDED_CALL, SHUTDOWN_CUT, STOPPED_BEFORE_DRAINING},
+    waker,
 };
 use core::{future::poll_fn, ops::AsyncFnOnce};
+#[cfg(feature = "std")]
+use core::{pin::Pin, task::ready};
 
 pub struct AktorInbox<'a, S> {
     pub state: &'a mut S,
@@ -11,13 +16,14 @@ pub struct AktorInbox<'a, S> {
     inner: Rc<Inner<S>>,
     discarded: Rc<Cell<bool>>,
     waiting: &'a Cell<bool>,
+    wake: Option<Rc<Waker>>,
     #[cfg(aktor_browser_local)]
     page: bool,
 }
 impl<S> AktorInbox<'_, S> {
     pub async fn next(&mut self) -> Option<AktorCustomCall<'_, S>> {
         let _waiting = Waiting::new(self.waiting);
-        let message = next(&self.inner).await?;
+        let message = next(&self.inner, &mut self.wake).await?;
 
         Some(AktorCustomCall {
             inner: self.inner.clone(),
@@ -72,7 +78,7 @@ pub struct AktorCustomCall<'a, S> {
     inner: Rc<Inner<S>>,
     discarded: Rc<Cell<bool>>,
     completed: bool,
-    pub operation: Operation,
+    pub operation: AktorOperation,
     message: Message<S>,
     state: &'a mut S,
     hooks: &'a mut hooks::CallHooks<S>,
@@ -82,11 +88,36 @@ impl<S> AktorCustomCall<'_, S> {
         let running = self.message.job.run(self.state, self.hooks, self.operation);
 
         #[cfg(feature = "std")]
-        self.inner.capture(|| self.operation.phase(), running).await;
+        {
+            let mut running = running;
+            let mut turn = Turn::default();
+            let inner = &self.inner;
+            let operation = self.operation;
+            let stopping = || {
+                let group = inner.jobs.completion.group.borrow();
+                !inner.jobs.is_open()
+                    || group
+                        .as_ref()
+                        .is_some_and(|(_, _, group)| group.is_stopping())
+            };
+
+            let call = poll_fn(move |cx| {
+                if ready!(poll_turn(cx, Pin::new(&mut running), &mut turn, stopping)).is_none() {
+                    inner.jobs.completion.record_cause(er_new!(
+                        operation.phase(),
+                        crate::report::DEPENDENCY_STOPPED
+                    ));
+                }
+
+                Poll::Ready(())
+            });
+            inner.capture(|| operation.phase(), call).await;
+        }
 
         #[cfg(not(feature = "std"))]
         running.await;
 
+        self.inner.queue.borrow_mut().watch.finished();
         self.completed = true;
     }
 }
@@ -127,36 +158,39 @@ pub async fn serve<S>(mut inbox: AktorInbox<'_, S>) {
         if !inbox.inner.has_work() {
             continue;
         }
-        let _waiting = Waiting::new(waiting);
-        let mut yielded = false;
 
-        poll_fn(|cx| {
-            if yielded {
-                Poll::Ready(())
-            } else {
-                yielded = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
+        let _waiting = Waiting::new(waiting);
+        event::yield_now().await;
     }
 }
 
-async fn next<S>(inner: &Inner<S>) -> Option<Message<S>> {
+async fn next<S>(inner: &Inner<S>, wake: &mut Option<Rc<Waker>>) -> Option<Message<S>> {
     let waiting = OwnerWait(&inner.owner_waker);
     poll_fn(|cx| {
         let next = try_next(inner);
-        if next.is_pending() && event::register(waiting.0, cx.waker()) {
-            // Waker callbacks can enqueue work or close the actor.
-            return try_next(inner);
+        if next.is_ready() {
+            return next;
         }
-        next
+
+        // Reusing the executor waker avoids two atomic reference counts per call.
+        if let Some(owner) = wake.as_ref()
+            && waker::same(owner, cx.waker())
+        {
+            waiting.0.set(Some(owner.clone()));
+            return Poll::Pending;
+        }
+
+        let owner = Rc::new(cx.waker().clone());
+        waiting.0.set(Some(owner.clone()));
+        *wake = Some(owner);
+
+        // Waker callbacks can enqueue work or close the actor.
+        try_next(inner)
     })
     .await
 }
 
-struct OwnerWait<'a>(&'a RefCell<Option<Waker>>);
+struct OwnerWait<'a>(&'a Cell<Option<Rc<Waker>>>);
 impl Drop for OwnerWait<'_> {
     fn drop(&mut self) {
         drop(self.0.take());
@@ -164,27 +198,27 @@ impl Drop for OwnerWait<'_> {
 }
 
 fn try_next<S>(inner: &Inner<S>) -> Poll<Option<Message<S>>> {
-    if !inner.jobs.is_open() && !inner.has_work() {
+    if !inner.jobs.is_open() && (inner.jobs.completion.lost.get() || !inner.has_work()) {
         return Poll::Ready(None);
     }
 
-    if (inner.prefer_service.get() || inner.queue.borrow().is_empty())
+    let mut queue = inner.queue.borrow_mut();
+    if (inner.prefer_service.get() || queue.is_empty())
         && let Some(message) = inner.services.borrow_mut().pop_front()
     {
+        queue.watch.running = Some(message.operation);
         inner.prefer_service.set(false);
         return Poll::Ready(Some(message));
     }
 
-    let (message, was_full) = {
-        let mut queue = inner.queue.borrow_mut();
-        let was_full = queue.len() == inner.capacity;
-        (queue.pop_front(), was_full)
-    };
+    let (message, writable) = queue.pop_front();
+    queue.watch.running = message.as_ref().map(|message| message.operation);
+    drop(queue);
 
     match message {
         Some(message) => {
             inner.prefer_service.set(true);
-            if was_full {
+            if writable {
                 inner.jobs.wake(&inner.space);
             }
             Poll::Ready(Some(message))
@@ -380,33 +414,30 @@ impl<S> Owner<S> {
         }
     }
 
-    async fn run_state<E, Cleanup, CleanupFuture, Runner, RunnerOutput, RunnerError>(
-        mut self,
-        mut state: S,
-        cleanup: Cleanup,
+    async fn run_calls<Runner, RunnerOutput, RunnerError>(
+        &mut self,
+        state: &mut S,
         runner: Runner,
-    ) where
-        Cleanup: FnOnce(S) -> CleanupFuture,
-        CleanupFuture: Future,
-        CleanupFuture::Output: LocalCleanupOutput<E>,
+        #[cfg(feature = "std")] group: Option<&StopSignal>,
+        #[cfg(feature = "std")] primary: &mut Option<crate::local::panic::Payload>,
+    ) -> ErResult<(), OwnerError>
+    where
         Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput,
         RunnerOutput: AktorJobOutput<RunnerError, Value = ()>,
     {
-        self.inner.init_evidence(crate::InitState::Ready);
-        *self.inner.jobs.completion.ready.borrow_mut() = Some(Ok(()));
-        self.inner.jobs.wake(&self.inner.jobs.completion.changed);
-
         let discarded = Rc::new(Cell::new(false));
         let waiting = Cell::new(false);
-        let inner = self.inner.clone();
+        let inner = &self.inner;
         let changed = inner.jobs.closed.listen();
+
         let serving = async {
             let serving = runner(AktorInbox {
-                state: &mut state,
+                state,
                 hooks: &mut self.hooks,
                 inner: inner.mailbox.clone(),
                 discarded: discarded.clone(),
                 waiting: &waiting,
+                wake: None,
                 #[cfg(aktor_browser_local)]
                 page: self.page,
             });
@@ -414,13 +445,27 @@ impl<S> Owner<S> {
             let mut serving = core::pin::pin!(serving);
             let mut polled = false;
             #[cfg(feature = "std")]
-            let mut turn = crate::turn::Turn::default();
-            let mut guard = Serving(Some(&inner));
+            let mut turn = Turn::default();
+            #[cfg(feature = "std")]
+            let mut stopping = core::pin::pin!(group.map(StopSignal::wait_stopping));
+            let mut guard = Serving(Some(inner));
 
             let result = poll_fn(|cx| {
                 inner.enter(|| {
                     changed.register(cx);
                     inner.poll_jobs(cx);
+
+                    // A later actor's end may need this one before its own inbox closes.
+                    #[cfg(feature = "std")]
+                    if let Some(wait) = stopping.as_mut().as_pin_mut()
+                        && wait.poll(cx).is_ready()
+                    {
+                        stopping.set(None);
+                    }
+
+                    if inner.jobs.completion.lost.get() {
+                        return Poll::Ready(Ok(()));
+                    }
 
                     if inner.cancelled.get() {
                         // Waiting also covers the yield between batches, admitted calls can still be queued.
@@ -454,21 +499,19 @@ impl<S> Owner<S> {
 
                     polled = true;
 
-                    // Drop calls stuck on a closed actor once this one stops so `end` still gets to run.
                     #[cfg(feature = "std")]
-                    let result =
-                        match crate::turn::poll_turn(cx, serving.as_mut(), &mut turn, || {
-                            !inner.jobs.is_open()
-                        }) {
-                            Poll::Ready(Some(result)) => Poll::Ready(result),
-                            Poll::Ready(None) => {
-                                return Poll::Ready(Err(er_new!(
-                                    OwnerError::<()>::Runner,
-                                    crate::report::DEPENDENCY_STOPPED
-                                )));
-                            }
-                            Poll::Pending => Poll::Pending,
-                        };
+                    let result = match poll_turn(cx, serving.as_mut(), &mut turn, || {
+                        !inner.jobs.is_open()
+                    }) {
+                        Poll::Ready(Some(result)) => Poll::Ready(result),
+                        Poll::Ready(None) => {
+                            return Poll::Ready(Err(er_new!(
+                                OwnerError::<()>::Runner,
+                                crate::report::DEPENDENCY_STOPPED
+                            )));
+                        }
+                        Poll::Pending => Poll::Pending,
+                    };
                     #[cfg(not(feature = "std"))]
                     let result = serving.as_mut().poll(cx);
 
@@ -509,12 +552,9 @@ impl<S> Owner<S> {
         };
 
         #[cfg(feature = "std")]
-        let mut primary = None;
-
-        #[cfg(feature = "std")]
         let served = self
             .inner
-            .settle(crate::AktorPhase::Runner, serving, &mut primary)
+            .settle(crate::AktorPhase::Runner, serving, primary)
             .await;
         #[cfg(feature = "std")]
         let served = match served {
@@ -525,24 +565,62 @@ impl<S> Owner<S> {
         #[cfg(not(feature = "std"))]
         let served = serving.await;
 
-        let result = served.and_then(|()| {
+        served.and_then(|()| {
             let undrained = self.inner.jobs.is_open()
                 || !self.inner.queue.borrow().is_empty()
                 || !self.inner.services.borrow().is_empty();
 
-            // Cancelled calls are dropped on purpose, only a runner that quit early failed.
-            if undrained && !self.inner.cancelled.get() {
+            if undrained && !self.inner.cancelled.get() && !self.inner.jobs.completion.lost.get() {
                 Err(er_new!(OwnerError::<()>::Runner, STOPPED_BEFORE_DRAINING))
             } else {
                 Ok(())
             }
-        });
+        })
+    }
+
+    async fn run_state<E, Cleanup, CleanupFuture, Runner, RunnerOutput, RunnerError>(
+        mut self,
+        mut state: S,
+        cleanup: Cleanup,
+        runner: Runner,
+    ) where
+        Cleanup: FnOnce(S) -> CleanupFuture,
+        CleanupFuture: Future,
+        CleanupFuture::Output: LocalCleanupOutput<E>,
+        Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput,
+        RunnerOutput: AktorJobOutput<RunnerError, Value = ()>,
+    {
+        self.inner.init_evidence(crate::InitState::Ready);
+        *self.inner.jobs.completion.ready.borrow_mut() = Some(Ok(()));
+        self.inner.jobs.wake(&self.inner.jobs.completion.changed);
+
+        let group = self
+            .inner
+            .jobs
+            .completion
+            .group
+            .borrow()
+            .as_ref()
+            .map(|(_, _, signal)| signal.clone());
+
+        #[cfg(feature = "std")]
+        let mut primary = None;
+
+        let result = self
+            .run_calls(
+                &mut state,
+                runner,
+                #[cfg(feature = "std")]
+                group.as_ref(),
+                #[cfg(feature = "std")]
+                &mut primary,
+            )
+            .await;
         let mut result = match result {
             Ok(()) => Ok(()),
             Err(error) => Err((Rc::new(OwnerError::Runner), error.into())),
         };
 
-        // A panicking runner was reported when it panicked.
         #[cfg(feature = "std")]
         let panicked = primary.is_some();
         #[cfg(not(feature = "std"))]
@@ -602,14 +680,6 @@ impl<S> Owner<S> {
         #[cfg(not(feature = "std"))]
         self.inner.discard_queued();
 
-        let group = self
-            .inner
-            .jobs
-            .completion
-            .group
-            .borrow()
-            .as_ref()
-            .map(|(_, _, signal)| signal.clone());
         let drain_jobs = || async {
             let changed = self.inner.jobs.closed.listen();
             poll_fn(|cx| {
@@ -653,9 +723,8 @@ impl<S> Owner<S> {
             });
 
             #[cfg(feature = "std")]
-            let mut turn = crate::turn::Turn::default();
+            let mut turn = Turn::default();
 
-            // Cut `end` early when it waits on a closed actor so we don't burn the whole grace window.
             let output = poll_fn(|cx| {
                 self.inner.enter(|| {
                     changed.register(cx);
@@ -664,7 +733,7 @@ impl<S> Owner<S> {
                     }
 
                     #[cfg(feature = "std")]
-                    return crate::turn::poll_turn(cx, ending.as_mut(), &mut turn, || {
+                    return poll_turn(cx, ending.as_mut(), &mut turn, || {
                         !self.inner.jobs.is_open()
                     });
                     #[cfg(not(feature = "std"))]

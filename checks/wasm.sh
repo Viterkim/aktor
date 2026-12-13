@@ -5,7 +5,6 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 # rustc hits an incremental ICE on these builds, a full build every time is the cheap fix.
 export CARGO_INCREMENTAL=0
 
-extras_dir=${AKTOR_EXTRAS:-"$PWD/../aktor-extras"}
 current_toolchain=$(rustup show active-toolchain | cut -d ' ' -f 1)
 
 for toolchain in 1.95.0 "$current_toolchain"; do
@@ -21,7 +20,7 @@ for toolchain in 1.95.0 "$current_toolchain"; do
 
         wasm_module=${CARGO_TARGET_DIR:-integrations/target}/wasm32-unknown-unknown/release/aktor_wasm_proof.wasm
 
-        cargo run --quiet --locked --manifest-path "$extras_dir/checks/Cargo.toml" \
+        cargo run --quiet --locked --manifest-path extras/checks/Cargo.toml \
             --bin wasm -- "$wasm_module"
     done
 done

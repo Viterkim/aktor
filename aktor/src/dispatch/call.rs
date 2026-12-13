@@ -61,7 +61,7 @@ pub trait ReadCall<S: 'static, I, O: 'static, Role = (), Mode = ()>:
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -79,7 +79,7 @@ pub trait WriteCall<S: 'static, I, O: 'static, Role = (), Mode = ()>:
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -113,7 +113,7 @@ impl<S: 'static, I, O: 'static, Role> ReadCall<S, I, O, Role> for &S {
 
     fn dispatch<F, Fut>(
         self,
-        _: Operation,
+        _: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -130,7 +130,7 @@ impl<S: 'static, I, O: 'static, Role> ReadCall<S, I, O, Role> for &mut S {
 
     fn dispatch<F, Fut>(
         self,
-        _: Operation,
+        _: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -147,7 +147,7 @@ impl<S: 'static, I, O: 'static, Role> WriteCall<S, I, O, Role> for &mut S {
 
     fn dispatch<F, Fut>(
         self,
-        _: Operation,
+        _: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -164,11 +164,11 @@ impl<S: 'static, I, O: 'static, Role> WriteCall<S, I, O, Role> for &mut S {
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
     for &Handle<S, Role>
 {
-    type Request<Fut> = Request<S, O>;
+    type Request<Fut> = AktorRequest<S, O>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -189,11 +189,11 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, R
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
     for &Handle<S, Role>
 {
-    type Request<Fut> = Request<S, O>;
+    type Request<Fut> = AktorRequest<S, O>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,

@@ -13,11 +13,11 @@ let bytes = process(&processor, bytes).await.er(())?;
 
 Calling `process` returns a delivery result around `Vec<u8>`. With the `wasm_threads` feature, point `AktorKind::BrowserThread { stuck: AktorStuck::Kill, program: "/pkg/app.js".into() }` at your `wasm-bindgen` module. Args, results and setup closures need `Send`, while the actor's state can still hold `Rc` and JS objects created on that worker.
 
-Because workers share globals too, single threaded SQLite will break here even with one connection per actor (use `BrowserWebWorker` when a worker needs its own memory).
+Because workers share globals too, single threaded SQLite will break here even with one connection per actor (use [`AktorWorkerNew`](../worker/README.md) when a worker needs its own memory).
 
 ## Build
 
-You'll need the nightly toolchain from [build.sh](build.sh) with `rust-src` (for rebuilding `std` with atomics) and `wasm-bindgen-cli` matching `integrations/Cargo.lock`, plus COOP/COEP headers on the page for `SharedArrayBuffer`:
+You'll need stable Rust with `rust-src` and the `RUSTC_BOOTSTRAP=1` from [build.sh](build.sh) (for rebuilding `std` with atomics) and `wasm-bindgen-cli` matching `integrations/Cargo.lock`, plus COOP/COEP headers on the page for `SharedArrayBuffer`:
 
 ```text
 Cross-Origin-Opener-Policy: same-origin

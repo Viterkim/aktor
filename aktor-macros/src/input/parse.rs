@@ -39,8 +39,7 @@ impl Function {
             .next()
             .ok_or_else(|| syn::Error::new(signature.span(), "missing actor state"))?;
 
-        state(first)?;
-
+        let state = state(first)?;
         let inputs = arguments.map(argument).collect::<syn::Result<_>>()?;
 
         Ok(Self {
@@ -48,6 +47,7 @@ impl Function {
             visibility,
             signature,
             body,
+            state,
             inputs,
         })
     }
@@ -82,7 +82,6 @@ pub fn state(input: &FnArg) -> syn::Result<State> {
     })
 }
 
-// Skip fn pointers and closure traits, Box<dyn Fn(&str)> borrows nothing from outside.
 struct Borrowed(Option<syn::Lifetime>);
 impl<'a> Visit<'a> for Borrowed {
     fn visit_type_fn_ptr(&mut self, _: &'a syn::TypeFnPtr) {}

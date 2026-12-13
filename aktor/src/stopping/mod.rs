@@ -38,7 +38,6 @@ enum Guard {
     Local { _guard: Option<LocalStopGuard> },
 }
 
-// Native owners may run the callback on another thread, page owners stay on one thread so Rc is fine.
 #[cfg(any(not(target_family = "wasm"), feature = "bevy"))]
 pub trait StopSend: Send {}
 #[cfg(any(not(target_family = "wasm"), feature = "bevy"))]
@@ -100,6 +99,11 @@ std::thread_local! {
     static LOCAL: RefCell<Option<Rc<crate::local::Jobs>>> = const { RefCell::new(None) };
 }
 
+#[cfg(all(aktor_browser, feature = "wasm_browser_worker_server"))]
+tokio::task_local! {
+    pub static WORKER: Arc<LocalStop>;
+}
+
 #[cfg(feature = "local")]
 pub fn enter(jobs: Rc<crate::local::Jobs>) -> Option<Rc<crate::local::Jobs>> {
     LOCAL.replace(Some(jobs))
@@ -115,12 +119,23 @@ pub fn local_jobs() -> Option<Rc<crate::local::Jobs>> {
     LOCAL.with_borrow(Clone::clone)
 }
 
+/// How long a job of the current actor gets to finish once it stops.
+#[cfg(all(feature = "remote", unix, aktor_dedicated))]
+pub fn stop_budget() -> Option<core::time::Duration> {
+    crate::owner_tasks::native_stopping().map(|stopping| stopping.budget())
+}
+
 /// Watch for the current actor shutting down. Call this from `start`, calls, `end`, or jobs while the actor is running.
 #[track_caller]
 pub fn aktor_stopping() -> AktorStopping {
     #[cfg(feature = "local")]
     if let Some(jobs) = local_jobs() {
         return AktorStopping(Stop::Local(jobs.stop.clone()));
+    }
+
+    #[cfg(all(aktor_browser, feature = "wasm_browser_worker_server"))]
+    if let Ok(stop) = WORKER.try_get() {
+        return AktorStopping(Stop::Local(stop));
     }
 
     #[cfg(any(aktor_dedicated, feature = "bevy"))]

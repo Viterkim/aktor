@@ -30,6 +30,16 @@ impl<S, Role> Handle<S, Role> {
         }
     }
 
+    /// Whether the running actor lives in the same app or runner as this one.
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    pub fn beside_me(&self) -> bool {
+        self.inner
+            .admission
+            .owner
+            .get()
+            .is_some_and(|owner| crate::owner_tasks::inside_group(&owner.kill))
+    }
+
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub async fn wait_closing(&self) {
         let mut finished = self.inner.finished.clone();

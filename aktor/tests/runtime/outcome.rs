@@ -30,8 +30,6 @@ async fn settle_before_cleanup() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: aktor::AktorStart::Ready(async || ()),
                 end: move |_| end.send(count.load(Ordering::SeqCst)).unwrap(),
-                hooks: AktorHooks::NONE,
-                capacity: 2,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {

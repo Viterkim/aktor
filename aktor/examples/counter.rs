@@ -18,17 +18,16 @@ async fn main() -> ErMain {
         end: async |count: u32| {
             println!("final count: {count}");
         },
-        hooks: AktorHooks {
-            intervals: vec![],
-            before_each: |_: &mut u32, operation: operation::Operation| {
-                println!("starting {}", operation.name);
-            },
-            after_each: |count: &mut u32, operation: operation::Operation| {
-                println!("finished {}, count: {count}", operation.name);
-            },
+    }
+    .hooks(AktorHooks {
+        intervals: vec![],
+        before_each: |_: &mut u32, operation: AktorOperation| {
+            println!("starting {}", operation.name);
         },
-        capacity: 32,
-    };
+        after_each: |count: &mut u32, operation: AktorOperation| {
+            println!("finished {}, count: {count}", operation.name);
+        },
+    });
 
     let actors = aktor_start(AktorSetup {
         actors: aktor_setup,

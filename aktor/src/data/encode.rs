@@ -1,10 +1,9 @@
-use super::{AktorData, DataError, MAX_DEPTH, Writer, charge, value_budget};
+use super::{AktorData, DataError, MAX_DEPTH, Writer, charge};
 #[cfg(feature = "transport")]
 use super::{Counting, memory_budget};
 #[cfg(feature = "transport")]
 use alloc::vec::Vec;
 
-/// Encode a value in aktor's wire format. Rejects deep nesting and overly large collections of zero sized values.
 #[cfg(feature = "transport")]
 #[track_caller]
 pub fn encode<T: AktorData>(value: &T) -> Result<Vec<u8>, (DataError, String)> {
@@ -20,12 +19,11 @@ pub(crate) fn encode_value<T: AktorData>(value: &T) -> Result<Vec<u8>, DataError
     let mut writer = Writer {
         bytes: Vec::new(),
         depth: 0,
-        values: 0,
+        values: Default::default(),
     };
 
     writer.write(value)?;
 
-    // The decoder stops at this same total for these bytes, the sender hears about it first.
     let limit = memory_budget(writer.bytes.len());
     if counting.over() || counting.charged() > limit {
         return Err(super::DataReason::Memory(limit).into());
@@ -35,7 +33,6 @@ pub(crate) fn encode_value<T: AktorData>(value: &T) -> Result<Vec<u8>, DataError
 }
 
 impl Writer {
-    /// Write a nested value so depth and work get counted the same way the reader does.
     #[inline]
     pub fn write<T: AktorData>(&mut self, value: &T) -> Result<(), DataError> {
         self.enter()?;
@@ -52,12 +49,7 @@ impl Writer {
             return Err(super::DataReason::Depth(MAX_DEPTH).into());
         }
 
-        self.values += 1;
-
-        if self.values > value_budget(self.bytes.len()) {
-            return Err(super::DataReason::Values(value_budget(self.bytes.len())).into());
-        }
-
+        self.values.enter(self.bytes.len())?;
         self.depth += 1;
         Ok(())
     }

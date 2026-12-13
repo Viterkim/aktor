@@ -121,16 +121,20 @@ impl<I, O> Drop for LatestResults<I, O> {
     fn drop(&mut self) {
         let discarded = {
             let mut slot = self.shared.lock();
-            slot.receiver = false;
-            (
-                slot.pending.take(),
-                slot.output.take(),
-                slot.terminal.take(),
-            )
+            slot.discard_output = true;
+            (slot.output.take(), slot.terminal.take(), slot.wake.take())
         };
-        self.shared.changed.notify_one();
-        self.shared.cancel.notify_one();
         drop(discarded);
+    }
+}
+
+impl<I, O> Slot<I, O> {
+    fn store(&mut self, output: ErResult<O, LatestErr>) -> Option<ErResult<O, LatestErr>> {
+        if self.discard_output {
+            Some(output)
+        } else {
+            self.output.replace(output)
+        }
     }
 }
 
@@ -144,7 +148,7 @@ impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
     fn send(&self, input: I) {
         let (pending, output, wake) = {
             let mut slot = self.shared.lock();
-            if !slot.receiver || slot.finished {
+            if slot.finished {
                 return;
             }
 
@@ -186,7 +190,7 @@ impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
                     slot.finished = true;
                     (
                         slot.pending.take(),
-                        slot.output.replace(Err(error)),
+                        slot.store(Err(error)),
                         slot.wake.take(),
                     )
                 }
@@ -223,7 +227,7 @@ impl<I, O> Shared<I, O> {
                 output: None,
                 terminal: None,
                 senders: 1,
-                receiver: true,
+                discard_output: false,
                 finished: false,
                 wake: None,
                 options: AktorRetryOptions {
@@ -232,7 +236,6 @@ impl<I, O> Shared<I, O> {
                 },
             }),
             changed: Notify::new(),
-            cancel: Notify::new(),
             seen: watch::channel(0).0,
         }
     }
@@ -318,8 +321,8 @@ impl<I, O> Shared<I, O> {
         }
     }
 
-    pub fn lock(&self) -> std::sync::MutexGuard<'_, Slot<I, O>> {
-        self.slot.lock().unwrap_or_else(|error| error.into_inner())
+    pub fn lock(&self) -> MutexGuard<'_, Slot<I, O>> {
+        self.slot.lock()
     }
 
     pub fn pending(&self) -> Option<Update> {
@@ -331,13 +334,29 @@ impl<I, O> Shared<I, O> {
 
     pub fn closing(&self) -> bool {
         let slot = self.lock();
-        slot.finished || !slot.receiver || (slot.senders == 0 && slot.pending.is_none())
+        slot.finished || (slot.senders == 0 && slot.pending.is_none())
+    }
+
+    pub fn discard_reply(&self, revision: u64) -> bool {
+        let mut slot = self.lock();
+        if slot.revision != revision || slot.pending.is_none() {
+            return true;
+        }
+        if !slot.discard_output {
+            return false;
+        }
+
+        let pending = slot.pending.take();
+        drop(slot);
+        self.changed.notify_one();
+        drop(pending);
+        true
     }
 
     pub fn publish(&self, revision: u64, output: ErResult<O, LatestErr>) {
         let mut slot = self.lock();
 
-        if !slot.receiver || slot.revision != revision {
+        if slot.revision != revision && output.is_ok() {
             return;
         }
         let Some(mut pending) = slot.pending.take() else {
@@ -354,7 +373,7 @@ impl<I, O> Shared<I, O> {
             Ok(output) => Ok(output),
         };
         slot.finished |= output.is_err();
-        let discarded = slot.output.replace(output);
+        let discarded = slot.store(output);
         let wake = slot.wake.take();
         drop(slot);
         drop((pending, discarded));
@@ -366,6 +385,17 @@ impl<I, O> Shared<I, O> {
 
     pub fn finish(&self) {
         let mut slot = self.lock();
+        if let Some(pending) = &slot.pending {
+            let outcome = pending.update.outcome;
+            drop(slot);
+            self.fail(er_new!((
+                outcome,
+                Cause::Closed,
+                "actor closed before answering the update"
+            )));
+            return;
+        }
+
         slot.finished = true;
         let wake = slot.wake.take();
         drop(slot);
@@ -377,11 +407,17 @@ impl<I, O> Shared<I, O> {
 
     pub fn fail(&self, error: ErTree<LatestErr>) {
         let mut slot = self.lock();
-        if slot.finished || !slot.receiver {
+        if slot.finished {
             return;
         }
 
+        slot.finished = true;
         let mut pending = slot.pending.take();
+        if slot.discard_output {
+            drop(slot);
+            return;
+        }
+
         let mut error = error;
         if let Some(pending) = &mut pending {
             if pending.update.uncertain
@@ -393,7 +429,6 @@ impl<I, O> Shared<I, O> {
         }
 
         let discarded = slot.terminal.replace(error);
-        slot.finished = true;
         let wake = slot.wake.take();
         drop(slot);
 
@@ -414,7 +449,7 @@ where
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         _: fn(Lease, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)
@@ -433,7 +468,7 @@ struct StartLatestErr {
 
 pub fn start<I: Send + 'static, O: Send + 'static, C: Codec<I> + Codec<O>>(
     inner: Arc<Inner>,
-    operation: Operation,
+    operation: AktorOperation,
 ) -> (LatestSender<I>, LatestResults<I, O>) {
     let receipt = crate::receipt::Receipt::default();
     let shared = Arc::new(Shared::new(&receipt, inner.options.timeout));

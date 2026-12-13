@@ -1,5 +1,5 @@
 use super::*;
-use crate::local::{Request, RequestCast, RequestSend};
+use crate::local::{AktorLocalRequest, RequestCast, RequestSend};
 #[cfg(any(
     feature = "tokio",
     all(feature = "std_thread", not(target_family = "wasm")),
@@ -8,7 +8,9 @@ use crate::local::{Request, RequestCast, RequestSend};
 ))]
 use core::time::Duration;
 
-impl<'a, S: 'static, O: 'static, Role, Clock> SendRequest for Request<'a, S, O, Role, Clock> {
+impl<'a, S: 'static, O: 'static, Role, Clock> SendRequest
+    for AktorLocalRequest<'a, S, O, Role, Clock>
+{
     type Send = RequestSend<'a, S, O, Role, Clock>;
 
     fn send(self) -> Self::Send {
@@ -21,7 +23,8 @@ impl<'a, S: 'static, O: 'static, Role, Clock> SendRequest for Request<'a, S, O, 
     feature = "embassy",
     feature = "browser_local"
 ))]
-impl<'a, S: 'static, O: 'static, Role, Clock> TimeoutRequest for Request<'a, S, O, Role, Clock>
+impl<'a, S: 'static, O: 'static, Role, Clock> TimeoutRequest
+    for AktorLocalRequest<'a, S, O, Role, Clock>
 where
     Clock: crate::local::clock::AktorClock,
 {
@@ -31,7 +34,7 @@ where
         self.timeout(duration)
     }
 }
-impl<'a, S: 'static, Role, Clock> CastRequest for Request<'a, S, (), Role, Clock> {
+impl<'a, S: 'static, Role, Clock> CastRequest for AktorLocalRequest<'a, S, (), Role, Clock> {
     type Output = ();
     type Cast = RequestCast<'a, S, Role, Clock>;
 

@@ -17,12 +17,11 @@ mod observer;
     target_family = "wasm",
     target_feature = "atomics"
 ))]
-mod signal;
+pub(crate) mod signal;
 
 use crate::AktorFailureInput;
 use crate::AktorShutdownReport;
 #[cfg(target_family = "wasm")]
-/// Monotonic browser time used by the browser group clock.
 pub use clock::Instant;
 pub(crate) use impls::{AktorKillSwitch, shutdown_deadline};
 
@@ -45,15 +44,14 @@ use std::{
     target_family = "wasm",
     target_feature = "atomics"
 ))]
-use {crate::threads::lock::Mutex, signal as watch};
+pub(crate) use {crate::threads::lock::Mutex, signal as watch};
 #[cfg(not(all(
     feature = "wasm_threads",
     target_family = "wasm",
     target_feature = "atomics"
 )))]
-use {std::sync::Mutex, tokio::sync::watch};
+pub(crate) use {std::sync::Mutex, tokio::sync::watch};
 
-/// Aktors sharing one shutdown. The app owns its runners until they close.
 pub struct AktorGroup {
     stop_on_drop: bool,
     control: Arc<Control>,
@@ -106,7 +104,7 @@ struct State {
     owner_deadlines: std::collections::BTreeMap<crate::ActorId, Option<Instant>>,
     registered: usize,
     #[cfg(not(target_family = "wasm"))]
-    running: Vec<(crate::ActorId, Arc<String>, crate::AktorStuck)>,
+    running: Vec<(crate::ActorId, crate::AktorStuck)>,
 }
 
 struct Parent {
@@ -136,7 +134,7 @@ impl<'a> IntoIterator for &'a Runners {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct ThreadLife {
     kill: AktorKillSwitch,
-    name: Option<Arc<String>>,
+    armed: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]

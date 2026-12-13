@@ -2,7 +2,7 @@ use super::*;
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 use crate::setup::kind::TokioTask;
 use crate::{
-    AktorGroup, AktorGroupError, AktorHooks, AktorNew, AktorSetupError, AktorStartReason,
+    AktorConfigured, AktorGroup, AktorGroupError, AktorHooks, AktorSetupError, AktorStartReason,
     LaunchError,
     owner_tasks::SendWork,
     serve::{self, Join, Registered, Serve, Started, TaskJoin},
@@ -34,7 +34,7 @@ where
 pub(crate) fn ready<E: Send + 'static>(
     mut started: oneshot::Receiver<Started<E>>,
     group: AktorGroup,
-) -> crate::setup::AktorReady<AktorGroup, E> {
+) -> crate::setup::StartWait<AktorGroup, E> {
     Box::pin(async move {
         let kill = group.killswitch();
         let completion = crate::group::shutdown::wait_rollback(&group.killswitch());
@@ -76,7 +76,7 @@ where
     E: Send + 'static,
     End: crate::setup::closures::AktorSendEnd<S, CM>,
     Kind: crate::setup::kind::AktorMode<
-            Each<S> = dyn FnMut(&mut S, Operation) + Send,
+            Each<S> = dyn FnMut(&mut S, AktorOperation) + Send,
             Interval<S> = dyn AktorTaskInterval<S> + Send,
         >,
 {
@@ -90,7 +90,7 @@ where
         Err(error) => return Err(validation_error(group, &setup.name, kind, error)),
     };
 
-    let AktorNew {
+    let AktorConfigured {
         name,
         start,
         end,
@@ -106,18 +106,19 @@ where
 
     let Registered {
         force,
+        job_owner,
         served,
         join,
     } = serve::register(group, name.clone(), kind, &inner, stuck)
         .er_with(|error| LaunchError::new(error.reason))?;
 
     #[cfg(not(target_family = "wasm"))]
-    let life = kill.track_thread(name.clone(), stuck);
+    let life = kill.track_thread(stuck);
     let (tell, started) = oneshot::channel();
     let intervals = intervals
         .into_iter()
         .map(|interval| {
-            let run = Arc::new(parking_lot::Mutex::new(interval.run));
+            let run = Arc::new(Mutex::new(Some(interval.run)));
 
             serve::Interval {
                 every: interval.every,
@@ -127,42 +128,32 @@ where
         })
         .collect();
 
-    // Made up front, so the group can still see the state after the task when a lease kept it.
-    let owner = Arc::new(Mutex::new(None));
-    let state = Arc::downgrade(&owner);
-    let released = Box::pin(async move {
-        if let Some(state) = state.upgrade() {
-            let value = state.lock().await.take();
-            drop(value);
-        }
+    let (released, release) = oneshot::channel();
+    let owner = Arc::new(ReturnSlot {
+        slot: Mutex::new(Slot::Away(None)),
+        job_owner: job_owner.clone(),
+        _released: release,
     });
 
     let actor = serve::serve::<S, Message<S>, SendWork, E, _, _, _, _>(Serve {
-        report: serve::Report::new(
-            served,
-            name.clone(),
-            kind,
-            kill.clone(),
-            mailbox.admission.clone(),
-        ),
-        name: name.clone(),
-        kind,
-        kill: kill.clone(),
+        report: serve::Report::new(served, job_owner.clone(), mailbox.admission.clone()),
         mailbox,
         handle: Arc::downgrade(&inner),
         force,
+        job_owner,
         start: async move {
             let state = start().await?;
 
-            *owner.lock().await = Some(state);
-            Ok(Leased { owner, lease: None })
+            let lease = AktorTaskState {
+                value: Some(Box::new(state)),
+                owner: owner.clone(),
+            };
+            Ok(Leased {
+                owner,
+                lease: Some(lease),
+            })
         },
-        end: move |state: Leased<S>| async move {
-            match state.into_inner().await {
-                Some(state) => end.finish(state).await,
-                None => Ok(()),
-            }
-        },
+        end: move |state: Leased<S>| async move { end.finish(state.into_inner().await).await },
         hooks: CallHooks {
             before_each,
             after_each,
@@ -202,19 +193,15 @@ where
     Ok((task, started))
 }
 
-fn interval_message<S: Send + 'static>(
-    run: Arc<parking_lot::Mutex<Box<dyn AktorTaskInterval<S> + Send>>>,
-    due: serve::Due,
-) -> Message<S> {
-    Message {
-        operation: Operation::INTERVAL,
-        job: Box::pin(IntervalJob {
+fn interval_message<S: Send + 'static>(run: IntervalRun<S>, due: serve::Due) -> Message<S> {
+    Message::new(
+        AktorOperation::INTERVAL,
+        IntervalJob {
             run,
             future: None,
-            relock: None,
             _due: due,
-        }),
-    }
+        },
+    )
 }
 
 // Tokio has its own coop budget, other executors need manual yields so other tasks get a turn.

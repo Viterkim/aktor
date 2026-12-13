@@ -11,17 +11,18 @@ use crate::{
     wire::{self, Message},
 };
 use aktor::{
+    AktorOperation,
     data::DataError,
     latest::{InstallSender, SendLatest, TypedSession},
-    operation::Operation,
     worker::Codec,
 };
 use er::*;
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     future::{Future, poll_fn},
     ops::AsyncFnOnce,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll, Waker},
 };
 use tokio::{
@@ -58,7 +59,6 @@ struct Shared<I, O> {
     receipt: std::sync::Weak<crate::receipt::Pending>,
     slot: Mutex<Slot<I, O>>,
     changed: Notify,
-    cancel: Notify,
     seen: watch::Sender<u64>,
 }
 
@@ -68,7 +68,7 @@ struct Slot<I, O> {
     output: Option<ErResult<O, LatestErr>>,
     terminal: Option<ErTree<LatestErr>>,
     senders: usize,
-    receiver: bool,
+    discard_output: bool,
     finished: bool,
     wake: Option<Waker>,
     options: AktorRetryOptions,
@@ -86,7 +86,6 @@ struct EncodeUpdateErr;
 #[derive(Clone)]
 struct Update {
     revision: u64,
-    // Retries reuse the encoded input after the original value has been dropped.
     input: Option<Result<Arc<Vec<u8>>, ErSharedTree<EncodeUpdateErr>>>,
     deadline: Instant,
     outcome: AktorDeliveryOutcome,

@@ -19,20 +19,24 @@ pub use request::{AktorTaskCast, AktorTaskReply, AktorTaskRequest, AktorTaskSend
 
 use crate::{
     AktorKillSwitch,
-    operation::{Operation, hooks::CallHooks},
-    queue::HandleInner,
+    operation::{AktorOperation, hooks::CallHooks},
+    owner_tasks::JobOwner,
+    queue::{
+        HandleInner,
+        lock::{Mutex, lock},
+    },
     serve::Clock,
 };
 use core::{
-    future::Future,
+    future::{Future, poll_fn},
     marker::PhantomData,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker, ready},
 };
 use pin_project_lite::pin_project;
 use request::Prepared;
 use std::sync::Arc;
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+use tokio::sync::oneshot;
 
 pub(crate) struct TaskOwner {
     future: Option<TaskOwnerFuture>,
@@ -41,29 +45,47 @@ pub(crate) struct TaskOwner {
     name: String,
 }
 
-/// Handle to an actor running on an async task.
 pub struct AktorTask<S, Role = ()> {
     pub(crate) inner: Arc<HandleInner<Message<S>>>,
     kill: AktorKillSwitch,
     role: PhantomData<fn() -> Role>,
 }
 
-/// The state, leased to one call at a time.
 pub struct AktorTaskState<S> {
-    guard: OwnedMutexGuard<Option<S>>,
+    // Moving S inline would put the whole actor in every queued future.
+    value: Option<Box<S>>,
+    owner: Owner<S>,
 }
 
-/// Leased state for a task actor. Exists until Rust stabilizes return type notation so task calls can borrow `&mut S`.
+type Owner<S> = Arc<ReturnSlot<S>>;
+
+struct ReturnSlot<S> {
+    slot: Mutex<Slot<S>>,
+    job_owner: Arc<JobOwner>,
+    // Shutdown waits until Drop has reported any panic from the state.
+    _released: oneshot::Receiver<()>,
+}
+
+enum Slot<S> {
+    Away(Option<Waker>),
+    Returned(Box<S>),
+}
+
 pub struct Leased<S> {
-    owner: Arc<Mutex<Option<S>>>,
+    owner: Owner<S>,
     lease: Option<AktorTaskState<S>>,
 }
 
 pub type AktorTaskFuture<'a, O> = Pin<Box<dyn Future<Output = O> + Send + 'a>>;
 
-pub struct Message<S> {
-    operation: Operation,
-    job: Pin<Box<dyn Job<S> + Send>>,
+pub struct Message<S>(Pin<Box<Named<dyn Job<S> + Send>>>);
+
+pin_project! {
+    struct Named<J: ?Sized> {
+        operation: AktorOperation,
+        #[pin]
+        job: J,
+    }
 }
 
 trait Job<S> {
@@ -71,19 +93,10 @@ trait Job<S> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
-        owner: &Arc<Mutex<Option<S>>>,
+        owner: &Owner<S>,
         hooks: &mut CallHooks<S>,
-        operation: Operation,
-    ) -> Poll<Option<AktorTaskState<S>>>;
-}
-
-struct Running<'a, S> {
-    job: Pin<&'a mut (dyn Job<S> + Send)>,
-    state: &'a mut Leased<S>,
-    lease: Option<AktorTaskState<S>>,
-    waiting: Option<AktorTaskFuture<'static, OwnedMutexGuard<Option<S>>>>,
-    hooks: &'a mut CallHooks<S>,
-    operation: Operation,
+        operation: AktorOperation,
+    ) -> Poll<AktorTaskState<S>>;
 }
 
 pin_project! {
@@ -106,10 +119,11 @@ pin_project! {
     }
 }
 
+type IntervalRun<S> = Arc<Mutex<Option<Box<dyn hooks::AktorTaskInterval<S> + Send>>>>;
+
 struct IntervalJob<S> {
-    run: Arc<parking_lot::Mutex<alloc::boxed::Box<dyn hooks::AktorTaskInterval<S> + Send>>>,
+    run: IntervalRun<S>,
     future: Option<AktorTaskFuture<'static, ()>>,
-    relock: Option<AktorTaskFuture<'static, OwnedMutexGuard<Option<S>>>>,
     _due: crate::serve::Due,
 }
 

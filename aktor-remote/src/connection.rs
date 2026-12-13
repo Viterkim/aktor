@@ -11,7 +11,6 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
 };
 
-/// Endpoint address for a remote client or server.
 #[derive(Clone, Debug)]
 pub enum Address<U = PathBuf> {
     Unix(U),
@@ -27,7 +26,7 @@ pub struct UnixListenerOptions {
     pub permissions: u32,
 }
 
-/// Address for [`Server::listen`](crate::Server::listen), with permissions for Unix sockets.
+/// Address for [`listen`](crate::listen), with permissions for Unix sockets.
 pub type ListenAddress = Address<UnixListenerOptions>;
 
 pub enum Stream {

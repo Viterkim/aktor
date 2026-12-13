@@ -20,7 +20,6 @@ pub fn encode(
         wire::EncodeFrameErr::Encode => Rejection::ReplyEncoding,
     };
 
-    // Even MIN_FRAME can carry the reason and the owner's failure ID.
     let failure = match &mut answer {
         wire::Envelope::Answer { output, .. } | wire::Envelope::LatestAnswer { output, .. } => {
             match output {

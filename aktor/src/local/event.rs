@@ -1,16 +1,33 @@
+use crate::waker;
 use alloc::{
     rc::{Rc, Weak},
     vec::Vec,
 };
 use core::{
     cell::{Cell, RefCell},
-    task::{Context, Waker},
+    future::poll_fn,
+    task::{Context, Poll, Waker},
 };
 #[cfg(feature = "std")]
 use {
     super::panic::{Payload, wake_each},
     crate::panic::dispose_secondary,
 };
+
+pub async fn yield_now() {
+    let mut yielded = false;
+
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
 
 pub(crate) fn wake(waker: Waker) {
     #[cfg(feature = "std")]
@@ -96,18 +113,17 @@ impl Drop for Listener<'_> {
     }
 }
 
-pub fn register(slot: &RefCell<Option<Waker>>, wake: &Waker) -> bool {
+pub fn register(slot: &RefCell<Option<Waker>>, wake: &Waker) {
     if slot
         .borrow()
         .as_ref()
-        .is_some_and(|old| old.will_wake(wake))
+        .is_some_and(|old| waker::same(old, wake))
     {
-        return false;
+        return;
     }
 
     let old = slot.replace(Some(wake.clone()));
     drop(old);
-    true
 }
 
 #[cfg(all(test, feature = "std"))]

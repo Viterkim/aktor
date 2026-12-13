@@ -32,8 +32,6 @@ async fn main() -> ErMain {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || Connection::default()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {

@@ -80,17 +80,16 @@ embassy_time_driver::time_driver_impl!(static CLOCK:Clock=Clock);
 fn lines(
     name: &str,
     end: impl AsyncFnOnce(State) + 'static,
-) -> impl embassy::AktorDefinition<embassy::Handle<State, ()>> {
+) -> impl embassy::AktorDefinition<AktorEmbassy<State, ()>> {
     AktorNew {
         name: name.into(),
-        kind: AktorKind::EmbassyLocal(|_| Err(((), "group driver already running".into()))),
+        kind: AktorKind::EmbassyLocal,
         start: AktorStart::Ready(async || State {
             text: String::new(),
         }),
         end,
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     }
+    .capacity(1)
 }
 
 async fn listening(
@@ -105,8 +104,7 @@ async fn listening(
     );
     let work = async {
         let (actors, _) = opening.await.er("start listener")?;
-        let actor = actors.1.clone();
-        let value = append(&actor, Line("ordinary startup".into()))
+        let value = append(&actors, Line("ordinary startup".into()))
             .await
             .er("listener append");
 
@@ -139,9 +137,8 @@ async fn grouped(
     );
     let work = async {
         let (group, _) = opening.await.er("start grouped actor")?;
-        let actor = group.1.clone();
         let value = async {
-            let (sender, mut results) = append::latest(&actor);
+            let (sender, mut results) = append::latest(&group);
 
             sender.send(Line("b".into()));
             sender.send(Line("c".into()));
@@ -155,7 +152,7 @@ async fn grouped(
                 "c"
             );
             assert!(results.next().await.is_none());
-            ErOk::<_, CheckErr>(17)
+            ErOk::<_, CheckErr>(())
         }
         .await;
 
@@ -168,7 +165,8 @@ async fn grouped(
         er_bail!("local group");
     }
 
-    if value? != 17 || !cleaned.get() {
+    value?;
+    if !cleaned.get() {
         er_bail!("local group cleanup");
     }
 
@@ -181,9 +179,8 @@ async fn grouped(
     );
     let work = async {
         let (group, _) = opening.await.er("start grouped actor")?;
-        let actor = group.1.clone();
         let result = async {
-            append(&actor, Line("a".into()))
+            append(&group, Line("a".into()))
                 .await
                 .er("timeout append")?;
             ErOk::<_, CheckErr>(())
@@ -223,14 +220,13 @@ async fn timeout_limits(
     );
     let work = async {
         let (group, _) = opening.await.er("start timeouts")?;
-        let actor = group.1.clone();
+        let actor = (*group).clone();
         let result = async {
             let started = Rc::new(Signal::new());
             let release = Rc::new(Signal::new());
             let holding = hold(&actor, started.clone(), release.clone()).send().await;
             started.wait().await;
 
-            // The actor sits in `hold`, so `kept` stays queued while the timeouts run.
             let mut reply = append(&actor, Line("kept".into())).send().await;
             let mut context = Context::from_waker(Waker::noop());
 
@@ -342,21 +338,21 @@ async fn local_setup(
             producer,
             actors: AktorNew {
                 name: "host executor".into(),
-                kind: AktorKind::Local::<local::clock::Embassy, _, _>(move |future| {
-                    spawner.borrow_mut().push(future);
-                    Ok::<(), ((), String)>(())
-                }),
+                kind: AktorKind::Local::<local::clock::Embassy>(),
                 start: AktorStart::Ready(async || State {
                     text: String::new(),
                 }),
                 end: async move |_: State| {
                     ended.set(true);
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: |_| {},
-            grace: core::time::Duration::from_secs(5),
+            grace: AktorLocalGrace {
+                duration: core::time::Duration::from_secs(5),
+                spawn: move |future| {
+                    spawner.borrow_mut().push(future);
+                },
+            },
         });
         let (actors, _) = actors.await.er("host setup")?;
 
@@ -426,7 +422,7 @@ async fn exercise(
     let (opening, closing) = manual::launch(
         AktorNew {
             name: "lines".into(),
-            kind: AktorKind::EmbassyLocal(|_| Err(((), "group driver already running".into()))),
+            kind: AktorKind::EmbassyLocal,
             start: AktorStart::Ready(async || {
                 yield_once().await;
                 State {
@@ -437,9 +433,8 @@ async fn exercise(
                 yield_once().await;
                 cleanup.set(state.text == "abcd");
             },
-            hooks: AktorHooks::NONE,
-            capacity: 1,
-        },
+        }
+        .capacity(1),
         core::time::Duration::from_secs(5),
         async |_| (),
         #[cfg(target_family = "wasm")]
@@ -448,7 +443,7 @@ async fn exercise(
 
     let client = async {
         let (group, _) = opening.await.er("setup")?;
-        let actor = group.1.clone();
+        let actor = (*group).clone();
 
         let AppendErr = append(&actor, Line(String::new()))
             .await
@@ -497,13 +492,11 @@ async fn exercise(
     let (opening, closing) = manual::launch(
         AktorNew {
             name: "backup".into(),
-            kind: AktorKind::EmbassyLocal(|_| Err(((), "group driver already running".into()))),
+            kind: AktorKind::EmbassyLocal,
             start: AktorStart::Ready(async || ()),
             end: async |()| -> Result<(), (AppendErr, String)> {
                 er_bail!(AppendErr, "backup folder is read only")
             },
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         core::time::Duration::from_secs(5),
         async |_| (),
@@ -590,13 +583,11 @@ pub fn check() -> ErResult<(), CheckErr> {
             return result;
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
 
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             er_bail!("executor did not finish");
         }
-
-        thread::park_timeout(remaining);
     }
 }
 

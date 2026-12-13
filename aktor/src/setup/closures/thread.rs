@@ -4,14 +4,13 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use core::{future::Future, marker::PhantomData};
 
-// Marker types so AktorNew infers the cleanup signature from `end`.
 pub struct AktorNoCleanup;
 pub struct AktorCleanupCallback<E>(PhantomData<E>);
 pub struct AktorCleanupCallbackUnit;
 pub struct AktorCleanupSync<E>(PhantomData<E>);
 pub struct AktorCleanupSyncUnit;
 
-fn failed<E: Send + Sync + 'static, X: Into<(E, String)>>(error: X) -> AktorCleanupFailure {
+fn failed<E: 'static, X: Into<(E, String)>>(error: X) -> AktorCleanupFailure {
     let (data, report) = error.into();
     #[cfg(not(any(aktor_dedicated, feature = "bevy")))]
     drop(data);
@@ -42,7 +41,6 @@ fn failed<E: Send + Sync + 'static, X: Into<(E, String)>>(error: X) -> AktorClea
     }
 }
 
-/// Runs end and preserves its typed error for the owner.
 pub trait AktorEndCall<S, Mode> {
     type Error;
     fn run_typed(self, state: S) -> impl Future<Output = Result<(), (Self::Error, String)>>;
@@ -50,7 +48,7 @@ pub trait AktorEndCall<S, Mode> {
     fn run(self, state: S) -> impl Future<Output = Result<(), AktorCleanupFailure>>
     where
         Self: Sized,
-        Self::Error: Send + Sync + 'static,
+        Self::Error: 'static,
     {
         async move {
             match self.run_typed(state).await {
@@ -120,7 +118,6 @@ where
     }
 }
 
-/// Runs end on an executor that can move the future between threads.
 pub trait AktorSendEnd<S, Mode>: Send + 'static {
     fn finish(self, state: S) -> AktorEndFuture;
 }
@@ -137,7 +134,7 @@ where
     F: FnOnce(S) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), X>> + Send + 'static,
     X: Into<(E, String)> + 'static,
-    E: Send + Sync + 'static,
+    E: 'static,
 {
     fn finish(self, state: S) -> AktorEndFuture {
         let future = self(state);
@@ -169,7 +166,7 @@ impl<S: Send + 'static, F, X, E> AktorSendEnd<S, AktorCleanupSync<E>> for F
 where
     F: FnOnce(S) -> Result<(), X> + Send + 'static,
     X: Into<(E, String)> + 'static,
-    E: Send + Sync + 'static,
+    E: 'static,
 {
     fn finish(self, state: S) -> AktorEndFuture {
         Box::pin(async move {

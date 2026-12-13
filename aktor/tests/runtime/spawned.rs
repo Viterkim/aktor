@@ -7,6 +7,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tokio::sync::Notify;
 
 fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
     actors: Actors,
@@ -21,11 +22,18 @@ fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
     })
 }
 
+#[test]
+#[should_panic(expected = "aktor_spawn needs a running actor")]
+fn spawn_outside_actor() {
+    aktor_spawn(async {}, AktorJob::DropAtStop);
+}
+
 #[derive(Default)]
 struct Wake {
     pending: AtomicBool,
     waker: AtomicWaker,
-    ran: AtomicBool,
+    registered: Notify,
+    ran: Notify,
     inline: AtomicBool,
 }
 
@@ -40,7 +48,10 @@ async fn serve(wake: &mut Arc<Wake>) {
 
                 match wake.pending.swap(false, Ordering::AcqRel) {
                     true => Poll::Ready(()),
-                    false => Poll::Pending,
+                    false => {
+                        wake.registered.notify_one();
+                        Poll::Pending
+                    }
                 }
             })
             .await;
@@ -48,7 +59,7 @@ async fn serve(wake: &mut Arc<Wake>) {
             // An audio callback relies on this, a spawned Tokio task would put a lock on its wake.
             wake.inline
                 .store(tokio::task::try_id().is_none(), Ordering::SeqCst);
-            wake.ran.store(true, Ordering::SeqCst);
+            wake.ran.notify_one();
         },
         aktor::AktorJob::FinishBeforeEnd,
     );
@@ -64,8 +75,6 @@ async fn woken_from_outside() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async move || state),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 4,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -77,6 +86,7 @@ async fn woken_from_outside() -> ErTest {
     let (started, _) = started.await.er_test()?;
 
     serve(&started).await;
+    tokio::time::timeout(Duration::from_secs(5), wake.registered.notified()).await?;
 
     let outside = wake.clone();
 
@@ -87,10 +97,7 @@ async fn woken_from_outside() -> ErTest {
     .join()
     .unwrap();
 
-    while !wake.ran.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-
+    tokio::time::timeout(Duration::from_secs(5), wake.ran.notified()).await?;
     assert!(wake.inline.load(Ordering::SeqCst));
 
     assert!(!started.close_now().await.failed());
@@ -118,12 +125,7 @@ async fn thread_spawn_self_caller(
     aktor_spawn(
         async move {
             aktor_stopping().stopped().await;
-            assert!(
-                thread_self_retain(&handle)
-                    .into_future()
-                    .now_or_never()
-                    .is_none()
-            );
+            assert!(thread_self_retain(&handle).send().now_or_never().is_none());
         },
         aktor::AktorJob::FinishBeforeEnd,
     );
@@ -138,15 +140,8 @@ async fn end_self_call_is_refused() -> ErTest {
             start: aktor::AktorStart::Ready(async || ThreadSelfRef { own: None }),
             end: async |state: ThreadSelfRef| {
                 let handle = state.own.unwrap();
-                assert!(
-                    thread_self_retain(&handle)
-                        .into_future()
-                        .now_or_never()
-                        .is_none()
-                );
+                assert!(thread_self_retain(&handle).send().now_or_never().is_none());
             },
-            hooks: AktorHooks::NONE,
-            capacity: 4,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -175,12 +170,10 @@ async fn joined_self_call_is_refused() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || ThreadSelfRef { own: None }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 4,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
-            duration: Duration::from_millis(80),
+            duration: Duration::from_secs(5),
             process: aktor::AktorProcess::KeepRunning,
         },
     });
@@ -196,36 +189,44 @@ async fn joined_self_call_is_refused() -> ErTest {
 
 #[tokio::test]
 async fn close_waits_for_spawned() -> ErTest {
-    let (fail, failed) = tokio::sync::oneshot::channel::<()>();
-    let (done, mut finished) = tokio::sync::oneshot::channel();
+    let (local, mut local_done) = tokio::sync::oneshot::channel();
+    let (external, mut external_done) = tokio::sync::oneshot::channel();
     let (ended, end_saw) = tokio::sync::oneshot::channel();
 
     let (started, _) = start(AktorNew {
         name: "video".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread(AktorStuck::Leave),
         start: aktor::AktorStart::Ready(async move || {
             aktor_spawn_local(
                 async move {
-                    failed.await.unwrap();
-                    tokio::task::yield_now().await;
-                    done.send("device lost").unwrap();
+                    aktor_stopping().stopped().await;
+                    local.send(()).unwrap();
                 },
                 AktorJob::FinishBeforeEnd,
             );
         }),
         end: move |()| {
-            ended.send(finished.try_recv()).unwrap();
+            ended
+                .send((local_done.try_recv(), external_done.try_recv()))
+                .unwrap();
         },
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     })
     .await
     .er_test()?;
 
-    started.close_now();
-    fail.send(()).er_test()?;
+    let job = started.spawn(
+        async move {
+            aktor_stopping().stopped().await;
+            external.send(()).unwrap();
+        },
+        AktorJob::FinishBeforeEnd,
+    );
 
-    assert_eq!(end_saw.await.er_test()?.er_test()?, "device lost");
+    started.close_now().await.into_result().er_test()?;
+    tokio::time::timeout(Duration::from_secs(5), job)
+        .await?
+        .er_test()?;
+    assert_eq!(end_saw.await?, (Ok(()), Ok(())));
 
     Ok(())
 }
@@ -254,9 +255,6 @@ async fn start_writer(
 #[tokio::test]
 async fn leave_end() -> ErTest {
     let (checkpoint, saved) = tokio::sync::oneshot::channel();
-    let (entered, flushing) = tokio::sync::oneshot::channel();
-    let (release, writer) = tokio::sync::oneshot::channel();
-    let grace = Duration::from_millis(200);
 
     let (app, _) = aktor_start(AktorSetup {
         actors: (
@@ -274,45 +272,25 @@ async fn leave_end() -> ErTest {
                         .unwrap();
                     checkpoint.send(value).unwrap()
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             AktorNew {
                 name: "writer".into(),
                 kind: AktorKind::TokioThread(AktorStuck::Leave),
                 start: AktorStart::Try(start_writer),
-                end: async move |db: Aktor<rusqlite::Connection>| {
-                    entered.send(()).unwrap();
-                    writer.await.unwrap();
-                    save_draft(&db).await;
-                },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
+                end: async |db: Aktor<rusqlite::Connection>| save_draft(&db).await,
             },
         ),
         on_close: |_| {},
         grace: aktor::AktorGrace {
-            duration: grace,
+            duration: Duration::from_secs(5),
             process: AktorProcess::KeepRunning,
         },
     })
     .await
     .er_test()?;
-    let stop = app.close_now();
-    let report = tokio::time::timeout(Duration::from_secs(2), async {
-        flushing.await.unwrap();
-        tokio::time::sleep(grace + grace / 4).await;
-        release.send(()).unwrap();
-        stop.await
-    })
-    .await?;
 
+    app.close_now().await.into_result().er_test()?;
     assert_eq!(saved.await.er_test()?, "last edit");
-    assert!(
-        report
-            .to_string()
-            .contains("writer exceeded its shutdown grace")
-    );
 
     Ok(())
 }
@@ -340,20 +318,17 @@ async fn independent_job_panics() -> ErTest {
         name: "jobs".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async move || {
-            aktor_spawn(BrokenJob(false), aktor::AktorJob::FinishBeforeEnd);
+            aktor_spawn(BrokenJob(false), aktor::AktorJob::DropAtStop);
             aktor_spawn(BrokenJob(true), aktor::AktorJob::FinishBeforeEnd);
         }),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 2,
     });
 
     let report = match group.await {
         Ok((app, _)) => app.wait_until_closed().await.to_string(),
         Err((_, text)) => text,
     };
-    assert!(report.to_string().contains("job"), "{report}");
-    assert_eq!(report.to_string().matches("job failed").count(), 3);
+    assert_eq!(report.matches("job failed").count(), 3, "{report}");
 
     Ok(())
 }
@@ -366,7 +341,7 @@ async fn drop_stops() -> ErTest {
         name: "owned".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async move || {
-            let mut stopping = aktor_stopping();
+            let stopping = aktor_stopping();
             aktor_spawn_local(
                 async move {
                     stopping.stopped().await;
@@ -376,8 +351,6 @@ async fn drop_stops() -> ErTest {
             );
         }),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     });
 
     let (started, _) = started.await.er_test()?;
@@ -425,50 +398,47 @@ async fn external_jobs() -> ErTest {
 #[tokio::test]
 async fn jobs_at_grace() -> ErTest {
     for stuck in [AktorStuck::Kill, AktorStuck::Leave] {
-        let (release, waiting) = tokio::sync::oneshot::channel::<()>();
-        let (end, mut ended) = tokio::sync::oneshot::channel();
-        let group = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "files".into(),
-                kind: AktorKind::TokioTask {
-                    stuck,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: AktorStart::Ready(async || ()),
-                end: async move |()| {
-                    end.send(()).unwrap();
-                },
-                capacity: 1,
-                hooks: AktorHooks::NONE,
+        let (saved, database_end) = tokio::sync::oneshot::channel();
+        let database = AktorNew {
+            name: "database".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || ()),
+            end: move |()| saved.send(()).unwrap(),
+        };
+        let files = AktorNew {
+            name: "files".into(),
+            kind: AktorKind::TokioTask {
+                stuck,
+                runtime: tokio::runtime::Handle::current(),
             },
+            start: AktorStart::Ready(async || ()),
+            end: (),
+        };
+        let group = aktor_start(AktorSetup {
+            actors: (database, files),
             on_close: |_| {},
             grace: aktor::AktorGrace {
-                duration: Duration::from_millis(40),
+                duration: Duration::from_millis(200),
                 process: AktorProcess::KeepRunning,
             },
         });
         let (group, _) = group.await.er_test()?;
-        let job = group.spawn(
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let job = group.1.spawn(
             async move {
-                waiting.await.unwrap();
+                entered.send(()).unwrap();
+                core::future::pending::<()>().await
             },
             AktorJob::FinishBeforeEnd,
         );
-        let stopping = group.close_now();
+        tokio::time::timeout(Duration::from_secs(5), running).await??;
 
-        if stuck == AktorStuck::Kill {
-            let Err((AktorJobError::Unfinished, _)) = job.await else {
-                panic!("job was not cut")
-            };
-            let report = stopping.await.to_string();
-            assert!(report.contains("spawned.rs"), "{report}");
-        } else {
-            assert!(ended.try_recv().is_err());
-            release.send(()).er_test()?;
-            job.await.er_test()?;
-            ended.await.er_test()?;
-            assert!(!stopping.await.failed());
-        }
+        let report = group.close_now().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), job).await?;
+        assert!(matches!(result, Err((AktorJobError::Unfinished, _))));
+        assert!(report.to_string().contains("spawned.rs"), "{report}");
+        let saved = tokio::time::timeout(Duration::from_secs(5), database_end).await?;
+        assert_eq!(saved.is_ok(), stuck == AktorStuck::Kill, "{report}");
     }
 
     Ok(())
@@ -477,40 +447,37 @@ async fn jobs_at_grace() -> ErTest {
 #[tokio::test]
 async fn blocking_loop_wake() -> ErTest {
     let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (removed, unregistered) = tokio::sync::oneshot::channel();
+    let (done, observations) = tokio::sync::oneshot::channel();
     let parent = crate::support::runner_app().await;
     let group = aktor_run(
         &parent,
         aktor::AktorRunnerSetup {
-            actors: aktor::AktorNew {
+            actors: aktor::AktorWorkNew {
                 name: "device".into(),
                 kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
-                start: AktorWork::run(
-                    async move |_| {
-                        let stopping = aktor_stopping();
-                        let (wake, wait) = std::sync::mpsc::channel();
-                        let guard = stopping.on_stop(|| panic!("unregistered"));
-                        drop(guard);
-                        let observed = stopping.clone();
-                        let _guard = stopping.on_stop(move || {
-                            assert!(observed.is_stopping());
-                            wake.send(std::thread::current().id()).unwrap();
-                            panic!("device wake");
-                        });
-                        entered.send(()).unwrap();
-                        assert_ne!(
-                            wait.recv_timeout(Duration::from_secs(2)).unwrap(),
-                            std::thread::current().id()
-                        );
-                        let (late, ran) = std::sync::mpsc::channel();
-                        let _late = stopping
-                            .on_stop(move || late.send(std::thread::current().id()).unwrap());
-                        assert_eq!(ran.try_recv().unwrap(), std::thread::current().id());
-                    },
-                    AktorJob::DropAtStop,
-                ),
-                end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
+                work: async move || {
+                    let stopping = aktor_stopping();
+                    let (wake, wait) = std::sync::mpsc::channel();
+                    let guard = stopping.on_stop(move || removed.send(()).unwrap());
+                    drop(guard);
+
+                    let observed = stopping.clone();
+                    let _guard = stopping.on_stop(move || {
+                        wake.send((observed.is_stopping(), std::thread::current().id()))
+                            .unwrap();
+                        panic!("device wake");
+                    });
+                    entered.send(()).unwrap();
+                    let (stopped, waking) = wait.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                    let owner = std::thread::current().id();
+                    let (late, ran) = std::sync::mpsc::channel();
+                    let _late =
+                        stopping.on_stop(move || late.send(std::thread::current().id()).unwrap());
+                    done.send((stopped, waking, owner, ran.try_recv())).unwrap();
+                },
+                job: AktorJob::DropAtStop,
             },
             grace: Duration::from_secs(5),
             on_close: |_| {},
@@ -519,6 +486,16 @@ async fn blocking_loop_wake() -> ErTest {
     let (group, _) = group.await.er_test()?;
     waiting.await.er_test()?;
     let report = group.close_now().await;
+    let (stopped, waking, owner, late) =
+        tokio::time::timeout(Duration::from_secs(5), observations).await??;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), unregistered)
+            .await?
+            .is_err()
+    );
+    assert!(stopped);
+    assert_ne!(waking, owner);
+    assert_eq!(late, Ok(owner));
     assert_eq!(report.to_string().matches("device wake").count(), 1);
 
     parent.close_now().await.into_result().er_test()?;

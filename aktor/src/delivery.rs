@@ -20,7 +20,6 @@ pub enum RemoteOutcome {
 }
 
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-/// The retry policy uses the cause to decide whether to reconnect.
 #[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteCause {
@@ -37,7 +36,6 @@ pub enum RemoteRejection {
     ExpectedHello,
     InvalidFrameLimit { limit: u32 },
     ProtocolMismatch { received: u32, expected: u32 },
-    BuildMismatch,
     UnsupportedOperation,
     SessionIdentity,
     SessionGeneration { received: u64, previous: u64 },

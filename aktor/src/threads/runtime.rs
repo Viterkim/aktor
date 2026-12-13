@@ -41,10 +41,6 @@ self.addEventListener('unhandledrejection', event => {
 });
 
 self.onmessage = async ({ data }) => {
-    // A cancel is what the page asked for, so it ends clean. Still importing, finish's
-    // self.close() ends the worker and the import with it. That import's failure isn't observed,
-    // the page asked it to stop so it's moot. Mid Wasm setup it finishes that first so destroy
-    // can run.
     if (data.cancel) {
         stopping = true;
 
@@ -65,7 +61,6 @@ self.onmessage = async ({ data }) => {
     try {
         bindings = await import(data.program);
 
-        // The page cancelled the start, stopping here is what it asked for.
         if (stopping) return;
         initializing = true;
         const instantiate = WebAssembly.instantiate;
@@ -132,8 +127,6 @@ export function openThread(program, module, memory, job, onError) {
 
     const thread = { worker, job, retired: false };
 
-    // An error the worker didn't handle itself goes to Rust each time. It doesn't stop the
-    // worker, so it isn't an end.
     worker.onerror = event => {
         event.preventDefault();
         onError({
@@ -142,8 +135,6 @@ export function openThread(program, module, memory, job, onError) {
         });
     };
 
-    // Only the worker's own last message says it stopped, it comes after its last Wasm call.
-    // Rust lets go of onError after this, so nothing calls it anymore.
     const finished = new Promise((resolve, reject) => {
         worker.onmessage = ({ data }) => {
             if (data?.type !== 'aktor-thread-finished') return;

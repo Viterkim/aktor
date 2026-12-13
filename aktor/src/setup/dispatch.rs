@@ -3,7 +3,7 @@ use crate::dispatch::{
     CallOutput, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState,
 };
 use crate::latest::TypedSession;
-use crate::operation::Operation;
+use crate::operation::AktorOperation;
 use core::future::Future;
 
 macro_rules! dispatch {
@@ -21,7 +21,7 @@ macro_rules! dispatch {
         {
             type Request<Fut> = <&'a H as $call<S, I, O, R>>::Request<Fut>;
 
-            fn dispatch<F, Fut>(self, operation: Operation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Request<Fut>
+            fn dispatch<F, Fut>(self, operation: AktorOperation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Request<Fut>
             where
                 F: for<'s> AsyncFnOnce(&'s $($mutable)* S, I) -> O + Send + 'static,
                 Fut: Future<Output = (Self::Lease, O)>,
@@ -36,7 +36,7 @@ macro_rules! dispatch {
         {
             type Output<Fut: Future> = <&'a H as $opaque<S, I, R>>::Output<Fut> where Fut::Output: CallOutput;
 
-            fn dispatch<F, Fut, O: 'static>(self, operation: Operation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Output<Fut>
+            fn dispatch<F, Fut, O: 'static>(self, operation: AktorOperation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Output<Fut>
             where
                 F: for<'s> AsyncFnOnce(&'s $($mutable)* S, I) -> O + Send + 'static,
                 Fut: Future<Output = (Self::Lease, O)>,
@@ -59,7 +59,7 @@ where
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         factory: fn(L, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)
@@ -78,7 +78,7 @@ where
 {
     type Request = <&'a H as crate::dispatch::Transport<S, I, O, Role, Codec>>::Request;
 
-    fn request(self, operation: Operation, input: I) -> Self::Request {
+    fn request(self, operation: AktorOperation, input: I) -> Self::Request {
         crate::dispatch::Transport::request(&**self, operation, input)
     }
 }
@@ -91,7 +91,7 @@ where
     type Sender = <&'a H as crate::latest::WorkerSession<S, I, O, Role, C>>::Sender;
     type Results = <&'a H as crate::latest::WorkerSession<S, I, O, Role, C>>::Results;
 
-    fn open_session(self, operation: Operation) -> (Self::Sender, Self::Results) {
+    fn open_session(self, operation: AktorOperation) -> (Self::Sender, Self::Results) {
         crate::latest::WorkerSession::open_session(&**self, operation)
     }
 }

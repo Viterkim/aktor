@@ -7,6 +7,7 @@ use crate::{
 use tokio::sync::oneshot;
 
 pub(crate) struct Registered {
+    pub job_owner: Arc<JobOwner>,
     pub force: watch::Receiver<bool>,
     pub served: mpsc::UnboundedSender<Served>,
     #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
@@ -16,7 +17,7 @@ pub(crate) struct Registered {
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 pub struct Join {
     pub task: TaskJoin,
-    pub released: core::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    pub released: oneshot::Sender<()>,
 }
 
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
@@ -46,7 +47,7 @@ pub(crate) fn register<M: Send + 'static>(
     stuck: AktorStuck,
 ) -> ErResult<Registered, RegisterErr> {
     let (forcing, force) = watch::channel(false);
-    let (served, mut outcome) = mpsc::unbounded_channel();
+    let (served, outcome) = mpsc::unbounded_channel();
     #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
     let (join, joined) = oneshot::channel::<Join>();
     let closing = handle.clone();
@@ -54,24 +55,24 @@ pub(crate) fn register<M: Send + 'static>(
     let kill = group.killswitch();
     #[cfg(aktor_dedicated)]
     handle.admission.manage(kill.clone(), &name);
-    let jobs = handle.jobs.upgrade().er(AktorStartReason::OwnerGone)?;
-    let job_owner = Arc::new(crate::owner_tasks::JobOwner {
+
+    let job_owner = Arc::new(JobOwner {
         starting: true.into(),
         admission: Arc::downgrade(&handle.admission),
         name: name.clone(),
         kind,
-        kill: kill.clone(),
+        kill,
     });
-    if jobs.owner.set(job_owner.clone()).is_err() {
+    if handle.admission.owner.set(job_owner.clone()).is_err() {
         er_bail!(
             RegisterErr::new(AktorStartReason::SpawnFailed),
             "Actor jobs already have an owner"
         );
     }
-    let starting = kill.clone();
+
+    let cutting = job_owner.clone();
+    let starting = job_owner.clone();
     let cleanup = forcing.clone();
-    let cancelling = kill.clone();
-    let label = name.clone();
     #[cfg(not(target_family = "wasm"))]
     let admission = handle.admission.clone();
 
@@ -83,35 +84,35 @@ pub(crate) fn register<M: Send + 'static>(
                 cleanup.send_replace(false);
                 contain(
                     || closing.request_close(),
-                    &starting,
+                    &starting.kill,
                     AktorFailureSource::ApplicationTask,
                 );
             }),
             Box::new(move |last_cut| {
                 let cut = || {
                     contain(
-                        || cancelled.admission.cut_jobs(&job_owner, last_cut),
-                        &cancelling,
+                        || cancelled.admission.cut_jobs(&cutting, last_cut),
+                        &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
                     contain(
                         || {
                             forcing.send_replace(true);
                         },
-                        &cancelling,
+                        &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
                     contain(
                         || cancelled.sender.nudge(),
-                        &cancelling,
+                        &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
                 };
 
                 if last_cut {
                     contain(
-                        || cancelled.admission.close(cut),
-                        &cancelling,
+                        || cancelled.admission.close(&cut),
+                        &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
                 } else {
@@ -119,56 +120,19 @@ pub(crate) fn register<M: Send + 'static>(
                 }
             }),
             None,
-            Box::pin(async move {
-                let served = match outcome.recv().await {
-                    Some(served) => served,
-                    None => {
-                        kill.retirement_publisher_lost();
-                        kill.fail(AktorFailureInput::from_tree(er_new!(
-                            crate::AktorFailureSource::Actor {
-                                id: (),
-                                name: label.clone(),
-                                kind,
-                                phase: crate::AktorPhase::Join,
-                            },
-                            er_new!(ObserveErr::Stopped)
-                        )));
-                        Served {
-                            outcome: OwnerOutcome {
-                                retirement: OwnerExit::StillRunning,
-                                init: crate::InitState::Unknown,
-                                ran_past_grace: false,
-                            },
-                            #[cfg(any(
-                                all(feature = "tokio", not(target_family = "wasm")),
-                                feature = "bevy"
-                            ))]
-                            owner_lost: true,
-                        }
-                    }
-                };
-
+            Box::pin(observe(
+                job_owner.clone(),
+                outcome,
                 #[cfg(not(target_family = "wasm"))]
-                if let Err(error) = admission.wait_callbacks().await {
-                    kill.fail(AktorFailureInput::from_tree(er_new!(
-                        AktorFailureSource::GroupDriver,
-                        error
-                    )));
-                }
-
+                admission,
                 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-                if let Ok(mut join) = joined.await {
-                    return join
-                        .wait(&kill, &label, kind, served.outcome, served.owner_lost)
-                        .await;
-                }
-
-                served.outcome
-            }),
+                joined,
+            )),
         )
         .er_with(|err| err.start_reason())?;
 
     Ok(Registered {
+        job_owner,
         force,
         served,
         #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
@@ -176,13 +140,54 @@ pub(crate) fn register<M: Send + 'static>(
     })
 }
 
+async fn observe(
+    owner: Arc<JobOwner>,
+    mut outcome: mpsc::UnboundedReceiver<Served>,
+    #[cfg(not(target_family = "wasm"))] admission: Arc<crate::queue::Admission>,
+    #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
+    joined: oneshot::Receiver<Join>,
+) -> OwnerOutcome {
+    let served = match outcome.recv().await {
+        Some(served) => served,
+        None => {
+            owner.kill.retirement_publisher_lost();
+            owner.kill.fail(AktorFailureInput::from_tree(er_new!(
+                owner.source(crate::AktorPhase::Join),
+                er_new!(ObserveErr::Stopped)
+            )));
+            Served {
+                outcome: OwnerOutcome {
+                    retirement: OwnerExit::StillRunning,
+                    init: crate::InitState::Unknown,
+                    ran_past_grace: false,
+                },
+                #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
+                owner_lost: true,
+            }
+        }
+    };
+
+    #[cfg(not(target_family = "wasm"))]
+    if let Err(error) = admission.wait_callbacks().await {
+        owner.kill.fail(AktorFailureInput::from_tree(er_new!(
+            AktorFailureSource::GroupDriver,
+            error
+        )));
+    }
+
+    #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
+    if let Ok(mut join) = joined.await {
+        return join.wait(&owner, served.outcome, served.owner_lost).await;
+    }
+
+    served.outcome
+}
+
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 impl Join {
     async fn wait(
         &mut self,
-        kill: &AktorKillSwitch,
-        name: &str,
-        kind: AktorExecution,
+        owner: &JobOwner,
         mut outcome: OwnerOutcome,
         owner_lost: bool,
     ) -> OwnerOutcome {
@@ -193,16 +198,11 @@ impl Join {
                     && !(error.is_cancelled() && owner_lost)
                 {
                     let error = er_new!(ObserveErr::Join, error).er_share();
-                    failed(kill, name, kind, crate::AktorPhase::Join, error.clone());
+                    failed(owner, error.clone());
                     crate::group::shutdown::contain_drop(
                         error,
-                        kill,
-                        crate::AktorFailureSource::Actor {
-                            id: (),
-                            name: name.into(),
-                            kind,
-                            phase: crate::AktorPhase::Drop,
-                        },
+                        &owner.kill,
+                        owner.source(crate::AktorPhase::Drop),
                     );
                 }
             }
@@ -211,19 +211,13 @@ impl Join {
                 if let Err(error) = join.await
                     && !owner_lost
                 {
-                    failed(
-                        kill,
-                        name,
-                        kind,
-                        crate::AktorPhase::Join,
-                        er_new!(ObserveErr::Join, error).er_share(),
-                    );
+                    failed(owner, er_new!(ObserveErr::Join, error).er_share());
                 }
             }
         }
 
         if outcome.retirement == OwnerExit::StillRunning {
-            self.released.as_mut().await;
+            self.released.closed().await;
             outcome.retirement = OwnerExit::Terminated;
         }
 
@@ -232,20 +226,9 @@ impl Join {
 }
 
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-fn failed(
-    kill: &AktorKillSwitch,
-    name: &str,
-    kind: AktorExecution,
-    phase: crate::AktorPhase,
-    message: ErSharedTree<ObserveErr>,
-) {
-    kill.fail(AktorFailureInput::from_tree(er_new!(
-        crate::AktorFailureSource::Actor {
-            id: (),
-            name: name.into(),
-            kind,
-            phase,
-        },
+fn failed(owner: &JobOwner, message: ErSharedTree<ObserveErr>) {
+    owner.kill.fail(AktorFailureInput::from_tree(er_new!(
+        owner.source(crate::AktorPhase::Join),
         message
     )));
 }

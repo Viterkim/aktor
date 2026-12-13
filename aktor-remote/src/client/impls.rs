@@ -1,6 +1,8 @@
 use super::*;
 use aktor::dispatch::{OwnedState, ReadState, RemoteCodec, WriteState};
 use er::*;
+use std::pin::pin;
+use tokio::{io::AsyncBufReadExt, sync::Notify};
 
 impl<S: 'static, Role> ReadState<S, Role> for &Client<S, Role> {
     type Lease = OwnedState<S>;
@@ -69,7 +71,7 @@ where
 {
     type Request = Request<I, O, C>;
 
-    fn request(self, operation: Operation, input: I) -> Self::Request {
+    fn request(self, operation: AktorOperation, input: I) -> Self::Request {
         Request::new(self.inner.clone(), operation, input)
     }
 }
@@ -79,15 +81,19 @@ pub struct AcquireIdleErr;
 
 impl Inner {
     pub fn take_idle(&self) -> ErResult<Option<Active>, AcquireIdleErr> {
-        let Ok(mut connection) = self.connection.try_lock() else {
-            return Ok(None);
-        };
+        loop {
+            let Some(mut active) = self.connection.lock().idle.pop() else {
+                return Ok(None);
+            };
 
-        connection.take_idle().er(())
+            if idle(&mut active.stream).er(())? {
+                return Ok(Some(active));
+            }
+        }
     }
 
-    async fn keep(&self, active: Active) {
-        let mut connection = self.connection.lock().await;
+    fn keep(&self, active: Active) {
+        let mut connection = self.connection.lock();
 
         if connection.idle.len() < super::IDLE {
             connection.idle.push(active);
@@ -112,7 +118,6 @@ impl Inner {
 
         let hello = Message::Hello {
             version: wire::VERSION,
-            build: self.options.build.clone(),
             operations: self.operations.clone(),
             max_frame: self.options.max_frame as u32,
         };
@@ -353,18 +358,16 @@ impl Inner {
         detached: &mut bool,
         receipt: &crate::receipt::Pending,
     ) -> ErResult<Payload<'static>, AttemptErr> {
-        // Drop the lock before I/O so other calls on this client don't wait on this reply.
-        let (id, cached) = {
-            let mut connection = self.connection.lock().await;
+        let id = {
+            let mut connection = self.connection.lock();
             let id = connection.next;
 
             connection.next = id.checked_add(1).er(AttemptErr::ids_exhausted)?;
-
-            // A cancelled call owns and closes its stream, leaving no stale reply for the next call.
-            let cached = connection.take_idle().er(AttemptErr::idle_data)?;
-
-            (id, cached)
+            id
         };
+
+        // A cancelled call owns and closes its stream, leaving no stale reply for the next call.
+        let cached = self.take_idle().er(AttemptErr::idle_data)?;
 
         let local_limit = self.options.max_frame;
         let limit = cached
@@ -387,7 +390,7 @@ impl Inner {
             Ok(bytes) => bytes,
             Err(error) => {
                 if let Some(cached) = cached {
-                    self.keep(cached).await;
+                    self.keep(cached);
                 }
 
                 er_bail!(AttemptErr::Encode, error);
@@ -404,7 +407,7 @@ impl Inner {
 
         if bytes.len() > active.max_frame {
             let limit = active.max_frame;
-            self.keep(active).await;
+            self.keep(active);
 
             er_bail!(AttemptErr::TooLarge {
                 size: bytes.len(),
@@ -429,39 +432,38 @@ impl Inner {
         let mut accepted = false;
 
         loop {
-            let reading = self.frames.read(&mut active.stream, self.options.max_frame);
-            let reply = if accepted && let Some(control) = call.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = control.detach.notified() => {
-                        *call = None;
-                        *detached = true;
-                        wire::write(&mut active.stream, Message::Detach { id }, limit)
-                            .await
-                            .er(AttemptErr::send)?;
-                        loop {
-                            match self
-                                .frames
-                                .read(&mut active.stream, self.options.max_frame)
-                                .await
-                                .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?
-                            {
-                                Message::Detach { id: answer } if answer == id => {
-                                    return Ok(Default::default());
-                                }
-                                Message::Answer { id: answer, .. } if answer == id => {}
-                                _ => {
-                                    er_bail!(AttemptErr::read_reply(Cause::Protocol));
-                                }
-                            }
+            let detach = call
+                .as_ref()
+                .filter(|_| accepted)
+                .map(|call| call.detach.clone());
+            let reply = self
+                .next_reply(&mut active.stream, id, detach.as_deref(), detached)
+                .await
+                .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?;
+
+            let Some(reply) = reply else {
+                *call = None;
+                wire::write(&mut active.stream, Message::Detach { id }, limit)
+                    .await
+                    .er(AttemptErr::send)?;
+
+                loop {
+                    match self
+                        .frames
+                        .read(&mut active.stream, self.options.max_frame)
+                        .await
+                        .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?
+                    {
+                        Message::Detach { id: answer } if answer == id => {
+                            return Ok(Default::default());
+                        }
+                        Message::Answer { id: answer, .. } if answer == id => {}
+                        _ => {
+                            er_bail!(AttemptErr::read_reply(Cause::Protocol));
                         }
                     }
-                    reply = reading => reply,
                 }
-            } else {
-                reading.await
-            }
-            .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?;
+            };
 
             match reply {
                 Message::Admitted { id: answer } if answer == id && !accepted => {
@@ -472,7 +474,7 @@ impl Inner {
                     }
 
                     if call.is_none() {
-                        exchange.keep().await;
+                        exchange.keep();
                         return Ok(Default::default());
                     }
                 }
@@ -490,7 +492,7 @@ impl Inner {
 
                     let failure = match output {
                         Ok(output) => {
-                            exchange.keep().await;
+                            exchange.keep();
                             return Ok(output);
                         }
                         Err(failure) => failure,
@@ -498,7 +500,7 @@ impl Inner {
 
                     if let Some(id) = failure.receipt() {
                         if let Some(active) = exchange.active.take() {
-                            *receipt.lock().unwrap() = Some(crate::receipt::confirm(
+                            *receipt.lock() = Some(crate::receipt::confirm(
                                 active.stream,
                                 id,
                                 active.max_frame,
@@ -508,9 +510,7 @@ impl Inner {
                     } else {
                         match failure.cause {
                             Cause::Closed | Cause::Protocol => {}
-                            Cause::Connection | Cause::Timeout | Cause::Codec => {
-                                exchange.keep().await
-                            }
+                            Cause::Connection | Cause::Timeout | Cause::Codec => exchange.keep(),
                         }
                     }
 
@@ -533,10 +533,57 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Gives nothing once the call has become a cast.
+    async fn next_reply(
+        &self,
+        stream: &mut BufferedStream,
+        id: u64,
+        detach: Option<&Notify>,
+        detached: &mut bool,
+    ) -> ErResult<Option<Message<'static>>, wire::ReadFrameErr> {
+        let Some(detach) = detach else {
+            return self
+                .frames
+                .read(stream, self.options.max_frame)
+                .await
+                .map(Some);
+        };
+        let mut detach = pin!(detach.notified());
+
+        tokio::select! {
+            biased;
+            _ = &mut detach => {
+                *detached = true;
+                return Ok(None);
+            }
+            arrived = stream.fill_buf() => {
+                arrived.er((Cause::Connection, "wait for reply"))?;
+            }
+        }
+
+        // Always read a reply to its end, the rest of it would look like the next one.
+        let mut reading = pin!(self.frames.read(stream, self.options.max_frame));
+        let reply = tokio::select! {
+            biased;
+            _ = &mut detach => {
+                *detached = true;
+                reading.await
+            }
+            reply = &mut reading => reply,
+        }?;
+
+        match reply {
+            Message::Answer { id: answer, .. } if *detached && answer == id => Ok(None),
+            reply => Ok(Some(reply)),
+        }
+    }
+}
+
 impl Exchange<'_> {
-    async fn keep(&mut self) {
+    fn keep(&mut self) {
         if let Some(active) = self.active.take() {
-            self.client.keep(active).await;
+            self.client.keep(active);
         }
     }
 }
@@ -545,21 +592,5 @@ impl Drop for Exchange<'_> {
         if let Some(active) = self.active.take() {
             crate::connection::finish(active.stream, self.client.options.timeout);
         }
-    }
-}
-
-#[derive(Er)]
-struct ScanIdleErr;
-
-impl Connection {
-    // Pop the newest idle connection first, older ones are more likely to be closed.
-    fn take_idle(&mut self) -> ErResult<Option<Active>, ScanIdleErr> {
-        while let Some(mut active) = self.idle.pop() {
-            if idle(&mut active.stream).er(())? {
-                return Ok(Some(active));
-            }
-        }
-
-        Ok(None)
     }
 }

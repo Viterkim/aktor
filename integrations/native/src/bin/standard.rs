@@ -32,8 +32,6 @@ fn check() -> Result<(), Report> {
                     Err::<Counter, _>(((), String::from("storage refused")))
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {
@@ -66,26 +64,22 @@ fn check() -> Result<(), Report> {
                         end.send(counter.0.get())
                             .map_err(|error| ((), error.to_string()))
                     },
-                    hooks: AktorHooks {
-                        intervals: vec![AktorInterval::new(
-                            Duration::from_millis(1),
-                            async move |_: &mut Counter| {
-                                // The test only waits for the first tick.
-                                let _ = tick.send(());
-                            },
-                        )],
-                        before_each: (),
-                        after_each: (),
-                    },
-                    capacity: 32,
-                },
+                }
+                .hooks(AktorHooks {
+                    intervals: vec![AktorInterval::new(
+                        Duration::from_millis(1),
+                        async move |_: &mut Counter| {
+                            let _ = tick.send(());
+                        },
+                    )],
+                    before_each: (),
+                    after_each: (),
+                }),
                 AktorNew {
                     name: "sibling".into(),
                     kind: AktorKind::StdThread(AktorStuck::Kill),
                     start: AktorStart::Ready(async || 0_u32),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
             ),
             on_close: |_| {},
@@ -107,7 +101,6 @@ fn check() -> Result<(), Report> {
 
         input.send(4);
 
-        executor::sleep_until(std::time::Instant::now() + Duration::from_millis(10)).await;
         assert_eq!(read(&actors.1).await, 0);
 
         let (runner, (_, opened)) = aktor_run(
@@ -119,19 +112,18 @@ fn check() -> Result<(), Report> {
                         kind: AktorKind::StdThread(AktorStuck::Kill),
                         start: AktorStart::Ready(async || 17_u32),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 1,
                     },
                     AktorNew {
                         name: "reader".into(),
                         kind: AktorKind::StdThread(AktorStuck::Kill),
                         start: AktorStart::Opened(async |source: Aktor<u32>| {
                             let initial = read(&source).await;
-                            ((), initial)
+                            AktorReady {
+                                state: (),
+                                ready: initial,
+                            }
                         }),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 1,
                     },
                 ),
                 grace: Duration::from_secs(5),

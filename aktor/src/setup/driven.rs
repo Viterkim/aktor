@@ -2,18 +2,19 @@ use super::*;
 use crate::setup::arguments::LocalStart;
 use crate::setup::intervals::{LocalInterval, LocalIntervals};
 use crate::{
-    local::{self, Request, clock::AktorGroupClock, hooks::CallHooks},
+    AktorJob,
+    local::{self, AktorLocalRequest, clock::AktorGroupClock, hooks::CallHooks},
     message::LocalFuture,
-    operation::Operation,
+    operation::AktorOperation,
 };
 
-use core::{future::poll_fn, ops::AsyncFnOnce, task::Poll};
+use core::ops::AsyncFnOnce;
 #[cfg(feature = "embassy")]
 use kind::EmbassyLocal;
 
 #[cfg(feature = "embassy")]
 impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorNew<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, E), Before, After>
 where
     Before: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
@@ -29,14 +30,14 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::embassy::AktorGroup;
     type Error = E;
-    type Handles = crate::embassy::Handle<S>;
+    type Handles = crate::embassy::AktorEmbassy<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 #[cfg(feature = "embassy")]
 impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorNew<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, E), Before, After>
 where
     Before: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
@@ -46,39 +47,7 @@ where
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::embassy::AktorGroup,
-    ) -> ErResult<(), AktorStartReason> {
-        group.spawn_driver(self.kind.spawn.clone())
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,
@@ -102,9 +71,7 @@ where
             EM
         );
 
-        let spawn = this.kind.spawn.clone();
-
-        launch_custom(this, context, move |future| spawn(future), local::serve)
+        launch_custom(this, context, |_| local::serve)
     }
 }
 impl<
@@ -118,7 +85,8 @@ impl<
     X,
     Before,
     After,
-> Member for AktorNew<S, AktorStart<Start, Args>, kind::Local<Clock>, End, (EM, E), Before, After>
+> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::Local<Clock>, End, (EM, E), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<kind::Local<Clock> as crate::setup::AktorMode>::Each<S>>,
@@ -136,7 +104,7 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = local::AktorGroup<Clock>;
     type Error = E;
-    type Handles = local::Handle<S, (), Clock>;
+    type Handles = local::AktorLocal<S, (), Clock>;
     type Opened = ();
     type Pending = Self::Handles;
 }
@@ -152,7 +120,8 @@ impl<
     X,
     Before,
     After,
-> Launch for AktorNew<S, AktorStart<Start, Args>, kind::Local<Clock>, End, (EM, E), Before, After>
+> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::Local<Clock>, End, (EM, E), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<kind::Local<Clock> as crate::setup::AktorMode>::Each<S>>,
@@ -164,39 +133,7 @@ where
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut local::AktorGroup<Clock>,
-    ) -> ErResult<(), AktorStartReason> {
-        group.spawn_driver(self.kind.spawn.clone())
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,
@@ -220,21 +157,19 @@ where
             EM
         );
 
-        let spawn = this.kind.spawn.clone();
-
-        launch_custom(this, context, move |future| spawn(future), local::serve)
+        launch_custom(this, context, |_| local::serve)
     }
 }
 
 pub fn closed_handle<S: 'static, Clock: AktorGroupClock>(
     name: &str,
     group: &local::AktorGroup<Clock>,
-) -> local::Handle<S, (), Clock> {
+) -> local::AktorLocal<S, (), Clock> {
     group.closed_handle(name)
 }
 
 type CustomLaunch<S, Clock, E> = Result<
-    group::Launched<local::AktorGroup<Clock>, local::Handle<S, (), Clock>, E>,
+    group::Launched<local::AktorGroup<Clock>, local::AktorLocal<S, (), Clock>, E>,
     StartFailure<E>,
 >;
 
@@ -252,12 +187,13 @@ pub fn launch_custom<
 >(
     setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<local::AktorGroup<Clock>>,
-    spawn: impl Fn(LocalFuture<'static, ()>) -> ErResult<(), crate::setup::kind::SpawnErr>,
-    runner: Runner,
+    runner: impl FnOnce(Kind) -> Runner,
 ) -> CustomLaunch<S, Clock, E>
 where
-    Kind:
-        AktorMode<Each<S> = dyn FnMut(&mut S, Operation), Interval<S> = dyn AktorIntervalLogic<S>>,
+    Kind: AktorMode<
+            Each<S> = dyn FnMut(&mut S, AktorOperation),
+            Interval<S> = dyn AktorIntervalLogic<S>,
+        >,
     Start: AsyncFnOnce() -> Result<S, (E, String)> + 'static,
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, CM> + 'static,
@@ -265,6 +201,7 @@ where
     Runner: for<'a> AsyncFnOnce(local::AktorInbox<'a, S>) -> RunnerOutput + 'static,
     RunnerOutput: crate::AktorJobOutput<RunnerError, Value = ()>,
 {
+    let runner = runner(setup.kind);
     let capacity = setup.capacity;
     let start = setup.start;
     let end = setup.end;
@@ -285,8 +222,7 @@ where
         move |result| sent.send(result),
     );
     let startup_kill = context.group.killswitch();
-    let name = setup.name.clone();
-    let startup_name = name.clone();
+    let startup_name = setup.name.clone();
     let launched = context
         .group
         .spawn_with_custom::<_, End::Error, Kind, _, _, _, _, _>(
@@ -331,15 +267,7 @@ where
     let handle = launched?;
 
     for interval in intervals {
-        if let Err(report) = spawn(schedule(interval, handle.clone())) {
-            let failure = er_new!(AktorStartReason::SpawnFailed, report);
-            return Err(validation_error(
-                &context.group,
-                &name,
-                Kind::EXECUTION,
-                failure,
-            ));
-        }
+        handle.spawn(schedule(interval, handle.clone()), AktorJob::DropAtStop);
     }
 
     let completion = handle.owner_completion();
@@ -375,68 +303,37 @@ where
     Ok((handle, ready, alloc::vec![id]))
 }
 
-async fn while_running<S, Clock: AktorGroupClock, F: Future>(
-    handle: &local::Handle<S, (), Clock>,
-    future: F,
-) -> Option<F::Output> {
-    let mut closing = Box::pin(handle.wait_closing());
-    let mut future = Box::pin(future);
-
-    poll_fn(|cx| {
-        if closing.as_mut().poll(cx).is_ready() {
-            Poll::Ready(None)
-        } else {
-            future.as_mut().poll(cx).map(Some)
-        }
-    })
-    .await
-}
-
-fn schedule<S: 'static, Clock: AktorGroupClock>(
+async fn schedule<S: 'static, Clock: AktorGroupClock>(
     interval: LocalInterval<S>,
-    handle: local::Handle<S, (), Clock>,
-) -> LocalFuture<'static, ()> {
-    let callback = interval.callback;
+    handle: local::AktorLocal<S, (), Clock>,
+) {
+    if handle.observe_ready().await.is_err() {
+        return;
+    }
 
-    Box::pin(async move {
-        if while_running(&handle, handle.observe_ready())
-            .await
-            .is_none_or(|result| result.is_err())
-        {
-            return;
+    loop {
+        Clock::wait(Clock::deadline(interval.every)).await;
+
+        let callback = interval.callback.clone();
+        let request = AktorLocalRequest::new(
+            &handle,
+            AktorOperation::INTERVAL,
+            async move |state: &mut S, ()| {
+                let Some(callback) = callback.upgrade() else {
+                    return;
+                };
+                let work = callback.borrow_mut().take();
+
+                if let Some(mut work) = work {
+                    work.run(state).await;
+                    *callback.borrow_mut() = Some(work);
+                }
+            },
+            (),
+        );
+
+        if !request.run_interval().await {
+            break;
         }
-
-        loop {
-            let deadline = Clock::deadline(interval.every);
-
-            if while_running(&handle, Clock::wait(deadline))
-                .await
-                .is_none()
-            {
-                break;
-            }
-
-            let callback = callback.clone();
-            let request = Request::new(
-                &handle,
-                Operation::INTERVAL,
-                async move |state: &mut S, ()| {
-                    let Some(callback) = callback.upgrade() else {
-                        return;
-                    };
-                    let work = callback.borrow_mut().take();
-
-                    if let Some(mut work) = work {
-                        work.run(state).await;
-                        *callback.borrow_mut() = Some(work);
-                    }
-                },
-                (),
-            );
-
-            if while_running(&handle, request.run_interval()).await != Some(true) {
-                break;
-            }
-        }
-    })
+    }
 }

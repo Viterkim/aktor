@@ -11,7 +11,7 @@ pub struct Bound {
 pub struct BindErr {
     pub address: ListenAddress,
 }
-pub async fn bind(address: &ListenAddress, options: &ServerOptions) -> ErResult<Bound, BindErr> {
+pub async fn bind(address: &ListenAddress, options: &Limits) -> ErResult<Bound, BindErr> {
     #[cfg(not(feature = "udp"))]
     let _ = options;
 

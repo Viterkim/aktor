@@ -7,24 +7,23 @@ use crate::{
     wire::{self, Message},
 };
 use aktor::{
+    AktorOperation,
     data::frame::Payload,
     dispatch::Transport,
-    operation::Operation,
     worker::{Codec, Operations},
 };
 use er::*;
 use impls::AttemptErr;
 pub use impls::ClientOptionsError;
+use parking_lot::Mutex;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Mutex, oneshot, watch},
+    sync::{oneshot, watch},
     time::{Instant, sleep, sleep_until},
 };
 
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
-    /// Change this on both sides when a type's wire layout changes.
-    pub build: String,
     /// Time for queueing, reconnecting and waiting for the reply.
     pub timeout: Duration,
     pub retry_delay: Duration,

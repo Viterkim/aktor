@@ -96,8 +96,8 @@ impl<S: 'static, R> Bind<R> for crate::AktorTask<S> {
 }
 
 #[cfg(feature = "local")]
-impl<S, Clock, R> Bind<R> for crate::local::Handle<S, (), Clock> {
-    type Handle = crate::local::Handle<S, R, Clock>;
+impl<S, Clock, R> Bind<R> for crate::local::AktorLocal<S, (), Clock> {
+    type Handle = crate::local::AktorLocal<S, R, Clock>;
 
     fn bind(self) -> Self::Handle {
         self.bind_role()
@@ -112,8 +112,8 @@ impl<S, Clock, R> Bind<R> for crate::local::Handle<S, (), Clock> {
         target_feature = "atomics"
     )
 ))]
-impl<S, R> Bind<R> for crate::cross_core::Handle<S> {
-    type Handle = crate::cross_core::Handle<S, R>;
+impl<S, R> Bind<R> for crate::cross_core::AktorCrossCore<S> {
+    type Handle = crate::cross_core::AktorCrossCore<S, R>;
 
     fn bind(self) -> Self::Handle {
         self.bind_role()

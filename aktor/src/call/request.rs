@@ -1,13 +1,17 @@
 use core::{future::Future, time::Duration};
 
-/// Wait for admission and keep the reply for later.
+pub trait PushRequest: Future {
+    type Reply: Future<Output = Self::Output>;
+
+    fn push(self) -> Self::Reply;
+}
+
 pub trait SendRequest {
     type Send: Future;
 
     fn send(self) -> Self::Send;
 }
 
-/// Wait for admission of a unit call.
 pub trait CastRequest {
     type Output;
     type Cast: Future<Output = Self::Output>;
@@ -15,14 +19,12 @@ pub trait CastRequest {
     fn cast(self) -> Self::Cast;
 }
 
-/// Put a time limit on waiting for a call.
 pub trait TimeoutRequest {
     type Timed;
 
     fn timeout(self, duration: Duration) -> Self::Timed;
 }
 
-/// Set the retry policy on a remote request or latest sender.
 #[cfg(feature = "remote")]
 pub trait RetryRequest: Sized {
     type Options;

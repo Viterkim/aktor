@@ -3,9 +3,7 @@ mod cli;
 
 use aktor_remote::{Address, AktorRetryOptions, Client, ClientOptions};
 use cli::Report;
-use power_api::{
-    PowerManager, PowerRemote, WIRE_REVISION, get_state, power_cycle_gnss, set_target,
-};
+use power_api::{PowerManager, PowerRemote, get_state, power_cycle_gnss, set_target};
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -22,7 +20,6 @@ async fn run() -> Result<(), Report> {
     let power = Client::<PowerManager, PowerRemote>::new(
         Address::Unix(path.into()),
         ClientOptions {
-            build: WIRE_REVISION.into(),
             timeout: std::time::Duration::from_secs(5),
             retry_delay: std::time::Duration::from_millis(100),
             max_frame: 4 * 1024 * 1024,

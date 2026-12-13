@@ -31,8 +31,6 @@ async fn direct() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Try(open),
             end: close,
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -75,8 +73,6 @@ async fn rollback() -> ErTest {
                     cleanup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     close(value)
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             AktorNew {
                 name: "journal".into(),
@@ -86,8 +82,6 @@ async fn rollback() -> ErTest {
                     Err::<(), _>(tree)
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
         ),
         on_close: |_| {},
@@ -123,8 +117,6 @@ async fn task() -> ErTest {
             },
             start: AktorStart::Try(open),
             end: close,
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: async |_| {},
         grace: aktor::AktorGrace {
@@ -155,8 +147,6 @@ async fn reports() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || ()),
             end: move |_| Err::<(), _>(failure),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -167,7 +157,7 @@ async fn reports() -> ErTest {
     let (started, _) = started.await.er_test()?;
     let report = started.close_now().await;
 
-    assert!(report.to_string().contains("entry sentinel"));
+    assert!(report.to_string().contains("second cause"));
     assert_eq!(report.to_string().matches("entry sentinel").count(), 1);
 
     Ok(())
@@ -181,8 +171,6 @@ async fn definition() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || 31),
             end: async |_| {},
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         }
     }
     let actors = aktor_start(AktorSetup {
@@ -218,8 +206,6 @@ async fn local() -> ErTest {
                     },
                     start: AktorStart::Try(open),
                     end: move |_| Err((payload.clone(), format!("local error {payload}"))),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -252,8 +238,6 @@ async fn local() -> ErTest {
                         Err::<(), _>(((), format!("local error {startup_payload}")))
                     }),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -306,9 +290,8 @@ async fn validation() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || 0_u32),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 0,
-        };
+        }
+        .capacity(0);
         let entered = Arc::new(AtomicBool::new(false));
         let entry = entered.clone();
 
@@ -318,8 +301,6 @@ async fn validation() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: AktorStart::Ready(async move || entry.store(true, Ordering::SeqCst)),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             };
 
             check(((), (healthy, invalid), ()), 0).await;
@@ -338,9 +319,8 @@ async fn validation() -> ErTest {
             },
             start: AktorStart::Ready(async || ()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: usize::MAX,
-        },
+        }
+        .capacity(usize::MAX),
         usize::MAX,
     )
     .await;
@@ -360,8 +340,6 @@ async fn startup_during_shutdown() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || ()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: move |report| {
             seen.send(report).unwrap();
@@ -390,8 +368,6 @@ async fn startup_during_shutdown() -> ErTest {
                     core::future::pending::<()>().await
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -423,7 +399,6 @@ async fn startup_during_shutdown() -> ErTest {
     Ok(())
 }
 
-// A tenant keeps these in a struct it borrows across awaits in a `Send` future.
 #[test]
 fn owned_waits_are_sync() {
     fn sync<T: Sync>() {}

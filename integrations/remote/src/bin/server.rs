@@ -1,12 +1,18 @@
 #[path = "../../../cli.rs"]
 mod cli;
 
-use aktor::{AktorHooks, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
-use aktor_remote as remote;
+use aktor::{
+    Aktor, AktorGrace, AktorKind, AktorNew, AktorProcess, AktorRole, AktorSetup, AktorStart,
+    AktorStuck, aktor_start,
+};
+use aktor_remote::{Address, ServerOptions, UnixListenerOptions, listen};
 use cli::Report;
-use power_api::{PowerManager, PowerRemote, WIRE_REVISION};
-use std::process::ExitCode;
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use power_api::{PowerManager, PowerRemote};
+use std::{num::NonZeroUsize, process::ExitCode, time::Duration};
+use tokio::{
+    runtime::Handle,
+    signal::unix::{SignalKind, signal},
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -18,71 +24,62 @@ async fn run() -> Result<(), Report> {
     let path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "/tmp/aktor-power.sock".into());
-
-    let started = aktor_start(AktorSetup {
-        actors: aktor::AktorRole {
-            role: PowerRemote,
-            actor: AktorNew {
-                name: "power".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || PowerManager::open()),
-                end: async |power: PowerManager| power.close(),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
-            },
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: std::time::Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+    let socket = Address::Unix(UnixListenerOptions {
+        path: path.as_str().into(),
+        permissions: 0o600,
     });
-    let (started, _) = started.await?;
 
-    let power = started.clone();
-    let result: Result<(), Report> = async {
-        let server = remote::Server::listen(
-            remote::Address::Unix(remote::UnixListenerOptions {
-                path: path.as_str().into(),
-                permissions: 0o600,
-            }),
-            &power,
-            remote::ServerOptions {
-                build: WIRE_REVISION.into(),
-                max_frame: 4 * 1024 * 1024,
-                max_connections: core::num::NonZeroUsize::new(32).unwrap(),
-                shutdown_timeout: std::time::Duration::from_secs(5),
-                io_timeout: std::time::Duration::from_secs(5),
+    let (app, _) = aktor_start(AktorSetup {
+        actors: (
+            AktorRole {
+                role: PowerRemote,
+                actor: AktorNew {
+                    name: "power".into(),
+                    kind: AktorKind::TokioThread(AktorStuck::Kill),
+                    start: AktorStart::Ready(async || PowerManager::open()),
+                    end: async |power: PowerManager| power.close(),
+                },
             },
-        )
-        .await?;
-        println!("power service listening on {path}");
+            AktorNew {
+                name: "power socket".into(),
+                kind: AktorKind::TokioTask {
+                    stuck: AktorStuck::Kill,
+                    runtime: Handle::current(),
+                },
+                start: AktorStart::Try(async move |power: Aktor<PowerManager, PowerRemote>| {
+                    listen(
+                        socket,
+                        &power,
+                        ServerOptions {
+                            max_frame: 4 * 1024 * 1024,
+                            max_connections: NonZeroUsize::new(32).unwrap(),
+                            io_timeout: Duration::from_secs(5),
+                            on_client_error: |report| eprintln!("{report}"),
+                        },
+                    )
+                    .await
+                }),
+                end: (),
+            },
+        ),
+        on_close: |report| {
+            if report.failed() {
+                eprintln!("{report}");
+            }
+        },
+        grace: AktorGrace {
+            duration: Duration::from_secs(5),
+            process: AktorProcess::End,
+        },
+    })
+    .await?;
+    println!("power service listening on {path}");
 
-        let result = wait(&server, &mut terminate).await;
-        let closed = server.shutdown().await;
+    let stopped = tokio::select! {
+        stopped = tokio::signal::ctrl_c() => stopped,
+        _ = terminate.recv() => Ok(()),
+    };
 
-        together(result, closed.map_err(Report::from))
-    }
-    .await;
-    let shutdown = started.close_now().await.into_result();
-
-    together(result, shutdown.map_err(Report::from))
-}
-
-fn together(a: Result<(), Report>, b: Result<(), Report>) -> Result<(), Report> {
-    match (a, b) {
-        (Err(Report(first)), Err(Report(second))) => Err(Report(format!("{first}\n{second}"))),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
-}
-
-async fn wait(server: &remote::Server, terminate: &mut Signal) -> Result<(), Report> {
-    tokio::select! {
-        stopped = tokio::signal::ctrl_c() => stopped?,
-        _ = terminate.recv() => {},
-        result = server.wait() => result?,
-    }
-
+    app.close_with(stopped).await;
     Ok(())
 }

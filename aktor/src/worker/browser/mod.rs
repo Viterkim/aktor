@@ -8,11 +8,11 @@ mod server;
 #[cfg(feature = "wasm_browser_worker_server")]
 mod setup;
 
+pub(crate) use impls::{WorkerControl, opened};
 pub use impls::{WorkerRequestCast, WorkerRequestSend};
-pub(crate) use impls::{opened, retirement_signal};
-pub use latest::{LatestResults, LatestSender, runner_results};
+pub use latest::{AktorLatestResults, AktorWorkerLatestSender, WorkerResults};
 #[cfg(feature = "wasm_browser_worker_server")]
-pub use setup::{AktorReady, AktorServe, serve_setup};
+pub use setup::{AktorServe, AktorServeWithHooks, serve_setup};
 
 use super::*;
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
         frame::{Payload, PayloadRange},
     },
     message::LocalFuture,
-    operation::Operation,
+    operation::AktorOperation,
 };
 use buffer::Buffers;
 use completion::observe;
@@ -64,19 +64,19 @@ pub(crate) struct ReadyFailure {
     evidence: crate::InitState,
 }
 
-pub struct Worker<C: AktorWorkerContract, S = <C as AktorWorkerContract>::State> {
+pub struct AktorWorker<C: AktorWorkerContract, S = <C as AktorWorkerContract>::State> {
     state: PhantomData<fn() -> S>,
     opened: Rc<Cell<Option<C::Ready>>>,
     inner: Rc<Inner>,
 }
 
-#[must_use = "await the request, or explicitly send or cast it"]
-pub struct WorkerRequest<S, I, O, Role = ()> {
+#[must_use = "await the request, push it, send it or cast it"]
+pub struct AktorWorkerRequest<S, I, O, Role = ()> {
     sender: Option<Rc<Inner>>,
     runner: Option<(crate::AktorKillSwitch, Rc<str>)>,
     dead: crate::turn::DeadCall,
     state: PhantomData<fn() -> (S, Role)>,
-    operation: Operation,
+    operation: AktorOperation,
     input: Option<I>,
     encoded: Option<Vec<u8>>,
     encoder: Encoder<I>,
@@ -84,16 +84,15 @@ pub struct WorkerRequest<S, I, O, Role = ()> {
     admission: Option<
         LocalFuture<'static, Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), WireFailure>>,
     >,
-    reply: Option<WorkerReply<O>>,
+    reply: Option<AktorWorkerReply<O>>,
     stopped: bool,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
-pub struct WorkerReply<O> {
-    response: oneshot::Receiver<O>,
+pub struct AktorWorkerReply<O> {
+    response: Option<(u64, oneshot::Receiver<O>)>,
     inner: Weak<Inner>,
     runner: Option<(crate::AktorKillSwitch, Rc<str>)>,
-    id: u64,
     status: crate::turn::ReplyStatus,
     dead: crate::turn::DeadCall,
 }
@@ -101,12 +100,11 @@ pub struct WorkerReply<O> {
 type Callback<Event> = RefCell<Option<Closure<dyn FnMut(Event)>>>;
 
 struct Work {
-    operation: Operation,
+    operation: AktorOperation,
     answer: Option<Answer>,
     input: Option<Incoming>,
     service: Option<Box<dyn latest::Service>>,
-    _count: Option<OwnedSemaphorePermit>,
-    _bytes: Option<OwnedSemaphorePermit>,
+    _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 enum End {
@@ -115,7 +113,6 @@ enum End {
 }
 
 struct Inner {
-    // None when the worker never launched.
     worker: Option<web_sys::Worker>,
     outstanding: RefCell<HashMap<u64, Work>>,
     queue: RefCell<VecDeque<u64>>,
@@ -134,7 +131,7 @@ struct Inner {
     failure: RefCell<Option<WireFailure>>,
     init_entered: Cell<bool>,
     panic_posted: Cell<bool>,
-    options: Options,
+    options: AktorWorkerOptions,
     buffers: Buffers,
     initialize: RefCell<Option<Vec<u8>>>,
     name: Rc<str>,

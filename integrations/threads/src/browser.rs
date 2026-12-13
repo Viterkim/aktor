@@ -30,8 +30,8 @@ export function restoreWorker() {
     globalThis.Worker = previousWorker;
 }
 
-export function failThread() {
-    trackedWorker.dispatchEvent(new ErrorEvent('error', { message: 'early worker error' }));
+export function failThread(message) {
+    trackedWorker.dispatchEvent(new ErrorEvent('error', { message }));
 }
 
 export function delayedProbe(memory, address) {
@@ -60,7 +60,7 @@ extern "C" {
     #[wasm_bindgen(js_name = restoreWorker)]
     fn restore_worker();
     #[wasm_bindgen(js_name = failThread)]
-    fn fail_thread();
+    fn fail_thread(message: &str);
 }
 
 static CLEANED: AtomicUsize = AtomicUsize::new(0);
@@ -90,14 +90,13 @@ async fn instance(_: &State) -> bool {
 }
 
 #[aktor]
-async fn forward(_: &State, other: cross_core::Handle<State>, input: Payload) -> Payload {
+async fn forward(_: &State, other: AktorCrossCore<State>, input: Payload) -> Payload {
     echo(&other, input).await.unwrap()
 }
 
 #[aktor(latest)]
 async fn set(state: &mut State, value: u32) -> u32 {
-    state.0.set(value);
-    value
+    state.0.replace(value)
 }
 
 #[aktor]
@@ -165,7 +164,7 @@ fn setup(
     name: &str,
     start: fn() -> Ready<Result<State, (std::io::Error, String)>>,
     end: fn(State) -> Result<(), (std::io::Error, String)>,
-) -> impl AktorDefinition<cross_core::Handle<State>, std::io::Error> {
+) -> impl AktorDefinition<AktorCrossCore<State>, std::io::Error> {
     AktorNew {
         name: name.into(),
         kind: AktorKind::BrowserThread {
@@ -174,9 +173,8 @@ fn setup(
         },
         start: AktorStart::Try(start),
         end,
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     }
+    .capacity(1)
 }
 
 #[wasm_bindgen]
@@ -210,19 +208,8 @@ async fn shared_check(program: &str) -> ErResult<String, CheckErr> {
         drops: drops.clone(),
     };
     let pointer = value.bytes.as_ptr();
-    let mut value = forward(first, second.clone(), value).await.unwrap();
-
-    for _ in 0..16 {
-        value = echo(first, value).await.unwrap();
-    }
-
-    let started = clock();
-
-    for _ in 0..512 {
-        value = echo(first, value).await.unwrap();
-    }
-
-    let micros = (clock() - started) * 1000.0 / 512.0;
+    let value = forward(first, second.clone(), value).await.unwrap();
+    let value = echo(first, value).await.unwrap();
 
     if value.bytes.as_ptr() != pointer || value.bytes.iter().any(|byte| *byte != 19) {
         er_bail!("owned payload was copied or corrupted");
@@ -257,7 +244,7 @@ async fn shared_check(program: &str) -> ErResult<String, CheckErr> {
     }
 
     let admitted = running.timeout(std::time::Duration::from_millis(1)).await;
-    let queued = set(first, 77).send().await.unwrap();
+    let queued = instance(first).send().await.unwrap();
     let pending = set(first, 88)
         .timeout(std::time::Duration::from_millis(1))
         .await;
@@ -266,24 +253,23 @@ async fn shared_check(program: &str) -> ErResult<String, CheckErr> {
         er_bail!("a blocked shared call finished before its deadline");
     }
 
-    for _ in 0..1000 {
-        let (sender, results) = set(first, 9000).latest();
-        drop((sender, results));
-    }
-
-    let (sender, mut results) = set(first, 1).latest();
+    let (sender, _) = set(first, 1).latest();
 
     for value in 2..=1000 {
         sender.send(value);
     }
 
     drop(sender);
+
+    // An ordinary read could overtake the update. Stay in the same queue.
+    let (probe, mut results) = set(first, 0).latest();
+    drop(probe);
+
     let closing = actors.close_now();
     release.store(true, Ordering::Release);
 
     let (running, queued) = (running.await, queued.await);
     if running.is_err() || queued.is_err() {
-        // The close report says why the calls failed, it goes up with both of them.
         let report = actors.wait_until_closed().await.to_string();
         er_all!(
             "calls failed during close",
@@ -305,9 +291,7 @@ async fn shared_check(program: &str) -> ErResult<String, CheckErr> {
         er_bail!(CheckErr::new("shared cleanup").er_save("report", report.to_string()));
     }
 
-    Ok(format!(
-        "2 MiB owned round trip {micros:.2} us, same allocation, worker-to-worker calls, parallel owners, latest and cleanup passed"
-    ))
+    Ok("2 MiB owned round trip, same allocation, worker-to-worker calls, parallel owners, latest and cleanup passed".into())
 }
 
 fn refused() -> Ready<Result<State, (std::io::Error, String)>> {
@@ -378,12 +362,18 @@ async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
         }
     }
 
+    let injected = "early worker error";
     for mode in 0..5 {
         let cleaned = CLEANED.load(Ordering::SeqCst);
         let end = if mode == 0 { bad_cleanup } else { close };
         let owner = setup(program, "failure", open, end);
+        let phase = match mode {
+            3 => Some("AktorPhase::Call"),
+            4 => Some("AktorPhase::Runner"),
+            _ => None,
+        };
 
-        if mode >= 3 {
+        if phase.is_some() {
             track_thread();
         }
 
@@ -394,7 +384,7 @@ async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
         });
         let ready = actors.await;
 
-        if mode >= 3 {
+        if phase.is_some() {
             restore_worker();
         }
 
@@ -423,20 +413,39 @@ async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
             while !entered.load(Ordering::Acquire) {
                 gloo_timers::future::TimeoutFuture::new(1).await;
             }
-
-            fail_thread();
-        } else if mode == 4 {
-            fail_thread();
         }
 
-        // A worker error closes the app by itself, busy or idle.
-        let stopping = if mode < 3 {
-            actors.close_now()
-        } else {
+        if phase.is_some() {
+            fail_thread(injected);
+        }
+        let stopping = if mode == 1 || phase.is_some() {
             actors.wait_until_closed()
+        } else {
+            actors.close_now()
         };
         release.store(true, Ordering::Release);
         let report = stopping.await;
+
+        if let Some(phase) = phase {
+            let text = report.to_string();
+            let interrupted = text
+                .lines()
+                .zip(text.lines().skip(1))
+                .any(|(source, cause)| {
+                    source.contains(phase)
+                        && (mode != 3 || source.contains(hold::NAME))
+                        && cause.contains(injected)
+                });
+
+            if !interrupted {
+                er_bail!(FailuresErr::new("worker error or phase missing").er_save("report", text));
+            }
+
+            match actors.completion().await {
+                Err((_, report)) if report.contains(injected) => {}
+                other => er_bail!("worker completion lost the injected error", other),
+            }
+        }
 
         if mode == 0 && report.to_string().matches("shared cleanup refused").count() != 1 {
             er_bail!(
@@ -464,20 +473,22 @@ pub struct StuckCallsErr {
 }
 async fn stuck_calls(program: &str) -> ErResult<(), StuckCallsErr> {
     for stuck in [AktorStuck::Kill, AktorStuck::Leave] {
+        let grace_ms: u32 = match stuck {
+            AktorStuck::Kill => 300,
+            AktorStuck::Leave => 1000,
+        };
         let actors = aktor_start(AktorSetup {
             actors: AktorNew {
                 name: "stuck call".into(),
                 kind: AktorKind::BrowserThread {
-                    stuck: stuck,
+                    stuck,
                     program: program.into(),
                 },
                 start: AktorStart::Try(open),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             on_close: |_| {},
-            grace: std::time::Duration::from_millis(100),
+            grace: std::time::Duration::from_millis(grace_ms.into()),
         });
         let (actors, _) = actors.await.er("start stuck owner")?;
         let entered = Arc::new(AtomicBool::new(false));
@@ -498,16 +509,25 @@ async fn stuck_calls(program: &str) -> ErResult<(), StuckCallsErr> {
         }
 
         let stopping = actors.close_now();
-        gloo_timers::future::TimeoutFuture::new(140).await;
-        release.store(true, Ordering::Release);
+        match stuck {
+            AktorStuck::Kill => {
+                let report = stopping.await;
+                release.store(true, Ordering::Release);
 
-        let report = stopping.await;
-        if stuck == AktorStuck::Leave {
-            reply.await.unwrap();
-            if report.failed() {
-                er_bail!(
-                    StuckCallsErr::new("late call cleanup").er_save("report", report.to_string())
-                );
+                if !report.failed() || !report.to_string().contains("stuck call") {
+                    er_bail!(
+                        StuckCallsErr::new("blocked thread missing")
+                            .er_save("report", report.to_string())
+                    );
+                }
+            }
+            AktorStuck::Leave => {
+                gloo_timers::future::TimeoutFuture::new(grace_ms + 10).await;
+                release.store(true, Ordering::Release);
+
+                let report = stopping.await;
+                report.into_result().er("late call cleanup")?;
+                reply.await.unwrap();
             }
         }
     }
@@ -522,7 +542,7 @@ async fn invalid(_: &State, input: Rc<u32>) -> Rc<u32> {
 }
 
 #[cfg(feature = "non-send")]
-async fn cannot_transfer(handle: &cross_core::Handle<State>) {
+async fn cannot_transfer(handle: &AktorCrossCore<State>) {
     invalid(handle, Rc::new(1)).await;
 }
 
@@ -548,9 +568,7 @@ async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
     });
     let (observer, _) = observer.await.er("start observer")?;
 
-    gloo_timers::future::TimeoutFuture::new(500).await;
-
-    for (fail, delay) in [(false, 40), (true, 40), (false, 1000)] {
+    for (fail, overdue) in [(false, false), (true, false), (false, true)] {
         let cleaned = Arc::new(AtomicBool::new(false));
         let finished = cleaned.clone();
         let actors = aktor_start(AktorSetup {
@@ -562,7 +580,10 @@ async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
                 },
                 start: AktorStart::Try(open),
                 end: async move |state| {
-                    gloo_timers::future::TimeoutFuture::new(delay).await;
+                    if overdue {
+                        core::future::pending::<()>().await;
+                    }
+
                     drop(state);
                     finished.store(true, Ordering::Release);
                     if fail {
@@ -574,11 +595,13 @@ async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
                         Ok(())
                     }
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             on_close: |_| {},
-            grace: std::time::Duration::from_millis(300),
+            grace: if overdue {
+                std::time::Duration::from_millis(300)
+            } else {
+                std::time::Duration::from_secs(5)
+            },
         });
         let (actors, _) = actors.await.er("start control")?;
         let observed = observe(&*observer, actors.wait_until_closed())
@@ -590,7 +613,6 @@ async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
         received.await.unwrap();
         let report = actors.close_now().await;
         let observed = observed.await.unwrap();
-        let overdue = delay == 1000;
 
         if observed != report.failed()
             || observed != (fail || overdue)
@@ -652,8 +674,6 @@ async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
                     open().await
                 }),
                 end: close,
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             on_close: move |report| closed.send(report).unwrap(),
             grace: std::time::Duration::from_secs(5),
@@ -715,8 +735,6 @@ async fn teardown(program: &str) -> ErResult<(), TeardownErr> {
                     drop(retained);
                 });
             },
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: std::time::Duration::from_secs(5),

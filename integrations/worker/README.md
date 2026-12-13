@@ -13,7 +13,6 @@ impl AktorWorkerContract for MainDb {
     type Config = OpenConfig;
     type Ready = Opened;
     type StartError = OpenErr;
-    type EndError = ();
 }
 ```
 
@@ -23,12 +22,13 @@ With `wasm_browser_workers` on the page, start the worker with its contract and 
 use er::*;
 
 let (db, opened) = aktor_start(AktorSetup {
-    actors: AktorWorkerNew {
+    actors: AktorWorkerNew::<MainDb> {
         name: "database".into(),
-        kind: AktorKind::BrowserWebWorker::<MainDb>("/database-worker.js", AktorStuck::Kill),
+        program: "/database-worker.js".into(),
+        stuck: AktorStuck::Kill,
         config,
-        options: worker::Options {
-            capacity: 32,
+        options: AktorWorkerOptions {
+            max_outstanding_calls: 32,
             max_outstanding_bytes: 4 * 1024 * 1024,
         },
     },
@@ -41,18 +41,17 @@ let (db, opened) = aktor_start(AktorSetup {
 }).await.er(())?;
 ```
 
-With `wasm_browser_worker_server` enabled in the worker crate, you open SQLite in `start` and return the connection along with its ready payload (or just return the state directly when `type Ready = ();`):
+With `wasm_browser_worker_server` enabled in the worker crate, you open SQLite in `start` and return the connection along with its ready payload (or use `AktorStart::Try` and just return the state when `type Ready = ();`):
 
 ```rust
 worker::serve_setup::<MainDb>(|config| {
     AktorServe {
-        start: AktorStart::Try(async move || -> ErResult<_, OpenErr> {
+        start: AktorStart::TryOpened(async move || -> ErResult<_, OpenErr> {
             let (db, opened) = opening(config).await?;
 
             Ok(AktorReady { state: db, ready: opened })
         }),
         end,
-        hooks,
     }
 })
 .await.er(())?;

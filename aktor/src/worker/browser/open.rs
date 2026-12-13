@@ -2,12 +2,12 @@ use super::*;
 use wasm_bindgen::JsCast;
 use web_sys::{ErrorEvent, WorkerOptions, WorkerType};
 
-impl<W: AktorWorkerContract> Worker<W> {
+impl<W: AktorWorkerContract> AktorWorker<W> {
     pub(crate) fn closed(name: &str, group: crate::AktorKillSwitch) -> Self {
         let inner = Self::new_inner(
             None,
-            Options {
-                capacity: 1,
+            AktorWorkerOptions {
+                max_outstanding_calls: 1,
                 max_outstanding_bytes: 1,
             },
             crate::AktorStuck::Kill,
@@ -33,7 +33,7 @@ impl<W: AktorWorkerContract> Worker<W> {
 
     fn new_inner(
         worker: Option<web_sys::Worker>,
-        options: Options,
+        options: AktorWorkerOptions,
         stuck: crate::AktorStuck,
         owner: (&str, crate::AktorKillSwitch),
     ) -> Rc<Inner> {
@@ -59,7 +59,7 @@ impl<W: AktorWorkerContract> Worker<W> {
             failure: RefCell::new(None),
             init_entered: Cell::new(false),
             panic_posted: Cell::new(false),
-            count: Arc::new(Semaphore::new(options.capacity)),
+            count: Arc::new(Semaphore::new(options.max_outstanding_calls)),
             bytes: Arc::new(Semaphore::new(options.max_outstanding_bytes)),
             buffers: Buffers::new(options.max_outstanding_bytes),
             options,
@@ -96,10 +96,10 @@ impl OpenErr {
         WorkerError::new(cause)
     }
 }
-impl<W: AktorWorkerContract> Worker<W> {
+impl<W: AktorWorkerContract> AktorWorker<W> {
     pub(crate) fn configured(
         url: &str,
-        options: Options,
+        options: AktorWorkerOptions,
         config: &W::Config,
         stuck: crate::AktorStuck,
         owner: (&str, crate::AktorKillSwitch),
@@ -298,7 +298,7 @@ impl<W: AktorWorkerContract> Worker<W> {
                     };
 
                     if let Some(error) = failure {
-                        inner.reject_recorded(error);
+                        inner.remember_failure(error);
                     }
 
                     inner.pump();

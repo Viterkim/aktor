@@ -1,19 +1,21 @@
-use super::{HandleInner, Phase};
-use crate::{delivery::RemoteOutcome, latest::SendLatest, operation::Operation};
+use super::{
+    HandleInner, Phase,
+    lock::{Mutex, MutexGuard, lock},
+};
+use crate::{delivery::RemoteOutcome, latest::SendLatest, operation::AktorOperation};
 use core::{
     future::{Future, poll_fn},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 use futures_util::Stream;
-use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 
-pub struct LatestSender<I> {
+pub struct AktorLatestSender<I> {
     input: Arc<dyn Input<I>>,
 }
 
-pub struct LatestResults<O> {
+pub struct AktorLatestResults<O> {
     source: ResultsSource<O>,
 }
 
@@ -49,25 +51,23 @@ trait Output<O>: Send + Sync {
 pub struct Session<M, I, O> {
     handle: Arc<HandleInner<M>>,
     state: Mutex<Slot<I, O>>,
-    pub operation: Operation,
-    // Filled in later for task sessions once the sender has a Send future.
+    pub operation: AktorOperation,
     message: OnceLock<Maker<M, I, O>>,
     this: Weak<Self>,
     phase_callback: Arc<dyn Fn(Phase) -> bool + Send + Sync>,
 }
 
 struct Slot<I, O> {
-    revision: u64,
     pending: Option<I>,
     output: Option<O>,
     scheduled: bool,
     running: bool,
     senders: usize,
-    receiver: bool,
+    discard_output: bool,
+    ended: bool,
     failed: Option<crate::queue::CallLoss>,
-    finished: bool,
+    owner_finished: bool,
     closing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    phase: Phase,
     wake: Option<Waker>,
 }
 
@@ -86,34 +86,33 @@ where
 {
     pub fn open(
         handle: Arc<HandleInner<M>>,
-        operation: Operation,
+        operation: AktorOperation,
         message: Option<Maker<M, I, O>>,
-    ) -> (Arc<Self>, LatestSender<I>, LatestResults<O>) {
+    ) -> (Arc<Self>, AktorLatestSender<I>, AktorLatestResults<O>) {
         let session = Arc::new_cyclic(|this: &Weak<Self>| {
             let weak = this.clone();
 
             Self {
                 handle,
                 state: Mutex::new(Slot {
-                    revision: 0,
                     pending: None,
                     output: None,
                     scheduled: false,
                     running: false,
                     senders: 1,
-                    receiver: true,
+                    discard_output: false,
+                    ended: false,
                     failed: None,
-                    finished: false,
+                    owner_finished: false,
                     closing: None,
-                    phase: Phase::Running,
                     wake: None,
                 }),
                 operation,
                 message: message.map(OnceLock::from).unwrap_or_default(),
                 this: this.clone(),
-                phase_callback: Arc::new(move |phase| {
+                phase_callback: Arc::new(move |_| {
                     weak.upgrade().is_some_and(|session| {
-                        session.change(phase);
+                        session.change();
                         true
                     })
                 }),
@@ -127,10 +126,10 @@ where
 
         (
             session.clone(),
-            LatestSender {
+            AktorLatestSender {
                 input: session.clone(),
             },
-            LatestResults {
+            AktorLatestResults {
                 source: ResultsSource::Session(SessionResults {
                     output: session,
                     failure: None,
@@ -142,60 +141,43 @@ where
 
     #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
     pub fn message(&self, message: impl FnOnce() -> Maker<M, I, O>) {
-        self.message.get_or_init(message);
+        if self.message.get().is_none() {
+            // Racing first sends must not park the page in OnceLock.
+            let _slot = lock(&self.state);
+            self.message.get_or_init(message);
+        }
     }
 
-    fn schedule(&self, draining: bool) {
-        let (publication, wake, dropped) = {
-            let mut slot = self.state.lock();
+    fn schedule(&self, mut slot: MutexGuard<'_, Slot<I, O>>, draining: bool) {
+        if slot.scheduled || slot.running {
+            return;
+        }
 
-            if slot.scheduled
-                || slot.running
-                || !slot.receiver
-                || slot.failed.is_some()
-                || slot.pending.is_none()
-            {
-                return;
-            }
-
-            let (Some(this), Some(message)) = (self.this.upgrade(), self.message.get()) else {
-                return;
-            };
-
-            slot.scheduled = true;
-
-            let publication = self
-                .handle
-                .sender
-                .commit_latest(message(this), self.id(), draining);
-
-            let mut dropped = None;
-            let wake = if publication.is_err() {
-                slot.scheduled = false;
-
-                // A send racing with shutdown just ends the stream, a failed drain reschedule is lost work.
-                if !draining && self.handle.admission.phase().is_closing() {
-                    slot.phase = Phase::Closing;
-                    dropped = slot.pending.take();
-                } else {
-                    slot.failed = Some((
-                        if slot.running {
-                            RemoteOutcome::OutcomeUnknown
-                        } else {
-                            RemoteOutcome::Discarded
-                        },
-                        self.handle.admission.lost.get().cloned(),
-                    ));
-                }
-
-                slot.wake.take()
-            } else {
-                None
-            };
-
-            (publication, wake, dropped)
+        let (Some(this), Some(message)) = (self.this.upgrade(), self.message.get()) else {
+            return;
         };
 
+        slot.scheduled = true;
+        let publication = self.handle.sender.commit_service(message(this), draining);
+
+        let mut dropped = None;
+        let wake = if publication.is_err() {
+            slot.scheduled = false;
+            dropped = slot.pending.take();
+
+            if draining || !self.handle.admission.calls_closed() {
+                slot.failed = Some((
+                    RemoteOutcome::Discarded,
+                    self.handle.admission.lost.get().cloned(),
+                ));
+            }
+
+            slot.wake.take()
+        } else {
+            None
+        };
+
+        drop(slot);
         drop(dropped);
 
         #[cfg(test)]
@@ -213,59 +195,55 @@ where
         }
     }
 
-    fn change(&self, _phase: Phase) {
-        let mut slot = self.state.lock();
-
-        slot.phase = self.handle.admission.phase();
+    fn change(&self) {
+        let mut slot = lock(&self.state);
 
         let wake = slot.wake.take();
 
         drop(slot);
 
-        // A panic from scheduling must still wake the reader.
-        let scheduled =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.schedule(false)));
-
         if let Some(wake) = wake {
             wake.wake();
         }
-
-        if let Err(payload) = scheduled {
-            std::panic::resume_unwind(payload);
-        }
     }
 
-    pub fn begin(&self) -> Option<(u64, I)> {
-        let mut slot = self.state.lock();
+    pub fn begin(&self) -> Option<I> {
+        let mut slot = lock(&self.state);
 
         slot.scheduled = false;
 
-        if !slot.receiver {
+        if slot.ended || slot.failed.is_some() {
             return None;
         }
 
         let input = slot.pending.take()?;
 
         slot.running = true;
-        Some((slot.revision, input))
+        Some(input)
     }
 
-    pub fn end(&self, revision: u64, output: O) {
-        let mut slot = self.state.lock();
-
+    pub fn end(&self, output: O) {
+        let mut slot = lock(&self.state);
         slot.running = false;
 
-        let discarded = if slot.receiver && slot.revision == revision {
-            slot.output.replace(output)
-        } else {
-            Some(output)
-        };
+        if slot.ended || slot.failed.is_some() {
+            return;
+        }
 
+        if slot.pending.is_some() {
+            self.schedule(slot, true);
+            return;
+        }
+
+        if slot.discard_output {
+            return;
+        }
+
+        let discarded = slot.output.replace(output);
         let wake = slot.wake.take();
 
         drop(slot);
         drop(discarded);
-        self.schedule(true);
 
         if let Some(wake) = wake {
             wake.wake();
@@ -275,7 +253,7 @@ where
 
 impl<M, I, O> Session<M, I, O> {
     pub fn lost(&self) {
-        let mut slot = self.state.lock();
+        let mut slot = lock(&self.state);
 
         if !slot.scheduled && !slot.running {
             return;
@@ -304,10 +282,6 @@ impl<M, I, O> Session<M, I, O> {
             wake.wake();
         }
     }
-
-    fn id(&self) -> usize {
-        self.this.as_ptr().addr()
-    }
 }
 
 impl<M, I, O> Input<I> for Session<M, I, O>
@@ -321,32 +295,26 @@ where
             return;
         }
 
-        let mut slot = self.state.lock();
+        let mut slot = lock(&self.state);
 
-        if !slot.receiver || slot.failed.is_some() || slot.phase.is_closing() {
+        if slot.ended || slot.failed.is_some() || self.handle.admission.calls_closed() {
             return;
         }
 
-        slot.revision = slot.revision.wrapping_add(1);
-
         let previous = slot.pending.replace(input);
         let unread = slot.output.take();
-        let schedule = !slot.scheduled && !slot.running;
 
-        drop(slot);
-        if schedule {
-            self.schedule(false);
-        }
+        self.schedule(slot, false);
         drop(previous);
         drop(unread);
     }
 
     fn clone_sender(&self) {
-        self.state.lock().senders += 1;
+        lock(&self.state).senders += 1;
     }
 
     fn close_sender(&self) {
-        let mut slot = self.state.lock();
+        let mut slot = lock(&self.state);
 
         slot.senders = slot.senders.saturating_sub(1);
 
@@ -372,18 +340,17 @@ where
         runner_closed: Option<bool>,
     ) -> Poll<Option<Result<O, crate::queue::CallLoss>>> {
         let replacement = cx.waker().clone();
-        let mut slot = self.state.lock();
+        let mut slot = lock(&self.state);
 
-        if !slot.receiver {
+        if slot.ended {
             return Poll::Ready(None);
         }
 
-        if !slot.finished {
+        if !slot.owner_finished && slot.output.is_none() && slot.failed.is_none() {
             let mut closing = slot.closing.take().unwrap_or_else(|| {
                 let mut finished = self.handle.finished.clone();
 
                 Box::pin(async move {
-                    // Both a final update and the last sender dropping close this mailbox.
                     let _ = finished.changed().await;
                 })
             });
@@ -392,15 +359,15 @@ where
 
             let result = closing.as_mut().poll(cx);
 
-            slot = self.state.lock();
+            slot = lock(&self.state);
 
             if result.is_pending() {
                 slot.closing = Some(closing);
             } else {
-                slot.finished = true;
+                slot.owner_finished = true;
                 drop(slot);
                 drop(closing);
-                slot = self.state.lock();
+                slot = lock(&self.state);
             }
         }
 
@@ -411,10 +378,11 @@ where
         }
 
         let in_flight = slot.pending.is_some() || slot.running || slot.scheduled;
-        let runner_ended = runner_closed.is_some_and(|closed| closed || slot.finished);
+        let runner_ended = runner_closed.is_some_and(|closed| closed || slot.owner_finished);
         let lost = slot.failed.take().or_else(|| {
             ((runner_ended && (slot.senders != 0 || in_flight))
-                || (slot.finished && (*self.handle.finished.borrow() || !slot.phase.is_closing())))
+                || (slot.owner_finished
+                    && (*self.handle.finished.borrow() || !self.handle.admission.calls_closed())))
             .then(|| {
                 (
                     RemoteOutcome::OutcomeUnknown,
@@ -423,13 +391,16 @@ where
             })
         });
         if let Some(outcome) = lost {
-            slot.receiver = false;
+            slot.ended = true;
+            let pending = slot.pending.take();
+
             drop(slot);
+            drop(pending);
             return Poll::Ready(Some(Err(outcome)));
         }
 
-        if (slot.senders == 0 || slot.finished) && !in_flight {
-            slot.receiver = false;
+        if (slot.senders == 0 || slot.owner_finished) && !in_flight {
+            slot.ended = true;
             return Poll::Ready(None);
         }
 
@@ -446,28 +417,22 @@ where
     }
 
     fn close_receiver(&self) {
-        let mut slot = self.state.lock();
+        let mut slot = lock(&self.state);
 
-        slot.receiver = false;
+        slot.discard_output = true;
 
-        let pending = slot.pending.take();
         let output = slot.output.take();
         let wake = slot.wake.take();
-        let scheduled = slot.scheduled;
+        let closing = slot.closing.take();
 
         drop(slot);
-
-        if scheduled {
-            self.handle.sender.cancel_service(self.id());
-        }
-
-        drop(pending);
         drop(output);
         drop(wake);
+        drop(closing);
     }
 }
 
-impl<I> Clone for LatestSender<I> {
+impl<I> Clone for AktorLatestSender<I> {
     fn clone(&self) -> Self {
         self.input.clone_sender();
 
@@ -476,25 +441,25 @@ impl<I> Clone for LatestSender<I> {
         }
     }
 }
-impl<I> Drop for LatestSender<I> {
+impl<I> Drop for AktorLatestSender<I> {
     fn drop(&mut self) {
         self.input.close_sender();
     }
 }
-impl<I> SendLatest<I> for LatestSender<I> {
+impl<I> SendLatest<I> for AktorLatestSender<I> {
     fn send(&self, input: I) {
         self.input.send(input);
     }
 }
 
 #[cfg(aktor_dedicated)]
-pub fn runner_results<O>(stream: Pin<Box<dyn Stream<Item = O> + Send>>) -> LatestResults<O> {
-    LatestResults {
+pub fn runner_results<O>(stream: Pin<Box<dyn Stream<Item = O> + Send>>) -> AktorLatestResults<O> {
+    AktorLatestResults {
         source: ResultsSource::Runner(stream),
     }
 }
 
-impl<O> LatestResults<O> {
+impl<O> AktorLatestResults<O> {
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub async fn forward(&mut self) -> Option<Result<O, crate::message::ForwardError>> {
         let result = match &mut self.source {
@@ -565,7 +530,7 @@ impl<O> SessionResults<O> {
         }
     }
 }
-impl<O> Stream for LatestResults<O> {
+impl<O> Stream for AktorLatestResults<O> {
     type Item = O;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<O>> {

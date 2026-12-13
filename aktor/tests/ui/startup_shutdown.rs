@@ -8,8 +8,6 @@ fn missing_on_close() {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || 0_u32),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),

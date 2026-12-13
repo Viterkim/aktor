@@ -50,24 +50,34 @@ fn close_database(db: Connection) -> std::result::Result<(), (CloseErr, String)>
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let actors = aktor_start(AktorSetup {
+    let (app, _) = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "sqlite".into(),
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Try(async || open_database()),
             end: close_database,
-            hooks: AktorHooks::NONE,
-            capacity: 128,
         },
-        on_close: |_| (),
-        grace: aktor::AktorGrace {
+        on_close: |report| eprintln!("{report}"),
+        grace: AktorGrace {
             duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
+            process: AktorProcess::End,
         },
-    });
-    let (actors, _) = actors.await.er(())?;
+    })
+    .await
+    .er(())?;
 
-    let database = &actors;
+    let signal_app = app.clone();
+    tokio::spawn(async move {
+        signal_app.close_with(tokio::signal::ctrl_c().await);
+    });
+
+    app.close_with(run(&app).await).await;
+    Ok(())
+}
+
+#[derive(Er)]
+struct RunErr;
+async fn run(database: &Aktor<Connection>) -> ErResult<(), RunErr> {
     schema::create(database).await.er(())?;
 
     let bingo = post::cats::create(database, "Bingo").await.er(())?;
@@ -107,8 +117,6 @@ async fn main() -> ErMain {
         get::cats::by_id(database, bingo).await.er(())?.owner,
         Some(owner)
     );
-
-    actors.close_now().await.into_result().er(())?;
 
     Ok(())
 }

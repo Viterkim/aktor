@@ -1,5 +1,6 @@
 use core::hint::spin_loop;
-use std::sync::{Mutex as StdMutex, MutexGuard, TryLockError};
+pub use std::sync::MutexGuard;
+use std::sync::{Mutex as StdMutex, TryLockError};
 
 pub struct Mutex<T>(StdMutex<T>);
 impl<T> Mutex<T> {
@@ -12,13 +13,17 @@ impl<T> Mutex<T> {
     }
 
     pub fn guard(&self) -> MutexGuard<'_, T> {
-        loop {
-            // Browser main cannot wait synchronously on an atomic lock.
-            match self.0.try_lock() {
-                Ok(guard) => return guard,
-                Err(TryLockError::Poisoned(error)) => return error.into_inner(),
-                Err(TryLockError::WouldBlock) => spin_loop(),
-            }
+        guard(&self.0)
+    }
+}
+
+pub fn guard<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    loop {
+        // Browser main cannot wait synchronously on an atomic lock.
+        match mutex.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(error)) => return error.into_inner(),
+            Err(TryLockError::WouldBlock) => spin_loop(),
         }
     }
 }

@@ -2,7 +2,7 @@
 mod cli;
 
 use aktor_remote as remote;
-use power_api::{PowerManager, PowerRemote, WIRE_REVISION, get_state, power_cycle_gnss};
+use power_api::{PowerManager, PowerRemote, get_state, power_cycle_gnss};
 use std::process::ExitCode;
 
 #[tokio::main]
@@ -18,7 +18,6 @@ async fn run() -> Result<(), cli::Report> {
     let power = remote::Client::<PowerManager, PowerRemote>::new(
         remote::Address::Unix(path.into()),
         remote::ClientOptions {
-            build: WIRE_REVISION.into(),
             timeout: std::time::Duration::from_secs(5),
             retry_delay: std::time::Duration::from_millis(100),
             max_frame: 4 * 1024 * 1024,

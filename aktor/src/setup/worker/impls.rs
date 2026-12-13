@@ -6,7 +6,7 @@ impl<C: crate::AktorWorkerContract> Member for AktorWorkerNew<C> {
     type Dependency = Self::Handles;
     type Membership = AktorGroupMember;
     type Group = AktorGroup;
-    type Handles = Worker<C>;
+    type Handles = AktorWorker<C>;
     type Error = C::StartError;
     type Opened = C::Ready;
     type Pending = Self::Handles;
@@ -52,7 +52,7 @@ impl<C: crate::AktorWorkerContract> Launch for AktorWorkerNew<C> {
     }
 
     fn closed(_: GroupCreation, name: &str, group: &AktorGroup) -> <Self as Member>::Handles {
-        Worker::closed(name, group.killswitch())
+        AktorWorker::closed(name, group.killswitch())
     }
 
     fn launch(self, context: AktorStartContext<AktorGroup>, (): ()) -> AktorLaunch<Self> {

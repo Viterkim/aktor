@@ -46,7 +46,6 @@ extern "C" {
     fn transfer_capacity(buffer: &ArrayBuffer) -> f64;
 }
 
-// Large call buffers come back with the reply. Control messages leave the cache alone.
 pub struct Buffers {
     cached: RefCell<Option<(ArrayBuffer, f64)>>,
     limit: usize,

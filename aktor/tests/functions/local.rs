@@ -18,16 +18,16 @@ fn cloned_app_owns_executor() {
         aktor_start(AktorSetup {
             actors: AktorNew {
                 name: "local".into(),
-                kind: AktorKind::Local::<Tokio, _, _>(move |future| {
-                    spawn.spawn_local(future);
-                    Ok::<(), ((), String)>(())
-                }),
+                kind: AktorKind::Local::<Tokio>(),
                 start: AktorStart::Ready(async || ()),
                 end: (),
-                capacity: 1,
-                hooks: AktorHooks::NONE,
             },
-            grace: Duration::from_secs(1),
+            grace: AktorLocalGrace {
+                duration: Duration::from_secs(1),
+                spawn: move |future| {
+                    spawn.spawn_local(future);
+                },
+            },
             on_close: move |_| called.set(true),
         })
         .await
@@ -58,16 +58,16 @@ async fn cross_core_cleanup() {
             let (app, _) = aktor_start(AktorSetup {
                 actors: AktorNew {
                     name: "sensor".into(),
-                    kind: AktorKind::EmbassyCrossCore(|future| {
-                        tokio::task::spawn_local(future);
-                        Ok::<(), ((), String)>(())
-                    }),
+                    kind: AktorKind::EmbassyCrossCore,
                     start: AktorStart::Ready(async || ()),
                     end: async |()| Err::<(), _>((Error, String::from("failed to save"))),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
-                grace: Duration::from_secs(1),
+                grace: AktorLocalGrace {
+                    duration: Duration::from_secs(1),
+                    spawn: |future| {
+                        tokio::task::spawn_local(future);
+                    },
+                },
                 on_close: |_| {},
             })
             .await
@@ -98,8 +98,6 @@ async fn cast_after_admission() {
                     },
                     start: AktorStart::Ready(async || 0usize),
                     end: async |count| assert_eq!(count, 1),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -134,7 +132,6 @@ async fn crashed_database_waits_for_writer() {
     executor
         .run_until(async {
             macro_rules! check {
-                // A cross core cast still answers with a delivery result.
                 ($kind:expr, $grace:expr $(, $unwrap:ident)?) => {{
                     let (entered, flushing) = tokio::sync::oneshot::channel();
                     let (release, released) = tokio::sync::oneshot::channel();
@@ -148,8 +145,6 @@ async fn crashed_database_waits_for_writer() {
                                 kind: $kind,
                                 start: AktorStart::Ready(async || ()),
                                 end: move |()| database.borrow_mut().push("database"),
-                                capacity: 1,
-                                hooks: AktorHooks::NONE,
                             },
                             AktorNew {
                                 name: "writer".into(),
@@ -160,8 +155,6 @@ async fn crashed_database_waits_for_writer() {
                                     released.await.unwrap();
                                     writer.borrow_mut().push("writer");
                                 },
-                                capacity: 1,
-                                hooks: AktorHooks::NONE,
                             },
                         ),
                         grace: $grace,
@@ -189,16 +182,21 @@ async fn crashed_database_waits_for_writer() {
             );
             let spawn = |future| {
                 tokio::task::spawn_local(future);
-                Ok::<(), ((), String)>(())
             };
             check!(
-                AktorKind::Local::<Tokio, _, _>(spawn),
-                Duration::from_secs(2)
+                AktorKind::Local::<Tokio>(),
+                AktorLocalGrace {
+                    duration: Duration::from_secs(2),
+                    spawn,
+                }
             );
             #[cfg(feature = "embassy_cross_core")]
             check!(
-                AktorKind::EmbassyCrossCore(spawn),
-                Duration::from_secs(2),
+                AktorKind::EmbassyCrossCore,
+                AktorLocalGrace {
+                    duration: Duration::from_secs(2),
+                    spawn,
+                },
                 unwrap
             );
         })
@@ -231,22 +229,26 @@ async fn hook_and_value_panic() {
                                     kind: $kind,
                                     start: AktorStart::Ready(async || ()),
                                     end: (),
-                                    hooks: AktorHooks {
-                                        before_each: move |_: &mut (), _| {
-                                            if before {
-                                                panic!("hook failed");
-                                            }
-                                        },
-                                        after_each: move |_: &mut (), _| {
-                                            if !before {
-                                                panic!("hook failed");
-                                            }
-                                        },
-                                        intervals: vec![],
+                                }
+                                .hooks(AktorHooks {
+                                    before_each: move |_: &mut (), _| {
+                                        if before {
+                                            panic!("hook failed");
+                                        }
                                     },
-                                    capacity: 1,
+                                    after_each: move |_: &mut (), _| {
+                                        if !before {
+                                            panic!("hook failed");
+                                        }
+                                    },
+                                    intervals: vec![],
+                                }),
+                                grace: AktorLocalGrace {
+                                    duration: Duration::from_secs(2),
+                                    spawn: |future| {
+                                        tokio::task::spawn_local(future);
+                                    },
                                 },
-                                grace: Duration::from_secs(2),
                                 on_close: |_| {},
                             })
                             .await
@@ -268,13 +270,9 @@ async fn hook_and_value_panic() {
                         }};
                     }
 
-                    let spawn = |future| {
-                        tokio::task::spawn_local(future);
-                        Ok::<(), ((), String)>(())
-                    };
-                    check!(AktorKind::Local::<Tokio, _, _>(spawn));
+                    check!(AktorKind::Local::<Tokio>());
                     #[cfg(feature = "embassy_cross_core")]
-                    check!(AktorKind::EmbassyCrossCore(spawn));
+                    check!(AktorKind::EmbassyCrossCore);
                 }
             }
         })

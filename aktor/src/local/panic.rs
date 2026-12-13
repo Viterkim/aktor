@@ -18,8 +18,7 @@ struct During {
     phase: crate::AktorPhase,
 }
 
-// Unwrap Reported so cross core owners rethrow the original panic.
-#[cfg(aktor_cross_core)]
+#[cfg(all(test, aktor_cross_core))]
 pub(crate) async fn original<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
     let result =
@@ -73,10 +72,10 @@ impl<S> Inner<S> {
         }
     }
 
-    pub async fn capture<F: Future + ?Sized>(
+    pub async fn capture<F: Future + Unpin>(
         &self,
         phase: impl Fn() -> crate::AktorPhase,
-        future: Pin<Box<F>>,
+        future: F,
     ) -> F::Output {
         match self.capture_result(phase, future).await {
             Ok(output) => output,
@@ -87,10 +86,10 @@ impl<S> Inner<S> {
         }
     }
 
-    pub async fn capture_result<F: Future + ?Sized>(
+    pub async fn capture_result<F: Future + Unpin>(
         &self,
         phase: impl Fn() -> crate::AktorPhase,
-        future: Pin<Box<F>>,
+        future: F,
     ) -> Result<F::Output, Reported> {
         let id = Cell::new(None);
         match catch_pinned(future, |dropped, payload, secondary| {
@@ -187,18 +186,17 @@ pub async fn catch<F: Future>(
     .await
 }
 
-pub(crate) async fn catch_pinned<F: Future + ?Sized>(
-    mut future: Pin<Box<F>>,
+pub(crate) async fn catch_pinned<F: Future + Unpin>(
+    mut future: F,
     mut report: impl FnMut(bool, &Payload, bool),
 ) -> Result<F::Output, Payload> {
-    let result =
-        poll_fn(
-            |cx| match panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-                Ok(result) => result.map(Ok),
-                Err(payload) => Poll::Ready(Err(payload)),
-            },
-        )
-        .await;
+    let result = poll_fn(|cx| {
+        match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut future).poll(cx))) {
+            Ok(result) => result.map(Ok),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    })
+    .await;
 
     if let Err(payload) = &result {
         report(false, payload, false);
