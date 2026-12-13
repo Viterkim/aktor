@@ -42,7 +42,6 @@ pub struct MissingHandler {
 
 type Value = Box<dyn Any>;
 
-/// Handler state for a preset that serves calls locally or over a remote connection.
 #[derive(Default)]
 pub struct Handlers {
     entries: Vec<Entry>,

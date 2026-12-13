@@ -12,7 +12,7 @@ case "$profile" in
 esac
 
 RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
-    cargo +nightly-2026-05-18 build -Zbuild-std=std,panic_abort \
+    RUSTC_BOOTSTRAP=1 cargo build -Zbuild-std=std,panic_abort \
     --manifest-path ../Cargo.toml -p aktor-thread-proof --target wasm32-unknown-unknown \
     --target-dir "$target_dir" "${flags[@]}" "${@:2}"
 

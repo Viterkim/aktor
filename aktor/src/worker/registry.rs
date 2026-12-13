@@ -133,7 +133,6 @@ impl Operations {
     }
 }
 
-/// Operations offered by an actor during the worker or remote handshake.
 #[cfg(any(
     test,
     all(feature = "remote", unix, not(target_family = "wasm")),
@@ -207,7 +206,7 @@ impl Registry {
     }
 
     #[cfg(any(test, all(target_family = "wasm", feature = "wasm_browser_workers")))]
-    pub fn for_actor<S: 'static, Role: 'static>() -> ErResult<Self, WorkerError> {
+    pub(super) fn for_actor<S: 'static, Role: 'static>() -> ErResult<Self, WorkerError> {
         Self::collect(registered::<S, Role>()).er(|| WorkerError::new(WorkerCause::Setup))
     }
 }
@@ -267,12 +266,11 @@ pub struct MissingHandlerErr {
     all(target_family = "wasm", feature = "wasm_browser_workers")
 ))]
 impl Registry {
-    /// Collect the contract's operations and check that this worker build serves all of them.
     #[cfg(any(
         test,
         all(feature = "wasm_browser_worker_server", target_family = "wasm")
     ))]
-    pub fn for_worker<C: crate::AktorWorkerContract>() -> ErResult<Self, WorkerError> {
+    pub fn for_worker<C: crate::AktorWorkerContract>() -> Result<Self, (WorkerError, String)> {
         let registry = Self::for_actor::<C::State, C::Role>()?;
 
         for operation in &registry.0 {
@@ -296,7 +294,6 @@ impl Registry {
         shape.ty::<C::Config>();
         shape.ty::<C::Ready>();
         shape.ty::<C::StartError>();
-        shape.ty::<C::EndError>();
 
         for operation in &self.0 {
             shape.name(operation.name);
@@ -452,7 +449,6 @@ fn registered<S: 'static, Role: 'static>() -> impl Iterator<Item = Registered> {
         })
 }
 
-// Worker builds register ordinary calls too. Native transport only needs explicit remote exports.
 #[doc(hidden)]
 #[macro_export]
 #[cfg(feature = "wasm_browser_workers")]
@@ -521,7 +517,6 @@ macro_rules! __aktor_register {
             fn registration() -> ::core::option::Option<$crate::worker::Registered> {
                 use $crate::worker::Register as _;
 
-                // Local calls don't need a transport codec.
                 (&&$crate::worker::Exporter::<$export, $codec> {
                     name: $name,
                     selector: ::core::stringify!($serve),
@@ -618,6 +613,8 @@ mod tests {
             .dispatch(&mut state, "same operation".into(), Vec::new())
             .await
             .er_test()?;
+        assert_eq!(state.0, 1);
+
         Registry::for_actor::<State, Second>()
             .er_test()?
             .dispatch(&mut state, "same operation".into(), Vec::new())
@@ -634,7 +631,6 @@ mod tests {
         assert!(
             matches!(unknown.0.cause, WorkerCause::UnknownOperation(name) if name == "unknown")
         );
-        assert_eq!(state.0, 18);
 
         Ok(())
     }
@@ -642,17 +638,13 @@ mod tests {
     #[test]
     fn lookup() -> ErTest {
         for count in [0, 1, 16, 17, 85, 256] {
-            let registry = Registry(
-                (0..count)
-                    .map(|index| {
-                        let mut operation = operation::<First>(first).unwrap();
+            let registry = Registry::collect((0..count).rev().map(|index| {
+                let mut operation = operation::<First>(first).unwrap();
 
-                        operation.name =
-                            Box::leak(format!("catalogue::operation_{index:03}").into_boxed_str());
-                        operation
-                    })
-                    .collect(),
-            );
+                operation.name =
+                    Box::leak(format!("catalogue::operation_{index:03}").into_boxed_str());
+                operation
+            }))?;
 
             for operation in &registry.0 {
                 assert!(core::ptr::eq(

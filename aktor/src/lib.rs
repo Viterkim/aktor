@@ -32,6 +32,10 @@ pub(crate) use report::{AktorFailureInput, AktorStartReason};
 pub mod types;
 pub use types::*;
 
+pub mod prelude {
+    pub use crate::*;
+}
+
 #[cfg(any(
     feature = "tokio",
     all(feature = "std_thread", not(target_family = "wasm")),
@@ -56,11 +60,14 @@ pub use group::AktorGroup;
 #[cfg(aktor_shared_group)]
 pub(crate) use group::AktorKillSwitch;
 
+#[path = "call/request.rs"]
+mod request;
 #[cfg(all(feature = "std", any(aktor_main_turn, feature = "local")))]
 #[path = "call/turn.rs"]
 mod turn;
 
 pub mod call;
+pub use call::AktorCall;
 #[cfg(any(
     feature = "embassy_cross_core",
     all(
@@ -70,9 +77,23 @@ pub mod call;
     )
 ))]
 pub mod cross_core;
+#[cfg(any(
+    feature = "embassy_cross_core",
+    all(
+        feature = "wasm_threads",
+        target_family = "wasm",
+        target_feature = "atomics"
+    )
+))]
+pub use cross_core::{
+    AktorCrossCore, AktorCrossCoreLatestResults, AktorCrossCoreLatestSender, AktorCrossCoreReply,
+    AktorCrossCoreRequest,
+};
 pub mod data;
 #[cfg(feature = "embassy")]
 pub mod embassy;
+#[cfg(feature = "embassy")]
+pub use embassy::{AktorEmbassy, AktorEmbassyReply, AktorEmbassyRequest};
 #[cfg(aktor_dedicated)]
 pub mod executor;
 #[cfg(all(
@@ -84,13 +105,16 @@ pub mod executor;
 pub mod threads;
 
 pub mod latest;
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-pub use setup::AktorWork;
+#[cfg(aktor_browser)]
+pub use setup::runner::AktorLatestResults;
 #[cfg(aktor_shared_group)]
 pub use setup::runner::{
-    AktorApp, AktorRunner, AktorRunnerActors, AktorRunnerEnded, AktorRunnerHandle,
-    AktorRunnerOwner, AktorRunnerResult, AktorRunnerSetup, AktorRunnerStarting, aktor_run,
+    AktorApp, AktorRunner, AktorRunnerActors, AktorRunnerAnswer, AktorRunnerEnded,
+    AktorRunnerHandle, AktorRunnerOwner, AktorRunnerRequest, AktorRunnerResult, AktorRunnerSending,
+    AktorRunnerSetup, AktorRunnerStarting, aktor_run,
 };
+#[cfg(any(aktor_dedicated, aktor_browser_local))]
+pub use setup::{AktorWorkNew, AktorWorkWithEnd};
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod owner_tasks;
@@ -110,7 +134,10 @@ pub mod listener;
 #[cfg(feature = "local")]
 pub mod local;
 #[cfg(feature = "local")]
-pub use local::{AktorCustomCall, AktorInbox};
+pub use local::{
+    AktorCustomCall, AktorInbox, AktorLocal, AktorLocalJob, AktorLocalLatestResults,
+    AktorLocalLatestSender, AktorLocalReply, AktorLocalRequest,
+};
 #[cfg(any(
     feature = "local",
     feature = "tokio",
@@ -123,7 +150,10 @@ pub mod dispatch;
 pub mod message;
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
 pub use delivery::AktorDeliveryError;
+#[cfg(aktor_dedicated)]
+pub use message::{AktorLatestResults, AktorLatestSender, AktorReply, AktorRequest};
 pub mod operation;
+pub use operation::AktorOperation;
 #[cfg(all(
     any(feature = "tokio", feature = "std_thread"),
     not(target_family = "wasm")
@@ -152,9 +182,23 @@ pub use setup::AktorDefinition;
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub use setup::{AktorActors, AktorClosed, AktorRole, AktorStarting, aktor_start};
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-pub use task::{AktorTask, AktorTaskState};
+pub use task::{AktorTask, AktorTaskReply, AktorTaskRequest, AktorTaskState};
+#[cfg(any(
+    aktor_shared_group,
+    aktor_main_turn,
+    feature = "local",
+    feature = "embassy_cross_core",
+    all(
+        feature = "wasm_threads",
+        target_family = "wasm",
+        target_feature = "atomics"
+    )
+))]
+mod waker;
 #[cfg(feature = "transport")]
 pub mod worker;
+#[cfg(feature = "transport")]
+pub use worker::AktorWorkerOptions;
 
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -225,4 +269,10 @@ pub use setup::{AktorGroupMember, AktorWorkerNew};
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use worker::{AktorReady, AktorServe};
+pub use worker::{AktorServe, AktorServeWithHooks};
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+pub use worker::{AktorWorker, AktorWorkerLatestSender, AktorWorkerReply, AktorWorkerRequest};

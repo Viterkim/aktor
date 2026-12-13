@@ -2,45 +2,52 @@ mod impls;
 
 pub use impls::channel;
 
-use crate::stopping::StopFlag;
+use super::{
+    Admission, HandleInner,
+    lock::{Mutex, lock},
+};
+use crate::{
+    AktorOperation,
+    panic::Failure,
+    report::{PushWatch, Stuck, piled_up},
+};
 use core::task::Waker;
-use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 
 struct Queue<M> {
     entries: Mutex<Entries<M>>,
-    permits: Arc<Semaphore>,
+    admission: Arc<Admission>,
+    capacity: usize,
+    completed: portable_atomic::AtomicBool,
+    prepared: AtomicBool,
     senders_closed: AtomicBool,
 }
 
 struct Entries<M> {
     receiving: bool,
-    messages: Messages<M>,
-    waiting: Option<Waker>,
+    places: usize,
+    granted: u128,
+    callers: BTreeMap<u128, Option<Waker>>,
+    messages: VecDeque<(M, Slot)>,
+    services: usize,
+    watch: PushWatch,
+    waiting: Option<Arc<Waker>>,
     nudged: bool,
     watching: Option<Waker>,
-}
-
-struct Messages<M> {
-    slots: VecDeque<Option<(M, Slot)>>,
-    // Maps session ID to front + index so popping the front keeps entries valid.
-    latest: HashMap<usize, usize>,
-    front: usize,
-    holes: usize,
 }
 
 #[derive(Clone, Copy)]
 enum Slot {
     Call,
-    Interval,
-    Latest(usize),
+    Pushed,
+    Service,
 }
 
 pub enum Received<M> {
@@ -50,13 +57,20 @@ pub enum Received<M> {
 }
 
 #[must_use]
-pub struct Ready(Option<Waker>);
+pub struct Ready {
+    owner: Option<Arc<Waker>>,
+    cancelled: bool,
+}
 
 pub struct Sender<M>(Arc<Queue<M>>);
 
-pub struct Receiver<M>(Arc<Queue<M>>);
+pub struct Receiver<M> {
+    queue: Arc<Queue<M>>,
+    wake: Option<Arc<Waker>>,
+}
 
-pub enum Permit<'a> {
-    Borrowed(SemaphorePermit<'a>),
-    Owned(OwnedSemaphorePermit),
+pub struct Waiting<M> {
+    sender: Arc<HandleInner<M>>,
+    ticket: u128,
+    message: Option<M>,
 }

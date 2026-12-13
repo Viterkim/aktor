@@ -1,31 +1,32 @@
 use super::*;
 use crate::listener::Handle;
 
-/// Queue a closure on a listener handle.
 pub fn call_async<S: 'static, Role, F, I, O>(
     handle: &Handle<S, Role>,
-    operation: crate::operation::Operation,
+    operation: crate::operation::AktorOperation,
     function: F,
     input: I,
-) -> Request<S, O>
+) -> AktorRequest<S, O>
 where
     F: for<'s> core::ops::AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
     I: Send + 'static,
     O: Send + 'static,
 {
-    let packet = Arc::new(Packet::new(
-        function,
-        input,
-        Some(handle.inner.admission.clone()),
-    ));
+    let packet = Packet::new(function, input);
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    let packet = {
+        let mut packet = packet;
+        packet.admission = Some(handle.inner.admission.clone());
+        packet
+    };
 
-    Request {
+    AktorRequest {
         state: RequestState::Fresh {
             sender: handle.inner.clone(),
             operation,
-            packet,
+            packet: Arc::new(packet),
         },
-        reply: Reply {
+        reply: AktorReply {
             admission: handle.inner.admission.clone(),
             answer: None,
             status: crate::turn::ReplyStatus::Waiting,
@@ -36,7 +37,7 @@ where
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn detached<S: 'static, F>(
-    operation: crate::operation::Operation,
+    operation: crate::operation::AktorOperation,
     function: F,
 ) -> Message<S>
 where
@@ -44,7 +45,7 @@ where
 {
     Message {
         operation,
-        job: Arc::new(Packet::new(function, (), None)),
+        job: Arc::new(Packet::new(function, ())),
         finished: false,
         reply: false,
     }

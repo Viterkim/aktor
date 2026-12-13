@@ -1,18 +1,18 @@
 use super::*;
 use crate::{
     dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState},
-    message::Request,
-    operation::Operation,
+    message::AktorRequest,
+    operation::AktorOperation,
 };
 use core::{future::Future, ops::AsyncFnOnce};
 
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role: 'static>
     crate::latest::Session<S, I, O, Role> for &Aktor<S, Role>
 {
-    type Sender = crate::message::LatestSender<I>;
-    type Results = crate::message::LatestResults<O>;
+    type Sender = crate::message::AktorLatestSender<I>;
+    type Results = crate::message::AktorLatestResults<O>;
 
-    fn session<F>(self, operation: Operation, function: F) -> (Self::Sender, Self::Results)
+    fn session<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
     where
         F: for<'s> core::ops::AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
     {
@@ -23,11 +23,11 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role: 'static>
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
     for &Aktor<S, Role>
 {
-    type Request<Fut> = Request<S, O>;
+    type Request<Fut> = AktorRequest<S, O>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -43,11 +43,11 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, R
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
     for &Aktor<S, Role>
 {
-    type Request<Fut> = Request<S, O>;
+    type Request<Fut> = AktorRequest<S, O>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -77,7 +77,7 @@ where
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         _: fn(Lease, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)

@@ -1,4 +1,4 @@
-use crate::operation::Operation;
+use crate::operation::AktorOperation;
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::cell::RefCell;
 
@@ -9,7 +9,7 @@ pub(crate) fn keep_during<T, R>(value: T, action: impl FnOnce() -> R) -> (T, R) 
     (value, action())
 }
 
-pub type AktorEach<S> = Box<dyn FnMut(&mut S, Operation)>;
+pub type AktorEach<S> = Box<dyn FnMut(&mut S, AktorOperation)>;
 
 pub type IntervalCallback<S> =
     Rc<RefCell<Option<alloc::boxed::Box<dyn crate::setup::AktorIntervalLogic<S>>>>>;
@@ -26,13 +26,13 @@ impl<S> CallHooks<S> {
         intervals: Vec::new(),
     };
 
-    pub fn before(&mut self, state: &mut S, operation: Operation) {
+    pub fn before(&mut self, state: &mut S, operation: AktorOperation) {
         if let Some(before) = &mut self.before_each {
             before(state, operation);
         }
     }
 
-    pub fn after(&mut self, state: &mut S, operation: Operation) {
+    pub fn after(&mut self, state: &mut S, operation: AktorOperation) {
         if let Some(after) = &mut self.after_each {
             after(state, operation);
         }
@@ -41,7 +41,7 @@ impl<S> CallHooks<S> {
     pub(crate) fn before_call<F, I>(
         &mut self,
         state: &mut S,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
     ) -> (F, I) {
@@ -54,7 +54,12 @@ impl<S> CallHooks<S> {
         }
     }
 
-    pub(crate) fn after_call<O>(&mut self, state: &mut S, operation: Operation, output: O) -> O {
+    pub(crate) fn after_call<O>(
+        &mut self,
+        state: &mut S,
+        operation: AktorOperation,
+        output: O,
+    ) -> O {
         match &mut self.after_each {
             Some(after) => keep_during(output, || after(state, operation)).0,
             None => output,

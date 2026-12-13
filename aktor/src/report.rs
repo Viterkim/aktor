@@ -32,6 +32,143 @@ pub struct AktorFailureInput {
 #[derive(Er)]
 pub struct PanicErr(pub ErPanic);
 
+#[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
+pub use pushes::{PushWatch, Stuck, piled_up};
+
+#[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
+mod pushes {
+    use crate::AktorOperation;
+    use core::time::Duration;
+    use er::*;
+    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_cross_core))]
+    use portable_atomic::{AtomicBool, Ordering};
+
+    #[cfg(aktor_browser)]
+    use crate::group::Instant;
+    #[cfg(all(
+        feature = "embassy",
+        not(aktor_browser),
+        any(not(feature = "std"), target_family = "wasm")
+    ))]
+    use embassy_time::Instant;
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    use std::time::Instant;
+    #[cfg(all(
+        not(feature = "embassy"),
+        not(aktor_shared_group),
+        any(not(feature = "std"), target_family = "wasm")
+    ))]
+    type Instant = alloc::boxed::Box<dyn Fn() -> bool>;
+
+    #[derive(Clone, Copy, Er)]
+    pub struct Stuck {
+        waiting: usize,
+        running: Option<AktorOperation>,
+        no_progress_for_at_least: Duration,
+    }
+
+    // A small capacity only says who waits in line, it shouldn't make a slow actor count as stuck.
+    pub fn piled_up(waiting: usize, capacity: usize) -> bool {
+        waiting > capacity.max(64)
+    }
+
+    #[derive(Default)]
+    pub struct PushWatch {
+        pub running: Option<AktorOperation>,
+        since: Option<Instant>,
+    }
+    impl PushWatch {
+        pub fn finished(&mut self) {
+            self.since = None;
+            self.running = None;
+        }
+
+        #[cfg(any(aktor_dedicated, feature = "bevy", aktor_cross_core))]
+        pub fn refresh(&mut self, completed: &AtomicBool) -> bool {
+            // The queue lock keeps the next call from starting between this load and store.
+            if !completed.load(Ordering::Acquire) {
+                return false;
+            }
+
+            self.finished();
+            completed.store(false, Ordering::Relaxed);
+            true
+        }
+
+        #[cfg(any(aktor_dedicated, feature = "bevy", aktor_cross_core))]
+        pub fn pushed_shared(
+            &mut self,
+            waiting: usize,
+            grace: Duration,
+            completed: &AtomicBool,
+        ) -> Option<Stuck> {
+            self.refresh(completed);
+            let stuck = self.pushed(waiting, grace)?;
+
+            // The pushing thread can sleep past grace while the call finishes.
+            if self.refresh(completed) {
+                return self.pushed(waiting, grace);
+            }
+            Some(stuck)
+        }
+
+        pub fn pushed(
+            &mut self,
+            waiting: usize,
+            grace: Duration,
+            #[cfg(all(
+                not(feature = "embassy"),
+                not(aktor_shared_group),
+                any(not(feature = "std"), target_family = "wasm")
+            ))]
+            group: &crate::local::StopSignal,
+        ) -> Option<Stuck> {
+            #[cfg(any(
+                feature = "embassy",
+                aktor_shared_group,
+                all(feature = "std", not(target_family = "wasm"))
+            ))]
+            let elapsed = {
+                let now = Instant::now();
+                let since = self.since.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(*since);
+                #[cfg(all(
+                    feature = "embassy",
+                    not(aktor_browser),
+                    any(not(feature = "std"), target_family = "wasm")
+                ))]
+                let elapsed = Duration::from(elapsed);
+
+                if elapsed <= grace {
+                    return None;
+                }
+                elapsed
+            };
+            #[cfg(all(
+                not(feature = "embassy"),
+                not(aktor_shared_group),
+                any(not(feature = "std"), target_family = "wasm")
+            ))]
+            let elapsed = {
+                let Some(expired) = &self.since else {
+                    self.since = Some(group.past_grace(grace));
+                    return None;
+                };
+                if !expired() {
+                    return None;
+                }
+                grace
+            };
+
+            Some(Stuck {
+                waiting,
+                running: self.running,
+                no_progress_for_at_least: elapsed,
+            })
+        }
+    }
+}
+
 pub fn failure_report(failure: &crate::AktorFailure) -> String {
     let cause = failure.delivery.failure();
     match cause {
@@ -58,12 +195,12 @@ mod late {
             mpsc::{self, Receiver, SyncSender, TrySendError},
         },
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     static WRITER: Mutex<Option<SyncSender<AktorFailure>>> = Mutex::new(None);
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
-    static UNSTARTED: Mutex<Vec<io::Error>> = Mutex::new(Vec::new());
+    static UNSTARTED: Mutex<Vec<ErTree<LateWriterErr>>> = Mutex::new(Vec::new());
     static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
     pub fn report(failure: &AktorFailure) {
@@ -76,17 +213,22 @@ mod late {
         });
     }
 
-    pub fn flush(bound: Duration) {
+    #[cfg(aktor_dedicated)]
+    pub async fn flush(bound: Duration) {
+        use std::time::Instant;
+
         let deadline = Instant::now() + bound;
         while QUEUED.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
+            crate::group::shutdown::timer(Duration::from_millis(1)).await;
         }
     }
 
+    #[derive(Er)]
+    struct LateWriterErr;
     fn send(
         writer: &Mutex<Option<SyncSender<AktorFailure>>>,
         dropped: &AtomicUsize,
-        unstarted: &Mutex<Vec<io::Error>>,
+        unstarted: &Mutex<Vec<ErTree<LateWriterErr>>>,
         queued: &AtomicUsize,
         failure: &AktorFailure,
         start: impl FnOnce() -> io::Result<SyncSender<AktorFailure>>,
@@ -104,7 +246,7 @@ mod late {
             match start() {
                 Ok(sender) => *writer = Some(sender),
                 Err(error) => {
-                    lock(unstarted).push(error);
+                    lock(unstarted).push(er_new!(LateWriterErr, error));
                     dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -130,7 +272,9 @@ mod late {
             match queue.recv_timeout(Duration::from_secs(60)) {
                 Ok(failure) => {
                     let report = super::failure_report(&failure);
-                    drop(writeln!(io::stderr(), "{report}"));
+                    if writeln!(io::stderr(), "{report}").is_err() {
+                        DROPPED.fetch_add(1, Ordering::Relaxed);
+                    }
                     QUEUED.fetch_sub(1, Ordering::AcqRel);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -139,29 +283,30 @@ mod late {
         }
     }
 
-    #[derive(Er)]
-    struct LateWriterErr;
     fn print_dropped(
         dropped: &AtomicUsize,
-        unstarted: &Mutex<Vec<io::Error>>,
+        unstarted: &Mutex<Vec<ErTree<LateWriterErr>>>,
         mut output: impl Write,
     ) {
-        let count = dropped.swap(0, Ordering::Relaxed);
+        let count = dropped.load(Ordering::Relaxed);
         if count != 0 {
             let reports = if count == 1 { "report" } else { "reports" };
-            drop(writeln!(
-                output,
-                "Aktor dropped {count} late failure {reports}"
-            ));
+            if writeln!(output, "Aktor dropped {count} late failure {reports}").is_err() {
+                return;
+            }
+            dropped.fetch_sub(count, Ordering::Relaxed);
         }
 
-        for error in core::mem::take(&mut *lock(unstarted)) {
-            let why = er_new!(LateWriterErr, error).er_report();
-            drop(writeln!(output, "{why}"));
+        let mut errors = core::mem::take(&mut *lock(unstarted));
+        errors.retain(|error| writeln!(output, "{}", error.er_report()).is_err());
+        if !errors.is_empty() {
+            lock(unstarted).extend(errors);
         }
     }
 
-    fn lock(unstarted: &Mutex<Vec<io::Error>>) -> std::sync::MutexGuard<'_, Vec<io::Error>> {
+    fn lock(
+        unstarted: &Mutex<Vec<ErTree<LateWriterErr>>>,
+    ) -> std::sync::MutexGuard<'_, Vec<ErTree<LateWriterErr>>> {
         unstarted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -199,11 +344,13 @@ mod late {
 
         let mut output = Vec::new();
         print_dropped(&dropped, &unstarted, &mut output);
-        print_dropped(&dropped, &unstarted, &mut output);
+        let text = std::str::from_utf8(&output).unwrap();
+        assert!(text.starts_with("Aktor dropped 2 late failure reports\n"));
+        assert!(text.contains("spawn failed"));
 
-        let output = String::from_utf8(output).unwrap();
-        assert!(output.starts_with("Aktor dropped 2 late failure reports\n"));
-        assert!(output.contains("spawn failed"));
+        output.clear();
+        print_dropped(&dropped, &unstarted, &mut output);
+        assert!(output.is_empty());
     }
 }
 
@@ -227,13 +374,11 @@ pub fn report_late_panic(
         None => er_new!(phase, panic).er_report(),
     };
 
+    let heading = "Aktor: panic after the actor finished";
     #[cfg(not(all(aktor_shared_group, target_family = "wasm")))]
     {
         use std::io::Write;
-        drop(writeln!(
-            std::io::stderr(),
-            "Aktor: a stop callback failed after its actor finished\n{text}"
-        ));
+        drop(writeln!(std::io::stderr(), "{heading}\n{text}"));
     }
     #[cfg(all(aktor_shared_group, target_family = "wasm"))]
     {
@@ -243,17 +388,11 @@ pub fn report_late_panic(
             fn console_error(message: &str);
         }
 
-        console_error(&alloc::format!(
-            "Aktor: a stop callback failed after its actor finished\n{text}"
-        ));
+        console_error(&alloc::format!("{heading}\n{text}"));
     }
 }
 
-#[cfg(all(
-    any(aktor_shared_group, feature = "local"),
-    feature = "std",
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 pub use late::flush as flush_late;
 
 #[cfg(all(aktor_shared_group, not(target_family = "wasm")))]
@@ -351,15 +490,7 @@ pub(crate) struct JobRefused {
 impl From<AktorGroupError> for (AktorGroupError, String) {
     #[track_caller]
     fn from(error: AktorGroupError) -> Self {
-        let tree = match &error {
-            AktorGroupError::StartFailed { report } => {
-                let shutdown = summary(report, None);
-                er_new!(error).er_add(shutdown)
-            }
-            _ => er_new!(error),
-        };
-        let report = tree.er_report();
-        (tree.top, report)
+        er_new!(error).er_split()
     }
 }
 
@@ -384,6 +515,7 @@ pub fn shutdown_budget(grace: core::time::Duration, owners: u32) -> core::time::
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub const LOST_REPORT: &str = "Shutdown failed because its final report was unavailable";
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub fn summary(
     shutdown: &crate::AktorShutdownReport,
     skip: Option<crate::FailureId>,
@@ -396,18 +528,13 @@ pub fn summary(
         }
 
         report = match failure.delivery.failure() {
-            #[cfg(all(target_has_atomic = "ptr", any(aktor_shared_group, feature = "local")))]
+            #[cfg(target_has_atomic = "ptr")]
             Recorded::Group(tree) => report.er_add(tree.clone()),
-            #[cfg(any(
-                feature = "local",
-                not(aktor_shared_group),
-                not(target_has_atomic = "ptr")
-            ))]
+            #[cfg(any(feature = "local", not(target_has_atomic = "ptr")))]
             cause => report.er_add(cause.below(failure.source.clone())),
         };
     }
 
-    #[cfg(any(aktor_shared_group, feature = "local"))]
     for actor in &shutdown.actors {
         if let Some(retirement) = actor
             .retirement()
@@ -430,6 +557,7 @@ pub fn summary(
     (!report.sub.is_empty()).then_some(report)
 }
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Er)]
 pub struct Shutdown;
 

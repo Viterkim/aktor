@@ -24,21 +24,22 @@ where
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn crashed_database_waits_for_writer() -> ErTest {
-    let (db_end, mut ended) = tokio::sync::oneshot::channel();
+    let (db_end, ended) = tokio::sync::oneshot::channel();
+    let (writer_end, mut finished) = tokio::sync::oneshot::channel();
     let (writer_stop, stopped) = tokio::sync::oneshot::channel();
     let database = AktorNew {
         name: "database".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async || ()),
-        end: move |()| db_end.send(()).unwrap(),
-        hooks: AktorHooks::NONE,
-        capacity: 1,
+        end: move |()| db_end.send(finished.try_recv()).unwrap(),
     };
-    let actors = start(
-        (database, support::thread_actor((), 1)),
-        Duration::from_secs(2),
-    )
-    .await;
+    let writer = AktorNew {
+        name: "writer".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async || ()),
+        end: move |()| writer_end.send(()).unwrap(),
+    };
+    let actors = start((database, writer), Duration::from_secs(5)).await;
     let (release, held) = tokio::sync::oneshot::channel();
 
     let running = call(&actors.1, async move |_| {
@@ -53,16 +54,10 @@ async fn crashed_database_waits_for_writer() -> ErTest {
         .cast()
         .await;
     stopped.await?;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), &mut ended)
-            .await
-            .is_err()
-    );
-
     release.send(()).unwrap();
     running.await;
     actors.wait_until_closed().await;
-    ended.await?;
+    ended.await??;
     Ok(())
 }
 
@@ -96,8 +91,6 @@ async fn left_threads() -> ErTest {
                 kind: database_kind(AktorStuck::Kill),
                 start: AktorStart::Ready(async || ()),
                 end: move |()| checkpoint.send(()).unwrap(),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             AktorNew {
                 name: "writer".into(),
@@ -107,8 +100,6 @@ async fn left_threads() -> ErTest {
                     writer.recv().unwrap();
                     Err::<(), _>(((), String::from("late writer failure")))
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
         ),
         grace: aktor::AktorGrace {
@@ -172,8 +163,6 @@ async fn shutdown_receipt() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: aktor::AktorStart::Ready(async || ()),
                 end: async |_| Err::<(), _>(((), String::from("cleanup finished with an error"))),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             Duration::from_millis(300),
         )

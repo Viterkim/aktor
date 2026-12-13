@@ -2,7 +2,7 @@ use super::*;
 use crate::connection::AcceptStreamErr;
 use tokio::io::AsyncBufReadExt;
 
-trait Endpoint {
+pub trait Endpoint {
     type State: 'static;
     type Role: 'static;
     type Queue: 'static;
@@ -54,55 +54,105 @@ impl<S: 'static, Role: 'static> Endpoint for aktor::testing::Mock<S, Role> {
         |registry, handlers, name, input| Box::pin(registry.dispatch_mock(handlers, name, input));
 }
 
-impl Server {
-    /// Serve the remote operations of an actor or a testing mock on its existing queue.
-    #[allow(private_bounds)]
-    pub async fn listen<A: Endpoint>(
-        address: ListenAddress,
-        actor: &A,
-        options: ServerOptions,
-    ) -> Result<Self, (ServerError, String)> {
-        let registry = Registry::for_remote::<A::State, A::Role>()
-            .er(|| ServerError::listen(Cause::Protocol))?;
-        let service = Service {
-            operations: registry.operations(),
-            registry,
-            run: A::RUN,
-            #[cfg(test)]
-            pending: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(test)]
-            cancelled: Arc::new(tokio::sync::Notify::new()),
-        };
+#[derive(Er, Clone, PartialEq, Eq)]
+pub struct ListenError {
+    pub cause: Cause,
+}
+/// Let clients call an actor's `#[aktor(remote)]` functions (or a testing mock's).
+///
+/// Call it in the `start` of an actor that comes after the one it serves. Closing then stops the
+/// clients first, and the actor is still there to answer the calls that already got in.
+pub async fn listen<A: Endpoint>(
+    address: ListenAddress,
+    actor: &A,
+    options: ServerOptions<impl Fn(String) + Send + Sync + 'static>,
+) -> Result<Address, (ListenError, String)> {
+    let (Some(budget), Ok(_)) = (
+        aktor::listener::stop_budget(),
+        tokio::runtime::Handle::try_current(),
+    ) else {
+        panic!(
+            "aktor_remote::listen needs a `TokioTask` or `TokioThread` actor, call it in its `start`"
+        );
+    };
 
-        Self::start(address, actor.queue(), options, service)
-            .await
-            .er_with(|err| ServerError::listen(err.cause()))
-            .er_split()
-    }
+    let ServerOptions {
+        max_frame,
+        max_connections,
+        io_timeout,
+        on_client_error,
+    } = options;
+    let limits = Limits {
+        max_frame,
+        max_connections,
+        io_timeout,
+    };
+    let listening = open(address, actor, limits).await?;
+    let failures = Failures::new(move |error| on_client_error(error.er_report()));
+    let address = listening.address.clone();
+    let beside_me = listening.handle.beside_me();
+
+    aktor_spawn(
+        async move {
+            let stopping = aktor_stopping();
+            let mut errors = listening.run(stopping.stopped(), budget, failures).await;
+
+            if beside_me {
+                // The actor's crash is already in this app's report.
+                errors.retain(|error| error.top != ServerFailure::ActorClosed);
+            }
+
+            er_all!(ServerError, errors).er_split()
+        },
+        AktorJob::FinishBeforeEnd,
+    );
+
+    Ok(address)
+}
+
+pub async fn open<A: Endpoint>(
+    address: ListenAddress,
+    actor: &A,
+    options: Limits,
+) -> Result<Listening<A::Queue, A::QueueRole>, (ListenError, String)> {
+    let registry =
+        Registry::for_remote::<A::State, A::Role>().er(|| ListenError::new(Cause::Protocol))?;
+    let service = Service {
+        operations: registry.operations(),
+        registry,
+        run: A::RUN,
+        #[cfg(test)]
+        pending: Arc::new(tokio::sync::Notify::new()),
+        #[cfg(test)]
+        cancelled: Arc::new(tokio::sync::Notify::new()),
+    };
+
+    Listening::bind(address, actor.queue(), options, service)
+        .await
+        .er_with(|err| ListenError::new(err.cause()))
+        .er_split()
 }
 
 #[derive(Er)]
 pub enum StartErr {
     FrameLimit,
     ConnectionLimit { connections: usize, maximum: usize },
-    ZeroTimeout { shutdown: Duration, io: Duration },
+    ZeroTimeout,
     Bind,
 }
 impl StartErr {
     fn cause(&self) -> Cause {
         match self {
-            Self::FrameLimit | Self::ConnectionLimit { .. } | Self::ZeroTimeout { .. } => {
-                Cause::Protocol
-            }
+            Self::FrameLimit | Self::ConnectionLimit { .. } | Self::ZeroTimeout => Cause::Protocol,
             Self::Bind => Cause::Connection,
         }
     }
 }
-impl Server {
-    async fn start<S: 'static, Role: 'static>(
+impl<S: 'static, Role: 'static> Listening<S, Role> {
+    async fn bind(
         address: ListenAddress,
-        handle: aktor::listener::Handle<S, Role>,
-        options: ServerOptions,
+        handle: Handle<S, Role>,
+        options: Limits,
         service: Service<S>,
     ) -> ErResult<Self, StartErr> {
         wire::validate(options.max_frame).er(StartErr::frame_limit)?;
@@ -114,11 +164,8 @@ impl Server {
             });
         }
 
-        if options.shutdown_timeout.is_zero() || options.io_timeout.is_zero() {
-            er_bail!(StartErr::ZeroTimeout {
-                shutdown: options.shutdown_timeout,
-                io: options.io_timeout
-            });
+        if options.io_timeout.is_zero() {
+            er_bail!(StartErr::ZeroTimeout);
         }
 
         let bind::Bound {
@@ -126,71 +173,49 @@ impl Server {
             address,
             socket,
         } = bind::bind(&address, &options).await.er(StartErr::bind)?;
-        let registry = Arc::new(service);
-        #[cfg(test)]
-        let pending = registry.pending.clone();
-        #[cfg(test)]
-        let cancelled = registry.cancelled.clone();
-        let (stop, _) = watch::channel(false);
-        let stopping = stop.clone();
-        let failures = Failures::default();
-        let errors = failures.clone();
-        let task = tokio::spawn(async move {
-            drive(
-                listener,
-                handle,
-                registry,
-                options,
-                stopping,
-                errors.clone(),
-            )
-            .await;
-            if let Some(mut socket) = socket
-                && let Err(error) = socket.remove()
-            {
-                errors.record(er_new!(ServerFailure::listener(Cause::Connection), error));
-            }
-        });
 
         Ok(Self {
             address,
-            stop,
-            task: tokio::sync::Mutex::new(ListenerTask::Running(task)),
-            failures,
-            #[cfg(test)]
-            pending,
-            #[cfg(test)]
-            cancelled,
+            listener,
+            socket,
+            handle,
+            service: Arc::new(service),
+            options,
         })
     }
 
-    pub async fn shutdown(&self) -> Result<(), (ServerError, String)> {
-        self.stop.send_replace(true);
-        self.wait().await
-    }
+    pub async fn run(
+        self,
+        stopping: impl Future<Output = ()>,
+        budget: Duration,
+        failures: Failures,
+    ) -> Vec<ErTree<ServerFailure>> {
+        drive(
+            self.listener,
+            self.handle,
+            self.service,
+            self.options,
+            stopping,
+            budget,
+            failures.clone(),
+        )
+        .await;
 
-    pub async fn wait(&self) -> Result<(), (ServerError, String)> {
-        let mut task = self.task.lock().await;
-        match &mut *task {
-            ListenerTask::Finished(result) => result.clone(),
-            ListenerTask::Running(running) => {
-                if let Err(error) = running.await {
-                    self.failures
-                        .record(er_new!(ServerFailure::listener(Cause::Closed), error));
-                }
-                let result = self.failures.finish();
-                *task = ListenerTask::Finished(result.clone());
-                result
-            }
+        if let Some(mut socket) = self.socket
+            && let Err(error) = socket.remove()
+        {
+            failures.record(er_new!(ServerFailure::listener(Cause::Connection), error));
         }
+
+        failures.finish()
+    }
+
+    #[cfg(test)]
+    pub fn signals(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        (self.service.pending.clone(), self.service.cancelled.clone())
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.send_replace(true);
-    }
-}
 #[derive(Er)]
 struct RemoveSocketErr {
     path: PathBuf,
@@ -217,21 +242,17 @@ impl Drop for SocketPath {
     }
 }
 
-#[derive(Er)]
-enum DrainErr {
-    Sessions,
-    Casts,
-}
-
 async fn drive<S: 'static, Role: 'static>(
     listener: Listener,
     handle: Handle<S, Role>,
     registry: Arc<Service<S>>,
-    options: ServerOptions,
-    stop: watch::Sender<bool>,
+    options: Limits,
+    closing: impl Future<Output = ()>,
+    budget: Duration,
     errors: Failures,
 ) {
-    let mut stopping = stop.subscribe();
+    let mut closing = core::pin::pin!(closing);
+    let (stop, stopping) = watch::channel(false);
     let mut clients = JoinSet::new();
     let (cut, deadline) = watch::channel(false);
     let casts = Casts {
@@ -245,23 +266,18 @@ async fn drive<S: 'static, Role: 'static>(
         let mut accepting = core::pin::pin!(accept(&listener, &errors));
 
         loop {
-            if *stopping.borrow() {
-                break;
-            }
-
             tokio::select! {
-                _ = stopping.changed() => break,
+                biased;
+                () = &mut closing => break,
+                () = errors.closure_panicked() => break,
                 _ = handle.wait_closing() => {
-                    errors.record(er_new!(ServerFailure::listener(Cause::Closed), ActorClosing));
+                    errors.record(er_new!(ServerFailure::ActorClosed));
                     break;
                 }
                 joined = clients.join_next(), if !clients.is_empty() => {
-                    if let Some(joined) = joined {
-                        let lost = joined.is_err();
-                        session_result(joined, &errors);
-                        if lost {
-                            break;
-                        }
+                    if let Some(Err(error)) = joined {
+                        session_lost(error, &errors);
+                        break;
                     }
                 }
                 // One extra handshake can retire a latest connection at capacity.
@@ -286,8 +302,11 @@ async fn drive<S: 'static, Role: 'static>(
                     let casts = casts.clone();
 
                     clients.spawn(async move {
-                        session(stream, handle, registry, options, stopping, sessions, capacity, (errors, casts))
-                            .await
+                        let served = session(stream, handle, registry, options, stopping, sessions, capacity, (errors.clone(), casts));
+
+                        if let Err(error) = served.await {
+                            errors.record(er_new!(ServerFailure::session(error.top.cause), error));
+                        }
                     });
                 }
             }
@@ -297,7 +316,10 @@ async fn drive<S: 'static, Role: 'static>(
     #[cfg(feature = "udp")]
     let udp = match listener {
         Listener::Udp(socket) => Some(socket),
-        Listener::Tcp(_) | Listener::Unix(_) => None,
+        listener @ (Listener::Tcp(_) | Listener::Unix(_)) => {
+            drop(listener);
+            None
+        }
     };
     #[cfg(not(feature = "udp"))]
     drop(listener);
@@ -308,34 +330,33 @@ async fn drive<S: 'static, Role: 'static>(
 
     let drain = async {
         while let Some(joined) = clients.join_next().await {
-            session_result(joined, &errors);
+            if let Err(error) = joined {
+                session_lost(error, &errors);
+            }
         }
     };
-    let sessions_timed_out = timeout(options.shutdown_timeout, drain)
-        .await
-        .er(DrainErr::sessions);
+    let sessions_cut = timeout(budget, drain).await.is_err();
 
-    if sessions_timed_out.is_err() {
+    if sessions_cut {
         clients.abort_all();
         while let Some(joined) = clients.join_next().await {
-            session_result(joined, &errors);
+            if let Err(error) = joined {
+                session_lost(error, &errors);
+            }
         }
     }
 
-    // Sessions are all done, so no new cast observers can be added from here.
     let mut observers = std::mem::take(&mut *casts.observers.lock());
     let drain = async {
         while let Some(joined) = observers.join_next().await {
             cast_result(joined, &errors);
         }
     };
-    let casts_timed_out = timeout(
-        options.shutdown_timeout.saturating_sub(stopped.elapsed()),
-        drain,
-    )
-    .await
-    .er(DrainErr::casts);
-    if casts_timed_out.is_err() {
+    let casts_cut = timeout(budget.saturating_sub(stopped.elapsed()), drain)
+        .await
+        .is_err();
+
+    if casts_cut {
         cut.send_replace(true);
         while let Some(joined) = observers.join_next().await {
             cast_result(joined, &errors);
@@ -344,31 +365,21 @@ async fn drive<S: 'static, Role: 'static>(
 
     casts
         .readers
-        .finish(options.shutdown_timeout.saturating_sub(stopped.elapsed()))
+        .finish(budget.saturating_sub(stopped.elapsed()))
         .await;
 
     #[cfg(feature = "udp")]
     if let Some(socket) = udp {
         // The last replies may still need the socket for acknowledgements and retransmission.
-        if sessions_timed_out.is_ok() && casts_timed_out.is_ok() {
+        if !sessions_cut && !casts_cut {
             socket
-                .settle(options.shutdown_timeout.saturating_sub(stopped.elapsed()))
+                .settle(budget.saturating_sub(stopped.elapsed()))
                 .await;
         }
 
         socket.close().await;
     }
-
-    if let Err(error) = er_all!(
-        ServerFailure::ShutdownTimeout,
-        [sessions_timed_out, casts_timed_out]
-    ) {
-        errors.record(error);
-    }
 }
-
-#[derive(Er)]
-struct ActorClosing;
 
 #[derive(Er)]
 pub struct AcceptErr;
@@ -384,7 +395,12 @@ async fn accept(listener: &Listener, errors: &Failures) -> ErResult<Stream, Acce
             AcceptStreamErr::Fatal => er_bail!(AcceptErr, error),
         };
 
-        errors.record(er_new!(ServerFailure::listener(Cause::Connection), error));
+        let failure = if backoff {
+            ServerFailure::OutOfResources
+        } else {
+            ServerFailure::session(Cause::Connection)
+        };
+        errors.record(er_new!(failure, error));
 
         if backoff {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -394,22 +410,14 @@ async fn accept(listener: &Listener, errors: &Failures) -> ErResult<Stream, Acce
     }
 }
 
-fn session_result(
-    joined: Result<ErResult<(), ServeErr>, tokio::task::JoinError>,
-    errors: &Failures,
-) {
-    match joined {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => errors.record(er_new!(ServerFailure::session(error.top.cause), error)),
-        Err(error) => {
-            let cause = if error.is_cancelled() {
-                Cause::Timeout
-            } else {
-                Cause::Closed
-            };
-            errors.record(er_new!(ServerFailure::session(cause), error));
-        }
-    }
+fn session_lost(error: tokio::task::JoinError, errors: &Failures) {
+    let failure = if error.is_cancelled() {
+        ServerFailure::session(Cause::Timeout)
+    } else {
+        ServerFailure::listener(Cause::Closed)
+    };
+
+    errors.record(er_new!(failure, error));
 }
 
 #[derive(Clone)]
@@ -428,7 +436,6 @@ fn cast_result(joined: Result<(), tokio::task::JoinError>, errors: &Failures) {
 #[derive(Er)]
 pub enum HandshakeErr {
     ProtocolMismatch { remote: u32, expected: u32 },
-    BuildMismatch { remote: String, expected: String },
     UnsupportedOperation { operation: String },
     NotHello,
     FrameLimit { limit: u32 },
@@ -440,7 +447,6 @@ impl HandshakeErr {
                 received: remote,
                 expected,
             },
-            Self::BuildMismatch { .. } => Rejection::BuildMismatch,
             Self::UnsupportedOperation { .. } => Rejection::UnsupportedOperation,
             Self::NotHello => Rejection::ExpectedHello,
             Self::FrameLimit { limit } => Rejection::InvalidFrameLimit { limit },
@@ -479,7 +485,7 @@ async fn session<S: 'static, Role: 'static>(
     stream: Stream,
     handle: Handle<S, Role>,
     registry: Arc<Service<S>>,
-    options: ServerOptions,
+    options: Limits,
     mut stopping: watch::Receiver<bool>,
     sessions: Arc<super::sessions::Sessions>,
     capacity: Arc<tokio::sync::Semaphore>,
@@ -504,7 +510,6 @@ async fn session<S: 'static, Role: 'static>(
     let mismatch = match hello {
         Message::Hello {
             version,
-            build,
             operations,
             max_frame,
         } => {
@@ -515,11 +520,6 @@ async fn session<S: 'static, Role: 'static>(
                 Some(HandshakeErr::ProtocolMismatch {
                     remote: version,
                     expected: wire::VERSION,
-                })
-            } else if build != options.build {
-                Some(HandshakeErr::BuildMismatch {
-                    remote: preview(&build).into_owned(),
-                    expected: preview(&options.build).into_owned(),
                 })
             } else {
                 operations
@@ -619,16 +619,20 @@ async fn session<S: 'static, Role: 'static>(
                     .er_with(|err| (err.cause, "reject latest session"));
                 }
             };
-            let Some(mut claim) = claim else {
-                reply(&mut stream, Message::LatestExpired, output_limit, &options)
-                    .await
-                    .er_with(|err| (err.cause, "reply to request"))?;
+            let mut claim = match claim {
+                Claimed::Running(claim) => claim,
+                Claimed::Replaced => return Ok(()),
+                Claimed::Expired => {
+                    reply(&mut stream, Message::LatestExpired, output_limit, &options)
+                        .await
+                        .er_with(|err| (err.cause, "reply to request"))?;
 
-                if slot.is_none() {
-                    return Ok(());
+                    if slot.is_none() {
+                        return Ok(());
+                    }
+
+                    continue;
                 }
-
-                continue;
             };
 
             #[cfg(test)]
@@ -642,8 +646,9 @@ async fn session<S: 'static, Role: 'static>(
                 errors,
             };
             let result = tokio::select! {
-                result = super::latest::serve(stream, handle, registry, latest, options, output_limit, stopping) => result.er_with(|err| (err.cause, "serve latest session")),
+                biased;
                 _ = claim.cancel.changed() => Ok(()),
+                result = super::latest::serve(stream, handle, registry, latest, options, output_limit, stopping) => result.er_with(|err| (err.cause, "serve latest session")),
             };
 
             #[cfg(test)]
@@ -714,7 +719,7 @@ async fn session<S: 'static, Role: 'static>(
         let registry = registry.clone();
         let request = call_async(
             &handle,
-            Operation {
+            AktorOperation {
                 name,
                 caller: std::panic::Location::caller(),
             },
@@ -847,11 +852,10 @@ async fn session<S: 'static, Role: 'static>(
 struct NextFrameErr {
     cause: Cause,
 }
-// Without a slot, the client only gets one timeout to replace an old latest connection.
 async fn next_frame(
     frames: &wire::FrameReader,
     stream: &mut BufferedStream,
-    options: &ServerOptions,
+    options: &Limits,
     slot: bool,
 ) -> ErResult<Option<Message<'static>>, NextFrameErr> {
     let frame = frames.read_idle(stream, options.max_frame, options.io_timeout);
@@ -911,7 +915,7 @@ async fn reply(
     stream: &mut BufferedStream,
     message: Message<'_>,
     limit: usize,
-    options: &ServerOptions,
+    options: &Limits,
 ) -> ErResult<(), ReplyErr> {
     let bytes = wire::Frame::encode(message, limit).er(Cause::Codec)?;
 

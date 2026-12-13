@@ -5,11 +5,20 @@ Running `aktor` on embedded (`no_std` + `alloc`) with Embassy timers and executo
 ```rust
 use core::time::Duration;
 
+#[derive(Er)]
+struct SpawnDriverErr;
+
 let (sensor, _) = aktor_start(AktorSetup {
     producer: boot_id,
-    actors: sensor_setup(spawner),
+    actors: sensor_setup(),
     on_close: |report| close_application(report),
-    grace: Duration::from_secs(5),
+    grace: AktorLocalGrace {
+        duration: Duration::from_secs(5),
+        spawn: move |driver| {
+            spawner.spawn(setup_driver(driver).er(())?);
+            Ok::<(), (SpawnDriverErr, String)>(())
+        },
+    },
 }).await.er(())?;
 
 let count = record_many(&sensor, [4, 5]).await.er(())?;

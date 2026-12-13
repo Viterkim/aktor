@@ -8,6 +8,7 @@ pub(crate) enum RegistrationErr {
     Stopped,
 }
 
+#[cfg(any(aktor_shared_group, feature = "embassy_cross_core", test))]
 impl RegistrationErr {
     pub(crate) fn public(&self) -> AktorGroupError {
         match self {
@@ -18,6 +19,7 @@ impl RegistrationErr {
     }
 }
 
+#[cfg(any(aktor_shared_group, feature = "embassy_cross_core", test))]
 #[derive(Er)]
 pub(crate) struct RegisterOwnerErr {
     pub name: alloc::string::String,

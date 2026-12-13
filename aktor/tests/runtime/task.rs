@@ -68,8 +68,6 @@ fn cancelled_before_first_poll() -> ErTest {
                 },
                 start: AktorStart::Ready(async || ()),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: move |_| {
                 closed.send(()).unwrap();
@@ -103,9 +101,8 @@ async fn cooperative() -> ErTest {
             },
             start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1024,
-        },
+        }
+        .capacity(1024),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
@@ -145,18 +142,20 @@ async fn returned_lease() -> ErTest {
     }
 
     let hooks = Arc::new(Mutex::new(Vec::new()));
-    let counter = |name: &str, value| AktorNew {
-        name: name.into(),
-        kind: AktorKind::TokioTask {
-            stuck: AktorStuck::Kill,
-            runtime: tokio::runtime::Handle::current(),
-        },
-        start: AktorStart::Ready(async move || Counter(std::cell::RefCell::new(value))),
-        end: (),
-        hooks: AktorHooks {
+    let counter = |name: &str, value| {
+        AktorNew {
+            name: name.into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
+            },
+            start: AktorStart::Ready(async move || Counter(std::cell::RefCell::new(value))),
+            end: (),
+        }
+        .hooks(AktorHooks {
             after_each: {
                 let hooks = hooks.clone();
-                move |state: &mut Counter, operation: operation::Operation| {
+                move |state: &mut Counter, operation: AktorOperation| {
                     hooks
                         .lock()
                         .unwrap()
@@ -165,8 +164,7 @@ async fn returned_lease() -> ErTest {
             },
             before_each: (),
             intervals: Vec::new(),
-        },
-        capacity: 1,
+        })
     };
     let actors = aktor_start(AktorSetup {
         actors: (counter("first", 0), counter("second", 10)),
@@ -181,7 +179,7 @@ async fn returned_lease() -> ErTest {
     let (first, second) = (&actors.0, &actors.1);
     let (send_first, from_first) = oneshot::channel();
     let (send_second, from_second) = oneshot::channel();
-    let operation = operation::Operation {
+    let operation = AktorOperation {
         name: "exchange",
         caller: core::panic::Location::caller(),
     };
@@ -221,8 +219,6 @@ async fn shutdown_with_detached_lease() -> ErTest {
             },
             start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -233,7 +229,7 @@ async fn shutdown_with_detached_lease() -> ErTest {
     let (actors, _) = actors.await.er_test()?;
     let handle = actors.clone();
     let (sent, received) = oneshot::channel();
-    let operation = operation::Operation {
+    let operation = AktorOperation {
         name: "detach",
         caller: core::panic::Location::caller(),
     };
@@ -269,8 +265,6 @@ fn end_without_tokio_time() -> ErTest {
                     },
                     start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
                     end: move |_: Counter| ended.send(()).unwrap(),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: AktorGrace {
@@ -311,8 +305,6 @@ async fn paused_end_grace() -> ErTest {
             },
             start: AktorStart::Ready(async || ()),
             end: async |()| core::future::pending::<()>().await,
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -363,8 +355,6 @@ async fn lease_recovery_and_end_share_grace() -> ErTest {
                 entering_end.notify_one();
                 tokio::time::sleep(Duration::from_secs(7)).await;
             },
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -374,7 +364,7 @@ async fn lease_recovery_and_end_share_grace() -> ErTest {
     });
     let (actors, _) = actors.await.er_test()?;
     let (sent, received) = oneshot::channel();
-    let operation = operation::Operation {
+    let operation = AktorOperation {
         name: "detach until cleanup",
         caller: core::panic::Location::caller(),
     };
@@ -412,20 +402,20 @@ async fn calls() -> ErTest {
             end: async move |mut counter: Counter| {
                 end.lock().unwrap().push(("end", *counter.0.get_mut()));
             },
-            hooks: AktorHooks {
-                intervals: vec![],
-                before_each: move |counter: &mut Counter, _: operation::Operation| {
-                    before
-                        .lock()
-                        .unwrap()
-                        .push(("before", *counter.0.get_mut()));
-                },
-                after_each: move |counter: &mut Counter, _: operation::Operation| {
-                    after.lock().unwrap().push(("after", *counter.0.get_mut()));
-                },
+        }
+        .capacity(1)
+        .hooks(AktorHooks {
+            intervals: vec![],
+            before_each: move |counter: &mut Counter, _: AktorOperation| {
+                before
+                    .lock()
+                    .unwrap()
+                    .push(("before", *counter.0.get_mut()));
             },
-            capacity: 1,
-        },
+            after_each: move |counter: &mut Counter, _: AktorOperation| {
+                after.lock().unwrap().push(("after", *counter.0.get_mut()));
+            },
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
@@ -525,22 +515,21 @@ async fn intervals() -> ErTest {
             },
             start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
             end: (),
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(
-                    Duration::from_millis(10),
-                    move |mut counter: AktorTaskState<Counter>| {
-                        let ping = ping.clone();
-                        async move {
-                            *counter.0.get_mut() += 1;
-                            ping.notify_one();
-                        }
-                    },
-                )],
-                before_each: (),
-                after_each: (),
-            },
-            capacity: 32,
-        },
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                Duration::from_millis(10),
+                move |mut counter: AktorTaskState<Counter>| {
+                    let ping = ping.clone();
+                    async move {
+                        *counter.0.get_mut() += 1;
+                        ping.notify_one();
+                    }
+                },
+            )],
+            before_each: (),
+            after_each: (),
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
@@ -603,8 +592,6 @@ async fn cleanup() -> ErTest {
                 end: async move |mut counter: Counter| {
                     *saved.lock().unwrap() = Some(*counter.0.get_mut());
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             AktorNew {
                 name: "hook drop task".into(),
@@ -614,15 +601,14 @@ async fn cleanup() -> ErTest {
                 },
                 start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
                 end: (),
-                hooks: AktorHooks {
-                    intervals: vec![],
-                    before_each: move |_: &mut Counter, _: operation::Operation| {
-                        std::hint::black_box(&payload);
-                    },
-                    after_each: (),
+            }
+            .hooks(AktorHooks {
+                intervals: vec![],
+                before_each: move |_: &mut Counter, _: AktorOperation| {
+                    std::hint::black_box(&payload);
                 },
-                capacity: 32,
-            },
+                after_each: (),
+            }),
         ),
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -669,15 +655,14 @@ async fn cleanup() -> ErTest {
                         Ok(())
                     }
                 },
-                hooks: AktorHooks {
-                    intervals: vec![],
-                    before_each: move |_: &mut u32, _| {
-                        std::hint::black_box(&held);
-                    },
-                    after_each: (),
+            }
+            .hooks(AktorHooks {
+                intervals: vec![],
+                before_each: move |_: &mut u32, _| {
+                    std::hint::black_box(&held);
                 },
-                capacity: 32,
-            },
+                after_each: (),
+            }),
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
@@ -714,8 +699,6 @@ async fn mixed_cleanup() -> ErTest {
             },
             start: AktorStart::Ready(async || 0_u32),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         };
 
         let bevy = AktorNew {
@@ -740,8 +723,6 @@ async fn mixed_cleanup() -> ErTest {
                 .await;
                 *end.lock().unwrap() = true;
             },
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         };
 
         let report = if bevy_first {
@@ -793,8 +774,6 @@ async fn admission_wait() -> ErTest {
                 },
                 start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             };
 
             #[cfg(feature = "bevy")]
@@ -808,9 +787,8 @@ async fn admission_wait() -> ErTest {
                         },
                         start: setup.start,
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: setup.capacity,
-                    },
+                    }
+                    .capacity(1),
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
@@ -819,7 +797,7 @@ async fn admission_wait() -> ErTest {
                 })
             } else {
                 aktor_start(AktorSetup {
-                    actors: setup,
+                    actors: setup.capacity(1),
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
@@ -831,7 +809,7 @@ async fn admission_wait() -> ErTest {
             #[cfg(not(feature = "bevy"))]
             let actors = {
                 aktor_start(AktorSetup {
-                    actors: setup,
+                    actors: setup.capacity(1),
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
@@ -942,9 +920,8 @@ async fn close_full_queue() -> ErTest {
                     },
                     start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
-                },
+                }
+                .capacity(1),
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
@@ -1021,8 +998,6 @@ async fn consumed() -> ErTest {
             },
             start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -1064,8 +1039,6 @@ async fn send_futures_for_task_calls() -> ErTest {
             },
             start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -1102,8 +1075,6 @@ async fn admit_and_settle_on_task() -> ErTest {
             },
             start: AktorStart::Ready(async || Counter(std::cell::RefCell::new(0))),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 4,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -1144,7 +1115,7 @@ async fn task_spawn_job(saved: &mut Arc<Mutex<Vec<u32>>>, value: u32) {
         std::panic::catch_unwind(|| aktor_spawn_local(async {}, aktor::AktorJob::FinishBeforeEnd))
             .is_err()
     );
-    let mut stopping = aktor_stopping();
+    let stopping = aktor_stopping();
     let saved = saved.clone();
     aktor_spawn(
         async move {
@@ -1168,8 +1139,6 @@ async fn spawned_work_on_task() -> ErTest {
             },
             start: AktorStart::Ready(async move || saved),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -1210,7 +1179,7 @@ async fn spawned_work_sees_close() -> ErTest {
                 runtime: tokio::runtime::Handle::current(),
             },
             start: AktorStart::Ready(async move || {
-                let mut stopping = aktor_stopping();
+                let stopping = aktor_stopping();
                 aktor_spawn(
                     async move {
                         stopping.stopped().await;
@@ -1228,8 +1197,6 @@ async fn spawned_work_sees_close() -> ErTest {
                 );
             }),
             end: move |()| finished.try_recv().unwrap(),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {

@@ -1,7 +1,15 @@
 use super::super::*;
+#[cfg(any(
+    all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+    aktor_browser_local
+))]
 use core::future::poll_fn;
 
-impl<S, Role, Clock, Member: Copy> Handle<S, Role, Clock, Member> {
+#[cfg(any(
+    all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+    aktor_browser_local
+))]
+impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
     pub(crate) async fn wait_closing(&self) {
         let changed = self.inner.jobs.closed.listen();
 
@@ -17,25 +25,18 @@ impl<S, Role, Clock, Member: Copy> Handle<S, Role, Clock, Member> {
         .await;
     }
 
-    #[cfg(any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    ))]
     pub(crate) fn manage_on(
         &self,
         name: alloc::string::String,
         kind: crate::AktorExecution,
         kill: crate::AktorKillSwitch,
-    ) -> Handle<S, Role, Clock> {
+    ) -> AktorLocal<S, Role, Clock> {
         let id = kill.actor_id();
+        self.inner.jobs.completion.runner.set(kill.is_runner());
         self.inner.set_group(name, kind, StopSignal::Native(kill));
         self.with_membership(id)
     }
 
-    #[cfg(any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    ))]
     pub(crate) fn downgrade(&self) -> WeakHandle<S, Role, Clock, Member> {
         WeakHandle {
             inner: Rc::downgrade(&self.inner),
@@ -44,7 +45,8 @@ impl<S, Role, Clock, Member: Copy> Handle<S, Role, Clock, Member> {
             role: PhantomData,
         }
     }
-
+}
+impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
     pub(crate) async fn observe_ready(&self) -> Result<(), (SharedOwnerError, ErSnapshot)> {
         self.owner_completion().observe_startup().await
     }
@@ -56,10 +58,10 @@ impl<S, Role, Clock, Member: Copy> Handle<S, Role, Clock, Member> {
         }
     }
 
-    pub(crate) fn bind_role<NewRole>(self) -> Handle<S, NewRole, Clock, Member> {
+    pub(crate) fn bind_role<NewRole>(self) -> AktorLocal<S, NewRole, Clock, Member> {
         self.inner.handles.set(self.inner.handles.get() + 1);
 
-        Handle {
+        AktorLocal {
             inner: self.inner.clone(),
             result: self.result.clone(),
             membership: self.membership,
@@ -67,7 +69,7 @@ impl<S, Role, Clock, Member: Copy> Handle<S, Role, Clock, Member> {
         }
     }
 }
-impl<S, Role, Clock> Handle<S, Role, Clock, ()> {
+impl<S, Role, Clock> AktorLocal<S, Role, Clock, ()> {
     pub(crate) fn completion(&self) -> Completion {
         self.owner_completion()
     }
@@ -83,12 +85,12 @@ impl<S, Role, Clock> Handle<S, Role, Clock, ()> {
     }
 }
 
-impl<S, Role, Clock, Member: Copy> Clone for Handle<S, Role, Clock, Member> {
+impl<S, Role, Clock, Member: Copy> Clone for AktorLocal<S, Role, Clock, Member> {
     fn clone(&self) -> Self {
         self.with_membership(self.membership)
     }
 }
-impl<S, Role, Clock, Member> Drop for Handle<S, Role, Clock, Member> {
+impl<S, Role, Clock, Member> Drop for AktorLocal<S, Role, Clock, Member> {
     fn drop(&mut self) {
         let handles = self.inner.handles.get() - 1;
 
@@ -136,7 +138,7 @@ impl<S, Role, Clock, Member: Copy> WeakHandle<S, Role, Clock, Member> {
         }
     }
 
-    pub(crate) fn upgrade(&self) -> Option<Handle<S, Role, Clock, Member>> {
+    pub(crate) fn upgrade(&self) -> Option<AktorLocal<S, Role, Clock, Member>> {
         let inner = self.inner.upgrade()?;
 
         if !inner.jobs.is_open() {
@@ -145,7 +147,7 @@ impl<S, Role, Clock, Member: Copy> WeakHandle<S, Role, Clock, Member> {
 
         let result = self.result.upgrade()?;
         inner.handles.set(inner.handles.get() + 1);
-        Some(Handle {
+        Some(AktorLocal {
             result,
             inner,
             membership: self.membership,

@@ -1,8 +1,11 @@
 use super::*;
+#[cfg(aktor_dedicated)]
+use crate::queue::Admission;
 use crate::{
     AktorTimeout,
     message::consumed,
-    queue::{Admission, submit::Submission},
+    queue::submit::Submission,
+    request::PushRequest,
     turn::{DeadCall, ReplyStatus},
 };
 use core::task::{Context, Poll, ready};
@@ -10,14 +13,14 @@ use std::time::Duration;
 
 pub struct Prepared<S, I, Fut> {
     sender: Arc<HandleInner<Message<S>>>,
-    operation: Operation,
+    operation: AktorOperation,
     input: I,
     factory: fn(AktorTaskState<S>, I) -> Fut,
 }
 impl<S, I, Fut> Prepared<S, I, Fut> {
     pub fn new<Role>(
         handle: &AktorTask<S, Role>,
-        operation: Operation,
+        operation: AktorOperation,
         input: I,
         factory: fn(AktorTaskState<S>, I) -> Fut,
     ) -> Self {
@@ -36,25 +39,27 @@ where
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    fn submit(self, reply: Option<oneshot::Sender<O>>) -> (Pending<S>, Arc<Admission>) {
+    fn submit(self, reply: Option<oneshot::Sender<O>>) -> (Submission<Message<S>>, Wait) {
         let job = Call {
             state: CallState::Queued { input: self.input },
             factory: self.factory,
             reply,
         };
-        let admission = self.sender.admission.clone();
-        let pending = Pending {
-            submission: Submission::Unsent {
-                sender: self.sender,
-                message: Message {
-                    operation: self.operation,
-                    job: Box::pin(job),
-                },
-            },
-            dead: Default::default(),
+        let wait = Wait {
+            dead: DeadCall::default(),
+            #[cfg(aktor_dedicated)]
+            runner: self
+                .sender
+                .admission
+                .runner()
+                .map(|_| self.sender.admission.clone()),
+        };
+        let submission = Submission::Unsent {
+            sender: self.sender,
+            message: Message::new(self.operation, job),
         };
 
-        (pending, admission)
+        (submission, wait)
     }
 }
 impl<S, I, O, Fut> IntoFuture for Prepared<S, I, Fut>
@@ -69,15 +74,14 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         let (sender, receiver) = oneshot::channel();
-        let (pending, admission) = self.submit(Some(sender));
+        let (submission, wait) = self.submit(Some(sender));
 
         AktorTaskRequest {
-            pending,
+            submission,
             reply: AktorTaskReply {
                 receiver,
-                admission,
+                wait,
                 status: ReplyStatus::Waiting,
-                dead: Default::default(),
             },
         }
     }
@@ -89,54 +93,58 @@ where
     Fut: Future<Output = (AktorTaskState<S>, ())> + Send + 'static,
 {
     pub fn cast(self) -> AktorTaskCast<S> {
-        let (pending, admission) = self.submit(None);
+        let (submission, wait) = self.submit(None);
 
-        AktorTaskCast(pending, admission)
+        AktorTaskCast(submission, wait)
     }
 }
 
-// Borrows admission from the reply or cast next to it so a call only clones the Arc once.
-struct Pending<S> {
-    submission: Submission<Message<S>>,
+struct Wait {
     dead: DeadCall,
+    #[cfg(aktor_dedicated)]
+    runner: Option<Arc<Admission>>,
 }
-impl<S: 'static> Pending<S> {
-    fn poll(&mut self, admission: &Admission, cx: &mut Context<'_>) -> Poll<()> {
-        match self.submission.poll(admission, cx) {
+
+impl Wait {
+    fn poll_submit<S: 'static>(
+        &mut self,
+        submission: &mut Submission<Message<S>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        match submission.poll(cx) {
             Poll::Ready(true) => Poll::Ready(()),
-            Poll::Ready(false) => {
-                #[cfg(aktor_dedicated)]
-                {
-                    self.dead.pending_in_group(cx, admission.runner())
-                }
-                #[cfg(not(aktor_dedicated))]
-                {
-                    self.dead.pending(cx)
-                }
-            }
-            Poll::Pending => {
-                #[cfg(aktor_dedicated)]
-                {
-                    self.dead.waiting_in_group(cx, admission.runner())
-                }
-                #[cfg(not(aktor_dedicated))]
-                {
-                    Poll::Pending
-                }
-            }
+            Poll::Ready(false) => self.lost(cx),
+            #[cfg(aktor_dedicated)]
+            Poll::Pending => self
+                .dead
+                .waiting_in_group(cx, self.runner.as_deref().and_then(Admission::runner)),
+            #[cfg(not(aktor_dedicated))]
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn lost<T>(&mut self, cx: &mut Context<'_>) -> Poll<T> {
+        #[cfg(aktor_dedicated)]
+        {
+            self.dead
+                .pending_in_group(cx, self.runner.as_deref().and_then(Admission::runner))
+        }
+        #[cfg(not(aktor_dedicated))]
+        {
+            self.dead.pending(cx)
         }
     }
 }
 
-#[must_use = "await the request, or explicitly send or cast it"]
+#[must_use = "await the request, push it, send it or cast it"]
 pub struct AktorTaskRequest<S, O> {
-    pending: Pending<S>,
+    submission: Submission<Message<S>>,
     reply: AktorTaskReply<O>,
 }
 impl<S: Send + 'static, O: Send + 'static> AktorTaskRequest<S, O> {
     pub fn new<I, Fut, Role>(
         handle: &AktorTask<S, Role>,
-        operation: Operation,
+        operation: AktorOperation,
         input: I,
         factory: fn(AktorTaskState<S>, I) -> Fut,
     ) -> Self
@@ -155,10 +163,25 @@ impl<S: 'static, O> AktorTaskRequest<S, O> {
     pub fn send(self) -> AktorTaskSend<S, O> {
         AktorTaskSend(Some(self))
     }
+
+    pub fn push(mut self) -> AktorTaskReply<O> {
+        if self.submission.push().is_err() {
+            self.reply.status = ReplyStatus::Lost;
+        }
+
+        self.reply
+    }
+}
+impl<S: 'static, O> PushRequest for AktorTaskRequest<S, O> {
+    type Reply = AktorTaskReply<O>;
+
+    fn push(self) -> Self::Reply {
+        self.push()
+    }
 }
 impl<S> AktorTaskRequest<S, ()> {
     pub fn cast(self) -> AktorTaskCast<S> {
-        AktorTaskCast(self.pending, self.reply.admission)
+        AktorTaskCast(self.submission, self.reply.wait)
     }
 }
 impl<S: 'static, O> Future for AktorTaskRequest<S, O> {
@@ -166,10 +189,10 @@ impl<S: 'static, O> Future for AktorTaskRequest<S, O> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
-        ready!(this.pending.poll(&this.reply.admission, cx));
+        ready!(this.reply.wait.poll_submit(&mut this.submission, cx));
         let output = ready!(Pin::new(&mut this.reply).poll(cx));
 
-        this.pending.submission = Submission::Consumed;
+        this.submission = Submission::Consumed;
         Poll::Ready(output)
     }
 }
@@ -181,43 +204,32 @@ impl<S: 'static, O> Future for AktorTaskSend<S, O> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let request = &mut self.get_mut().0;
-        let AktorTaskRequest { pending, reply } = request.as_mut().unwrap_or_else(|| consumed());
+        let active = request.as_mut().unwrap_or_else(|| consumed());
 
-        ready!(pending.poll(&reply.admission, cx));
+        ready!(active.reply.wait.poll_submit(&mut active.submission, cx));
         Poll::Ready(request.take().unwrap_or_else(|| consumed()).reply)
     }
 }
 
 #[must_use = "futures do nothing unless you await or poll them"]
-pub struct AktorTaskCast<S>(Pending<S>, Arc<Admission>);
+pub struct AktorTaskCast<S>(Submission<Message<S>>, Wait);
 impl<S: 'static> Future for AktorTaskCast<S> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self(pending, admission) = self.get_mut();
+        let Self(submission, wait) = self.get_mut();
 
-        pending.poll(admission, cx)
+        wait.poll_submit(submission, cx)
     }
 }
 
+#[must_use = "await the reply to receive the operation's result"]
 pub struct AktorTaskReply<O> {
     receiver: oneshot::Receiver<O>,
-    admission: Arc<Admission>,
     status: ReplyStatus,
-    dead: crate::turn::DeadCall,
+    wait: Wait,
 }
 impl<O> AktorTaskReply<O> {
-    fn lost(&mut self, cx: &mut Context<'_>) -> Poll<O> {
-        #[cfg(aktor_dedicated)]
-        {
-            self.dead.pending_in_group(cx, self.admission.runner())
-        }
-        #[cfg(not(aktor_dedicated))]
-        {
-            self.dead.pending(cx)
-        }
-    }
-
     pub fn try_take(&mut self) -> Option<O> {
         if self.status != ReplyStatus::Waiting {
             return None;
@@ -247,7 +259,7 @@ impl<O> Future for AktorTaskReply<O> {
         let this = self.get_mut();
         match this.status {
             ReplyStatus::Taken => consumed(),
-            ReplyStatus::Lost => return this.lost(cx),
+            ReplyStatus::Lost => return this.wait.lost(cx),
             ReplyStatus::Waiting => {}
         }
 
@@ -258,17 +270,21 @@ impl<O> Future for AktorTaskReply<O> {
             }
             Poll::Ready(Err(_)) => {
                 this.status = ReplyStatus::Lost;
-                this.lost(cx)
+                this.wait.lost(cx)
             }
             Poll::Pending => {
                 #[cfg(aktor_dedicated)]
+                if let Some((group, _)) = this.wait.runner.as_deref().and_then(Admission::runner)
+                    && this.wait.dead.runner_closed(cx, group)
                 {
-                    this.dead.waiting_in_group(cx, this.admission.runner())
+                    // Tokio can yield for its coop budget before looking for an answer.
+                    return match this.try_take() {
+                        Some(value) => Poll::Ready(value),
+                        None => this.wait.lost(cx),
+                    };
                 }
-                #[cfg(not(aktor_dedicated))]
-                {
-                    Poll::Pending
-                }
+
+                Poll::Pending
             }
         }
     }

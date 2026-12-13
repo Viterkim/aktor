@@ -53,8 +53,6 @@ async fn main() -> ErMain {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Try(async move || open_log(&path)),
             end: sync_log,
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: async |_| println!("application cleanup finished"),
         grace: aktor::AktorGrace {

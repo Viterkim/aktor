@@ -8,10 +8,17 @@ pub type AktorLaunch<Setup> = Result<
     StartFailure<<Setup as Member>::Error>,
 >;
 
-pub type Launched<G, P, E> = (P, AktorReady<G, E>, Vec<crate::ActorId>);
+pub type Launched<G, P, E> = (P, StartWait<G, E>, Vec<crate::ActorId>);
 
 pub type OpenResult<A> =
     Result<(<A as Member>::Handles, <A as Member>::Opened), StartFailure<<A as Member>::Error>>;
+
+pub fn needs_tokio<Kind: AktorMode>(_: &Kind) -> bool {
+    matches!(
+        Kind::EXECUTION,
+        AktorExecution::TokioThread | AktorExecution::TokioTask | AktorExecution::TokioLocal
+    )
+}
 
 pub trait Launch<Path = ()>: Member {
     fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>>;
@@ -22,7 +29,22 @@ pub trait Launch<Path = ()>: Member {
 
     fn dependency(_: GroupCreation, pending: &Self::Pending) -> Self::Dependency;
     fn opened(_: GroupCreation, pending: Self::Pending) -> OpenResult<Self>;
-    fn begin(&self, _: GroupCreation, group: &mut Self::Group) -> ErResult<(), AktorStartReason>;
+
+    #[cfg(feature = "std")]
+    fn discard_opened(group: &Self::Group, opened: (Self::Handles, Self::Opened)) {
+        if let Some(panic) = crate::panic::drop_error(opened) {
+            let source = crate::AktorFailureSource::GroupDriver;
+            Self::Group::fail_startup(
+                &group.killswitch(GroupCreation),
+                AktorFailureInput::from_tree(source.er_add(panic)),
+            );
+        }
+    }
+
+    fn begin(&self, _: GroupCreation, group: &mut Self::Group) -> ErResult<(), AktorStartReason> {
+        group.start_driver(self.needs_tokio_group(GroupCreation))
+    }
+
     fn closed(_: GroupCreation, name: &str, group: &Self::Group) -> Self::Pending;
     fn launch(
         self,
@@ -31,17 +53,21 @@ pub trait Launch<Path = ()>: Member {
     ) -> AktorLaunch<Self>;
 }
 
+pub trait Create<Grace, E = ()> {
+    fn create(
+        _: super::GroupCreation,
+        #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
+        grace: Grace,
+    ) -> Self;
+}
+
 pub trait AktorSetupGroup: Sized + Unpin + StartScope {
     type AktorKillSwitch: Clone + Unpin;
     type Completion: Future<Output = AktorShutdownReport> + Unpin + 'static;
     type Ready<E: 'static>: Future<Output = Result<(), StartFailure<E>>> + Unpin;
 
     type Grace;
-    fn create(
-        _: super::GroupCreation,
-        #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-        grace: Self::Grace,
-    ) -> Self;
+    fn start_driver(&mut self, needs_tokio: bool) -> ErResult<(), AktorStartReason>;
     fn registration(&self) -> Self;
     fn clone_app(&self) -> Self {
         self.registration()
@@ -53,17 +79,15 @@ pub trait AktorSetupGroup: Sized + Unpin + StartScope {
     fn source_is_failure(_kill: &Self::AktorKillSwitch) -> bool {
         false
     }
-    fn check_started(&self) -> ErResult<(), AktorGroupError>;
     fn killswitch(&self, _: crate::start_context::GroupCreation) -> Self::AktorKillSwitch;
     fn wait_until_closed(&self) -> Self::Completion;
     fn wait_rollback(&self) -> Self::Completion;
     fn stop(kill: &Self::AktorKillSwitch);
+    fn fail(&self, failure: AktorFailureInput) -> Self::Completion;
     fn fail_startup(
         kill: &Self::AktorKillSwitch,
         failure: crate::AktorFailureInput,
     ) -> crate::FailureId;
-
-    fn startup_aborted(kill: &Self::AktorKillSwitch) -> bool;
 
     fn observe_ready<E: 'static>(
         ready: Self::Ready<E>,
@@ -90,10 +114,12 @@ pub(super) fn identify<G: AktorSetupGroup, E: 'static>(
     name: String,
     failure: &mut StartFailure<E>,
 ) {
-    if failure.top.failure_id.is_none() {
-        failure.top.failure_id = G::startup_id(kill);
+    if failure.top.reason == AktorStartReason::Stopping || failure.top.failure_id.is_some() {
+        return;
     }
-    if failure.top.reason != AktorStartReason::Stopping && failure.top.failure_id.is_none() {
+
+    failure.top.failure_id = G::startup_id(kill);
+    if failure.top.failure_id.is_none() {
         let source = crate::AktorFailureSource::actor(
             (),
             name,
@@ -121,7 +147,6 @@ pub async fn observed<G: AktorSetupGroup, E: 'static>(
     Ok(())
 }
 
-// A failure with an init error wins right away since the other actor usually just got stopped.
 pub async fn both<A, B>(
     mut first: impl Future<Output = Result<(), StartFailure<A>>> + Unpin,
     mut second: impl Future<Output = Result<(), StartFailure<B>>> + Unpin,
@@ -236,19 +261,7 @@ impl Launch for () {
         _: GroupCreation,
         group: &mut crate::AktorGroup,
     ) -> ErResult<(), AktorStartReason> {
-        #[cfg(all(
-            feature = "std_thread",
-            not(feature = "tokio"),
-            not(target_family = "wasm")
-        ))]
-        let started = group.start_standard();
-        #[cfg(not(all(
-            feature = "std_thread",
-            not(feature = "tokio"),
-            not(target_family = "wasm")
-        )))]
-        let started = group.start();
-        started.er_with(|err| err.start_reason())
+        group.start_driver(cfg!(feature = "tokio"))
     }
 
     fn closed(_: GroupCreation, _: &str, _: &crate::AktorGroup) {}
@@ -258,63 +271,17 @@ impl Launch for () {
     }
 }
 
-#[cfg(feature = "local")]
-impl<Clock: crate::local::clock::AktorGroupClock> Member for kind::Local<Clock> {
-    type Inputs = ();
-
-    type Dependency = Self::Handles;
-    type Membership = crate::setup::AktorGroupMember;
-    type Group = crate::local::AktorGroup<Clock>;
-    type Handles = ();
-    type Opened = ();
-    type Pending = Self::Handles;
-    type Error = core::convert::Infallible;
+#[cfg(aktor_dedicated)]
+impl Create<crate::AktorGrace> for crate::AktorGroup {
+    fn create(_: GroupCreation, grace: crate::AktorGrace) -> Self {
+        Self::new_group(grace.duration, grace.process)
+    }
 }
 
-#[cfg(feature = "local")]
-impl<Clock: crate::local::clock::AktorGroupClock> Launch for kind::Local<Clock> {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        Ok(())
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        ""
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        *pending
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::local::AktorGroup<Clock>,
-    ) -> ErResult<(), AktorStartReason> {
-        group.spawn_driver(self.spawn.clone())
-    }
-
-    fn closed(_: GroupCreation, _: &str, _: &crate::local::AktorGroup<Clock>) {}
-
-    fn launch(
-        self,
-        _: AktorStartContext<crate::local::AktorGroup<Clock>>,
-        (): (),
-    ) -> AktorLaunch<Self> {
-        Ok(((), Box::pin(async { Ok(()) }), Vec::new()))
+#[cfg(aktor_browser)]
+impl Create<Duration> for crate::AktorGroup {
+    fn create(_: GroupCreation, grace: Duration) -> Self {
+        Self::with_grace(grace)
     }
 }
 
@@ -333,19 +300,25 @@ impl AktorSetupGroup for crate::AktorGroup {
     #[cfg(target_family = "wasm")]
     type Grace = Duration;
 
-    fn create(
-        _: super::GroupCreation,
-        #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-        grace: Self::Grace,
-    ) -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            Self::new_group(grace.duration, grace.process)
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            Self::with_grace(grace)
-        }
+    #[cfg(all(aktor_dedicated, feature = "std_thread", feature = "tokio"))]
+    fn start_driver(&mut self, needs_tokio: bool) -> ErResult<(), AktorStartReason> {
+        let started = if needs_tokio {
+            self.start()
+        } else {
+            self.start_standard()
+        };
+
+        started.er_with(|error| error.start_reason())
+    }
+
+    #[cfg(not(all(aktor_dedicated, feature = "std_thread", feature = "tokio")))]
+    fn start_driver(&mut self, _: bool) -> ErResult<(), AktorStartReason> {
+        #[cfg(all(aktor_dedicated, feature = "std_thread"))]
+        let started = self.start_standard();
+        #[cfg(any(aktor_browser, not(feature = "std_thread")))]
+        let started = self.start();
+
+        started.er_with(|error| error.start_reason())
     }
 
     fn registration(&self) -> Self {
@@ -384,10 +357,6 @@ impl AktorSetupGroup for crate::AktorGroup {
         kill.has_startup_failure()
     }
 
-    fn check_started(&self) -> ErResult<(), AktorGroupError> {
-        self.check_started()
-    }
-
     fn killswitch(&self, _: crate::start_context::GroupCreation) -> Self::AktorKillSwitch {
         self.killswitch()
     }
@@ -404,15 +373,16 @@ impl AktorSetupGroup for crate::AktorGroup {
         kill.stop_with(crate::StopCause::Requested);
     }
 
+    fn fail(&self, failure: AktorFailureInput) -> Self::Completion {
+        self.killswitch().fail(failure);
+        self.wait_until_closed()
+    }
+
     fn fail_startup(
         kill: &Self::AktorKillSwitch,
         failure: crate::AktorFailureInput,
     ) -> crate::FailureId {
         kill.fail_startup(failure)
-    }
-
-    fn startup_aborted(kill: &Self::AktorKillSwitch) -> bool {
-        kill.is_startup_aborted()
     }
 
     fn pair<A: 'static, B: 'static>(

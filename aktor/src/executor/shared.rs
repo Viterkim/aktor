@@ -1,5 +1,3 @@
-//! One supervisor thread for builds without Tokio, groups mostly just wait.
-
 use core::{future::Future, pin::Pin};
 use er::*;
 use std::sync::Mutex;

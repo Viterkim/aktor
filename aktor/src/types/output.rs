@@ -9,7 +9,7 @@ use core::convert::Infallible;
         target_family = "wasm",
         target_feature = "atomics"
     ),
-    aktor_browser_local
+    feature = "local"
 ))]
 use er::*;
 
@@ -54,20 +54,19 @@ pub struct AktorCleanupFailure {
 pub struct AktorShutdownSync;
 pub struct AktorShutdownAsync;
 
-/// A shutdown callback may finish immediately or return a future.
 pub trait AktorShutdownOutput<Mode> {
     type Future: core::future::Future<Output = ()>;
 
     fn into_shutdown(self) -> Self::Future;
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
+#[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
 #[derive(Er)]
 pub(crate) struct JobFailed {
     pub error_type: &'static str,
+    pub spawned_at: &'static core::panic::Location<'static>,
 }
 
-/// Output accepted by an actor job. Unit completes a job without a product.
 pub trait AktorJobOutput<E> {
     type Value;
 

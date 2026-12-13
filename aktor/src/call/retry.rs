@@ -3,12 +3,12 @@ use core::{future::Future, time::Duration};
 
 #[must_use = "await the call, send it, or make a latest session"]
 pub struct Retried<T, I, R: RetryRequest, L> {
-    call: Call<T, I, R, L>,
+    call: AktorCall<T, I, R, L>,
     options: R::Options,
 }
 
 impl<T, I, R: RetryRequest, L> Retried<T, I, R, L> {
-    pub(super) fn new(call: Call<T, I, R, L>, options: R::Options) -> Self {
+    pub(super) fn new(call: AktorCall<T, I, R, L>, options: R::Options) -> Self {
         Self { call, options }
     }
 

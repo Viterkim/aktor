@@ -2,6 +2,15 @@ use super::*;
 use crate::queue::JobFrom;
 use std::sync::Weak;
 
+impl Default for External {
+    fn default() -> Self {
+        Self {
+            inbox: Mutex::new(ExternalInbox::default()),
+            pending: AtomicBool::new(false),
+        }
+    }
+}
+
 impl External {
     #[track_caller]
     pub fn spawn<O, E>(
@@ -17,22 +26,30 @@ impl External {
         O::Value: Send + 'static,
     {
         let receipt = AktorOwnerTask::new(policy);
+        let owner = admission.owner.get();
+
         if let Some(jobs) = external.upgrade()
-            && let Some(owner) = jobs.owner.get()
+            && let Some(owner) = owner
         {
+            let mut wake = None;
             let enqueue = |permit| {
                 let output = receipt.output.clone();
                 let job = receipt.shared.run(
                     work,
                     owner.clone(),
                     move |result| match result {
-                        Ok(value) => output.lock().value = Some(value),
-                        Err(error) => output.lock().error = Some(error),
+                        Ok(value) => lock(&output).value = Some(value),
+                        Err(error) => lock(&output).error = Some(error),
                     },
                     Handover::Receipt,
                 );
 
-                jobs.inbox.lock().push(Tracked {
+                let mut inbox = lock(&jobs.inbox);
+                if inbox.jobs.is_empty() {
+                    wake = inbox.wake.upgrade();
+                }
+
+                inbox.jobs.push(Tracked {
                     owner: owner.clone(),
                     shared: receipt.shared.clone(),
                     work: Some(Box::pin(job)),
@@ -42,24 +59,29 @@ impl External {
             };
 
             match admission.admit_job(&receipt.shared, from, enqueue) {
-                JobAdmission::Queued => {
-                    jobs.wake.wake();
-                    return receipt;
+                JobAdmission::Queued => {}
+                JobAdmission::Closing(rejected) => {
+                    receipt.shared.finished.store(true, Ordering::Release);
+                    drop(rejected);
                 }
-                JobAdmission::Closing => {}
+            }
+
+            if let Some(wake) = wake {
+                wake.wake_by_ref();
             }
         } else {
+            receipt.shared.finished.store(true, Ordering::Release);
             drop(work);
         }
 
-        receipt.shared.finished.store(true, Ordering::Release);
         receipt
     }
 }
 impl Drop for External {
     fn drop(&mut self) {
-        // The executor can lose the owner before it ever polls its inbox.
-        for job in self.inbox.get_mut().drain(..) {
+        let jobs = core::mem::take(&mut lock(&self.inbox).jobs);
+
+        for job in jobs {
             let owner = job.owner.clone();
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(job))) {
                 owner.unwinding(payload);

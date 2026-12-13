@@ -1,5 +1,10 @@
 use super::*;
-use crate::{local::hooks::CallHooks, operation::Operation, setup::AktorIntervalLogic};
+use crate::{
+    local::hooks::CallHooks,
+    operation::AktorOperation,
+    setup::{AktorIntervalLogic, closures::AktorEndCall},
+    stopping::{LocalStop, StopFlag, WORKER},
+};
 use core::time::Duration;
 use tokio::sync::mpsc;
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -11,7 +16,13 @@ extern "C" {
     fn report_error(error: &js_sys::Error);
 }
 
+type Call = (u64, std::borrow::Cow<'static, str>, Payload<'static>);
+
 struct Handler {
+    receiver: mpsc::Receiver<Call>,
+    stopped: watch::Receiver<Option<u128>>,
+    stop: Arc<LocalStop>,
+    buffers: Rc<Buffers>,
     scope: DedicatedWorkerGlobalScope,
     _callback: Closure<dyn FnMut(MessageEvent)>,
 }
@@ -153,18 +164,18 @@ pub struct WorkerInterval<S> {
 
 pub struct ServerSetup {
     pub(super) scope: DedicatedWorkerGlobalScope,
-    pub(super) options: Options,
+    pub(super) options: AktorWorkerOptions,
     pub(super) build: String,
     pub(super) registry: registry::Registry,
 }
 
-pub(super) struct EndFailure {
+struct EndFailure {
     error: WireFailure,
     sent: bool,
 }
 
 impl EndFailure {
-    pub fn post(mut error: WireFailure) -> Self {
+    fn post(mut error: WireFailure) -> Self {
         let sent = match report_to_page(Outgoing::EndReturned(error.clone())) {
             Ok(()) => true,
             Err(post) => {
@@ -180,12 +191,12 @@ impl EndFailure {
 }
 
 async fn turn<F: Future>(
-    drain: &mut watch::Receiver<bool>,
+    drain: &StopFlag,
     stopped: &watch::Receiver<Option<u128>>,
     call: F,
 ) -> Option<F::Output> {
     let mut call = core::pin::pin!(call);
-    let mut changed = core::pin::pin!(drain.wait_for(|closing| *closing));
+    let mut changed = core::pin::pin!(drain.stopped());
     let mut closing = false;
     let mut lost = crate::turn::Turn::default();
 
@@ -231,17 +242,16 @@ fn deadline_passed(stopped: &watch::Receiver<Option<u128>>) -> bool {
         .is_some_and(|deadline| crate::group::Instant::now().as_nanos() >= deadline)
 }
 
-pub(super) async fn serve_logic<S: 'static, C, CF>(
+pub(super) async fn serve_logic<S: 'static, End, Mode>(
     mut state: S,
     payload: Result<Vec<u8>, WireFailure>,
-    cleanup: C,
+    cleanup: End,
     setup: ServerSetup,
     mut hooks: CallHooks<S>,
     mut intervals: Vec<WorkerInterval<S>>,
 ) -> Result<(), WireFailure>
 where
-    C: FnOnce(S) -> CF + 'static,
-    CF: Future<Output = Result<(), EndFailure>> + 'static,
+    End: AktorEndCall<S, Mode>,
 {
     let ServerSetup {
         scope,
@@ -249,244 +259,23 @@ where
         registry,
         build,
     } = setup;
-    let (sender, mut receiver) = mpsc::channel(options.capacity);
-    let (stopping, mut stopped) = watch::channel(None);
-    let (draining, mut drain) = watch::channel(false);
-    let closing = Rc::new(Cell::new(false));
-    let replies = scope.clone();
-    let buffers = Rc::new(Buffers::new(options.max_outstanding_bytes));
-    let received = buffers.clone();
+    let mut handler = Handler::listen(scope, options);
+    let failure = handler
+        .serve(
+            &mut state,
+            &mut hooks,
+            &mut intervals,
+            &registry,
+            build,
+            payload,
+        )
+        .await;
 
-    let callback = Closure::new(move |event: MessageEvent| {
-        let (input, bytes, buffer) = match read_frame(event, Incoming::payload) {
-            Ok(frame) => frame,
-            Err(error) => {
-                let cause = error.top.cause();
-                fatal(WireFailure::from_tree(
-                    error.er(|| WorkerError::<()>::new(cause)),
-                ))
-            }
-        };
-
-        match input {
-            Incoming::Closing => {
-                draining.send_replace(true);
-            }
-            Incoming::Shutdown { deadline_ns } => {
-                draining.send_replace(true);
-                closing.set(true);
-                stopping.send_replace(Some(deadline_ns));
-            }
-
-            Incoming::Call { id, operation, .. } => {
-                received.retain(buffer);
-                let result = if closing.get() {
-                    Err(WireFailure::new(WorkerCause::Closed))
-                } else {
-                    match sender.try_send((id, operation, bytes)) {
-                        Ok(()) => Ok(()),
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            Err(WireFailure::new(WorkerCause::Full))
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            Err(WireFailure::new(WorkerCause::Closed))
-                        }
-                    }
-                };
-
-                if let Err(error) = result
-                    && let Err(failure) = answer(&replies, id, Err(error), &received)
-                {
-                    fatal(failure);
-                }
-            }
-            Incoming::Initialize { .. } => fatal(WireFailure::new(WorkerCause::Protocol)),
-        }
-    });
-
-    scope.set_onmessage(Some(callback.as_ref().unchecked_ref()));
-    let (announcement, mut failure) = match payload {
-        Ok(payload) => (
-            Outgoing::Ready {
-                payload,
-                version: VERSION,
-                build,
-            },
-            None,
-        ),
-        Err(error) => (Outgoing::ReadyFailed(error.clone()), Some(error)),
-    };
-    let await_shutdown = match respond(&scope, announcement) {
-        Ok(()) => failure.is_some(),
-        Err(post) => {
-            let post = match failure {
-                Some(error) => post.er_save("worker", error.report),
-                None => post,
-            };
-            failure = Some(response_failure(post));
-            false
-        }
-    };
-
-    let replies = scope.clone();
-    let _handler = Handler {
-        scope,
-        _callback: callback,
-    };
-
-    let mut closing = false;
-    let mut next: Vec<_> = intervals
-        .iter()
-        .map(|interval| {
-            crate::group::shutdown_deadline(crate::group::Instant::now(), interval.every)
-        })
-        .collect();
-
-    let mut intervals_stopped = false;
-    let interval_wait = wait_interval(&next);
-    tokio::pin!(interval_wait);
-
-    while failure.is_none() {
-        if !closing && stopped.borrow_and_update().is_some() {
-            closing = true;
-            receiver.close();
-        }
-
-        let draining = *drain.borrow_and_update();
-        if !intervals_stopped && (closing || draining) {
-            interval_wait.set(wait_interval(&[]));
-            intervals_stopped = true;
-        }
-
-        let input = tokio::select! {
-            changed = stopped.changed(), if !closing => {
-                if let Err(error) = changed {
-                    closing = true;
-                    let error = error.er(|| WorkerError::new(WorkerCause::Transport));
-                    failure = Some(WireFailure::from_tree(error));
-                    break;
-                }
-                closing = true;
-                receiver.close();
-                continue;
-            },
-            _ = drain.changed(), if !intervals_stopped => continue,
-            input = receiver.recv() => input,
-            index = &mut interval_wait, if !intervals_stopped => {
-                let operation = Operation::INTERVAL;
-                hooks.before(&mut state, operation);
-                let interval = intervals[index].run.run(&mut state);
-                if turn(&mut drain, &stopped, interval).await.is_some() {
-                    hooks.after(&mut state, operation);
-                } else if deadline_passed(&stopped) {
-                    break;
-                } else if let Err(post) = respond(&replies, Outgoing::IntervalCut) {
-                    failure = Some(response_failure(post.er_add(er_new!(crate::AktorPhase::Interval, crate::report::DEPENDENCY_STOPPED))));
-                    break;
-                }
-                next[index] = crate::group::shutdown_deadline(crate::group::Instant::now(), intervals[index].every);
-                interval_wait.set(wait_interval(&next));
-                continue;
-            },
-        };
-
-        let Some((id, operation, input)) = input else {
-            break;
-        };
-
-        if let Err(error) = respond(&replies, Outgoing::Started { id }) {
-            let error = response_failure(error);
-            failure = Some(error);
-            break;
-        }
-
-        let registered = registry.resolve(&operation);
-        let metadata = registered.map(|operation| Operation {
-            name: operation.name(),
-            caller: core::panic::Location::caller(),
-        });
-
-        if let Some(operation) = metadata {
-            hooks.before(&mut state, operation);
-        }
-
-        let output = match registered {
-            Some(operation) => {
-                match turn(
-                    &mut drain,
-                    &stopped,
-                    registry::execute(operation, &mut state, input),
-                )
-                .await
-                {
-                    Some(Ok(output)) => Ok(output),
-                    Some(Err(error)) => Err(WireFailure::from_tree(error)),
-                    None if deadline_passed(&stopped) => break,
-                    None => {
-                        if let Err(post) = respond(&replies, Outgoing::TurnLost { id }) {
-                            failure = Some(response_failure(post.er_add(er_new!(
-                                crate::AktorPhase::Call {
-                                    name: operation.name().into(),
-                                    caller: None
-                                },
-                                crate::report::DEPENDENCY_STOPPED
-                            ))));
-                            break;
-                        }
-                        continue;
-                    }
-                }
-            }
-            None => Err(WireFailure::new(WorkerCause::UnknownOperation(
-                operation.into_owned(),
-            ))),
-        };
-
-        if let Some(operation) = metadata {
-            hooks.after(&mut state, operation);
-        }
-
-        if let Err(error) = answer(&replies, id, output, &buffers) {
-            failure = Some(error);
-            break;
-        }
-    }
-
-    if let Some(error) = failure.take() {
-        receiver.close();
-        let notified = if await_shutdown {
-            failure = Some(error);
-            true
-        } else {
-            match respond(&replies, Outgoing::OperationFailed(error.clone())) {
-                Ok(()) => {
-                    failure = Some(error);
-                    true
-                }
-                Err(post) => {
-                    failure = Some(response_failure(post.er_save("worker", error.report)));
-                    false
-                }
-            }
-        };
-        if notified
-            && !closing
-            && stopped.borrow_and_update().is_none()
-            && let Err(error) = stopped.changed().await
-        {
-            let mut lost = error.er(|| WorkerError::<()>::new(WorkerCause::Transport));
-            if let Some(previous) = failure.take() {
-                lost = lost.er_save("worker", previous.report);
-            }
-            failure = Some(WireFailure::from_tree(lost));
-        }
-    }
-    // The page can post shutdown on time and the worker can receive it too late to start end.
     let cleanup_expired = |message| EndFailure {
         error: WireFailure::from_tree(er_new!(WorkerError::new(WorkerCause::Cleanup), message)),
         sent: false,
     };
-    let (cleaned, cut) = if deadline_passed(&stopped) {
+    let (cleaned, cut) = if deadline_passed(&handler.stopped) {
         drop((cleanup, state));
         (
             Err(cleanup_expired(
@@ -497,56 +286,334 @@ where
     } else {
         tokio::select! {
             biased;
-            _ = wait_for_cut(stopped.clone()) => (Err(cleanup_expired("Worker cleanup exceeded its deadline")), true),
-            output = cleanup(state) => (output, false),
+            _ = wait_for_cut(handler.stopped.clone()) => (Err(cleanup_expired("Worker cleanup exceeded its deadline")), true),
+            output = cleanup.run_typed(state) => match output {
+                Ok(()) => (Ok(()), false),
+                Err((data, report)) => {
+                    let failure = EndFailure::post(WireFailure::cleanup(report));
+                    drop(data);
+                    (Err(failure), false)
+                }
+            },
         }
-    };
-    let (result, sent_end) = match cleaned {
-        Ok(()) => (Ok(()), false),
-        Err(failure) => (Err(failure.error), failure.sent),
     };
 
     drop((hooks, intervals));
-    buffers.clear();
+    handler.buffers.clear();
+    handler.retire(failure, cleaned, cut)
+}
 
-    let retired = if sent_end {
-        Outgoing::Retired
-    } else {
-        Outgoing::Finished(result.clone())
-    };
+impl Handler {
+    fn listen(scope: DedicatedWorkerGlobalScope, options: AktorWorkerOptions) -> Self {
+        let (sender, receiver) = mpsc::channel(options.max_outstanding_calls);
+        let (stopping, stopped) = watch::channel(None);
+        let stop = WORKER.get();
+        let draining = stop.clone();
+        let mut closing = false;
+        let replies = scope.clone();
+        let buffers = Rc::new(Buffers::new(options.max_outstanding_bytes));
+        let received = buffers.clone();
 
-    let reported_cut = cut && failure.is_none();
-    let result = match (failure, result) {
-        (None, result) => result,
-        (Some(failure), Ok(())) => Err(failure),
-        (Some(failure), Err(mut cleanup)) => {
-            cleanup.report = crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
-                .er_save("worker", failure.report)
-                .er_save("cleanup", &cleanup.report)
-                .er_report();
-            Err(cleanup)
+        let callback = Closure::new(move |event: MessageEvent| {
+            let (input, bytes, buffer) = match read_frame(event, Incoming::payload) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let cause = error.top.cause();
+                    fatal(WireFailure::from_tree(
+                        error.er(|| WorkerError::<()>::new(cause)),
+                    ))
+                }
+            };
+
+            match input {
+                Incoming::Closing => draining.stop_worker(),
+                Incoming::Shutdown { deadline_ns } => {
+                    closing = true;
+                    stopping.send_replace(Some(deadline_ns));
+                    draining.stop_worker();
+                }
+
+                Incoming::Call { id, operation, .. } => {
+                    received.retain(buffer);
+                    let result = if closing {
+                        Err(WireFailure::new(WorkerCause::Closed))
+                    } else {
+                        match sender.try_send((id, operation, bytes)) {
+                            Ok(()) => Ok(()),
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                Err(WireFailure::new(WorkerCause::Full))
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Err(WireFailure::new(WorkerCause::Closed))
+                            }
+                        }
+                    };
+
+                    if let Err(error) = result
+                        && let Err(failure) = answer(&replies, id, Err(error), &received)
+                    {
+                        fatal(failure);
+                    }
+                }
+                Incoming::Initialize { .. } => fatal(WireFailure::new(WorkerCause::Protocol)),
+            }
+        });
+
+        scope.set_onmessage(Some(callback.as_ref().unchecked_ref()));
+
+        Self {
+            receiver,
+            stopped,
+            stop,
+            buffers,
+            scope,
+            _callback: callback,
         }
-    };
-
-    if let Err(post) = respond(&replies, retired) {
-        let error = WorkerError::new(post.top.cause.clone());
-        let failure = match result {
-            Ok(()) => er_new!(error, post),
-            Err(failure) => er_new!(error, post).er_save("worker", failure.report),
-        };
-        return Err(WireFailure::from_tree(failure));
     }
 
-    close_after_bootstrap(replies);
-    if reported_cut {
-        // The page received the cutoff. Throwing from bootstrap would report it as a crash too.
-        Ok(())
-    } else {
-        result
+    async fn serve<S: 'static>(
+        &mut self,
+        state: &mut S,
+        hooks: &mut CallHooks<S>,
+        intervals: &mut [WorkerInterval<S>],
+        registry: &registry::Registry,
+        build: String,
+        payload: Result<Vec<u8>, WireFailure>,
+    ) -> Option<WireFailure> {
+        let Handler {
+            receiver,
+            stopped,
+            stop,
+            buffers,
+            scope: replies,
+            ..
+        } = self;
+
+        let (announcement, mut failure) = match payload {
+            Ok(payload) => (
+                Outgoing::Ready {
+                    payload,
+                    version: VERSION,
+                    build,
+                },
+                None,
+            ),
+            Err(error) => (Outgoing::ReadyFailed(error.clone()), Some(error)),
+        };
+        let await_shutdown = match respond(replies, announcement) {
+            Ok(()) => failure.is_some(),
+            Err(post) => {
+                let post = match failure {
+                    Some(error) => post.er_save("worker", error.report),
+                    None => post,
+                };
+                failure = Some(response_failure(post));
+                false
+            }
+        };
+
+        let mut closing = false;
+        let mut next: Vec<_> = intervals
+            .iter()
+            .map(|interval| {
+                crate::group::shutdown_deadline(crate::group::Instant::now(), interval.every)
+            })
+            .collect();
+
+        let mut intervals_stopped = false;
+        let interval_wait = wait_interval(&next);
+        tokio::pin!(interval_wait);
+
+        while failure.is_none() {
+            if !closing && stopped.borrow_and_update().is_some() {
+                closing = true;
+                receiver.close();
+            }
+
+            if !intervals_stopped && stop.flag.is_stopping() {
+                interval_wait.set(wait_interval(&[]));
+                intervals_stopped = true;
+            }
+
+            let input = tokio::select! {
+                changed = stopped.changed(), if !closing => {
+                    if let Err(error) = changed {
+                        closing = true;
+                        let error = error.er(|| WorkerError::new(WorkerCause::Transport));
+                        failure = Some(WireFailure::from_tree(error));
+                        break;
+                    }
+                    closing = true;
+                    receiver.close();
+                    continue;
+                },
+                _ = stop.flag.stopped(), if !intervals_stopped => continue,
+                input = receiver.recv() => input,
+                index = &mut interval_wait, if !intervals_stopped => {
+                    let operation = AktorOperation::INTERVAL;
+                    hooks.before(state, operation);
+                    let interval = intervals[index].run.run(state);
+                    if turn(&stop.flag, stopped, interval).await.is_some() {
+                        hooks.after(state, operation);
+                    } else if deadline_passed(stopped) {
+                        break;
+                    } else if let Err(post) = respond(replies, Outgoing::IntervalCut) {
+                        failure = Some(response_failure(post.er_add(er_new!(crate::AktorPhase::Interval, crate::report::DEPENDENCY_STOPPED))));
+                        break;
+                    }
+                    next[index] = crate::group::shutdown_deadline(crate::group::Instant::now(), intervals[index].every);
+                    interval_wait.set(wait_interval(&next));
+                    continue;
+                },
+            };
+
+            let Some((id, operation, input)) = input else {
+                break;
+            };
+
+            if let Err(error) = respond(replies, Outgoing::Started { id }) {
+                let error = response_failure(error);
+                failure = Some(error);
+                break;
+            }
+
+            let registered = registry.resolve(&operation);
+            let metadata = registered.map(|operation| AktorOperation {
+                name: operation.name(),
+                caller: core::panic::Location::caller(),
+            });
+
+            if let Some(operation) = metadata {
+                hooks.before(state, operation);
+            }
+
+            let output = match registered {
+                Some(operation) => {
+                    match turn(
+                        &stop.flag,
+                        stopped,
+                        registry::execute(operation, state, input),
+                    )
+                    .await
+                    {
+                        Some(Ok(output)) => Ok(output),
+                        Some(Err(error)) => Err(WireFailure::from_tree(error)),
+                        None if deadline_passed(stopped) => break,
+                        None => {
+                            if let Err(post) = respond(replies, Outgoing::TurnLost { id }) {
+                                failure = Some(response_failure(post.er_add(er_new!(
+                                    crate::AktorPhase::Call {
+                                        name: operation.name().into(),
+                                        caller: None
+                                    },
+                                    crate::report::DEPENDENCY_STOPPED
+                                ))));
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                None => Err(WireFailure::new(WorkerCause::UnknownOperation(
+                    operation.into_owned(),
+                ))),
+            };
+
+            if let Some(operation) = metadata {
+                hooks.after(state, operation);
+            }
+
+            if let Err(error) = answer(replies, id, output, buffers) {
+                failure = Some(error);
+                break;
+            }
+        }
+
+        if let Some(error) = failure.take() {
+            receiver.close();
+            let notified = if await_shutdown {
+                failure = Some(error);
+                true
+            } else {
+                match respond(replies, Outgoing::OperationFailed(error.clone())) {
+                    Ok(()) => {
+                        failure = Some(error);
+                        true
+                    }
+                    Err(post) => {
+                        failure = Some(response_failure(post.er_save("worker", error.report)));
+                        false
+                    }
+                }
+            };
+            if notified
+                && !closing
+                && stopped.borrow_and_update().is_none()
+                && let Err(error) = stopped.changed().await
+            {
+                let mut lost = error.er(|| WorkerError::<()>::new(WorkerCause::Transport));
+                if let Some(previous) = failure.take() {
+                    lost = lost.er_save("worker", previous.report);
+                }
+                failure = Some(WireFailure::from_tree(lost));
+            }
+        }
+
+        stop.stop_worker();
+
+        failure
+    }
+
+    fn retire(
+        &self,
+        failure: Option<WireFailure>,
+        cleaned: Result<(), EndFailure>,
+        cut: bool,
+    ) -> Result<(), WireFailure> {
+        let (result, sent_end) = match cleaned {
+            Ok(()) => (Ok(()), false),
+            Err(failure) => (Err(failure.error), failure.sent),
+        };
+
+        let retired = if sent_end {
+            Outgoing::Retired
+        } else {
+            Outgoing::Finished(result.clone())
+        };
+
+        let reported_cut = cut && failure.is_none();
+        let result = match (failure, result) {
+            (None, result) => result,
+            (Some(failure), Ok(())) => Err(failure),
+            (Some(failure), Err(mut cleanup)) => {
+                cleanup.report = crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
+                    .er_save("worker", failure.report)
+                    .er_save("cleanup", &cleanup.report)
+                    .er_report();
+                Err(cleanup)
+            }
+        };
+
+        if let Err(post) = respond(&self.scope, retired) {
+            let error = WorkerError::new(post.top.cause.clone());
+            let failure = match result {
+                Ok(()) => er_new!(error, post),
+                Err(failure) => er_new!(error, post).er_save("worker", failure.report),
+            };
+            return Err(WireFailure::from_tree(failure));
+        }
+
+        close_after_bootstrap(self.scope.clone());
+        if reported_cut {
+            // The page received the cutoff. Throwing from bootstrap would report it as a crash too.
+            Ok(())
+        } else {
+            result
+        }
     }
 }
 
-pub fn lifecycle_error<E: AktorData>(mut error: WireFailure, data: &E) -> WireFailure {
+pub fn start_error<E: AktorData>(mut error: WireFailure, data: &E) -> WireFailure {
     match crate::data::encode_value(data) {
         Ok(bytes) => error.error.data = Some(bytes),
         Err(codec) => {

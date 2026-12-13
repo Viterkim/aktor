@@ -24,27 +24,27 @@ async fn backup() -> ErTest {
                 ErOk::<_, BackupErr>(db)
             }),
             end: (),
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(
-                    Duration::from_millis(1),
-                    async move |db: &mut rusqlite::Connection| {
-                        let result = (|| {
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                Duration::from_millis(1),
+                async move |db: &mut rusqlite::Connection| {
+                    let result =
+                        (|| {
                             rusqlite::backup::Backup::new(db, &mut destination)?
                                 .run_to_completion(5, Duration::ZERO, None)?;
                             destination.query_row("SELECT value FROM saved", [], |row| {
                                 row.get::<_, u32>(0)
                             })
                         })();
-                        if let Some(saved) = saved.take() {
-                            saved.send(result).unwrap();
-                        }
-                    },
-                )],
-                before_each: (),
-                after_each: (),
-            },
-            capacity: 32,
-        },
+                    if let Some(saved) = saved.take() {
+                        saved.send(result).unwrap();
+                    }
+                },
+            )],
+            before_each: (),
+            after_each: (),
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
@@ -71,20 +71,19 @@ async fn backup() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
             end: (),
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(
-                    Duration::from_millis(1),
-                    async move |counter: &mut Counter| {
-                        counter.0.set(85);
-                        notify.notify_one();
-                        std::future::pending::<()>().await;
-                    },
-                )],
-                before_each: (),
-                after_each: (),
-            },
-            capacity: 32,
-        },
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                Duration::from_millis(1),
+                async move |counter: &mut Counter| {
+                    counter.0.set(85);
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                },
+            )],
+            before_each: (),
+            after_each: (),
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(200),
@@ -115,19 +114,18 @@ async fn backup() -> ErTest {
                         },
                         start: aktor::AktorStart::Ready(async || 0_u32),
                         end: (),
-                        hooks: AktorHooks {
-                            intervals: vec![AktorInterval::new(
-                                Duration::from_millis(1),
-                                async move |_: &mut u32| {
-                                    notify.notify_one();
-                                    std::future::pending::<()>().await;
-                                },
-                            )],
-                            before_each: (),
-                            after_each: (),
-                        },
-                        capacity: 32,
-                    },
+                    }
+                    .hooks(AktorHooks {
+                        intervals: vec![AktorInterval::new(
+                            Duration::from_millis(1),
+                            async move |_: &mut u32| {
+                                notify.notify_one();
+                                std::future::pending::<()>().await;
+                            },
+                        )],
+                        before_each: (),
+                        after_each: (),
+                    }),
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_millis(200),
@@ -153,18 +151,17 @@ async fn backup() -> ErTest {
                         },
                         start: aktor::AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
                         end: (),
-                        hooks: AktorHooks {
-                            intervals: vec![AktorInterval::new(
-                                Duration::from_secs(3600),
-                                async move |_: &mut Counter| {
-                                    let _keep = &interval;
-                                },
-                            )],
-                            before_each: (),
-                            after_each: (),
-                        },
-                        capacity: 32,
-                    },
+                    }
+                    .hooks(AktorHooks {
+                        intervals: vec![AktorInterval::new(
+                            Duration::from_secs(3600),
+                            async move |_: &mut Counter| {
+                                let _keep = &interval;
+                            },
+                        )],
+                        before_each: (),
+                        after_each: (),
+                    }),
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
                         duration: Duration::from_secs(5),
@@ -178,8 +175,7 @@ async fn backup() -> ErTest {
 
                 assert!(report.failed(), "{report}");
 
-                let lost = tokio::time::timeout(Duration::from_millis(50), output.next()).await;
-                assert!(lost.is_err());
+                assert!(output.next().now_or_never().is_none());
 
                 ErTest::Ok(())
             })
@@ -193,18 +189,17 @@ async fn backup() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || 0u32),
             end: (),
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(
-                    Duration::from_secs(3600),
-                    async move |_: &mut u32| {
-                        let _keep = &interval;
-                    },
-                )],
-                before_each: (),
-                after_each: (),
-            },
-            capacity: 32,
-        },
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                Duration::from_secs(3600),
+                async move |_: &mut u32| {
+                    let _keep = &interval;
+                },
+            )],
+            before_each: (),
+            after_each: (),
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
@@ -220,130 +215,77 @@ async fn backup() -> ErTest {
     Ok(())
 }
 
+const EVERY: Duration = Duration::from_secs(60);
+
 #[aktor]
-async fn count_call(
-    _: &mut u32,
-    gate: Option<(Arc<Notify>, Arc<Notify>)>,
-    count: Arc<std::sync::atomic::AtomicUsize>,
-) {
-    if let Some((entered, release)) = gate {
-        entered.notify_one();
-        release.notified().await;
-    }
-    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-async fn close_interval(waiting: bool) {
-    let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let performed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let end = cleaned.clone();
-    let actors = aktor_start(AktorSetup {
-        actors: (
-            AktorNew {
-                name: "interval owner".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || 0_u32),
-                end: async move |_: u32| {
-                    end.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                },
-                hooks: AktorHooks {
-                    intervals: vec![AktorInterval::new(
-                        Duration::from_secs(1),
-                        async |value: &mut u32| {
-                            *value += 1;
-                        },
-                    )],
-                    before_each: (),
-                    after_each: (),
-                },
-                capacity: 1,
-            },
-            AktorNew {
-                name: "sibling".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || 0_u32),
-                end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
-            },
-        ),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.unwrap();
-
-    tokio::task::yield_now().await;
-    tokio::time::pause();
-
-    let awake = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
-
-    let entered = Arc::new(Notify::new());
-    let gate = Arc::new(Notify::new());
-
-    if waiting {
-        let signal = entered.clone();
-        let release = gate.clone();
-        let count = performed.clone();
-
-        drop(
-            count_call(&actors.0, Some((signal, release)), count)
-                .send()
-                .await,
-        );
-
-        entered.notified().await;
-
-        let count = performed.clone();
-        let queued = count_call(&actors.0, None, count).send().now_or_never();
-
-        if queued.is_none() {
-            gate.notify_one();
-        }
-
-        drop(queued.unwrap());
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-    }
-
-    let completed = actors.close_now();
-
-    gate.notify_one();
-    completed.await.into_result().unwrap();
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
-    tokio::time::resume();
-    awake.abort();
-    assert!(!actors.close_now().await.failed());
-    assert_eq!(cleaned.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(
-        performed.load(std::sync::atomic::Ordering::Relaxed),
-        if waiting { 2 } else { 0 }
-    );
+async fn hold_until_close(_: &mut u32, entered: tokio::sync::oneshot::Sender<()>) {
+    entered.send(()).unwrap();
+    aktor_stopping().stopped().await;
 }
 
 #[tokio::test]
 async fn interval_close() -> ErTest {
-    close_interval(false).await;
+    for waiting in [false, true] {
+        let tick = Arc::new(Notify::new());
+        let signal = tick.clone();
+        let (saved, ticks) = tokio::sync::oneshot::channel();
+        let actor = AktorNew {
+            name: "interval owner".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Kill,
+                runtime: tokio::runtime::Handle::current(),
+            },
+            start: AktorStart::Ready(async || 0_u32),
+            end: move |count: u32| saved.send(count).unwrap(),
+        }
+        .capacity(1)
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(
+                EVERY,
+                move |mut count: AktorTaskState<u32>| {
+                    let signal = signal.clone();
 
-    Ok(())
-}
+                    async move {
+                        *count += 1;
+                        signal.notify_one();
+                    }
+                },
+            )],
+            before_each: (),
+            after_each: (),
+        });
+        let (actors, _) = aktor_start(AktorSetup {
+            actors: (actor, crate::support::thread_actor((), 1)),
+            on_close: |_| {},
+            grace: aktor::AktorGrace {
+                duration: Duration::from_secs(5),
+                process: AktorProcess::KeepRunning,
+            },
+        })
+        .await
+        .er_test()?;
 
-#[tokio::test]
-async fn interval_admission() -> ErTest {
-    close_interval(true).await;
+        tokio::time::pause();
+        tokio::time::timeout(EVERY * 2, tick.notified()).await?;
+        if waiting {
+            let (entered, busy) = tokio::sync::oneshot::channel();
+            hold_until_close(&actors.0, entered).cast().await;
+            tokio::time::timeout(EVERY, busy).await??;
+            drop(user_count(&actors.0).send().now_or_never().er_test()?);
+
+            tokio::time::sleep(EVERY + EVERY / 2).await;
+        }
+        tokio::time::resume();
+
+        actors.close_now().await.into_result().er_test()?;
+        assert_eq!(ticks.await?, if waiting { 2 } else { 1 });
+    }
 
     Ok(())
 }
 
 #[cfg(feature = "local")]
-type IntervalActor<K, I, E, Sig> = AktorNew<u32, aktor::AktorStart<I>, K, E, Sig>;
+type IntervalActor<K, I, E, Sig> = AktorConfigured<u32, aktor::AktorStart<I>, K, E, Sig>;
 
 #[cfg(feature = "local")]
 type CounterStart = Result<u32, (core::convert::Infallible, String)>;
@@ -351,8 +293,8 @@ type CounterStart = Result<u32, (core::convert::Infallible, String)>;
 #[cfg(feature = "local")]
 fn local_interval<Kind, Signature>(
     kind: Kind,
-    timed: bool,
-    cleaned: Arc<std::sync::atomic::AtomicUsize>,
+    tick: Option<Rc<Notify>>,
+    ticks: Rc<Cell<Option<u32>>>,
 ) -> IntervalActor<
     Kind,
     impl core::ops::AsyncFnOnce() -> CounterStart + 'static,
@@ -361,33 +303,34 @@ fn local_interval<Kind, Signature>(
 >
 where
     Kind: setup::kind::AktorMode<
-            Each<u32> = dyn FnMut(&mut u32, operation::Operation),
+            Each<u32> = dyn FnMut(&mut u32, AktorOperation),
             Interval<u32> = dyn setup::AktorIntervalLogic<u32>,
         >,
 {
     AktorNew {
-        name: if timed { "interval owner" } else { "sibling" }.into(),
+        name: if tick.is_some() {
+            "interval owner"
+        } else {
+            "sibling"
+        }
+        .into(),
         kind,
-        start: aktor::AktorStart::Try(async || -> CounterStart { Ok(0) }),
-        end: async move |_: u32| {
-            cleaned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        },
-        hooks: AktorHooks {
-            intervals: if timed {
-                vec![AktorInterval::new(
-                    Duration::from_secs(1),
-                    async |value: &mut u32| {
-                        *value += 1;
-                    },
-                )]
-            } else {
-                vec![]
-            },
-            before_each: (),
-            after_each: (),
-        },
-        capacity: 1,
+        start: AktorStart::Try(async || -> CounterStart { Ok(0) }),
+        end: async move |count: u32| ticks.set(Some(count)),
     }
+    .capacity(1)
+    .hooks(AktorHooks {
+        intervals: if let Some(tick) = tick {
+            vec![AktorInterval::new(EVERY, async move |count: &mut u32| {
+                *count += 1;
+                tick.notify_one();
+            })]
+        } else {
+            vec![]
+        },
+        before_each: (),
+        after_each: (),
+    })
 }
 
 #[cfg(feature = "local")]
@@ -406,97 +349,28 @@ impl local::clock::AktorGroupClock for IntervalClock {
 }
 
 #[cfg(feature = "local")]
-type LocalCounter<Clock> = local::Handle<u32, (), Clock>;
+type LocalCounter<Clock> = AktorLocal<u32, (), Clock>;
 
 #[cfg(feature = "local")]
-async fn close_local_interval<Clock, F: Future<Output = AktorShutdownReport>>(
-    actors: &(LocalCounter<Clock>, LocalCounter<Clock>),
-    close: impl Fn() -> F,
-    cleaned: Arc<std::sync::atomic::AtomicUsize>,
+async fn close_local_interval<Clock: 'static, F: Future<Output = AktorShutdownReport>>(
+    actor: &LocalCounter<Clock>,
+    close: impl FnOnce() -> F,
+    tick: &Notify,
     waiting: bool,
-) {
-    use futures_util::FutureExt;
-
-    tokio::task::yield_now().await;
+) -> ErTest {
     tokio::time::pause();
-
-    let awake = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
-
-    let entered = Arc::new(Notify::new());
-    let gate = Arc::new(Notify::new());
-    let performed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let operation = operation::Operation {
-        name: "held",
-        caller: std::panic::Location::caller(),
-    };
-
+    tokio::time::timeout(EVERY * 2, tick.notified()).await?;
     if waiting {
-        let signal = entered.clone();
-        let release = gate.clone();
-        let count = performed.clone();
+        let (entered, busy) = tokio::sync::oneshot::channel();
+        hold_until_close(actor, entered).cast().await;
+        tokio::time::timeout(EVERY, busy).await??;
+        drop(user_count(actor).send().now_or_never().er_test()?);
 
-        drop(
-            local::Request::new(
-                &actors.0,
-                operation,
-                async move |_: &mut u32, ()| {
-                    signal.notify_one();
-                    release.notified().await;
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                },
-                (),
-            )
-            .send()
-            .await,
-        );
-
-        entered.notified().await;
-
-        let count = performed.clone();
-        let queued = local::Request::new(
-            &actors.0,
-            operation,
-            async move |value: &mut u32, ()| {
-                *value += 1;
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            },
-            (),
-        )
-        .send()
-        .now_or_never();
-
-        if queued.is_none() {
-            gate.notify_one();
-        }
-
-        drop(queued.unwrap());
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(EVERY + EVERY / 2).await;
     }
-
-    let completed = close();
-
-    gate.notify_one();
-    completed.await.into_result().unwrap();
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
     tokio::time::resume();
-    awake.abort();
 
-    let probe = local::Request::new(&actors.0, operation, async |value: &mut u32, ()| *value, ());
-
-    assert!(probe.now_or_never().is_none());
-
-    assert!(!close().await.failed());
-    assert_eq!(cleaned.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(
-        performed.load(std::sync::atomic::Ordering::Relaxed),
-        if waiting { 2 } else { 0 }
-    );
+    close().await.into_result().er_test()
 }
 
 #[cfg(feature = "local")]
@@ -508,31 +382,36 @@ async fn local_close() -> ErTest {
         .run_until(async {
             for driven in [false, true] {
                 for waiting in [false, true] {
-                    let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let sibling = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let tick = Rc::new(Notify::new());
+                    let ticks = Rc::new(Cell::new(None));
 
                     if driven {
-                        let make_kind = || {
-                            let executor = executor.clone();
-
-                            AktorKind::Local::<IntervalClock, _, _>(move |future| {
-                                executor.spawn_local(future);
-                                Ok::<(), ((), String)>(())
-                            })
-                        };
-
+                        let spawn = executor.clone();
                         let actors = aktor_start(AktorSetup {
                             actors: (
-                                local_interval(make_kind(), true, cleaned.clone()),
-                                local_interval(make_kind(), false, sibling),
+                                local_interval(
+                                    AktorKind::Local::<IntervalClock>(),
+                                    Some(tick.clone()),
+                                    ticks.clone(),
+                                ),
+                                local_interval(
+                                    AktorKind::Local::<IntervalClock>(),
+                                    None,
+                                    Rc::default(),
+                                ),
                             ),
                             on_close: |_| {},
-                            grace: Duration::from_secs(5),
+                            grace: AktorLocalGrace {
+                                duration: Duration::from_secs(5),
+                                spawn: move |future| {
+                                    spawn.spawn_local(future);
+                                },
+                            },
                         });
                         let (actors, _) = actors.await.er_test()?;
 
-                        close_local_interval(&actors, || actors.close_now(), cleaned, waiting)
-                            .await;
+                        close_local_interval(&actors.0, || actors.close_now(), &tick, waiting)
+                            .await?;
                     } else {
                         let actors = aktor_start(AktorSetup {
                             actors: (
@@ -540,15 +419,15 @@ async fn local_close() -> ErTest {
                                     AktorKind::TokioLocal {
                                         executor: &executor,
                                     },
-                                    true,
-                                    cleaned.clone(),
+                                    Some(tick.clone()),
+                                    ticks.clone(),
                                 ),
                                 local_interval(
                                     AktorKind::TokioLocal {
                                         executor: &executor,
                                     },
-                                    false,
-                                    sibling,
+                                    None,
+                                    Rc::default(),
                                 ),
                             ),
                             on_close: |_| {},
@@ -559,9 +438,11 @@ async fn local_close() -> ErTest {
                         });
                         let (actors, _) = actors.await.er_test()?;
 
-                        close_local_interval(&actors, || actors.close_now(), cleaned, waiting)
-                            .await;
+                        close_local_interval(&actors.0, || actors.close_now(), &tick, waiting)
+                            .await?;
                     }
+
+                    assert_eq!(ticks.get(), Some(1));
                 }
             }
 
@@ -578,15 +459,14 @@ async fn zero_interval() -> ErTest {
         actors: AktorNew {
             name: "invalid interval".into(),
             kind: AktorKind::TokioThread(AktorStuck::Kill),
-            capacity: 1,
             start: AktorStart::Ready(async || 0_u32),
             end: (),
-            hooks: AktorHooks {
-                intervals: vec![AktorInterval::new(Duration::ZERO, async |_: &mut u32| {})],
-                before_each: (),
-                after_each: (),
-            },
-        },
+        }
+        .hooks(AktorHooks {
+            intervals: vec![AktorInterval::new(Duration::ZERO, async |_: &mut u32| {})],
+            before_each: (),
+            after_each: (),
+        }),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),

@@ -10,8 +10,6 @@ async fn eager_start() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async move || entered.send(()).unwrap()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -31,7 +29,7 @@ async fn eager_start() -> ErTest {
 #[cfg(feature = "std_thread")]
 #[test]
 fn mixed_group_runtime() -> ErTest {
-    use aktor::{AktorHooks, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
+    use aktor::{AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -45,16 +43,12 @@ fn mixed_group_runtime() -> ErTest {
                     kind: AktorKind::StdThread(AktorStuck::Kill),
                     start: aktor::AktorStart::Ready(async || ()),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 AktorNew {
                     name: "tokio".into(),
                     kind: AktorKind::TokioThread(AktorStuck::Kill),
                     start: aktor::AktorStart::Ready(async || ()),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
             ),
             on_close: |_| {},
@@ -108,8 +102,6 @@ async fn startup_failure() -> ErTest {
             end: move |_| {
                 closed.store(true, Ordering::SeqCst);
             },
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -127,8 +119,6 @@ async fn startup_failure() -> ErTest {
                 kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
                 start: aktor::AktorStart::Try(async || Err::<(), _>(((), String::from(CAUSE)))),
                 end: |_| (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             grace: Duration::from_secs(1),
             on_close: async |_| {},
@@ -160,8 +150,6 @@ async fn cancelled_startup() -> ErTest {
                     waiting.await.unwrap();
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             grace: Duration::from_secs(10),
             on_close: move |_| closed.send(()).unwrap(),
@@ -193,8 +181,6 @@ async fn startup() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: setup,
                 end: cleanup,
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: move |_| {
                 hook_count.send(()).unwrap();
@@ -269,8 +255,6 @@ async fn default_group() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async move || 17usize),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -291,66 +275,35 @@ async fn default_group() -> ErTest {
 
 #[tokio::test]
 async fn startup_rollback() -> ErTest {
-    let (hook, hooks) = tokio::sync::oneshot::channel();
-    let cleaned = Arc::new(AtomicBool::new(false));
-    let cleanup = cleaned.clone();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "audio".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || ()),
-            end: move |_| {
-                cleanup.store(true, Ordering::SeqCst);
-                Err(((), String::from("audio cleanup failed")))
-            },
-            hooks: AktorHooks::NONE,
-            capacity: 32,
+    let app = support::runner_app().await;
+    let audio = AktorNew {
+        name: "audio".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || ()),
+        end: |()| Err::<(), _>(((), String::from("audio cleanup failed"))),
+    };
+    let storage = AktorNew {
+        name: "storage".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        start: aktor::AktorStart::Try(async |_: aktor::Aktor<()>| {
+            Err::<(), _>(((), String::from("could not open")))
+        }),
+        end: (),
+    };
+    let startup = aktor::aktor_run(
+        &app,
+        aktor::AktorRunnerSetup {
+            actors: (audio, storage),
+            grace: Duration::from_secs(5),
+            on_close: |_| {},
         },
-        on_close: move |_| {
-            hook.send(()).unwrap();
-        },
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
-    let owner = started;
-    let started = owner.clone();
-    let startup = tokio::spawn(async move {
-        let attempt = aktor::aktor_run(
-            &started,
-            aktor::AktorRunnerSetup {
-                actors: aktor::AktorNew {
-                    name: "storage".into(),
-                    kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
-                    start: aktor::AktorStart::Try(async || {
-                        Err::<(), _>(((), String::from("could not open")))
-                    }),
-                    end: |_| (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
-                },
-                grace: Duration::from_secs(1),
-                on_close: |_| {},
-            },
-        );
-        ErTest::Ok(er_assert_err!(attempt.await).1)
-    });
+    );
 
-    let diagnostics = tokio::time::timeout(Duration::from_secs(2), startup).await???;
+    let (_, report) = er_assert_err!(startup.await);
+    assert!(report.contains("could not open"), "{report}");
+    assert!(report.contains("audio cleanup failed"), "{report}");
 
-    assert_eq!(diagnostics.matches("could not open").count(), 1);
-    assert!(!cleaned.load(Ordering::SeqCst));
-    let report = owner.close_now().await;
-    assert!(report.to_string().contains("audio cleanup failed"));
-
-    assert!(cleaned.load(Ordering::SeqCst));
-    tokio::time::timeout(Duration::from_secs(1), hooks)
-        .await?
-        .er_test()?;
-
-    Ok(())
+    app.close_now().await.into_result().er_test()
 }
 
 #[tokio::test]
@@ -367,8 +320,6 @@ async fn failed_start_skips_shutdown() -> ErTest {
                 Err::<(), _>(((), String::from("open refused")))
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
@@ -384,26 +335,18 @@ async fn failed_start_skips_shutdown() -> ErTest {
 
 #[tokio::test]
 async fn cancel_after_acquire() -> ErTest {
-    cancel_start(true).await
-}
-
-#[tokio::test]
-async fn abandoned_runner_leaves_main_alive() -> ErTest {
-    cancel_start(false).await
-}
-
-async fn cancel_start(close_main_first: bool) -> ErTest {
     let (main, _) = aktor_start(AktorSetup {
         actors: support::thread_actor(7_usize, 1),
         on_close: |_| {},
         grace: aktor::AktorGrace {
-            duration: Duration::from_millis(100),
+            duration: Duration::from_secs(5),
             process: aktor::AktorProcess::KeepRunning,
         },
     })
     .await
     .er_test()?;
-    for runner in [false, true] {
+
+    for (runner, close_main_first) in [(false, false), (true, false), (true, true)] {
         let (acquired, held) = tokio::sync::oneshot::channel();
         let (ending, ended) = tokio::sync::oneshot::channel();
         let (reported, closed) = tokio::sync::oneshot::channel();
@@ -411,7 +354,6 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
             aktor::AktorNew {
                 name: "database".into(),
                 kind: aktor::AktorKind::TokioThread(aktor::AktorStuck::Leave),
-                capacity: 1,
                 start: aktor::AktorStart::Ready(async move || {
                     let db = rusqlite::Connection::open_in_memory().unwrap();
                     acquired.send(()).unwrap();
@@ -422,7 +364,6 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
                     ending.send(()).unwrap();
                     Err(((), String::from("database close failed")))
                 },
-                hooks: aktor::AktorHooks::NONE,
             },
             aktor::AktorNew {
                 name: "waiting".into(),
@@ -430,10 +371,8 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
                     stuck: aktor::AktorStuck::Leave,
                     runtime: tokio::runtime::Handle::current(),
                 },
-                capacity: 1,
                 start: aktor::AktorStart::Ready(core::future::pending::<()>),
                 end: (),
-                hooks: aktor::AktorHooks::NONE,
             },
         );
         let grace = Duration::from_secs(1);
@@ -459,7 +398,7 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
         };
 
         tokio::time::timeout(Duration::from_secs(3), held).await??;
-        if runner && close_main_first {
+        if close_main_first {
             main.close_now();
             tokio::time::timeout(Duration::from_secs(3), ended).await??;
             drop(starting);
@@ -472,28 +411,25 @@ async fn cancel_start(close_main_first: bool) -> ErTest {
             report.to_string().matches("database close failed").count(),
             1
         );
+        if runner && !close_main_first {
+            assert_eq!(call(&main, async |value| *value).await, 7);
+        }
     }
-    let closing = if close_main_first {
-        main.wait_until_closed()
-    } else {
-        assert_eq!(call(&main, async |value| *value).await, 7);
-        main.close_now()
-    };
 
-    let report = tokio::time::timeout(Duration::from_secs(3), closing).await?;
+    let report = tokio::time::timeout(Duration::from_secs(5), main.wait_until_closed()).await?;
     assert!(!report.failed(), "{report}");
     Ok(())
 }
 
 #[tokio::test]
 async fn stop_during_registration() -> ErTest {
-    use aktor::operation::Operation;
     use aktor::setup::closures::EachHook;
+    use aktor::{AktorHooks, AktorOperation};
 
     struct Stop(aktor::AktorStarted<()>);
 
-    impl EachHook<dyn FnMut(&mut (), Operation) + Send> for Stop {
-        fn boxed(self) -> Option<Box<dyn FnMut(&mut (), Operation) + Send>> {
+    impl EachHook<dyn FnMut(&mut (), AktorOperation) + Send> for Stop {
+        fn boxed(self) -> Option<Box<dyn FnMut(&mut (), AktorOperation) + Send>> {
             self.0.close_now();
             None
         }
@@ -519,20 +455,17 @@ async fn stop_during_registration() -> ErTest {
                     kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
                     start: aktor::AktorStart::Ready(async || ()),
                     end: |_: ()| {},
-                    capacity: 1,
-                    hooks: AktorHooks {
-                        before_each: Stop(main.clone()),
-                        after_each: (),
-                        intervals: Vec::new(),
-                    },
-                },
+                }
+                .hooks(AktorHooks {
+                    before_each: Stop(main.clone()),
+                    after_each: (),
+                    intervals: Vec::new(),
+                }),
                 aktor::AktorNew {
                     name: "sibling".into(),
                     kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
                     start: aktor::AktorStart::Ready(async || ()),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
             ),
             grace: Duration::from_secs(1),
@@ -567,8 +500,6 @@ async fn failed_dependency_never_starts_writer() -> ErTest {
                     Err::<usize, _>((7u8, String::from("database refused startup")))
                 }),
                 end: (),
-                capacity: 1,
-                hooks: AktorHooks::NONE,
             },
             AktorNew {
                 name: "writer".into(),
@@ -581,16 +512,12 @@ async fn failed_dependency_never_starts_writer() -> ErTest {
                     core::future::pending::<()>().await;
                 }),
                 end: (),
-                capacity: 1,
-                hooks: AktorHooks::NONE,
             },
             AktorNew {
                 name: "independent".into(),
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: AktorStart::Ready(async move || started.send(()).unwrap()),
                 end: (),
-                capacity: 1,
-                hooks: AktorHooks::NONE,
             },
         ),
         grace: AktorGrace {

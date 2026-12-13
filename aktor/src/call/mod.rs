@@ -18,15 +18,14 @@ mod impls;
 mod local;
 #[cfg(aktor_dedicated)]
 mod native;
-mod request;
 #[cfg(feature = "remote")]
 mod retry;
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 mod task;
 
 #[cfg(feature = "remote")]
-pub use request::RetryRequest;
-pub use request::{CastRequest, SendRequest, TimeoutRequest};
+pub use crate::request::RetryRequest;
+pub use crate::request::{CastRequest, PushRequest, SendRequest, TimeoutRequest};
 #[cfg(feature = "remote")]
 pub use retry::Retried;
 
@@ -45,15 +44,15 @@ macro_rules! __aktor_remote {
     ($($item:item)*) => {};
 }
 
-use crate::{latest::Factory, operation::Operation};
+use crate::{latest::Factory, operation::AktorOperation};
 use core::future::IntoFuture;
 
 /// The call returned by an #[aktor] function. Use `.into_future()` to pin or poll it yourself.
-#[must_use = "await the call, send it, or make a latest session"]
-pub struct Call<T, I, R, L = ()> {
+#[must_use = "await the call, send or push it, or make a latest session"]
+pub struct AktorCall<T, I, R, L = ()> {
     target: T,
     input: I,
-    request: fn(T, I, Operation) -> R,
+    request: fn(T, I, AktorOperation) -> R,
     factory: L,
-    operation: Operation,
+    operation: AktorOperation,
 }

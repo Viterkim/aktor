@@ -6,7 +6,7 @@ Write normal functions and organize them however you want, without java style gi
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.15", features = ["tokio"] }
+aktor = { version = "0.0.16", features = ["tokio"] }
 ```
 
 [Full examples / usage patterns](aktor/docs/examples.md)
@@ -31,7 +31,7 @@ async fn add_note(db: &Connection, body: String) -> ErResult<(), DbErr> {
 }
 ```
 
-Main is for things that stay up with your app, like your database. You start them once at boot, and every field on `AktorNew` is required so you don't accidentally skip `end` or queue size.
+Main is for things that stay up with your app, like your database. You start them once at boot, and every field on `AktorNew` is required so you don't accidentally skip `end`.
 
 ```rust
 async fn start_db() -> ErResult<Connection, DbErr> {
@@ -55,8 +55,6 @@ let (app, _) = aktor_start(AktorSetup {
         kind: AktorKind::TokioThread(AktorStuck::Leave),
         start: AktorStart::Try(start_db),
         end: end_db,
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     },
     grace: AktorGrace {
         duration: Duration::from_secs(2),
@@ -78,9 +76,9 @@ If something starts later and can finish or go down while the app keeps running 
 
 ```rust
 #[derive(Er)]
-struct PlayErr;
-async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
-    let (player, _) = aktor_run(app, AktorRunnerSetup {
+struct AppErr;
+async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
+    let (player, _) = aktor_run(db, AktorRunnerSetup {
         actors: AktorNew {
             name: "player".into(),
             kind: AktorKind::TokioTask {
@@ -89,8 +87,6 @@ async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
             },
             start: AktorStart::Ready(async || Player(0)),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 8,
         },
         grace: Duration::from_secs(1),
         on_close: |report| {
@@ -100,8 +96,11 @@ async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
         },
     }).await.er(())?;
 
-    let frame = next_frame(&player).await.er(())?;
-    add_note(app, format!("frame {frame}")).await.er(())?;
+    let Ok(frame) = next_frame(&player).await else {
+        return Ok(());
+    };
+
+    add_note(db, format!("frame {frame}")).await.er(())?;
 
     Ok(())
 }
@@ -113,27 +112,15 @@ Since a runner can end while the app stays up, calls through it wrap your functi
 
 When something in main dies, the app closes, no restart. That's why the main calls up top have no "actor gone" error to check on every call, there's nothing useful left to do without your database anyway. A crash and your own quit take the same path. Live runners stop first on their own grace, then main actors run `end` in reverse start order, and `on_close` gets one report.
 
-Dropping `app` doesn't close anything like dropping a runner does, once `main` returns nothing is left to wait for the saves in your `end`. So you close it yourself through one quit function, called from Ctrl+C and from the end of `main` so both ways out do the same thing.
+Dropping `app` doesn't close anything like dropping a runner does, once `main` returns nothing is left to wait for the saves in your `end`. So you close it yourself with `close_with`, called from Ctrl+C and from the end of `main` so both ways out do the same thing.
 
 ```rust
 let signal_app = app.clone();
 tokio::spawn(async move {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        eprintln!("Ctrl+C handler failed: {error}");
-    }
-    quit(&signal_app);
+    signal_app.close_with(tokio::signal::ctrl_c().await);
 });
 
-// Reach quit even when play fails so the actors can run end.
-if let Err(error) = play(&app).await {
-    eprintln!("{}", error.er_report());
-}
-quit(&app).await;
-
-fn quit(app: &AktorStarted<Aktor<Connection>>) -> AktorClosed {
-    // Whatever else your app stops on the way out goes here too
-    app.close_now()
-}
+app.close_with(play(&app).await).await;
 ```
 
 With `AktorProcess::End` the process ends right after `on_close`, exit code 0 for a clean close and 1 if something failed, even when `main` is stuck in a call to an actor that crashed. Tests and programs that keep going after the close pick `KeepRunning`, and then `close_now().await` hands you the report.

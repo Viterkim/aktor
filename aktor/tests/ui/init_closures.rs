@@ -5,7 +5,5 @@ fn missing_end() {
         name: "counter".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async || 0_u32),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     };
 }

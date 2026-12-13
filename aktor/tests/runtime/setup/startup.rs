@@ -20,8 +20,6 @@ async fn blocked_start() -> ErTest {
                             blocked.recv().unwrap();
                         }),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 1,
                     },
                     grace: Duration::from_millis(25),
                     on_close: move |report| observed.send(report).unwrap(),
@@ -105,17 +103,17 @@ async fn stopping() -> ErTest {
                         aktor_start(AktorSetup {
                             actors: AktorNew {
                                 name: "driven startup".into(),
-                                kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
-                                    tokio::task::spawn_local(future);
-                                    Ok::<_, ((), String)>(())
-                                }),
+                                kind: AktorKind::Local::<local::clock::Tokio>(),
                                 start: aktor::AktorStart::Try(setup),
                                 end: cleanup,
-                                hooks: AktorHooks::NONE,
-                                capacity: 32,
                             },
                             on_close: move |report| closed.send(report).unwrap(),
-                            grace: Duration::from_secs(5),
+                            grace: AktorLocalGrace {
+                                duration: Duration::from_secs(5),
+                                spawn: |future| {
+                                    tokio::task::spawn_local(future);
+                                },
+                            },
                         }),
                         entered,
                         release,
@@ -132,8 +130,6 @@ async fn stopping() -> ErTest {
                                 },
                                 start: aktor::AktorStart::Try(setup),
                                 end: cleanup,
-                                hooks: AktorHooks::NONE,
-                                capacity: 32,
                             },
                             on_close: move |report| closed.send(report).unwrap(),
                             grace: aktor::AktorGrace {
@@ -167,8 +163,6 @@ async fn existing() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || 17_u32),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: move |_| {
             counted.send(()).unwrap();
@@ -192,8 +186,6 @@ async fn existing() -> ErTest {
                 },
                 start: aktor::AktorStart::Ready(async || 23_u32),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -227,16 +219,16 @@ async fn existing_local() -> ErTest {
             let (group, _) = aktor_start(aktor::AktorSetup {
                 actors: AktorNew {
                     name: "existing local counter".into(),
-                    kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
-                        tokio::task::spawn_local(future);
-                        Ok::<_, ((), String)>(())
-                    }),
+                    kind: AktorKind::Local::<local::clock::Tokio>(),
                     start: aktor::AktorStart::Ready(async || 17_u32),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
-                grace: Duration::from_secs(1),
+                grace: AktorLocalGrace {
+                    duration: Duration::from_secs(1),
+                    spawn: |future| {
+                        tokio::task::spawn_local(future);
+                    },
+                },
                 on_close: |_| {},
             })
             .await
@@ -254,33 +246,28 @@ async fn existing_local() -> ErTest {
                 actors: (
                     AktorNew {
                         name: "local rollback".into(),
-                        kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
-                            tokio::task::spawn_local(future);
-                            Ok::<_, ((), String)>(())
-                        }),
+                        kind: AktorKind::Local::<local::clock::Tokio>(),
                         start: aktor::AktorStart::Ready(async || ()),
                         end: async move |_: ()| {
                             counted.set(counted.get() + 1);
                             Err(((), String::from("local rollback refused")))
                         },
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     AktorNew {
                         name: "local setup failure".into(),
-                        kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
-                            tokio::task::spawn_local(future);
-                            Ok::<_, ((), String)>(())
-                        }),
+                        kind: AktorKind::Local::<local::clock::Tokio>(),
                         start: aktor::AktorStart::Try(async || {
                             Err::<(), _>(((), String::from("local setup refused")))
                         }),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                 ),
-                grace: Duration::from_secs(1),
+                grace: AktorLocalGrace {
+                    duration: Duration::from_secs(1),
+                    spawn: |future| {
+                        tokio::task::spawn_local(future);
+                    },
+                },
                 on_close: |_| {},
             });
             let (error, error_report) = er_assert_err!(attempt.await);
@@ -319,8 +306,6 @@ async fn origin() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: aktor::AktorStart::Ready(async || 0_u32),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: move |report| {
                 send.send(report).unwrap();
@@ -359,8 +344,6 @@ async fn origin() -> ErTest {
                             Err::<u32, _>(((), String::from("invalid settings")))
                         }),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     grace: Duration::from_secs(1),
                     on_close: |_| {},
@@ -439,8 +422,6 @@ async fn overlapping() -> ErTest {
                     Err::<(), _>(((), String::from("first initialization refused")))
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -460,8 +441,6 @@ async fn overlapping() -> ErTest {
                     gate_b.notified().await;
                 }),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -529,9 +508,8 @@ async fn boxed_runner_start() -> ErTest {
                 Ok::<_, (core::convert::Infallible, String)>(state)
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: *limit,
-        };
+        }
+        .capacity(*limit);
         let capacity = *limit;
         let files = AktorNew {
             name: format!("{name} files"),
@@ -541,12 +519,14 @@ async fn boxed_runner_start() -> ErTest {
             },
             start: AktorStart::TryOpened(move |store| async move {
                 drop(store);
-                Ok::<_, (core::convert::Infallible, String)>(((), capacity))
+                Ok::<_, (core::convert::Infallible, String)>(AktorReady {
+                    state: (),
+                    ready: capacity,
+                })
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity,
-        };
+        }
+        .capacity(capacity);
         let owner = crate::support::thread_actor((), capacity);
 
         let (runner, _) = aktor_run(

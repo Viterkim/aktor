@@ -11,11 +11,11 @@ pub use opaque::{ReadOpaque, WriteOpaque};
 pub use request::Queued;
 pub use transport::{Borrowed, ReadDispatch, WriteDispatch};
 
-use crate::operation::Operation;
+use crate::operation::AktorOperation;
 #[cfg(aktor_dedicated)]
 use crate::{
     listener::Handle,
-    message::{Request, call_async},
+    message::{AktorRequest, call_async},
 };
 use core::{future::Future, ops::AsyncFnOnce};
 
@@ -28,18 +28,16 @@ pub struct Remote;
 #[doc(hidden)]
 pub struct DataCodec;
 
-// Remote clients only accept this codec, so a plain #[aktor] function fails to compile.
 #[doc(hidden)]
 pub struct RemoteCodec<C>(core::marker::PhantomData<fn() -> C>);
 
-/// Data transport used by generated actor calls.
 #[diagnostic::on_unimplemented(
-    note = "Derive AktorData for the arguments and result of a worker call."
+    note = "Check the actor's state type and role. Derive AktorData for the arguments and result of a worker call."
 )]
 pub trait Transport<S, I, O, Role = (), Codec = DataCodec, Mode = Remote> {
     type Request: core::future::IntoFuture;
 
-    fn request(self, operation: Operation, input: I) -> Self::Request;
+    fn request(self, operation: AktorOperation, input: I) -> Self::Request;
 }
 
 #[doc(hidden)]

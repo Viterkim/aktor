@@ -1,8 +1,7 @@
-use super::{AktorData, DataError, MAX_DEPTH, Reader, charge, value_budget};
+use super::{AktorData, DataError, MAX_DEPTH, Reader, charge};
 #[cfg(feature = "transport")]
 use super::{Counting, memory_budget};
 
-/// Decode a value from aktor's wire format. Rejects trailing bytes and overly large collections of zero sized values.
 #[cfg(feature = "transport")]
 #[track_caller]
 pub fn decode<T: AktorData>(bytes: &[u8]) -> Result<T, (DataError, String)> {
@@ -20,7 +19,7 @@ pub(crate) fn decode_value<T: AktorData>(bytes: &[u8]) -> Result<T, DataError> {
         rest: bytes,
         total: bytes.len(),
         depth: 0,
-        values: 0,
+        values: Default::default(),
     };
 
     let value = match reader.read::<T>() {
@@ -46,7 +45,6 @@ pub(crate) fn decode_value<T: AktorData>(bytes: &[u8]) -> Result<T, DataError> {
 }
 
 impl<'a> Reader<'a> {
-    /// Read a value that sits inside this one, counted the same way the writer counted it.
     #[inline]
     pub fn read<T: AktorData>(&mut self) -> Result<T, DataError> {
         self.read_with(T::decode_data)
@@ -86,15 +84,8 @@ impl<'a> Reader<'a> {
             return Err(super::DataReason::Depth(MAX_DEPTH).into());
         }
 
-        self.values += 1;
-
         // Only count bytes already read so trailing garbage can't buy extra work.
-        if self.values > value_budget(self.total - self.rest.len()) {
-            return Err(
-                super::DataReason::Values(value_budget(self.total - self.rest.len())).into(),
-            );
-        }
-
+        self.values.enter(self.total - self.rest.len())?;
         self.depth += 1;
         Ok(())
     }
@@ -123,7 +114,6 @@ impl<'a> Reader<'a> {
         Ok(*taken)
     }
 
-    /// Read a length or count. Callers still pay per byte or element, so this isn't trusted up front.
     #[inline]
     pub fn length(&mut self) -> Result<usize, DataError> {
         Ok(usize::try_from(self.unsigned()?)?)
@@ -149,7 +139,6 @@ impl<'a> Reader<'a> {
         for shift in (7..64).step_by(7) {
             let byte = self.byte()?;
 
-            // The tenth byte only has room for the top bit.
             if shift == 63 && byte > 1 {
                 break;
             }
@@ -197,7 +186,6 @@ impl<'a> Reader<'a> {
         Ok((value >> 1) as i128 ^ -((value & 1) as i128))
     }
 
-    /// Bytes with their length in front.
     #[inline]
     pub fn slice(&mut self) -> Result<&'a [u8], DataError> {
         let length = self.length()?;
@@ -206,6 +194,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[cold]
 fn truncated() -> DataError {
     DataError::from(super::DataReason::Truncated)
 }

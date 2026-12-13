@@ -24,7 +24,6 @@ use core::time::Duration;
     feature = "embassy",
     feature = "browser_local"
 ))]
-/// Clock used for call admission and reply timeouts on a local executor.
 pub trait AktorClock {
     fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F>;
 }
@@ -34,7 +33,6 @@ pub struct Tokio;
 #[cfg(feature = "tokio")]
 impl AktorClock for Tokio {
     fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
-        // A TokioLocal handle can be awaited outside its runtime too.
         AktorTimeout::queued(future, duration)
     }
 }
@@ -57,7 +55,6 @@ impl AktorClock for Browser {
     }
 }
 
-/// The shutdown clock supplied by a custom local executor.
 pub trait AktorGroupClock: 'static {
     type Deadline: Copy + PartialOrd;
     const EXECUTION: crate::AktorExecution = crate::AktorExecution::Local;

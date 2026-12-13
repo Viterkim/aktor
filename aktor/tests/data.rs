@@ -467,6 +467,8 @@ fn float_arrays() -> ErTest {
 
 #[test]
 fn representation() -> ErTest {
+    use WithCache::{Empty, Named, Tuple};
+
     #[derive(AktorData, Debug, PartialEq)]
     #[repr(u8)]
     enum State {
@@ -513,18 +515,23 @@ fn representation() -> ErTest {
     assert!(bytes.is_empty());
 
     for value in [
-        WithCache::Named {
+        Named {
             value: 7,
             cache: Cache { hits: 11 },
         },
-        WithCache::Tuple(19, Cache { hits: 22 }),
-        WithCache::Empty,
+        Tuple(19, Cache { hits: 22 }),
+        Empty,
     ] {
-        match data::decode::<WithCache<Cache>>(&data::encode(&value).er_test()?).er_test()? {
-            WithCache::Named { cache, .. } | WithCache::Tuple(_, cache) => {
-                assert_eq!(cache.hits, 0);
+        let bytes = data::encode(&value).er_test()?;
+        let restored = data::decode::<WithCache<Cache>>(&bytes).er_test()?;
+
+        match (value, restored) {
+            (Named { value, .. }, Named { value: got, cache })
+            | (Tuple(value, _), Tuple(got, cache)) => {
+                assert_eq!((got, cache.hits), (value, 0));
             }
-            WithCache::Empty => {}
+            (Empty, Empty) => {}
+            _ => panic!("decoded the wrong variant"),
         }
     }
 
@@ -580,7 +587,6 @@ fn bounds() -> ErTest {
         };
     }
 
-    // Some, Some, Some... None, what the encoder would have written without its limits.
     let bytes = [[1; 140].as_slice(), &[0]].concat();
     er_assert_err!(data::encode(&node), reason if matches!(reason.reason(), data::DataReason::Depth(_)));
 
@@ -594,7 +600,6 @@ fn bounds() -> ErTest {
         roundtrip(values);
     }
 
-    // Three bytes that use the whole budget, decoding can't need more than encoding did.
     roundtrip(vec![Ok::<[(); 349], ()>([(); 349]); 2]);
 
     #[derive(AktorData)]
@@ -603,10 +608,15 @@ fn bounds() -> ErTest {
     assert_eq!(<Box<()>>::MEMORY, 8);
     assert_eq!(Pointers::MEMORY, 32);
 
-    // Boxes take memory while encoding to nothing, the bytes in front can't pay for this many.
-    er_assert_err!(data::encode(&(vec![7u8; 1 << 16], vec![Box::new(()); 4_000_000])), reason if matches!(reason.reason(), data::DataReason::Memory(_)));
+    let rows = (0..40_000)
+        .map(|_| {
+            Box::new(Local {
+                _cache: [0_u64; 32],
+            })
+        })
+        .collect::<Vec<_>>();
+    er_assert_err!(data::encode(&(vec![7u8; 1024], rows)), reason if matches!(reason.reason(), data::DataReason::Memory(_)));
 
-    // A count of 1000 and nothing after it, the elements encode to nothing.
     let bytes = [0xe8, 0x07];
 
     let values = vec![(); 1_000];

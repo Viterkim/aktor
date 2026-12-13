@@ -46,7 +46,6 @@ struct Control<Clock: AktorGroupClock> {
     report: RefCell<crate::Recorder>,
 }
 
-// Both deadlines are computed at stop time because Clock::Deadline has no add.
 #[derive(Clone, Copy)]
 struct Deadlines<D> {
     close: D,

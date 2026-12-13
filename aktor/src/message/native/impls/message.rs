@@ -10,7 +10,7 @@ use super::super::*;
 impl<S> crate::serve::Mail<S> for Message<S> {
     type State = S;
 
-    fn operation(&self) -> crate::operation::Operation {
+    fn operation(&self) -> crate::operation::AktorOperation {
         self.operation
     }
 

@@ -7,11 +7,6 @@ impl<S> Inner<S> {
         !self.queue.borrow().is_empty() || !self.services.borrow().is_empty()
     }
 
-    pub fn cancel_service(&self, id: usize) {
-        let message = self.services.borrow_mut().cancel(id);
-        drop(message);
-    }
-
     pub fn close(&self) {
         #[cfg(feature = "std")]
         let Some(waiting) = self.jobs.stop.flag.close() else {
@@ -155,29 +150,9 @@ impl<S> Inner<S> {
         sessions.push(Rc::downgrade(callback));
     }
 
-    pub fn service(&self, message: Message<S>) {
-        let id = message.job.service_id();
-        self.services.borrow_mut().push(message, id);
-        self.wake_owner();
-    }
-
-    pub fn enqueue(&self, message: impl FnOnce() -> Message<S>) -> bool {
-        let mut queue = self.queue.borrow_mut();
-
-        if queue.len() == self.capacity {
-            return false;
-        }
-
-        queue.push_back(message());
-        drop(queue);
-        self.wake_owner();
-        true
-    }
-
-    fn wake_owner(&self) {
-        let wake = self.owner_waker.take();
-        if let Some(wake) = wake {
-            wake.wake();
+    pub fn wake_owner(&self) {
+        if let Some(wake) = self.owner_waker.take() {
+            wake.wake_by_ref();
         }
     }
 
@@ -227,17 +202,14 @@ impl<S> Inner<S> {
 
     pub fn discard_queued(&self) {
         self.close();
-        let queued = core::mem::take(&mut *self.queue.borrow_mut());
+        let queued = self.queue.borrow_mut().take();
         let services = core::mem::take(&mut *self.services.borrow_mut());
         #[cfg(feature = "std")]
-        let primary = discard(
-            queued.into_iter().chain(services.into_messages()),
-            |payload| {
-                self.jobs.save_panic(crate::AktorPhase::Drop, payload);
-            },
-        );
+        let primary = discard(queued.chain(services), |payload| {
+            self.jobs.save_panic(crate::AktorPhase::Drop, payload);
+        });
         #[cfg(not(feature = "std"))]
-        for message in queued.into_iter().chain(services.into_messages()) {
+        for message in queued.chain(services) {
             drop(message);
         }
         #[cfg(feature = "std")]
@@ -316,7 +288,6 @@ impl<S> OwnerState<S> {
         #[cfg(feature = "std")]
         self.report_caught(self.jobs.stop.finish());
 
-        // Standalone, a panic or cut that only reached the diagnostics still fails the owner.
         let result = match result {
             Ok(()) if self.jobs.completion.group.borrow().is_none() => {
                 let mut diagnostics = self.jobs.completion.diagnostics.borrow_mut();
@@ -353,7 +324,6 @@ impl<S, E> Drop for CompletionGuard<'_, S, E> {
     }
 }
 
-// Report any stop callback that panicked while this poll was running.
 #[cfg(feature = "std")]
 impl<S> Drop for Entered<'_, S> {
     fn drop(&mut self) {
@@ -386,15 +356,17 @@ impl Completed {
 
     #[cfg(aktor_shared_group)]
     fn with_runner<T>(&self, look: impl FnOnce(Option<(&crate::AktorKillSwitch, &str)>) -> T) -> T {
+        if !self.runner.get() {
+            return look(None);
+        }
+
         let group = self.group.borrow();
         let runner = match group.as_ref() {
             #[cfg(any(
                 all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
                 aktor_browser_local
             ))]
-            Some((name, _, StopSignal::Native(group))) => {
-                group.is_runner().then_some((group, &**name))
-            }
+            Some((name, _, StopSignal::Native(group))) => Some((group, &**name)),
             Some((_, _, StopSignal::Local(_))) | None => None,
         };
 
@@ -433,6 +405,13 @@ impl Completed {
             cause: crate::types::Recorded::owner(error),
         };
         kill.record_keeping(failure, startup, None, |_| {}, in_report)
+    }
+
+    pub fn refused(&self, caller: &'static core::panic::Location<'static>) {
+        self.record_background(er_new!(
+            crate::AktorPhase::Background,
+            crate::report::JobRefused::new(caller)
+        ));
     }
 
     pub fn record_background(&self, error: ErTree<crate::AktorPhase>) -> crate::Delivery {

@@ -26,4 +26,19 @@ for backend in standard bevy; do
     fi
 done
 
-python3 integrations/remote/check.py
+for manifest in extras/checks/Cargo.toml extras/Cargo.toml; do
+    cargo fmt --manifest-path "$manifest" --check
+    cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+done
+
+cargo clippy --manifest-path extras/Cargo.toml --features count --bin native -- -D warnings
+cargo fmt --manifest-path extras/workers/Cargo.toml --check
+
+for feature in page worker; do
+    cargo clippy --manifest-path extras/workers/Cargo.toml --target wasm32-unknown-unknown \
+        --no-default-features --features "$feature" -- -D warnings
+done
+
+RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals' \
+    cargo clippy -Zbuild-std=std,panic_abort --manifest-path extras/workers/Cargo.toml \
+    --target wasm32-unknown-unknown --no-default-features --features shared -- -D warnings

@@ -18,16 +18,9 @@ pub enum WorkerCause {
     Crashed,
     Protocol,
     UnknownOperation(String),
-    /// The browser couldn't prepare a transfer buffer or post the message.
     Transport,
-    Version {
-        expected: u32,
-        actual: u32,
-    },
-    Build {
-        expected: String,
-        actual: String,
-    },
+    Version { expected: u32, actual: u32 },
+    Build { expected: String, actual: String },
     InvalidSetup(crate::AktorSetupError),
 }
 

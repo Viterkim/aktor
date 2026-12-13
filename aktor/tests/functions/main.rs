@@ -1,6 +1,5 @@
 #![cfg(feature = "macros")]
 
-use aktor::message::Reply;
 use aktor::*;
 
 mod calls;
@@ -43,8 +42,6 @@ fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorStarted<Aktor<S>
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async move || state),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     })
 }
 
@@ -57,9 +54,8 @@ async fn startup_context() {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: AktorStart::Try(async || Err::<(), _>(((), String::from("failed to open")))),
                 end: (),
-                capacity,
-                hooks: AktorHooks::NONE,
-            },
+            }
+            .capacity(capacity),
             grace: AktorGrace {
                 duration: core::time::Duration::from_secs(1),
                 process: AktorProcess::KeepRunning,

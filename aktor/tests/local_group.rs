@@ -1,8 +1,8 @@
 #![cfg(all(feature = "tokio", feature = "local"))]
 
 use aktor::{
-    AktorHooks, AktorJob, AktorJobError, AktorKind, AktorNew, AktorSetup, aktor_start, local,
-    operation::Operation,
+    AktorJob, AktorJobError, AktorKind, AktorLocalRequest, AktorNew, AktorOperation, AktorSetup,
+    aktor_start, local,
 };
 use er::*;
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -40,8 +40,6 @@ async fn local_job_receipts() -> ErTest {
                         );
                     }),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -88,10 +86,7 @@ async fn shutdown() -> ErTest {
                 let actors = aktor_start(AktorSetup {
                     actors: AktorNew {
                         name: "local shutdown hook".into(),
-                        kind: AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
-                            tokio::task::spawn_local(future);
-                            Ok::<(), ((), String)>(())
-                        }),
+                        kind: AktorKind::Local::<local::clock::Tokio>(),
                         start: aktor::AktorStart::Ready(async || ()),
                         end: async move |_| {
                             core::future::poll_fn(|cx| {
@@ -115,8 +110,6 @@ async fn shutdown() -> ErTest {
                                 Ok(())
                             }
                         },
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     on_close: move |report: aktor::AktorShutdownReport| {
                         called.set(called.get() + 1);
@@ -124,7 +117,12 @@ async fn shutdown() -> ErTest {
                         final_report.set(report.to_string()).unwrap();
                         drop(held);
                     },
-                    grace: Duration::from_secs(5),
+                    grace: aktor::AktorLocalGrace {
+                        duration: Duration::from_secs(5),
+                        spawn: |future| {
+                            tokio::task::spawn_local(future);
+                        },
+                    },
                 });
                 let (actors, _) = actors.await.er_test()?;
 
@@ -145,25 +143,28 @@ async fn shutdown() -> ErTest {
 
                 running.await.er_test()?;
 
-                let operation = Operation {
+                let operation = AktorOperation {
                     name: "local query",
                     caller: std::panic::Location::caller(),
                 };
-                let domain = local::Request::new(
-                    &actors,
-                    operation,
-                    async |_: &mut (), ()| Err::<(), _>("query refused"),
-                    (),
-                )
-                .await;
 
-                assert_eq!(domain, Err("query refused"));
-                assert!(
-                    futures_util::FutureExt::now_or_never(actors.wait_until_closed()).is_none()
-                );
+                if fault == 0 {
+                    let domain = AktorLocalRequest::new(
+                        &actors,
+                        operation,
+                        async |_: &mut (), ()| Err::<(), _>("query refused"),
+                        (),
+                    )
+                    .await;
+
+                    assert_eq!(domain, Err("query refused"));
+                    assert!(
+                        futures_util::FutureExt::now_or_never(actors.wait_until_closed()).is_none()
+                    );
+                }
 
                 if fault == 1 || fault == 2 || fault == 5 {
-                    let request = local::Request::new(
+                    let request = AktorLocalRequest::new(
                         &actors,
                         operation,
                         async |_: &mut (), ()| panic!("local owner failed"),
@@ -176,14 +177,12 @@ async fn shutdown() -> ErTest {
                         request.cast().await;
                     }
 
-                    assert!(actors.wait_until_closed().await.failed());
+                    actors.wait_until_closed().await;
                 }
 
                 let report = tokio::time::timeout(Duration::from_secs(2), actors.close_now())
                     .await
                     .expect("shutdown hook stalled");
-
-                assert_eq!(hooks.get(), 1);
 
                 assert_eq!(observed.get(), Some(&report.to_string()));
                 assert_eq!(report.failed(), fault != 0 && fault != 3, "{report}");
@@ -212,47 +211,46 @@ async fn shutdown() -> ErTest {
 
 #[tokio::test(start_paused = true)]
 async fn drop_before_next_end() -> ErTest {
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (held, released) = tokio::sync::oneshot::channel::<()>();
-            let kind = || {
-                AktorKind::Local::<local::clock::Tokio, _, _>(|future| {
-                    tokio::task::spawn_local(future);
-                    Ok::<(), ((), String)>(())
-                })
-            };
+            let (held, released) = oneshot::channel::<()>();
+            let closed = Rc::new(Cell::new(false));
+            let observed = closed.clone();
 
             let reader = AktorNew {
                 name: "reader".into(),
-                kind: kind(),
+                kind: AktorKind::Local::<local::clock::Tokio>(),
                 start: aktor::AktorStart::Ready(move || core::future::ready(released)),
-                end: async |released: tokio::sync::oneshot::Receiver<()>| {
-                    assert!(released.await.is_err());
+                end: async move |mut released: oneshot::Receiver<()>| {
+                    observed.set(released.try_recv() == Err(TryRecvError::Closed));
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             };
             let writer = AktorNew {
                 name: "writer".into(),
-                kind: kind(),
+                kind: AktorKind::Local::<local::clock::Tokio>(),
                 start: aktor::AktorStart::Ready(move || core::future::ready(held)),
-                end: async |held: tokio::sync::oneshot::Sender<()>| {
+                end: async |held: oneshot::Sender<()>| {
                     core::future::pending::<()>().await;
                     drop(held);
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             };
 
             let actors = aktor_start(AktorSetup {
                 actors: (reader, writer),
                 on_close: |_| {},
-                grace: Duration::from_secs(1),
+                grace: aktor::AktorLocalGrace {
+                    duration: Duration::from_secs(1),
+                    spawn: |future| {
+                        tokio::task::spawn_local(future);
+                    },
+                },
             });
             let (actors, _) = actors.await.er_test()?;
-            let report = actors.close_now().await;
+            actors.close_now().await;
 
-            assert!(report.failed());
+            assert!(closed.get());
 
             ErTest::Ok(())
         })

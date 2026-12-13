@@ -1,5 +1,5 @@
 #[cfg(not(test))]
-use aktor::{AktorHooks, AktorKind, AktorNew, AktorStuck};
+use aktor::{AktorKind, AktorNew, AktorStuck};
 use aktor::{AktorSetup, aktor, aktor_start};
 use er::*;
 use rusqlite::Connection;
@@ -48,23 +48,22 @@ async fn main() -> ErMain {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Try(async || open()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
-        on_close: |_| {},
+        on_close: |report| eprintln!("{report}"),
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
+            process: aktor::AktorProcess::End,
         },
     });
     let (started, _) = started.await.er(())?;
 
-    let app = App {
-        database: started.clone(),
-    };
+    let app = App { database: started };
+    let added = app.add_user("Katten".into()).await;
+    if let Ok(name) = &added {
+        println!("{name}");
+    }
 
-    println!("{}", app.add_user("Katten".into()).await.er(())?);
-    started.close_now().await.into_result().er(())?;
+    app.database.close_with(added).await;
 
     Ok(())
 }

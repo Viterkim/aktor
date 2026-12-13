@@ -22,7 +22,7 @@ pub async fn serve<S: 'static, Role: 'static>(
     handle: Handle<S, Role>,
     registry: Arc<Service<S>>,
     latest: Latest,
-    options: ServerOptions,
+    options: Limits,
     output_limit: usize,
     mut stopping: watch::Receiver<bool>,
 ) -> ErResult<(), ServeLatestErr> {
@@ -64,7 +64,7 @@ pub async fn serve<S: 'static, Role: 'static>(
     let service = registry.clone();
     let (sender, mut results) = Session::session(
         &handle,
-        Operation {
+        AktorOperation {
             name: registered.name(),
             caller: std::panic::Location::caller(),
         },
@@ -145,12 +145,12 @@ pub async fn serve<S: 'static, Role: 'static>(
                 let answer = tokio::select! {
                     biased;
                     output = results.forward() => match output {
-                        Some(Ok((revision, output))) => Ok(Message::LatestAnswer { revision, output: service::answer(output, &errors).map(Into::into) }),
+                        Some(Ok((revision, output))) => Message::LatestAnswer { revision, output: service::answer(output, &errors).map(Into::into) },
                         None => {
                             reply(&mut writer, Message::LatestClosed, output_limit, &options).await?;
                             return ErOk::<_, ServeLatestErr>(None);
                         },
-                        Some(Err(error)) => Err(error),
+                        Some(Err(error)) => Message::Reject(WireFailure::closed(error, Rejection::ActorClosed)),
                     },
                     changed = acknowledgements.changed(), if listening => {
                         if changed.is_err() {
@@ -158,22 +158,14 @@ pub async fn serve<S: 'static, Role: 'static>(
                             continue;
                         }
 
-                        Ok(Message::LatestSeen { revision: *acknowledgements.borrow_and_update() })
-                    }
-                };
-
-                let closed = answer.is_err();
-                let answer = match answer {
-                    Ok(answer) => answer,
-                    Err(error) => {
-                        Message::Reject(WireFailure::closed(error, Rejection::ActorClosed))
+                        Message::LatestSeen { revision: *acknowledgements.borrow_and_update() }
                     }
                 };
 
                 let (bytes, failure) = answer::encode(answer, output_limit, &errors)
                     .er((Cause::Codec, "encode latest answer"))?;
                 let receipt = failure.as_ref().and_then(WireFailure::receipt);
-                if closed && let Some(id) = receipt {
+                if let Some(id) = receipt {
                     let _ = offered.set(id);
                 }
                 let bytes = bytes.compress(compress);
@@ -181,7 +173,7 @@ pub async fn serve<S: 'static, Role: 'static>(
                 wire::write_reply(&mut writer, &bytes, options.io_timeout)
                     .await
                     .er_with(|err| (err.cause, "send latest answer"))?;
-                if closed {
+                if failure.is_some() {
                     return Ok(receipt);
                 }
             }
@@ -234,7 +226,7 @@ async fn reply<W: tokio::io::AsyncWrite + Unpin>(
     stream: &mut W,
     message: Message<'_>,
     limit: usize,
-    options: &ServerOptions,
+    options: &Limits,
 ) -> ErResult<(), ServeLatestErr> {
     let bytes = wire::Frame::encode(message, limit).er((Cause::Codec, "encode latest reply"))?;
 

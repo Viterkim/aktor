@@ -1,4 +1,3 @@
-// Only native and bevy owners call the impls methods, other builds construct Failure directly.
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod impls;
 
@@ -14,7 +13,6 @@ pub struct Failure {
     pub later: Vec<Payload>,
 }
 
-// The catch site isn't where the actor panicked.
 pub fn panic_tree(payload: &Payload) -> ErTree<PanicErr> {
     let (panic, later) = first_panic(payload);
 

@@ -2,6 +2,8 @@ mod impls;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+pub use crate::stopping::stop_budget;
 pub(crate) use impls::dedicated::DedicatedJoinError;
 
 use crate::message::Message;

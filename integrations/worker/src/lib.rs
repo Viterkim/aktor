@@ -3,20 +3,21 @@ fn worker_setup<C: aktor::AktorWorkerContract>(
     name: &str,
     program: &str,
     config: C::Config,
-    options: aktor::worker::Options,
+    options: aktor::AktorWorkerOptions,
 ) -> aktor::AktorWorkerNew<C> {
     aktor::AktorWorkerNew {
         name: name.into(),
-        kind: aktor::AktorKind::BrowserWebWorker::<C>(program, aktor::AktorStuck::Kill),
+        program: program.into(),
+        stuck: aktor::AktorStuck::Kill,
         config,
         options,
     }
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn options() -> aktor::worker::Options {
-    aktor::worker::Options {
-        capacity: 32,
+fn options() -> aktor::AktorWorkerOptions {
+    aktor::AktorWorkerOptions {
+        max_outstanding_calls: 32,
         max_outstanding_bytes: 4 * 1024 * 1024,
     }
 }
@@ -30,13 +31,13 @@ mod panic;
 pub mod preferences;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod remote;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
 mod setup;
 
 #[cfg(test)]
 mod tests {
     use super::preferences::{StorageError, read::read, write::write};
-    use aktor::{AktorHooks, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
+    use aktor::{AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
     use er::*;
     use rusqlite::Connection;
     use std::time::Duration;
@@ -71,8 +72,6 @@ mod tests {
 
                     Ok(())
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 2,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {
@@ -104,7 +103,6 @@ mod wrong_role {
         type Config = ();
         type Ready = ();
         type StartError = ();
-        type EndError = ();
     }
 
     #[aktor(role = Database)]

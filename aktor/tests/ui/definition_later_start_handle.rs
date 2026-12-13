@@ -17,16 +17,12 @@ fn actors() -> impl AktorDefinition<
                 0_u32
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         AktorNew {
             name: "counter".into(),
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::Ready(async || 0_u32),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
     )
 }

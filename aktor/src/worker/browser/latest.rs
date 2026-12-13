@@ -1,5 +1,6 @@
 use super::*;
 use crate::latest::{SendLatest, Session, WorkerSession};
+pub use crate::setup::runner::AktorLatestResults;
 use core::{
     future::poll_fn,
     ops::AsyncFnOnce,
@@ -8,10 +9,10 @@ use core::{
 };
 use futures_util::Stream;
 
-pub struct LatestSender<I> {
+pub struct AktorWorkerLatestSender<I> {
     input: Rc<dyn Input<I>>,
 }
-impl<I> Clone for LatestSender<I> {
+impl<I> Clone for AktorWorkerLatestSender<I> {
     fn clone(&self) -> Self {
         self.input.clone_sender();
         Self {
@@ -19,26 +20,21 @@ impl<I> Clone for LatestSender<I> {
         }
     }
 }
-impl<I> Drop for LatestSender<I> {
+impl<I> Drop for AktorWorkerLatestSender<I> {
     fn drop(&mut self) {
         self.input.close_sender();
     }
 }
-impl<I> SendLatest<I> for LatestSender<I> {
+impl<I> SendLatest<I> for AktorWorkerLatestSender<I> {
     fn send(&self, input: I) {
         self.input.send(input);
     }
 }
 
-pub struct LatestResults<O>(Results<O>);
-
-enum Results<O> {
-    Worker {
-        stopped: bool,
-        dead: crate::turn::DeadCall,
-        output: Rc<dyn Output<O>>,
-    },
-    Runner(Pin<Box<dyn Stream<Item = O>>>),
+pub struct WorkerResults<O> {
+    stopped: bool,
+    dead: crate::turn::DeadCall,
+    output: Rc<dyn Output<O>>,
 }
 
 enum SessionOutput<O> {
@@ -47,21 +43,10 @@ enum SessionOutput<O> {
     Lost,
 }
 
-pub fn runner_results<O>(stream: Pin<Box<dyn Stream<Item = O>>>) -> LatestResults<O> {
-    LatestResults(Results::Runner(stream))
-}
-
-impl<O> LatestResults<O> {
+impl<O> WorkerResults<O> {
     pub async fn next(&mut self) -> Option<O> {
-        match &mut self.0 {
-            Results::Worker {
-                output, stopped, ..
-            } => {
-                let mut dead = crate::turn::DeadCall::default();
-                poll_fn(|cx| Self::poll_value(&**output, stopped, cx, &mut dead)).await
-            }
-            Results::Runner(stream) => poll_fn(|cx| stream.as_mut().poll_next(cx)).await,
-        }
+        let mut dead = crate::turn::DeadCall::default();
+        poll_fn(|cx| Self::poll_value(&*self.output, &mut self.stopped, cx, &mut dead)).await
     }
 
     fn poll_value(
@@ -87,11 +72,6 @@ impl<O> LatestResults<O> {
                 lost(dead, cx)
             }
             Poll::Pending if inner.runner && dead.runner_closed(cx, &inner.group) => {
-                if output.sender_closed() {
-                    output.close_receiver();
-                    return Poll::Ready(None);
-                }
-
                 *stopped = true;
                 lost(dead, cx)
             }
@@ -99,25 +79,17 @@ impl<O> LatestResults<O> {
         }
     }
 }
-impl<O> Stream for LatestResults<O> {
+impl<O> Stream for WorkerResults<O> {
     type Item = O;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.get_mut().0 {
-            Results::Worker {
-                output,
-                stopped,
-                dead,
-            } => Self::poll_value(&**output, stopped, cx, dead),
-            Results::Runner(stream) => stream.as_mut().poll_next(cx),
-        }
+        let this = self.get_mut();
+        Self::poll_value(&*this.output, &mut this.stopped, cx, &mut this.dead)
     }
 }
-impl<O> Drop for LatestResults<O> {
+impl<O> Drop for WorkerResults<O> {
     fn drop(&mut self) {
-        if let Results::Worker { output, .. } = &self.0 {
-            output.close_receiver();
-        }
+        self.output.close_receiver();
     }
 }
 
@@ -128,7 +100,6 @@ trait Input<I> {
 }
 trait Output<O> {
     fn poll(&self, cx: &mut Context<'_>) -> Poll<SessionOutput<O>>;
-    fn sender_closed(&self) -> bool;
     fn close_receiver(&self);
     fn inner(&self) -> &Inner;
 }
@@ -138,7 +109,7 @@ pub(super) struct EncodeLatestErr {
 }
 pub(super) trait Service {
     fn operation(&self) -> &'static str;
-    fn take(&self) -> ErResult<Option<Vec<u8>>, EncodeLatestErr>;
+    fn take(&self) -> ErResult<Vec<u8>, EncodeLatestErr>;
     fn answer(
         &self,
         output: Result<Payload<'static>, WireFailure>,
@@ -148,7 +119,7 @@ pub(super) trait Service {
 
 struct Shared<I, O> {
     inner: Rc<Inner>,
-    operation: Operation,
+    operation: AktorOperation,
     slot: RefCell<Slot<I, O>>,
     this: Weak<Self>,
     wake_callback: Rc<dyn Fn() -> bool>,
@@ -157,14 +128,12 @@ struct Shared<I, O> {
 }
 
 struct Slot<I, O> {
-    revision: u64,
     pending: Option<I>,
     output: Option<O>,
-    running: Option<u64>,
-    scheduled: Option<u64>,
+    in_flight: bool,
     senders: usize,
-    receiver: bool,
-    failed: Option<WireFailure>,
+    discard_output: bool,
+    failed: bool,
     wake: Option<Waker>,
 }
 
@@ -173,12 +142,7 @@ impl<I: 'static, O: 'static> Shared<I, O> {
         {
             let slot = self.slot.borrow();
 
-            if slot.scheduled.is_some()
-                || slot.running.is_some()
-                || !slot.receiver
-                || slot.pending.is_none()
-                || slot.failed.is_some()
-            {
+            if slot.in_flight || slot.pending.is_none() || slot.failed || self.inner.failed.get() {
                 return;
             }
         }
@@ -195,7 +159,7 @@ impl<I: 'static, O: 'static> Shared<I, O> {
             return;
         };
 
-        self.slot.borrow_mut().scheduled = Some(id);
+        self.slot.borrow_mut().in_flight = true;
         self.inner.outstanding.borrow_mut().insert(
             id,
             Work {
@@ -203,8 +167,7 @@ impl<I: 'static, O: 'static> Shared<I, O> {
                 answer: None,
                 input: None,
                 service: Some(Box::new(ServiceCall(this))),
-                _count: None,
-                _bytes: None,
+                _permits: None,
             },
         );
 
@@ -227,28 +190,18 @@ impl<I: 'static, O: 'static> Service for ServiceCall<I, O> {
         self.0.operation.name
     }
 
-    fn take(&self) -> ErResult<Option<Vec<u8>>, EncodeLatestErr> {
-        let input = {
-            let mut slot = self.0.slot.borrow_mut();
+    fn take(&self) -> ErResult<Vec<u8>, EncodeLatestErr> {
+        let input = self
+            .0
+            .slot
+            .borrow_mut()
+            .pending
+            .take()
+            .er(|_| WorkerCause::Protocol)?;
 
-            slot.scheduled = None;
-
-            if !slot.receiver {
-                return Ok(None);
-            }
-
-            let Some(input) = slot.pending.take() else {
-                return Ok(None);
-            };
-
-            slot.running = Some(slot.revision);
-            input
-        };
-
-        let bytes = crate::worker::wire::codec((self.0.encoder)(&input), || EncodeLatestErr {
+        crate::worker::wire::codec((self.0.encoder)(&input), || EncodeLatestErr {
             cause: WorkerCause::Codec,
-        })?;
-        Ok(Some(bytes))
+        })
     }
 
     fn answer(
@@ -257,44 +210,48 @@ impl<I: 'static, O: 'static> Service for ServiceCall<I, O> {
         record: &dyn Fn(WireFailure) -> WireFailure,
     ) -> Option<WireFailure> {
         let output = output.and_then(|bytes| {
-            {
-                let slot = self.0.slot.borrow();
-                if !slot.receiver || slot.running != Some(slot.revision) {
-                    return Ok(None);
-                }
+            let slot = self.0.slot.borrow();
+            if slot.discard_output || slot.pending.is_some() {
+                return Ok(None);
             }
 
-            Ok(Some((self.0.decoder)(&bytes)?))
+            drop(slot);
+            (self.0.decoder)(&bytes).map(Some)
         });
-        let output = match output {
-            Ok(value) => Ok(value),
-            Err(error) => Err(record(error)),
-        };
-        let (discarded, pending) = {
-            let mut slot = self.0.slot.borrow_mut();
-            let revision = slot.running.take();
 
-            match output {
-                Ok(Some(output)) if slot.receiver && revision == Some(slot.revision) => {
-                    (slot.output.replace(output), None)
-                }
-                Ok(output) => (output, None),
-                Err(error) => {
-                    slot.failed = Some(error);
-                    slot.scheduled = None;
-                    (None, slot.pending.take())
-                }
+        let mut slot = self.0.slot.borrow_mut();
+        slot.in_flight = false;
+
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                slot.failed = true;
+                let pending = slot.pending.take();
+
+                drop(slot);
+                let error = record(error);
+                self.0.wake();
+                drop(pending);
+                return Some(error);
             }
         };
 
-        drop(discarded);
-        drop(pending);
+        // A user codec can send again or drop the results while decoding.
+        if slot.pending.is_some() {
+            drop(slot);
+            self.0.schedule();
+            return None;
+        }
+        if slot.discard_output {
+            drop(slot);
+            return None;
+        }
 
-        let failure = self.0.slot.borrow().failed.clone();
-
-        self.0.schedule();
+        let discarded = core::mem::replace(&mut slot.output, output);
+        drop(slot);
         self.0.wake();
-        failure
+        drop(discarded);
+        None
     }
 }
 
@@ -303,17 +260,16 @@ impl<I: 'static, O: 'static> Input<I> for Shared<I, O> {
         let (pending, unread) = {
             let mut slot = self.slot.borrow_mut();
 
-            if !slot.receiver || slot.failed.is_some() || self.inner.closed.get() {
+            if slot.failed || self.inner.closed.get() {
                 return;
             }
 
-            slot.revision = slot.revision.wrapping_add(1);
             (slot.pending.replace(input), slot.output.take())
         };
 
+        self.schedule();
         drop(pending);
         drop(unread);
-        self.schedule();
     }
 
     fn clone_sender(&self) {
@@ -333,24 +289,22 @@ impl<I, O> Output<O> for Shared<I, O> {
         let replacement = cx.waker().clone();
         let mut slot = self.slot.borrow_mut();
 
-        if !slot.receiver {
-            return Poll::Ready(SessionOutput::Closed);
+        if slot.failed {
+            return Poll::Ready(SessionOutput::Lost);
         }
 
-        if slot.failed.is_none()
-            && let Some(output) = slot.output.take()
-        {
+        if let Some(output) = slot.output.take() {
             return Poll::Ready(SessionOutput::Value(output));
         }
 
-        let failed = slot.failed.take().is_some() || self.inner.recorded_failure().is_some();
-        let finished = self.inner.finished.borrow().is_some();
-        let drained = slot.scheduled.is_none() && slot.running.is_none() && slot.pending.is_none();
+        let in_flight = slot.in_flight || slot.pending.is_some();
 
-        if failed || finished || (slot.senders == 0 && drained) {
-            slot.receiver = false;
-            let lost = slot.senders > 0 && (failed || (finished && self.inner.runner));
-            return Poll::Ready(if lost {
+        if slot.senders == 0 && !in_flight {
+            return Poll::Ready(SessionOutput::Closed);
+        }
+
+        if let Some(result) = &*self.inner.finished.borrow() {
+            return Poll::Ready(if in_flight || self.inner.runner || result.is_err() {
                 SessionOutput::Lost
             } else {
                 SessionOutput::Closed
@@ -364,10 +318,6 @@ impl<I, O> Output<O> for Shared<I, O> {
         Poll::Pending
     }
 
-    fn sender_closed(&self) -> bool {
-        self.slot.borrow().senders == 0
-    }
-
     fn inner(&self) -> &Inner {
         &self.inner
     }
@@ -375,31 +325,25 @@ impl<I, O> Output<O> for Shared<I, O> {
     fn close_receiver(&self) {
         let mut slot = self.slot.borrow_mut();
 
-        slot.receiver = false;
+        slot.discard_output = true;
 
-        let pending = slot.pending.take();
         let output = slot.output.take();
         let wake = slot.wake.take();
-        let scheduled = slot.scheduled.take();
 
         drop(slot);
-        if let Some(id) = scheduled {
-            self.inner.cancel_queued(id);
-        }
-        drop(pending);
         drop(output);
         drop(wake);
     }
 }
 impl<S, I: 'static, O: 'static, Role, W: AktorWorkerContract<State = S, Role = Role>, C>
-    Session<S, I, O, Role, C> for &Worker<W>
+    Session<S, I, O, Role, C> for &AktorWorker<W>
 where
     C: Codec<I> + Codec<O>,
 {
-    type Sender = LatestSender<I>;
-    type Results = LatestResults<O>;
+    type Sender = AktorWorkerLatestSender<I>;
+    type Results = AktorLatestResults<O>;
 
-    fn session<F>(self, operation: Operation, _function: F) -> (Self::Sender, Self::Results)
+    fn session<F>(self, operation: AktorOperation, _function: F) -> (Self::Sender, Self::Results)
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
     {
@@ -408,14 +352,14 @@ where
 }
 
 impl<S, I: 'static, O: 'static, Role, W: AktorWorkerContract<State = S, Role = Role>, C>
-    WorkerSession<S, I, O, Role, C> for &Worker<W>
+    WorkerSession<S, I, O, Role, C> for &AktorWorker<W>
 where
     C: Codec<I> + Codec<O>,
 {
-    type Sender = LatestSender<I>;
-    type Results = LatestResults<O>;
+    type Sender = AktorWorkerLatestSender<I>;
+    type Results = AktorLatestResults<O>;
 
-    fn open_session(self, operation: Operation) -> (Self::Sender, Self::Results) {
+    fn open_session(self, operation: AktorOperation) -> (Self::Sender, Self::Results) {
         let shared = Rc::new_cyclic(|this: &Weak<Shared<I, O>>| Shared {
             inner: self.inner.clone(),
             operation,
@@ -433,34 +377,33 @@ where
                 }
             }),
             slot: RefCell::new(Slot {
-                revision: 0,
                 pending: None,
                 output: None,
-                running: None,
-                scheduled: None,
+                in_flight: false,
                 senders: 1,
-                receiver: true,
-                failed: None,
+                discard_output: false,
+                failed: false,
                 wake: None,
             }),
         });
 
         self.inner.register_session(&shared.wake_callback);
         (
-            LatestSender {
+            AktorWorkerLatestSender {
                 input: shared.clone(),
             },
-            LatestResults(Results::Worker {
+            WorkerResults {
                 output: shared,
                 stopped: false,
                 dead: Default::default(),
-            }),
+            }
+            .into(),
         )
     }
 }
 
 impl<S, I, O, Lease, Role, W: AktorWorkerContract<State = S, Role = Role>, C>
-    crate::latest::TypedSession<S, I, O, Lease, Role, C> for &Worker<W>
+    crate::latest::TypedSession<S, I, O, Lease, Role, C> for &AktorWorker<W>
 where
     Self: crate::latest::Session<S, I, O, Role, C>,
 {
@@ -469,7 +412,7 @@ where
 
     fn session<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         _: fn(Lease, I) -> Fut,
     ) -> (Self::Sender<Fut>, Self::Results)

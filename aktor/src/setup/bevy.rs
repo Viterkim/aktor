@@ -2,14 +2,14 @@ use super::*;
 use crate::local;
 use crate::setup::arguments::CallStart;
 use crate::setup::arguments::LocalStart;
-use kind::BevyLocal;
+use kind::{BevyLocal, BevyTask};
 #[cfg(target_family = "wasm")]
 use local::clock::Browser as Clock;
 #[cfg(not(target_family = "wasm"))]
 use local::clock::Std as Clock;
 
 impl<'pool, S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorNew<S, AktorStart<Start, Args>, BevyLocal<'pool>, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, BevyLocal<'pool>, End, (EM, E), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<BevyLocal<'pool> as crate::setup::AktorMode>::Each<S>>,
@@ -25,13 +25,13 @@ where
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
     type Error = E;
-    type Handles = local::Handle<S, (), Clock>;
+    type Handles = local::AktorLocal<S, (), Clock>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 impl<'pool, S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorNew<S, AktorStart<Start, Args>, BevyLocal<'pool>, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, BevyLocal<'pool>, End, (EM, E), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<BevyLocal<'pool> as crate::setup::AktorMode>::Each<S>>,
@@ -41,39 +41,7 @@ where
     E: Send + 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::AktorGroup,
-    ) -> ErResult<(), AktorStartReason> {
-        begin(group)
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,
@@ -117,14 +85,10 @@ where
 }
 
 impl<'pool, S, Args: 'static + Send, Start, Fut, End, EM: 'static, E, X, Before, After> Member
-    for AktorNew<S, AktorStart<Start, Args>, kind::BevyTask<'pool>, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, BevyTask<'pool>, End, (EM, E), Before, After>
 where
-    Before: crate::setup::closures::EachHook<
-            <kind::BevyTask<'pool> as crate::setup::AktorMode>::Each<S>,
-        >,
-    After: crate::setup::closures::EachHook<
-            <kind::BevyTask<'pool> as crate::setup::AktorMode>::Each<S>,
-        >,
+    Before: crate::setup::closures::EachHook<<BevyTask<'pool> as crate::setup::AktorMode>::Each<S>>,
+    After: crate::setup::closures::EachHook<<BevyTask<'pool> as crate::setup::AktorMode>::Each<S>>,
     S: Send + 'static,
     Start: CallStart<Args, Future = Fut> + Send + 'static,
     Fut: Future<Output = Result<S, X>> + Send + 'static,
@@ -144,14 +108,10 @@ where
 }
 
 impl<'pool, S, Args: 'static + Send, Start, Fut, End, EM: 'static, E, X, Before, After> Launch
-    for AktorNew<S, AktorStart<Start, Args>, kind::BevyTask<'pool>, End, (EM, E), Before, After>
+    for AktorConfigured<S, AktorStart<Start, Args>, BevyTask<'pool>, End, (EM, E), Before, After>
 where
-    Before: crate::setup::closures::EachHook<
-            <kind::BevyTask<'pool> as crate::setup::AktorMode>::Each<S>,
-        >,
-    After: crate::setup::closures::EachHook<
-            <kind::BevyTask<'pool> as crate::setup::AktorMode>::Each<S>,
-        >,
+    Before: crate::setup::closures::EachHook<<BevyTask<'pool> as crate::setup::AktorMode>::Each<S>>,
+    After: crate::setup::closures::EachHook<<BevyTask<'pool> as crate::setup::AktorMode>::Each<S>>,
     S: Send + 'static,
     Start: CallStart<Args, Future = Fut> + Send + 'static,
     Fut: Future<Output = Result<S, X>> + Send + 'static,
@@ -159,39 +119,7 @@ where
     E: Send + 'static,
     End: crate::setup::closures::AktorSendEnd<S, EM>,
 {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        crate::setup::impls::validate_fields(&self.name, self.capacity, &self.hooks.intervals)
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        &self.name
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
-
-    fn begin(
-        &self,
-        _: GroupCreation,
-        group: &mut crate::AktorGroup,
-    ) -> ErResult<(), AktorStartReason> {
-        begin(group)
-    }
+    actor_fields!();
 
     fn closed(
         _: GroupCreation,
@@ -233,7 +161,6 @@ where
                 executor
                     .spawn(async move {
                         future.run().await;
-                        // The group may have reached its deadline.
                         let _ = send.send(());
                     })
                     .detach();
@@ -253,12 +180,3 @@ where
 const CLOCK: crate::serve::Clock = crate::serve::Clock::Std;
 #[cfg(target_family = "wasm")]
 const CLOCK: crate::serve::Clock = crate::serve::Clock::Browser;
-
-fn begin(group: &mut crate::AktorGroup) -> ErResult<(), AktorStartReason> {
-    #[cfg(not(target_family = "wasm"))]
-    let started = group.start_standard();
-    #[cfg(target_family = "wasm")]
-    let started = group.start();
-
-    started.er_with(|error| error.start_reason())
-}

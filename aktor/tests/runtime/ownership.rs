@@ -161,16 +161,15 @@ mod native {
 async fn local_app(
     executor: &tokio::task::LocalSet,
     state: std::rc::Rc<std::cell::Cell<u32>>,
-) -> AktorStarted<local::Handle<std::rc::Rc<std::cell::Cell<u32>>, (), local::clock::Tokio>> {
+) -> AktorStarted<AktorLocal<std::rc::Rc<std::cell::Cell<u32>>, (), local::clock::Tokio>> {
     aktor_start(AktorSetup {
         actors: AktorNew {
             name: "local".into(),
             kind: AktorKind::TokioLocal { executor },
             start: AktorStart::Ready(async move || state),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
-        },
+        }
+        .capacity(1),
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
@@ -287,24 +286,42 @@ async fn cross_core_consumed() -> ErTest {
     use local_values::count;
     use std::{cell::Cell, rc::Rc};
 
-    for extract in 0..2 {
-        let (handle, owner) = cross_core::channel::<Rc<Cell<u32>>>(1).unwrap();
-        let state = Rc::new(Cell::new(0));
-        let mut running = Box::pin(owner.run_with(async || Ok(state.clone()), async |_| Ok(())));
-        let mut request = count(&handle).into_future();
-        assert!(poll(&mut request).is_pending());
-        assert!(poll(&mut running).is_pending());
-        (&mut request).await.er_test()?;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for extract in 0..2 {
+                let state = Rc::new(Cell::new(0));
+                let owned = state.clone();
+                let (app, _) = aktor_start(AktorSetup {
+                    actors: AktorNew {
+                        name: "counter".into(),
+                        kind: AktorKind::EmbassyCrossCore,
+                        start: AktorStart::Ready(async move || owned),
+                        end: (),
+                    },
+                    grace: AktorLocalGrace {
+                        duration: Duration::from_secs(1),
+                        spawn: |future| {
+                            tokio::task::spawn_local(future);
+                        },
+                    },
+                    on_close: |_| {},
+                })
+                .await
+                .er_test()?;
 
-        let panic = match extract {
-            0 => panics(async { drop(request.send().await.unwrap()) }).await,
-            _ => panics(request.cast()).await,
-        };
-        assert!(panic);
-        assert_eq!(state.get(), 1);
-        handle.shutdown();
-        running.await.er_test()?;
-    }
+                let mut request = count(&app).into_future();
+                (&mut request).await.er_test()?;
 
-    Ok(())
+                let panic = match extract {
+                    0 => panics(request.send()).await,
+                    _ => panics(request.cast()).await,
+                };
+                assert!(panic);
+                assert_eq!(state.get(), 1);
+                app.close_now().await;
+            }
+
+            ErTest::Ok(())
+        })
+        .await
 }

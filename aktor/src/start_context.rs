@@ -13,6 +13,7 @@ pub enum Observer {
 
 pub struct AktorStartContext<G: AktorSetupGroup> {
     pub group: G,
+    pub caller: &'static core::panic::Location<'static>,
     pub prerequisites: Vec<ActorId>,
 }
 
@@ -20,7 +21,7 @@ pub trait StartScope {
     fn begin_start(&self, permit: GroupCreation);
     fn commit_start(&mut self) -> bool;
     fn abandon_start(&self, permit: GroupCreation);
-    fn accept_failure(&self, report: crate::AktorShutdownReport) -> crate::AktorShutdownReport;
+    fn accept_failure(&self) -> crate::AktorShutdownReport;
 }
 
 #[derive(Clone)]

@@ -33,19 +33,7 @@ fn closed_runtime() -> ErTest {
         AktorJob::FinishBeforeEnd,
     );
     received.recv_timeout(Duration::from_secs(2)).er_test()?;
-    let control = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .er_test()?;
-    let (observed, runtime_id) = tokio::sync::oneshot::channel();
-    control.spawn(async move {
-        observed
-            .send(tokio::runtime::Handle::current().id())
-            .unwrap()
-    });
-    assert_eq!(
-        control.block_on(runtime_id).er_test()?,
-        control.handle().id()
-    );
+
     assert!(!executor::block_on(started.close_now()).failed());
 
     Ok(())
@@ -104,8 +92,6 @@ fn application_error() -> ErTest {
                     };
                     Err::<(), _>(((), error.to_string()))
                 },
-                capacity: 1,
-                hooks: AktorHooks::NONE,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {

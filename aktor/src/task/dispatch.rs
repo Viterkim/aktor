@@ -17,7 +17,7 @@ impl<S: Send + 'static, I, O: 'static, Role> ReadCall<S, I, O, Role> for &AktorT
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -34,7 +34,7 @@ impl<S: Send + 'static, I, O: 'static, Role> WriteCall<S, I, O, Role> for &Aktor
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -55,7 +55,7 @@ impl<S: Send + 'static, I, Role> ReadOpaque<S, I, Role> for &AktorTask<S, Role> 
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -76,7 +76,7 @@ impl<S: Send + 'static, I, Role> WriteOpaque<S, I, Role> for &AktorTask<S, Role>
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,

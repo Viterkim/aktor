@@ -81,15 +81,13 @@ pub async fn sqlite_version(database: &Connection) -> rusqlite::Result<String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let started = aktor_start(AktorSetup {
+    let (app, _) = aktor_start(AktorSetup {
         actors: (
             AktorNew {
                 name: "counter".into(),
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: AktorStart::Ready(async || Counter(0)),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             aktor::AktorRole {
                 role: Main,
@@ -98,8 +96,6 @@ async fn main() -> ErMain {
                     kind: AktorKind::TokioThread(AktorStuck::Kill),
                     start: AktorStart::Ready(async || Counter(6)),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
             },
             AktorNew {
@@ -107,27 +103,29 @@ async fn main() -> ErMain {
                 kind: AktorKind::TokioThread(AktorStuck::Kill),
                 start: AktorStart::Try(async || open()),
                 end: close,
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
         ),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
+        on_close: |report| eprintln!("{report}"),
+        grace: AktorGrace {
             duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
+            process: AktorProcess::End,
         },
+    })
+    .await
+    .er(())?;
+
+    let signal_app = app.clone();
+    tokio::spawn(async move {
+        signal_app.close_with(tokio::signal::ctrl_c().await);
     });
-    let (started, _) = started.await.er(())?;
 
-    let (counter, main, database) = (&started.0, &started.1, &started.2);
+    counters(&app.0).await;
+    roles(&app.1).await;
 
-    counters(counter).await;
-    roles(main).await;
+    let result = sqlite_version(&app.2)
+        .await
+        .map(|version| println!("sqlite {version}"));
 
-    let version = sqlite_version(database).await.er(())?;
-    println!("sqlite {version}");
-
-    started.close_now().await.into_result().er(())?;
-
+    app.close_with(result).await;
     Ok(())
 }

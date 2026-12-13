@@ -24,7 +24,7 @@ impl AktorRetryOptions {
 }
 
 impl<I, O, C> Request<I, O, C> {
-    pub(crate) fn new(inner: Arc<Inner>, operation: Operation, input: I) -> Self {
+    pub(crate) fn new(inner: Arc<Inner>, operation: AktorOperation, input: I) -> Self {
         let timeout = inner.options.timeout;
 
         Self {

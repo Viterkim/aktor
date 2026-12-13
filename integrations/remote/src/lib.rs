@@ -2,8 +2,6 @@ use aktor::{AktorData, aktor};
 #[cfg(test)]
 use er::*;
 
-pub const WIRE_REVISION: &str = "power-v2";
-
 pub struct PowerRemote;
 
 pub struct PowerManager {

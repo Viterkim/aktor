@@ -34,8 +34,6 @@ async fn stopping() -> ErTest {
                             }
                         }
                     },
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -52,9 +50,9 @@ async fn stopping() -> ErTest {
             let request = call(&actors, async |_| panic!("rejected operation ran"));
             let wait = Duration::from_millis(10);
             let pending = match mode {
-                0 => tokio::time::timeout(wait, request).await.is_err(),
-                1 => tokio::time::timeout(wait, request.send()).await.is_err(),
-                2 => tokio::time::timeout(wait, request.cast()).await.is_err(),
+                0 => poll(request).is_pending(),
+                1 => poll(request.send()).is_pending(),
+                2 => poll(request.cast()).is_pending(),
                 _ => matches!(request.timeout(wait).await, Err(AktorTimeoutError { .. })),
             };
             assert!(pending);
@@ -107,8 +105,6 @@ async fn local_stopping() -> ErTest {
                                     Ok(())
                                 }
                             },
-                            hooks: AktorHooks::NONE,
-                            capacity: 32,
                         },
                         on_close: |_| {},
                         grace: aktor::AktorGrace {
@@ -121,9 +117,9 @@ async fn local_stopping() -> ErTest {
                     let stopping = actors.close_now();
                     entering.notified().await;
 
-                    let request = local::Request::new(
+                    let request = AktorLocalRequest::new(
                         &actors,
-                        aktor::operation::Operation {
+                        aktor::AktorOperation {
                             name: "rejected",
                             caller: std::panic::Location::caller(),
                         },
@@ -133,9 +129,9 @@ async fn local_stopping() -> ErTest {
 
                     let wait = Duration::from_millis(10);
                     let pending = match mode {
-                        0 => tokio::time::timeout(wait, request).await.is_err(),
-                        1 => tokio::time::timeout(wait, request.send()).await.is_err(),
-                        2 => tokio::time::timeout(wait, request.cast()).await.is_err(),
+                        0 => poll(request).is_pending(),
+                        1 => poll(request.send()).is_pending(),
+                        2 => poll(request.cast()).is_pending(),
                         _ => matches!(request.timeout(wait).await, Err(AktorTimeoutError { .. })),
                     };
                     assert!(pending);
@@ -183,8 +179,6 @@ async fn local_dead_wait() -> ErTest {
                             },
                             start: aktor::AktorStart::Ready(async || ()),
                             end: move |()| ending.set(true),
-                            hooks: AktorHooks::NONE,
-                            capacity: 1,
                         },
                         AktorNew {
                             name: "dependency".into(),
@@ -193,8 +187,6 @@ async fn local_dead_wait() -> ErTest {
                             },
                             start: aktor::AktorStart::Ready(async || ()),
                             end: move |()| going.notify_one(),
-                            hooks: AktorHooks::NONE,
-                            capacity: 1,
                         },
                     ),
                     on_close: |_| {},
@@ -206,13 +198,13 @@ async fn local_dead_wait() -> ErTest {
                 .await
                 .er_test()?;
 
-                let operation = aktor::operation::Operation {
+                let operation = aktor::AktorOperation {
                     name: "dead wait",
                     caller: std::panic::Location::caller(),
                 };
                 let dependency = app.1.clone();
                 let dead = async move {
-                    local::Request::new(&dependency, operation, async |_: &mut (), ()| {}, ())
+                    AktorLocalRequest::new(&dependency, operation, async |_: &mut (), ()| {}, ())
                         .await;
                 };
                 let release = Arc::new(Notify::new());
@@ -229,7 +221,7 @@ async fn local_dead_wait() -> ErTest {
                     drop(job);
                     None
                 } else {
-                    let call = local::Request::new(
+                    let call = AktorLocalRequest::new(
                         &app.0,
                         operation,
                         async move |_: &mut (), ()| {
@@ -322,7 +314,6 @@ fn stays_pending(future: impl core::future::Future) {
             .is_pending()
     );
     drop(waker);
-    // Shutdown already joined the owner. A timer or a remaining producer would own the waker.
     assert_eq!(Arc::strong_count(&owner), 1);
 }
 
@@ -358,12 +349,12 @@ async fn closed() -> ErTest {
 async fn reply() -> ErTest {
     let (actor, app) = thread_actor(3, 1).await;
     let release = hold(&actor).await;
-    let first: message::Reply<Result<usize, String>> = call(&actor, async |s| Ok(*s)).send().await;
+    let first: AktorReply<Result<usize, String>> = call(&actor, async |s| Ok(*s)).send().await;
 
     let mut request = call(&actor, async |s| *s + 1);
     assert!(poll(&mut request).is_pending());
     release.send(()).er_test()?;
-    let reply: message::Reply<usize> = request.send().await;
+    let reply: AktorReply<usize> = request.send().await;
 
     assert_eq!(tokio::spawn(first).await.er_test()?, Ok(3));
     assert_eq!(tokio::spawn(reply).await.er_test()?, 4);
@@ -438,8 +429,6 @@ async fn stranded_turn() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Leave),
                 start: AktorStart::Ready(async || 0),
                 end: move |state| ended.send(state).unwrap(),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             support::thread_actor((), 1),
         ),
@@ -534,8 +523,6 @@ async fn dependent_ends_first() -> ErTest {
                 kind: AktorKind::TokioThread(AktorStuck::Leave),
                 start: AktorStart::Ready(async || ()),
                 end: move |_| before_db.try_recv().unwrap(),
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
             AktorNew {
                 name: "writer".into(),
@@ -546,8 +533,6 @@ async fn dependent_ends_first() -> ErTest {
                     save.await.unwrap();
                     writer_done.send(()).unwrap();
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 1,
             },
         ),
         on_close: |_| {},

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{AktorTimeout, message::consumed};
+use crate::{AktorTimeout, message::consumed, request::PushRequest};
 use core::{
     future::Future,
     ops::AsyncFnOnce,
@@ -43,7 +43,7 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static> Job<S> for Call<S, I, O> 
         &'a mut self,
         state: &'a mut S,
         hooks: &'a mut CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
             let Some((input, body)) = self.pending.take() else {
@@ -112,10 +112,10 @@ impl<O> Answer<O> {
     }
 }
 
-impl<'a, S, I, O, Role> Request<'a, S, I, O, Role> {
+impl<'a, S, I, O, Role> AktorCrossCoreRequest<'a, S, I, O, Role> {
     pub fn new<Member>(
-        handle: &'a Handle<S, Role, Member>,
-        operation: Operation,
+        handle: &'a AktorCrossCore<S, Role, Member>,
+        operation: AktorOperation,
         body: Box<dyn Body<S, I, O> + Send>,
         input: I,
     ) -> Self {
@@ -133,7 +133,9 @@ impl<'a, S, I, O, Role> Request<'a, S, I, O, Role> {
         }
     }
 }
-impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Request<'a, S, I, O, Role> {
+impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role>
+    AktorCrossCoreRequest<'a, S, I, O, Role>
+{
     fn prepare_reply(&mut self) {
         if self.reply.is_some() {
             return;
@@ -145,7 +147,7 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Request<'a, S, 
             result: Mutex::new(RefCell::new(AnswerState::Waiting(None))),
         });
         call.answer = Some(answer.clone());
-        self.reply = Some(Reply {
+        self.reply = Some(AktorCrossCoreReply {
             answer,
             closed: None,
             taken: false,
@@ -186,15 +188,14 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Request<'a, S, 
             if !queue.open {
                 return (Poll::Ready(false), None);
             }
-            if queue.ordinary.len() == self.inner.capacity {
+
+            if !queue.ordinary.admit(false, || Message {
+                operation: self.operation,
+                job: self.pending.take().unwrap_or_else(|| consumed()),
+            }) {
                 return (Poll::Pending, None);
             }
 
-            let job = self.pending.take().unwrap_or_else(|| consumed());
-            queue.ordinary.push_back(Message {
-                operation: self.operation,
-                job,
-            });
             (Poll::Ready(true), queue.owner.take())
         });
 
@@ -210,11 +211,50 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role> Request<'a, S, 
         RequestSend(Some(self))
     }
 
+    pub fn push(mut self) -> AktorCrossCoreReply<O> {
+        if self.reply.is_some() {
+            consumed();
+        }
+
+        self.prepare_reply();
+        let reply = self.reply.take().unwrap_or_else(|| consumed());
+        let message = Message {
+            operation: self.operation,
+            job: self.pending.take().unwrap_or_else(|| consumed()),
+        };
+
+        match self.inner.commit_push(message) {
+            Ok(Some(wake)) => self.inner.status.wake_one(wake),
+            Ok(None) => {}
+            Err(_message) => {
+                let refused = self
+                    .inner
+                    .status
+                    .state
+                    .lock(|state| state.borrow().refused.clone());
+                reply.answer.finish(Err(refused));
+            }
+        }
+
+        reply
+    }
+
     pub fn timeout(self, duration: Duration) -> AktorTimeout<Self> {
         clock_timeout(self, duration)
     }
 }
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future for Request<'_, S, I, O, Role> {
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> PushRequest
+    for AktorCrossCoreRequest<'_, S, I, O, Role>
+{
+    type Reply = AktorCrossCoreReply<O>;
+
+    fn push(self) -> Self::Reply {
+        self.push()
+    }
+}
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future
+    for AktorCrossCoreRequest<'_, S, I, O, Role>
+{
     type Output = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -226,19 +266,22 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future for Request<
         Pin::new(this.reply.as_mut().unwrap_or_else(|| consumed())).poll(cx)
     }
 }
-impl<'a, S: 'static, I: Send + 'static, Role> Request<'a, S, I, (), Role> {
+impl<'a, S: 'static, I: Send + 'static, Role> AktorCrossCoreRequest<'a, S, I, (), Role> {
     pub fn cast(self) -> RequestCast<'a, S, I, Role> {
         RequestCast(Some(self))
     }
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct RequestSend<'a, S, I, O, Role = ()>(Option<Request<'a, S, I, O, Role>>);
+pub struct RequestSend<'a, S, I, O, Role = ()>(Option<AktorCrossCoreRequest<'a, S, I, O, Role>>);
 impl<S, I, O, Role> Unpin for RequestSend<'_, S, I, O, Role> {}
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future
     for RequestSend<'_, S, I, O, Role>
 {
-    type Output = Result<Reply<O>, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
+    type Output = Result<
+        AktorCrossCoreReply<O>,
+        (crate::delivery::AktorDeliveryError, alloc::string::String),
+    >;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -261,7 +304,7 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct RequestCast<'a, S, I, Role = ()>(Option<Request<'a, S, I, (), Role>>);
+pub struct RequestCast<'a, S, I, Role = ()>(Option<AktorCrossCoreRequest<'a, S, I, (), Role>>);
 impl<S, I, Role> Unpin for RequestCast<'_, S, I, Role> {}
 impl<S: 'static, I: Send + 'static, Role> Future for RequestCast<'_, S, I, Role> {
     type Output = Result<(), (crate::delivery::AktorDeliveryError, alloc::string::String)>;
@@ -280,7 +323,7 @@ impl<S: 'static, I: Send + 'static, Role> Future for RequestCast<'_, S, I, Role>
     }
 }
 
-impl<O> Reply<O> {
+impl<O> AktorCrossCoreReply<O> {
     pub fn try_take(
         &mut self,
     ) -> Option<Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>> {
@@ -322,7 +365,7 @@ impl<O> Reply<O> {
         clock_timeout(self, duration)
     }
 }
-impl<O> Future for Reply<O> {
+impl<O> Future for AktorCrossCoreReply<O> {
     type Output = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -343,7 +386,7 @@ impl<O> Future for Reply<O> {
         }
     }
 }
-impl<O> Drop for Reply<O> {
+impl<O> Drop for AktorCrossCoreReply<O> {
     fn drop(&mut self) {
         let previous = self
             .answer
@@ -395,7 +438,7 @@ mod tests {
         }
 
         let (actor, _owner) = channel::<()>(1).unwrap();
-        let mut reply = Reply {
+        let mut reply = AktorCrossCoreReply {
             answer: Arc::new(Answer {
                 status: actor.inner.status.clone(),
                 result: Mutex::new(RefCell::new(AnswerState::Waiting(None))),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::message::consumed;
+use crate::{message::consumed, request::PushRequest};
 use core::{
     future::poll_fn,
     ops::AsyncFnOnce,
@@ -19,10 +19,10 @@ where
     }
 }
 
-impl<'a, S: 'static, O: 'static, Role, Clock> Request<'a, S, O, Role, Clock> {
+impl<'a, S: 'static, O: 'static, Role, Clock> AktorLocalRequest<'a, S, O, Role, Clock> {
     pub fn new<F, I, Member>(
-        handle: &'a Handle<S, Role, Clock, Member>,
-        operation: Operation,
+        handle: &'a AktorLocal<S, Role, Clock, Member>,
+        operation: AktorOperation,
         function: F,
         input: I,
     ) -> Self
@@ -62,6 +62,37 @@ impl<'a, S: 'static, O: 'static, Role, Clock> Request<'a, S, O, Role, Clock> {
         RequestSend(Some(self))
     }
 
+    pub fn push(mut self) -> AktorLocalReply<O, Clock> {
+        if self.reply.is_some() {
+            consumed();
+        }
+
+        self.prepare_reply();
+        let reply = self.reply.take().unwrap_or_else(|| consumed());
+
+        if self.inner.jobs.is_open() {
+            let piled_up = self.inner.queue.borrow_mut().push(Message {
+                operation: self.operation,
+                job: self.call.take().unwrap_or_else(|| consumed()),
+            });
+
+            if let Some(waiting) = piled_up
+                && let Some(stuck) = self.inner.pushed(waiting)
+            {
+                let failure = er_new!(crate::AktorPhase::Runner, stuck);
+                let delivery = self.inner.jobs.completion.record_cause(failure);
+                self.inner.lost(Some(delivery.0));
+                self.inner.close();
+            } else {
+                self.inner.wake_owner();
+            }
+        } else {
+            reply.answer.settle(AnswerState::Lost);
+        }
+
+        reply
+    }
+
     fn prepare_reply(&mut self) {
         if self.reply.is_some() {
             return;
@@ -73,14 +104,14 @@ impl<'a, S: 'static, O: 'static, Role, Clock> Request<'a, S, O, Role, Clock> {
             result: RefCell::new(AnswerState::Waiting(None)),
         });
         call.set_answer(answer.clone());
-        self.reply = Some(Reply {
+        self.reply = Some(AktorLocalReply {
             clock: PhantomData,
             answer,
             dead: Default::default(),
         });
     }
 
-    fn poll_admit(&mut self, context: &mut Context<'_>) -> Poll<bool> {
+    fn poll_admit(&mut self, context: &mut Context<'_>, interval: bool) -> Poll<bool> {
         if self
             .reply
             .as_ref()
@@ -94,7 +125,7 @@ impl<'a, S: 'static, O: 'static, Role, Clock> Request<'a, S, O, Role, Clock> {
         }
 
         if self.space.is_none() {
-            let admitted = self.try_admit();
+            let admitted = self.try_admit(interval);
             if admitted.is_ready() {
                 return admitted;
             }
@@ -103,20 +134,24 @@ impl<'a, S: 'static, O: 'static, Role, Clock> Request<'a, S, O, Role, Clock> {
         self.space
             .get_or_insert_with(|| self.inner.space.listen())
             .register(context);
-        self.try_admit()
+        self.try_admit(interval)
     }
 
-    fn try_admit(&mut self) -> Poll<bool> {
+    fn try_admit(&mut self, interval: bool) -> Poll<bool> {
         if !self.inner.jobs.is_open() {
             self.space = None;
+            self.call.take();
             return Poll::Ready(false);
         }
 
-        if self.inner.enqueue(|| Message {
+        let admitted = self.inner.queue.borrow_mut().admit(interval, || Message {
             operation: self.operation,
             job: self.call.take().unwrap_or_else(|| consumed()),
-        }) {
+        });
+
+        if admitted {
             self.submitted = true;
+            self.inner.wake_owner();
             self.space = None;
             Poll::Ready(true)
         } else {
@@ -124,14 +159,38 @@ impl<'a, S: 'static, O: 'static, Role, Clock> Request<'a, S, O, Role, Clock> {
         }
     }
 }
-impl<S: 'static, O: 'static, Role, Clock> Future for Request<'_, S, O, Role, Clock> {
+impl<S> Inner<S> {
+    fn pushed(&self, waiting: usize) -> Option<crate::report::Stuck> {
+        let group = self.jobs.completion.group.borrow();
+        let (_, _, group) = group.as_ref()?;
+
+        self.queue.borrow_mut().watch.pushed(
+            waiting,
+            group.grace(),
+            #[cfg(all(
+                not(feature = "embassy"),
+                not(aktor_shared_group),
+                any(not(feature = "std"), target_family = "wasm")
+            ))]
+            group,
+        )
+    }
+}
+impl<S: 'static, O: 'static, Role, Clock> PushRequest for AktorLocalRequest<'_, S, O, Role, Clock> {
+    type Reply = AktorLocalReply<O, Clock>;
+
+    fn push(self) -> Self::Reply {
+        self.push()
+    }
+}
+impl<S: 'static, O: 'static, Role, Clock> Future for AktorLocalRequest<'_, S, O, Role, Clock> {
     type Output = O;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
 
         this.prepare_reply();
-        if !ready!(this.poll_admit(context)) {
+        if !ready!(this.poll_admit(context, false)) {
             return this.inner.jobs.completion.lost(&mut this.dead, context);
         }
         let output = Pin::new(this.reply.as_mut().unwrap_or_else(|| consumed())).poll(context);
@@ -143,10 +202,10 @@ impl<S: 'static, O: 'static, Role, Clock> Future for Request<'_, S, O, Role, Clo
         output
     }
 }
-impl<'a, S: 'static, Role, Clock> Request<'a, S, (), Role, Clock> {
+impl<'a, S: 'static, Role, Clock> AktorLocalRequest<'a, S, (), Role, Clock> {
     pub(crate) async fn run_interval(mut self) -> bool {
         self.prepare_reply();
-        if !poll_fn(|cx| self.poll_admit(cx)).await {
+        if !poll_fn(|cx| self.poll_admit(cx, true)).await {
             return false;
         }
 
@@ -160,19 +219,21 @@ impl<'a, S: 'static, Role, Clock> Request<'a, S, (), Role, Clock> {
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct RequestSend<'a, S, O, Role = (), Clock = ()>(Option<Request<'a, S, O, Role, Clock>>);
+pub struct RequestSend<'a, S, O, Role = (), Clock = ()>(
+    Option<AktorLocalRequest<'a, S, O, Role, Clock>>,
+);
 impl<S, O, Role, Clock> Unpin for RequestSend<'_, S, O, Role, Clock> {}
 impl<S: 'static, O: 'static, Role, Clock> Future for RequestSend<'_, S, O, Role, Clock> {
-    type Output = Reply<O, Clock>;
+    type Output = AktorLocalReply<O, Clock>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Reply<O, Clock>> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<AktorLocalReply<O, Clock>> {
         let this = self.get_mut();
         let Some(request) = &mut this.0 else {
             consumed();
         };
 
         request.prepare_reply();
-        if !ready!(request.poll_admit(context)) {
+        if !ready!(request.poll_admit(context, false)) {
             return request
                 .inner
                 .jobs
@@ -188,7 +249,9 @@ impl<S: 'static, O: 'static, Role, Clock> Future for RequestSend<'_, S, O, Role,
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct RequestCast<'a, S, Role = (), Clock = ()>(Option<Request<'a, S, (), Role, Clock>>);
+pub struct RequestCast<'a, S, Role = (), Clock = ()>(
+    Option<AktorLocalRequest<'a, S, (), Role, Clock>>,
+);
 impl<S, Role, Clock> Unpin for RequestCast<'_, S, Role, Clock> {}
 impl<S: 'static, Role, Clock> Future for RequestCast<'_, S, Role, Clock> {
     type Output = ();
@@ -196,7 +259,7 @@ impl<S: 'static, Role, Clock> Future for RequestCast<'_, S, Role, Clock> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let request = &mut self.get_mut().0;
         let pending = request.as_mut().unwrap_or_else(|| consumed());
-        if !ready!(pending.poll_admit(context)) {
+        if !ready!(pending.poll_admit(context, false)) {
             return pending
                 .inner
                 .jobs
@@ -288,7 +351,7 @@ where
         &'s mut self,
         state: &'s mut S,
         hooks: &'s mut hooks::CallHooks<S>,
-        operation: Operation,
+        operation: AktorOperation,
     ) -> LocalFuture<'s, ()> {
         Box::pin(async move {
             if let Some((function, input)) = self.function.take() {
@@ -312,8 +375,7 @@ impl<F, I, O> Drop for Call<F, I, O> {
     }
 }
 
-impl<O, Clock> Reply<O, Clock> {
-    /// The answer if it's already here. A lost one never comes, like a native reply.
+impl<O, Clock> AktorLocalReply<O, Clock> {
     pub fn try_take(&mut self) -> Option<O> {
         self.answer.try_take()
     }
@@ -331,7 +393,7 @@ impl<O, Clock> Reply<O, Clock> {
         Clock::timeout(self, duration)
     }
 }
-impl<O, Clock> Future for Reply<O, Clock> {
+impl<O, Clock> Future for AktorLocalReply<O, Clock> {
     type Output = O;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<O> {
@@ -347,7 +409,7 @@ impl<O, Clock> Future for Reply<O, Clock> {
         }
     }
 }
-impl<O, Clock> Drop for Reply<O, Clock> {
+impl<O, Clock> Drop for AktorLocalReply<O, Clock> {
     fn drop(&mut self) {
         let previous = self.answer.result.replace(AnswerState::Abandoned);
         drop(previous);

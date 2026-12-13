@@ -1,7 +1,8 @@
 use crate::{
     AktorCleanupError, AktorCleanupFailure, AktorExecution, AktorKillSwitch, AktorStuck,
     OwnerOutcome,
-    operation::{Operation, hooks::CallHooks},
+    operation::{AktorOperation, hooks::CallHooks},
+    owner_tasks::JobOwner,
     queue::{HandleInner, Mailbox},
 };
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -26,7 +27,7 @@ pub(crate) use run::serve;
 pub trait Mail<S>: Sized {
     type State;
 
-    fn operation(&self) -> Operation;
+    fn operation(&self) -> AktorOperation;
 
     fn run<'a>(
         &'a mut self,
@@ -36,11 +37,9 @@ pub trait Mail<S>: Sized {
 }
 
 pub(crate) struct Serve<S, M, Start, End, Ready> {
-    pub name: String,
-    pub kind: AktorExecution,
-    pub kill: AktorKillSwitch,
     pub mailbox: Mailbox<M>,
     pub handle: Weak<HandleInner<M>>,
+    pub job_owner: Arc<JobOwner>,
     pub force: watch::Receiver<bool>,
     pub start: Start,
     pub end: End,
@@ -81,9 +80,7 @@ pub(crate) struct Report {
     admission: Arc<crate::queue::Admission>,
     served: Option<mpsc::UnboundedSender<Served>>,
     first_failure: Option<crate::Delivery>,
-    kill: AktorKillSwitch,
-    name: String,
-    kind: AktorExecution,
+    owner: Arc<JobOwner>,
     outcome: OwnerOutcome,
     panic: Option<Box<dyn Any + Send>>,
     cut: bool,

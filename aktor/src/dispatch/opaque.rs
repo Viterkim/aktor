@@ -9,17 +9,16 @@ impl<'a, S: 'static, I: Send + 'static, Role> ReadOpaque<S, I, Role> for &'a Han
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
+        _: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = factory;
         Queued::read(self, operation, function, input)
     }
 }
@@ -33,17 +32,16 @@ impl<'a, S: 'static, I: Send + 'static, Role> WriteOpaque<S, I, Role> for &'a Ha
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
+        _: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = factory;
         Queued::write(self, operation, function, input)
     }
 }
@@ -56,8 +54,8 @@ impl<S: 'static, I, Role> ReadOpaque<S, I, Role> for &S {
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
-        function: F,
+        _: AktorOperation,
+        _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
@@ -66,7 +64,6 @@ impl<S: 'static, I, Role> ReadOpaque<S, I, Role> for &S {
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = (operation, function);
         Direct::new(factory(self, input))
     }
 }
@@ -79,8 +76,8 @@ impl<S: 'static, I, Role> ReadOpaque<S, I, Role> for &mut S {
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
-        function: F,
+        _: AktorOperation,
+        _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
@@ -89,7 +86,6 @@ impl<S: 'static, I, Role> ReadOpaque<S, I, Role> for &mut S {
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = (operation, function);
         Direct::new(factory(self, input))
     }
 }
@@ -102,8 +98,8 @@ impl<S: 'static, I, Role> WriteOpaque<S, I, Role> for &mut S {
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
-        function: F,
+        _: AktorOperation,
+        _: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
     ) -> Self::Output<Fut>
@@ -112,7 +108,6 @@ impl<S: 'static, I, Role> WriteOpaque<S, I, Role> for &mut S {
         O: 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        let _ = (operation, function);
         Direct::new(factory(self, input))
     }
 }
@@ -125,7 +120,7 @@ pub trait ReadOpaque<S: 'static, I, Role = (), Mode = ()>: ReadState<S, Role, Mo
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,
@@ -144,7 +139,7 @@ pub trait WriteOpaque<S: 'static, I, Role = (), Mode = ()>: WriteState<S, Role, 
 
     fn dispatch<F, Fut, O>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         factory: fn(Self::Lease, I) -> Fut,

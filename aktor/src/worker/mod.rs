@@ -9,20 +9,20 @@ mod registry;
 mod wire;
 
 #[cfg(all(
-    feature = "wasm_browser_worker_server",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub use browser::{AktorReady, AktorServe, serve_setup};
-#[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",
     target_os = "unknown"
 ))]
 pub use browser::{
-    LatestResults, LatestSender, Worker, WorkerReply, WorkerRequest, WorkerRequestCast,
-    WorkerRequestSend,
+    AktorLatestResults, AktorWorker, AktorWorkerLatestSender, AktorWorkerReply, AktorWorkerRequest,
+    WorkerRequestCast, WorkerRequestSend,
 };
+#[cfg(all(
+    feature = "wasm_browser_worker_server",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+pub use browser::{AktorServe, AktorServeWithHooks, serve_setup};
 #[doc(hidden)]
 pub use inventory;
 pub use registry::Operations;
@@ -45,9 +45,9 @@ use er::*;
 pub const VERSION: u32 = 0;
 
 #[derive(Debug, Clone, aktor_macros::AktorData)]
-pub struct Options {
+pub struct AktorWorkerOptions {
     /// Ordinary calls waiting for replies, including the running call.
-    pub capacity: usize,
+    pub max_outstanding_calls: usize,
     /// Soft byte budget for admitted calls. Oversized calls use the whole budget.
     /// Waiting inputs and latest sessions are outside it.
     pub max_outstanding_bytes: usize,
@@ -89,7 +89,7 @@ enum Incoming<P = Vec<u8>> {
         deadline_ns: u128,
     },
     Initialize {
-        options: Options,
+        options: AktorWorkerOptions,
         config: P,
     },
     Closing,

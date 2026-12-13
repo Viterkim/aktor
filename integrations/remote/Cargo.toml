@@ -16,6 +16,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 er.workspace = true
+rustix = { version = "1.1", features = ["process"] }
+tempfile = "3"
 
 [lints]
 workspace = true

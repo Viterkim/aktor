@@ -1,12 +1,12 @@
 use super::*;
 
-impl<T, I, R, L> Call<T, I, R, L> {
+impl<T, I, R, L> AktorCall<T, I, R, L> {
     #[doc(hidden)]
     pub fn new(
         target: T,
         input: I,
-        operation: Operation,
-        request: fn(T, I, Operation) -> R,
+        operation: AktorOperation,
+        request: fn(T, I, AktorOperation) -> R,
         factory: L,
     ) -> Self {
         Self {
@@ -18,7 +18,6 @@ impl<T, I, R, L> Call<T, I, R, L> {
         }
     }
 
-    /// Send this input, then keep updating the session.
     // Naming Sender and Results as generics makes unmarked functions show Factory's error message.
     pub fn latest<Sender, Results>(self) -> (Sender, Results)
     where
@@ -32,6 +31,16 @@ impl<T, I, R, L> Call<T, I, R, L> {
 
     pub(super) fn into_request(self) -> R {
         (self.request)(self.target, self.input, self.operation)
+    }
+
+    /// Queue the call immediately, even past capacity. Calls run in push order however you await the replies.
+    /// For input that changes every frame you can use [`.latest()`](Self::latest).
+    pub fn push<Reply>(self) -> Reply
+    where
+        R: IntoFuture,
+        R::IntoFuture: PushRequest<Reply = Reply>,
+    {
+        self.into_future().push()
     }
 
     /// Wait for queue admission and keep the reply for later.
@@ -64,7 +73,7 @@ impl<T, I, R, L> Call<T, I, R, L> {
         Retried::new(self, options)
     }
 }
-impl<T, I, R: IntoFuture, L> IntoFuture for Call<T, I, R, L> {
+impl<T, I, R: IntoFuture, L> IntoFuture for AktorCall<T, I, R, L> {
     type Output = R::Output;
     type IntoFuture = R::IntoFuture;
 

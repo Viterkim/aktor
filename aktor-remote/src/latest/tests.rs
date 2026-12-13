@@ -18,7 +18,7 @@ fn discard_input() {
         let session = shared.clone();
 
         inputs.send(PendingInput(Box::new(move || {
-            assert!(session.slot.try_lock().is_ok())
+            assert!(session.slot.try_lock().is_some())
         })));
 
         if fail {
@@ -37,7 +37,7 @@ fn discard_input() {
 struct DecoderErr(#[er(fmt_skip)] Arc<Shared<(), ()>>);
 impl Drop for DecoderErr {
     fn drop(&mut self) {
-        assert!(self.0.slot.try_lock().is_ok());
+        assert!(self.0.slot.try_lock().is_some());
     }
 }
 

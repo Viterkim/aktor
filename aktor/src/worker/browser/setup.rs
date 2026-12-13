@@ -1,52 +1,31 @@
 use super::*;
-use crate::setup::closures::{AktorCleanupCallbackUnit, AktorCleanupSyncUnit, AktorNoCleanup};
 use crate::{
-    AktorHooks, AktorWorkerContract,
+    AktorHooks, AktorJobOutput, AktorReady, AktorStart, AktorWorkerContract,
     local::hooks::CallHooks,
-    setup::{closures::AktorEndCall, kind::BrowserWebWorker},
+    setup::{OpenedInit, ReadyInit, closures::AktorEndCall, kind::BrowserWebWorker},
+    stopping::{LocalStop, WORKER},
 };
-use core::ops::AsyncFnOnce;
 use server::{ServerSetup, WorkerInterval, respond, scope};
 use wasm_bindgen::JsCast;
 
 /// The setup that a worker runs. Pass `serve_setup` a function that builds it from the app's config.
-pub struct AktorServe<C: AktorWorkerContract, Init, End = (), Before = (), After = ()> {
+pub struct AktorServe<Init, End = ()> {
     pub start: Init,
     /// Return `()` when cleanup always succeeds. A failed cleanup sends its full report to the page.
     pub end: End,
-    pub hooks: AktorHooks<C::State, BrowserWebWorker<C>, Before, After>,
 }
-
-/// Return the state to serve and the value to send to the page from the same initializer.
-pub struct AktorReady<S, P> {
-    pub state: S,
-    pub ready: P,
-}
-
-type CallbackFailure<E> = (E, ErTree<WorkerError>);
-
-fn callback_failure<E>(failure: impl Into<(E, String)>, cause: WorkerCause) -> CallbackFailure<E> {
-    let (data, report) = failure.into();
-    (data, WorkerError::new(cause).er_save("report", report))
-}
-
-trait Receipt<C: AktorWorkerContract, Mode> {
-    fn receipt(self) -> AktorReady<C::State, C::Ready>;
-}
-pub struct UnitReceipt;
-impl<C: AktorWorkerContract<Ready = ()>> Receipt<C, UnitReceipt> for C::State {
-    fn receipt(self) -> AktorReady<C::State, ()> {
-        AktorReady {
-            state: self,
-            ready: (),
-        }
+impl<Init, End> AktorServe<Init, End> {
+    pub fn hooks<C: AktorWorkerContract, Before, After>(
+        self,
+        hooks: AktorHooks<C::State, BrowserWebWorker<C>, Before, After>,
+    ) -> AktorServeWithHooks<C, Init, End, Before, After> {
+        AktorServeWithHooks { setup: self, hooks }
     }
 }
-pub struct Payload;
-impl<C: AktorWorkerContract> Receipt<C, Payload> for AktorReady<C::State, C::Ready> {
-    fn receipt(self) -> Self {
-        self
-    }
+
+pub struct AktorServeWithHooks<C: AktorWorkerContract, Init, End, Before = (), After = ()> {
+    setup: AktorServe<Init, End>,
+    hooks: AktorHooks<C::State, BrowserWebWorker<C>, Before, After>,
 }
 
 struct Initialize {
@@ -67,16 +46,33 @@ async fn configuration<C: AktorWorkerContract>() -> ErResult<(C::Config, ServerS
 {
     let setup_failed = || ConfigureErr::new(WorkerCause::Setup);
     let scope = scope().er(setup_failed)?;
-    let registry = crate::worker::registry::Registry::for_worker::<C>().er(setup_failed)?;
+    let registry = Registry::for_worker::<C>().er(setup_failed)?;
     let build = registry.worker_build::<C>();
 
+    let (options, config) = receive_config(&scope, &build).await?;
+
+    Ok((
+        config,
+        ServerSetup {
+            scope,
+            options,
+            build,
+            registry,
+        },
+    ))
+}
+
+async fn receive_config<Config: AktorData + 'static>(
+    scope: &web_sys::DedicatedWorkerGlobalScope,
+    build: &str,
+) -> ErResult<(AktorWorkerOptions, Config), ConfigureErr> {
     let (sender, config) = oneshot::channel();
-    let sender = Rc::new(RefCell::new(Some(sender)));
+    let mut sender = Some(sender);
     let callback = Closure::new(move |event: MessageEvent| {
-        let Some(sender) = sender.borrow_mut().take() else {
+        let Some(sender) = sender.take() else {
             return;
         };
-        let result: ErResult<(crate::worker::Options, C::Config), ConfigureErr> = (|| {
+        let result: ErResult<(AktorWorkerOptions, Config), ConfigureErr> = (|| {
             let (input, bytes, _) = read_frame(event, Incoming::payload)
                 .er_with(|err| ConfigureErr::new(err.cause()))?;
             match input {
@@ -96,7 +92,6 @@ async fn configuration<C: AktorWorkerContract>() -> ErResult<(C::Config, ServerS
             }
         })();
 
-        // The initializer may have finished before the control message arrived.
         let _ = sender.send(result);
     });
 
@@ -108,25 +103,14 @@ async fn configuration<C: AktorWorkerContract>() -> ErResult<(C::Config, ServerS
     };
 
     respond(
-        &scope,
+        scope,
         Outgoing::Configure {
             version: VERSION,
-            build: build.clone(),
+            build: build.into(),
         },
     )
     .er_with(|err| ConfigureErr::new(err.cause.clone()))?;
-    let configured = config.await.er(|| ConfigureErr::new(WorkerCause::Closed))?;
-    let (options, config) = configured?;
-
-    Ok((
-        config,
-        ServerSetup {
-            scope,
-            options,
-            build,
-            registry,
-        },
-    ))
+    config.await.er(|| ConfigureErr::new(WorkerCause::Closed))?
 }
 
 fn init_not_run(error: WireFailure, release: impl FnOnce()) -> WireFailure {
@@ -171,11 +155,7 @@ pub trait WorkerInit<C: AktorWorkerContract, Signature> {
     fn start(self, setup: ServerSetup) -> impl Future<Output = Result<(), WireFailure>>;
 }
 
-/// Build an [`AktorServe`] from the page's config and serve until cleanup finishes.
-/// Startup and cleanup errors travel back to the page with the contract's error data.
-pub async fn serve_setup<C: AktorWorkerContract>(
-    logic: impl SetupFn<C::Config, Init: WorkerInit<C, impl Sized>>,
-) -> Result<(), String> {
+fn install_panic_hook() {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
@@ -194,6 +174,14 @@ pub async fn serve_setup<C: AktorWorkerContract>(
             previous(panic);
         }));
     });
+}
+
+/// Build an [`AktorServe`] from the page's config and serve until cleanup finishes.
+pub async fn serve_setup<C: AktorWorkerContract>(
+    logic: impl SetupFn<C::Config, Init: WorkerInit<C, impl Sized>>,
+) -> Result<(), String> {
+    install_panic_hook();
+
     let (config, setup) = match configuration::<C>()
         .await
         .er_with(|err| WorkerError::new(err.cause.clone()))
@@ -204,36 +192,59 @@ pub async fn serve_setup<C: AktorWorkerContract>(
         }
     };
 
-    match logic(config).start(setup).await {
+    let stop = Arc::<LocalStop>::default();
+    let serve = async move { logic(config).start(setup).await };
+    let result = WORKER.scope(stop.clone(), serve).await;
+
+    stop.stop_worker();
+
+    for payload in stop.finish() {
+        crate::panic::dispose_secondary(payload);
+    }
+
+    match result {
         Ok(()) => Ok(()),
         Err(failure) => Err(failure.report),
     }
 }
 
-async fn until_shutdown<F: Future>(
+fn listen_for_shutdown(
     scope: &web_sys::DedicatedWorkerGlobalScope,
-    init: F,
-) -> Result<F::Output, WireFailure> {
+) -> (Initialize, oneshot::Receiver<WireFailure>) {
     let (send, stopping) = oneshot::channel();
     let mut send = Some(send);
+    let stop = WORKER.get();
     let callback = Closure::new(move |event: MessageEvent| {
-        let Some(send) = send.take() else { return };
         let failure = match read_frame(event, Incoming::payload) {
-            Ok((Incoming::Shutdown { .. }, _, _)) => WireFailure::new(WorkerCause::Closed),
+            Ok((Incoming::Closing, _, _)) => return stop.stop_worker(),
+            Ok((Incoming::Shutdown { .. }, _, _)) => {
+                stop.stop_worker();
+                WireFailure::new(WorkerCause::Closed)
+            }
             Ok(_) => WireFailure::new(WorkerCause::Protocol),
             Err(error) => {
                 let cause = error.top.cause();
                 WireFailure::from_tree(error.er(|| WorkerError::<()>::new(cause)))
             }
         };
-        // The initializer may have completed while the page was posting shutdown.
+        let Some(send) = send.take() else { return };
+
         let _ = send.send(failure);
     });
     scope.set_onmessage(Some(callback.as_ref().unchecked_ref()));
-    let _listener = Initialize {
+    let listener = Initialize {
         scope: scope.clone(),
         _callback: callback,
     };
+
+    (listener, stopping)
+}
+
+async fn until_shutdown<F: Future>(
+    scope: &web_sys::DedicatedWorkerGlobalScope,
+    init: F,
+) -> Result<F::Output, WireFailure> {
+    let (_listener, stopping) = listen_for_shutdown(scope);
 
     tokio::select! {
         biased;
@@ -248,60 +259,85 @@ async fn until_shutdown<F: Future>(
     }
 }
 
-trait InitializeWorker<T, E, Mode> {
-    async fn initialize(
-        self,
-        scope: &web_sys::DedicatedWorkerGlobalScope,
-    ) -> Result<Result<T, CallbackFailure<E>>, WireFailure>;
+type WorkerStart<C> = Result<
+    AktorReady<<C as AktorWorkerContract>::State, <C as AktorWorkerContract>::Ready>,
+    (<C as AktorWorkerContract>::StartError, String),
+>;
+
+trait InitializeWorker<C: AktorWorkerContract, Mode> {
+    async fn initialize(self) -> WorkerStart<C>;
 }
-impl<F, Fut, E> InitializeWorker<Fut::Output, E, ()> for crate::setup::ReadyInit<F>
+impl<C, F> InitializeWorker<C, ()> for AktorStart<ReadyInit<F>>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future,
+    C: AktorWorkerContract<Ready = ()>,
+    F: AsyncFnOnce() -> C::State,
 {
-    async fn initialize(
-        self,
-        scope: &web_sys::DedicatedWorkerGlobalScope,
-    ) -> Result<Result<Fut::Output, CallbackFailure<E>>, WireFailure> {
-        Ok(Ok(until_shutdown(scope, (self.0)()).await?))
+    async fn initialize(self) -> WorkerStart<C> {
+        let ReadyInit(start) = self.0;
+        let state = start().await;
+        Ok(AktorReady { state, ready: () })
+    }
+}
+impl<C, F> InitializeWorker<C, ()> for OpenedInit<ReadyInit<F>, ()>
+where
+    C: AktorWorkerContract,
+    F: AsyncFnOnce() -> AktorReady<C::State, C::Ready>,
+{
+    async fn initialize(self) -> WorkerStart<C> {
+        let ReadyInit(start) = self.0;
+        Ok(start().await)
     }
 }
 
 pub struct Fallible;
-impl<F, Fut, T, E, X> InitializeWorker<T, E, Fallible> for F
+impl<C, F, X> InitializeWorker<C, Fallible> for AktorStart<F>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T, X>>,
-    X: Into<(E, String)>,
+    C: AktorWorkerContract<Ready = ()>,
+    F: AsyncFnOnce() -> Result<C::State, X>,
+    X: Into<(C::StartError, String)>,
 {
-    async fn initialize(
-        self,
-        scope: &web_sys::DedicatedWorkerGlobalScope,
-    ) -> Result<Result<T, CallbackFailure<E>>, WireFailure> {
-        Ok(match until_shutdown(scope, self()).await? {
-            Ok(output) => Ok(output),
-            Err(error) => Err(callback_failure(error, WorkerCause::Setup)),
-        })
+    async fn initialize(self) -> WorkerStart<C> {
+        let state = (self.0)().await.into_job()?;
+        Ok(AktorReady { state, ready: () })
+    }
+}
+impl<C, F, X> InitializeWorker<C, Fallible> for OpenedInit<F, ()>
+where
+    C: AktorWorkerContract,
+    F: AsyncFnOnce() -> Result<AktorReady<C::State, C::Ready>, X>,
+    X: Into<(C::StartError, String)>,
+{
+    async fn initialize(self) -> WorkerStart<C> {
+        (self.0)().await.into_job()
     }
 }
 
-impl<C, Start, End, Output, EndMode, Before, After, R, M> WorkerInit<C, (EndMode, Output, R, M)>
-    for AktorServe<C, crate::AktorStart<Start>, End, Before, After>
+impl<C, Start, End, Signature> WorkerInit<C, Signature> for AktorServe<Start, End>
 where
     C: AktorWorkerContract,
-    Before: crate::setup::closures::EachHook<dyn FnMut(&mut C::State, Operation)>,
-    After: crate::setup::closures::EachHook<dyn FnMut(&mut C::State, Operation)>,
-    Start: InitializeWorker<Output, C::StartError, M>,
-    Output: Receipt<C, R>,
-    End: WorkerEnd<C, EndMode> + 'static,
+    AktorServeWithHooks<C, Start, End>: WorkerInit<C, Signature>,
+{
+    fn start(self, setup: ServerSetup) -> impl Future<Output = Result<(), WireFailure>> {
+        self.hooks::<C, _, _>(AktorHooks::NONE).start(setup)
+    }
+}
+
+impl<C, Start, End, EndMode, Before, After, M> WorkerInit<C, (EndMode, M)>
+    for AktorServeWithHooks<C, Start, End, Before, After>
+where
+    C: AktorWorkerContract,
+    Before: crate::setup::closures::EachHook<dyn FnMut(&mut C::State, AktorOperation)>,
+    After: crate::setup::closures::EachHook<dyn FnMut(&mut C::State, AktorOperation)>,
+    Start: InitializeWorker<C, M>,
+    End: AktorEndCall<C::State, EndMode> + 'static,
 {
     async fn start(self, setup: ServerSetup) -> Result<(), WireFailure> {
-        let AktorServe { start, end, hooks } = self;
+        let AktorServe { start, end } = self.setup;
         let AktorHooks {
             intervals,
             before_each,
             after_each,
-        } = hooks;
+        } = self.hooks;
 
         if intervals.iter().any(|interval| interval.every.is_zero()) {
             let failure = WireFailure::new(WorkerCause::InvalidSetup(
@@ -312,7 +348,8 @@ where
             }));
         }
 
-        let AktorReady { state, ready } = match start.0.initialize(&setup.scope).await {
+        let initialized = until_shutdown(&setup.scope, start.initialize()).await;
+        let AktorReady { state, ready } = match initialized {
             Err(error) if error.error.cause == WorkerCause::Closed => {
                 drop((end, intervals, before_each, after_each));
                 return match server::setup_retired(&setup.scope) {
@@ -327,9 +364,9 @@ where
                     Outgoing::SetupFailed,
                 ));
             }
-            Ok(Ok(output)) => output.receipt(),
+            Ok(Ok(output)) => output,
             Ok(Err((data, report))) => {
-                let failure = server::lifecycle_error(WireFailure::from_tree(report), &data);
+                let failure = server::start_error(WireFailure::setup(report), &data);
                 return Err(report_start_failure(
                     failure,
                     || drop((data, end, intervals, before_each, after_each)),
@@ -348,17 +385,7 @@ where
         server::serve_logic(
             state,
             payload,
-            async move |state| match end.finish(state).await {
-                Ok(()) => Ok(()),
-                Err((data, report)) => {
-                    let failure = server::EndFailure::post(server::lifecycle_error(
-                        WireFailure::from_tree(report),
-                        &data,
-                    ));
-                    drop(data);
-                    Err(failure)
-                }
-            },
+            end,
             setup,
             CallHooks {
                 before_each: before_each.boxed(),
@@ -374,57 +401,5 @@ where
                 .collect(),
         )
         .await
-    }
-}
-
-trait WorkerEnd<C: AktorWorkerContract, Mode> {
-    async fn finish(self, state: C::State) -> Result<(), CallbackFailure<C::EndError>>;
-}
-
-trait InfallibleEnd {}
-impl InfallibleEnd for AktorNoCleanup {}
-impl InfallibleEnd for AktorCleanupCallbackUnit {}
-impl InfallibleEnd for AktorCleanupSyncUnit {}
-
-impl<C, F, M: InfallibleEnd> WorkerEnd<C, (M,)> for F
-where
-    C: AktorWorkerContract,
-    F: AktorEndCall<C::State, M, Error = core::convert::Infallible>,
-{
-    async fn finish(self, state: C::State) -> Result<(), CallbackFailure<C::EndError>> {
-        match self.run_typed(state).await {
-            Ok(()) => Ok(()),
-            Err((never, _)) => match never {},
-        }
-    }
-}
-
-pub struct AsyncEnd;
-impl<C, F, X> WorkerEnd<C, AsyncEnd> for F
-where
-    C: AktorWorkerContract,
-    F: AsyncFnOnce(C::State) -> Result<(), X>,
-    X: Into<(C::EndError, String)>,
-{
-    async fn finish(self, state: C::State) -> Result<(), CallbackFailure<C::EndError>> {
-        match self(state).await {
-            Ok(()) => Ok(()),
-            Err(error) => Err(callback_failure(error, WorkerCause::Cleanup)),
-        }
-    }
-}
-
-pub struct SyncEnd;
-impl<C, F, X> WorkerEnd<C, SyncEnd> for F
-where
-    C: AktorWorkerContract,
-    F: FnOnce(C::State) -> Result<(), X>,
-    X: Into<(C::EndError, String)>,
-{
-    async fn finish(self, state: C::State) -> Result<(), CallbackFailure<C::EndError>> {
-        match self(state) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(callback_failure(error, WorkerCause::Cleanup)),
-        }
     }
 }

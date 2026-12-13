@@ -13,7 +13,6 @@ pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownOb
         let budget = crate::report::callback_budget(kill.control.grace);
         let deadline = kill.deadline();
 
-        // A close that ran past its deadline still gives `on_close` its whole window.
         let until = if now < deadline {
             deadline.min(shutdown_deadline(now, budget))
         } else {
@@ -22,7 +21,6 @@ pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownOb
         deliver(kill, observer, until).await;
     }
 
-    // A startup rollback may have taken the callback before we got here.
     #[cfg(not(target_family = "wasm"))]
     if kill.control.lock().aborting {
         super::native::terminate();
@@ -42,18 +40,20 @@ pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownOb
 pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadline: Instant) {
     let recording = kill.clone();
     #[cfg(not(target_family = "wasm"))]
-    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let (mut done, finished) = tokio::sync::oneshot::channel();
 
     let notify = async move {
         let report = recording.control.lock().freeze_report();
-        let mut future = Box::pin(async move { observer((*report).clone()).await });
+
+        let mut future = observer((*report).clone());
         let delivery = AssertUnwindSafe(&mut future).catch_unwind();
+
         #[cfg(not(target_family = "wasm"))]
         let result = tokio::select! {
             // Deliver the report even if the executor first polls us after the deadline.
             biased;
             result = delivery => Some(result),
-            _ = cancelled => None,
+            _ = done.closed() => None,
         };
         #[cfg(target_family = "wasm")]
         let result = Some(delivery.await);
@@ -74,25 +74,20 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
             &recording,
             crate::AktorFailureSource::ShutdownCallback,
         );
+
+        #[cfg(not(target_family = "wasm"))]
+        let _ = done.send(Instant::now());
     };
+
     #[cfg(not(target_family = "wasm"))]
     {
-        let (done, finished) = tokio::sync::oneshot::channel();
         let fallback = dispatch(
             kill,
             crate::AktorFailureSource::ShutdownCallback,
-            async move {
-                notify.await;
-                let _ = done.send(Instant::now());
-            },
+            Box::pin(notify),
         );
 
-        // Use shutdown::bounded directly, an aborting close runs past the group's own deadline.
-        let wait = async {
-            let result = super::shutdown::bounded(deadline, finished).await;
-            drop(cancel);
-            result
-        };
+        let wait = super::shutdown::bounded(deadline, finished);
         let result = match fallback {
             Some(notification) => futures_util::future::join(notification, wait).await.1,
             None => wait.await,
@@ -122,7 +117,7 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
                 }
 
                 // Leave the watchdog armed through any process exit handlers.
-                super::native::exit(kill);
+                super::native::exit(kill).await;
             }
             AktorProcess::KeepRunning => {}
         }
@@ -137,12 +132,11 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn dispatch<F: Future<Output = ()> + Send + 'static>(
+pub fn dispatch(
     kill: &AktorKillSwitch,
     source: crate::AktorFailureSource<()>,
-    future: F,
+    future: CloseFuture<()>,
 ) -> Option<CloseFuture<()>> {
-    let future: CloseFuture<()> = Box::pin(future);
     let worker = match callback_worker() {
         Ok(worker) => worker,
         Err(error) => {

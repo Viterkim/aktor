@@ -32,11 +32,9 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let suffix = suffix.unwrap_or_default();
     let writer = names::binding(&mut reserved, &format!("__aktor_writer{suffix}"));
     let reader = names::binding(&mut reserved, &format!("__aktor_reader{suffix}"));
-    let error = names::binding(&mut reserved, &format!("__aktor_error{suffix}"));
     let tag = names::binding(&mut reserved, &format!("__aktor_tag{suffix}"));
     let wire = &writer;
 
-    // The inference can't see through a type alias, so a written bound replaces it entirely.
     let bounded = options.bound.is_some();
 
     if let Some(bound) = options.bound {
@@ -74,30 +72,32 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         add_bounds(&mut generics, name, &shapes, &aktor);
     }
 
+    let checked = |result: TokenStream, member: &syn::Member| {
+        let name = member.to_token_stream().to_string();
+        quote!(#data::field(#result, ::core::any::type_name::<Self>(), #name)?)
+    };
+
     // Span checked calls on the field type so missing AktorMaxLen errors point right at it.
     let write = |field: &Member, value: TokenStream| {
-        let member = &field.name;
-        match &field.max_len {
+        let result = match &field.max_len {
             Some(max) => {
                 let ty = &field.ty;
-                quote_spanned!(field.ty.span()=> #data::write_max::<#ty>(#writer, #value, #max).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?;)
+                quote_spanned!(field.ty.span()=> #data::write_max::<#ty>(#writer, #value, const { #max }))
             }
-            None => {
-                quote!(#data::Writer::write(#writer, #value).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?;)
-            }
-        }
+            None => quote!(#data::Writer::write(#writer, #value)),
+        };
+        let call = checked(result, &field.name);
+        quote!(#call;)
     };
     let read = |field: &Member| {
-        let member = &field.name;
-        match &field.max_len {
+        let result = match &field.max_len {
             Some(max) => {
                 let ty = &field.ty;
-                quote_spanned!(field.ty.span()=> #data::read_max::<#ty>(#reader, #max).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?)
+                quote_spanned!(field.ty.span()=> #data::read_max::<#ty>(#reader, const { #max }))
             }
-            None => {
-                quote!(#data::Reader::read(#reader).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?)
-            }
-        }
+            None => quote!(#data::Reader::read(#reader)),
+        };
+        checked(result, &field.name)
     };
     let restore = |shape: &Shape, prefix: TokenStream| {
         let values = shape
@@ -121,10 +121,13 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 let Member {
                     name, ty, max_len, ..
                 } = field;
-                let limit = max_len.as_ref().map(|max| quote!(#wire.usize(#max);));
+                let name = name.to_token_stream().to_string();
+                let limit = max_len
+                    .as_ref()
+                    .map(|max| quote!(#wire.usize(const { #max });));
 
                 quote! {
-                    #wire.name(::core::stringify!(#name));
+                    #wire.name(#name);
                     #wire.ty::<#ty>();
                     #limit
                 }
@@ -132,6 +135,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
         quote!(#(#fields)*)
     };
+    let fieldless = shapes.iter().all(|shape| shape.members.is_empty());
     let wire_shape = match &variants {
         None => {
             let fields = fields(&shapes[0]);
@@ -140,12 +144,17 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 #fields
             }
         }
+        Some(variants) if fieldless => {
+            let names = variants.iter().map(Ident::to_string);
+            quote!(#wire.unit_variants(&[#(#names),*]);)
+        }
         Some(variants) => {
             let variants = variants.iter().zip(&shapes).map(|(variant, shape)| {
+                let variant = variant.to_string();
                 let fields = fields(shape);
                 quote! {
                     #wire.name("variant");
-                    #wire.name(::core::stringify!(#variant));
+                    #wire.name(#variant);
                     #fields
                     #wire.name("");
                 }
@@ -198,7 +207,9 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
                 match packed {
                     true => {
-                        quote_spanned!(field.ty.span()=> #data::write_packed(#writer, self.#member).map_err(|#error| #error.field(::core::any::type_name::<Self>(), ::core::stringify!(#member)))?;)
+                        let result = quote_spanned!(field.ty.span()=> #data::write_packed(#writer, self.#member));
+                        let call = checked(result, member);
+                        quote!(#call;)
                     }
                     false => write(field, quote!(&self.#member)),
                 }
@@ -248,30 +259,41 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     .filter(|(field, _)| !field.skip)
                     .map(|(field, binding)| write(field, quote!(#binding)));
 
-                writes.push(quote! {
-                    #pattern => {
-                        #data::Writer::length(#writer, #index);
-                        #(#fields)*
-                    }
-                });
+                if fieldless {
+                    writes.push(quote!(#pattern => #index,));
+                } else {
+                    writes.push(quote! {
+                        #pattern => {
+                            #data::Writer::length(#writer, #index);
+                            #(#fields)*
+                        }
+                    });
+                }
 
                 let restored = restore(shape, quote!(Self::#variant));
                 reads.push(quote!(#index => #restored));
             }
 
-            (
+            let write_tag = if fieldless {
+                quote!(#data::Writer::length(#writer, match self { #(#writes)* });)
+            } else {
                 quote! {
                     #[allow(unused_imports)]
                     use ::core::mem::{#(drop as #bindings),*};
 
-                    match self {
-                        #(#writes)*
-                    }
+                    match self { #(#writes)* }
+                }
+            };
 
+            (
+                quote! {
+                    #write_tag
                     ::core::result::Result::Ok(())
                 },
                 quote! {
-                    ::core::result::Result::Ok(match #data::Reader::length(#reader).map_err(|#error| #error.field(::core::any::type_name::<Self>(), "tag"))? {
+                    ::core::result::Result::Ok(match #data::field(
+                        #data::Reader::length(#reader), ::core::any::type_name::<Self>(), "tag"
+                    )? {
                         #(#reads,)*
                         #tag => {
                             return ::core::result::Result::Err(
@@ -291,7 +313,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let parameter_imports = (!opaque_bounds).then(|| {
         quote! {
             #[allow(unused_imports)]
-            use ::core::mem::{drop as #writer, drop as #reader, drop as #error, drop as #tag};
+            use ::core::mem::{drop as #writer, drop as #reader, drop as #tag};
         }
     });
 

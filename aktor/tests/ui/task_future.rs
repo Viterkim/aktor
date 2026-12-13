@@ -20,8 +20,6 @@ async fn queued(kind: AktorKind::TokioTask) {
             kind,
             start: AktorStart::Ready(async || 0_u32),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {

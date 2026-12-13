@@ -85,7 +85,6 @@ pub fn prepare_callback<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
     let now = Clock::deadline(Duration::ZERO);
     let window = Clock::deadline(crate::report::callback_budget(control.grace));
 
-    // A close that ran past its deadline still gives `on_close` its whole window.
     let until = match control.deadline.get() {
         Some(deadlines) if now < deadlines.close => {
             if deadlines.close < window {
@@ -104,7 +103,6 @@ pub fn prepare_callback<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
     *control.final_hook.borrow_mut() = Some(Box::pin(poll_fn(move |cx| {
         let polled = hook.as_mut().poll(cx);
 
-        // Finishing after `until` is an overrun too, like native's.
         let late = Clock::deadline(Duration::ZERO) > until;
         if late || (polled.is_pending() && timer.as_mut().poll(cx).is_ready()) {
             if let Some(recording) = recording.upgrade() {

@@ -1,10 +1,15 @@
 use super::*;
 
-impl Options {
+impl AktorWorkerOptions {
     pub fn validate(&self) -> Result<(), crate::AktorSetupError> {
-        if self.capacity == 0 || self.capacity > tokio::sync::Semaphore::MAX_PERMITS {
-            return Err(crate::AktorSetupError::InvalidCapacity(self.capacity));
+        if self.max_outstanding_calls == 0
+            || self.max_outstanding_calls > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(crate::AktorSetupError::InvalidCapacity(
+                self.max_outstanding_calls,
+            ));
         }
+
         if self.max_outstanding_bytes == 0
             || self.max_outstanding_bytes > u32::MAX as usize
             || self.max_outstanding_bytes > tokio::sync::Semaphore::MAX_PERMITS

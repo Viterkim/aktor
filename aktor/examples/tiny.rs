@@ -43,8 +43,6 @@ async fn main() -> ErMain {
             kind: AktorKind::TokioThread(AktorStuck::Leave),
             start: AktorStart::Try(start_db),
             end: end_db,
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         grace: AktorGrace {
             duration: Duration::from_secs(2),
@@ -57,23 +55,11 @@ async fn main() -> ErMain {
 
     let signal_app = app.clone();
     tokio::spawn(async move {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("Ctrl+C handler failed: {error}");
-        }
-        quit(&signal_app);
+        signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    // Reach quit even when play fails so the actors can run end.
-    if let Err(error) = play(&app).await {
-        eprintln!("{}", error.er_report());
-    }
-    quit(&app).await;
+    app.close_with(play(&app).await).await;
     Ok(())
-}
-
-fn quit(app: &AktorStarted<Aktor<Connection>>) -> AktorClosed {
-    // Whatever else your app stops on the way out goes here too
-    app.close_now()
 }
 
 struct Player(u32);
@@ -85,10 +71,10 @@ async fn next_frame(player: &mut Player) -> u32 {
 }
 
 #[derive(Er)]
-struct PlayErr;
-async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
+struct AppErr;
+async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
     let (player, _) = aktor_run(
-        app,
+        db,
         AktorRunnerSetup {
             actors: AktorNew {
                 name: "player".into(),
@@ -98,8 +84,6 @@ async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
                 },
                 start: AktorStart::Ready(async || Player(0)),
                 end: (),
-                hooks: AktorHooks::NONE,
-                capacity: 8,
             },
             grace: Duration::from_secs(1),
             on_close: |report| {
@@ -112,9 +96,12 @@ async fn play(app: &AktorStarted<Aktor<Connection>>) -> ErResult<(), PlayErr> {
     .await
     .er(())?;
 
-    let frame = next_frame(&player).await.er(())?;
-    add_note(app, format!("frame {frame}")).await.er(())?;
-    println!("notes: {}", count(app).await.er(())?);
+    let Ok(frame) = next_frame(&player).await else {
+        return Ok(());
+    };
+
+    add_note(db, format!("frame {frame}")).await.er(())?;
+    println!("notes: {}", count(db).await.er(())?);
 
     Ok(())
 }

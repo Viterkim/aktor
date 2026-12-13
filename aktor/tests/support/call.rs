@@ -2,14 +2,14 @@
 pub fn call<S: 'static, Role, O, F>(
     actor: &aktor::Aktor<S, Role>,
     work: F,
-) -> aktor::message::Request<S, O>
+) -> aktor::AktorRequest<S, O>
 where
     F: for<'s> AsyncFnOnce(&'s mut S) -> O + Send + 'static,
     O: Send + 'static,
 {
     aktor::dispatch::WriteCall::dispatch(
         actor,
-        aktor::operation::Operation {
+        aktor::AktorOperation {
             name: core::any::type_name_of_val(&work),
             caller: core::panic::Location::caller(),
         },

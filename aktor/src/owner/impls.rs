@@ -17,8 +17,6 @@ impl<S: 'static> Aktor<S> {
     }
 }
 impl<S, Role> Aktor<S, Role> {
-    /// Run a job beside this actor's calls. During close, the job is dropped and its receipt
-    /// resolves to `AktorJobError::Unfinished`.
     #[track_caller]
     pub fn spawn<O, E>(
         &self,

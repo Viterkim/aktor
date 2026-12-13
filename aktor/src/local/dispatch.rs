@@ -3,13 +3,13 @@ use crate::dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState};
 use core::{future::Future, ops::AsyncFnOnce};
 
 impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    ReadCall<S, I, O, Role> for &'a Handle<S, Role, Clock, Member>
+    ReadCall<S, I, O, Role> for &'a AktorLocal<S, Role, Clock, Member>
 {
-    type Request<Fut> = Request<'a, S, O, Role, Clock>;
+    type Request<Fut> = AktorLocalRequest<'a, S, O, Role, Clock>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -18,7 +18,7 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + 
         F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Request::new(
+        AktorLocalRequest::new(
             self,
             operation,
             async move |state: &mut S, input| function(state, input).await,
@@ -28,13 +28,13 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + 
 }
 
 impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    WriteCall<S, I, O, Role> for &'a Handle<S, Role, Clock, Member>
+    WriteCall<S, I, O, Role> for &'a AktorLocal<S, Role, Clock, Member>
 {
-    type Request<Fut> = Request<'a, S, O, Role, Clock>;
+    type Request<Fut> = AktorLocalRequest<'a, S, O, Role, Clock>;
 
     fn dispatch<F, Fut>(
         self,
-        operation: Operation,
+        operation: AktorOperation,
         function: F,
         input: I,
         _: fn(Self::Lease, I) -> Fut,
@@ -43,17 +43,17 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + 
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Request::new(self, operation, function, input)
+        AktorLocalRequest::new(self, operation, function, input)
     }
 }
 
 impl<S: 'static, Role, Clock, Member: Copy + Send + Sync + 'static> ReadState<S, Role>
-    for &Handle<S, Role, Clock, Member>
+    for &AktorLocal<S, Role, Clock, Member>
 {
     type Lease = OwnedState<S>;
 }
 impl<S: 'static, Role, Clock, Member: Copy + Send + Sync + 'static> WriteState<S, Role>
-    for &Handle<S, Role, Clock, Member>
+    for &AktorLocal<S, Role, Clock, Member>
 {
     type Lease = OwnedState<S>;
 }

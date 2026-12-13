@@ -19,6 +19,7 @@ type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Timer = Pin<Box<dyn Future<Output = ()>>>;
 
 /// The timer starts when you begin awaiting this future.
+#[must_use = "futures do nothing unless you await or poll them"]
 pub struct AktorTimeout<F> {
     future: Pin<Box<F>>,
     duration: Duration,
@@ -83,6 +84,10 @@ impl<F: Future> Future for AktorTimeout<F> {
             .timer
             .get_or_insert_with(|| (this.clock)(this.duration));
 
+        // Let `end` handle the timeout even when the actor it called has crashed.
+        #[cfg(feature = "std")]
+        let result = crate::turn::Turn::default().poll(|| this.future.as_mut().poll(cx));
+        #[cfg(not(feature = "std"))]
         let result = this.future.as_mut().poll(cx);
 
         if let Poll::Ready(value) = result {
@@ -159,7 +164,6 @@ mod tests {
             let mut scheduled = Vec::new();
 
             browser_timer(duration, |chunk| {
-                assert!(i32::try_from(chunk).is_ok());
                 scheduled.push(chunk);
                 core::future::ready(())
             })

@@ -1,5 +1,3 @@
-//! One supervisor thread for the whole process, groups mostly just wait.
-
 use er::*;
 
 #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]

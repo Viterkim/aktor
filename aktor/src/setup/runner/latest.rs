@@ -1,18 +1,15 @@
 mod impls;
+#[cfg(all(aktor_browser, feature = "wasm_browser_workers"))]
+mod worker;
+
 use super::{
     AktorRunner, AktorRunnerEnded, AktorRunnerHandle, AktorRunnerOwner, RunnerMember, Target,
 };
-#[cfg(not(target_family = "wasm"))]
-use crate::queue::latest::{LatestResults, runner_results};
-#[cfg(target_family = "wasm")]
-use crate::worker::browser::{LatestResults, runner_results};
-use crate::{
-    AktorKillSwitch,
-    latest::TypedSession,
-    operation::Operation,
-    start_context::{Application, GroupCreation},
-    turn,
-};
+#[cfg(aktor_dedicated)]
+use crate::queue::latest::{AktorLatestResults, runner_results};
+#[cfg(all(aktor_browser, feature = "wasm_browser_workers"))]
+use crate::worker::browser::WorkerResults;
+use crate::{latest::TypedSession, operation::AktorOperation, turn};
 use core::{
     future::Future,
     pin::Pin,
@@ -20,25 +17,23 @@ use core::{
 };
 use futures_util::Stream;
 
+#[cfg(aktor_browser)]
+pub struct AktorLatestResults<O>(Source<O>);
+
+#[cfg(aktor_browser)]
+enum Source<O> {
+    #[cfg(feature = "wasm_browser_workers")]
+    Worker(WorkerResults<O>),
+    Runner(Pin<Box<dyn Stream<Item = O>>>),
+}
+
 pin_project_lite::pin_project! {
     struct Results<T> {
         #[pin]
         stream: Option<T>,
-        kill: AktorKillSwitch,
-        closed: turn::DeadCall,
     }
 }
 
 trait RunnerStream: Stream {
-    fn into_runner(
-        self,
-        kill: AktorKillSwitch,
-    ) -> LatestResults<Result<Self::Item, AktorRunnerEnded>>;
+    fn into_runner(self) -> AktorLatestResults<Result<Self::Item, AktorRunnerEnded>>;
 }
-
-#[cfg(all(
-    target_family = "wasm",
-    target_os = "unknown",
-    feature = "wasm_browser_workers"
-))]
-mod worker;

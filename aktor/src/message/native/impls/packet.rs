@@ -1,10 +1,13 @@
 use super::super::*;
+#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
 use crate::delivery::RemoteOutcome;
+use crate::waker;
 
 impl<F, I, O> Packet<F, I, O> {
-    pub fn new(function: F, input: I, admission: Option<Arc<crate::queue::Admission>>) -> Self {
+    pub fn new(function: F, input: I) -> Self {
         Self {
-            admission,
+            #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+            admission: None,
             data: Mutex::new(Data {
                 function: Some((function, input)),
                 completion: Completion::Waiting(None),
@@ -12,7 +15,7 @@ impl<F, I, O> Packet<F, I, O> {
         }
     }
 
-    pub fn finish(&self, output: Result<O, crate::queue::CallLoss>) {
+    pub fn finish(&self, output: Result<O, CallLoss>) {
         let mut data = self.data.lock();
 
         match data.completion {
@@ -36,14 +39,14 @@ impl<F, I, O> Packet<F, I, O> {
         &self,
         waker: &Waker,
         clone: impl FnOnce(&Waker) -> Waker,
-    ) -> Poll<Result<O, crate::queue::CallLoss>> {
+    ) -> Poll<Result<O, CallLoss>> {
         let replacement;
         let mut data = self.data.lock();
 
         if let Completion::Waiting(waiting) = &data.completion {
             if waiting
                 .as_ref()
-                .is_some_and(|waiting| waiting.will_wake(waker))
+                .is_some_and(|waiting| waker::same(waiting, waker))
             {
                 return Poll::Pending;
             }
@@ -90,7 +93,7 @@ impl<F, I, O> Drop for Packet<F, I, O> {
     }
 }
 impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
-    fn try_take(&self) -> Option<Result<O, crate::queue::CallLoss>> {
+    fn try_take(&self) -> Option<Result<O, CallLoss>> {
         let mut data = self.data.lock();
 
         match data.completion {
@@ -108,7 +111,7 @@ impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
         }
     }
 
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<O, crate::queue::CallLoss>> {
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<O, CallLoss>> {
         self.poll_with(cx.waker(), Waker::clone)
     }
 
@@ -132,7 +135,7 @@ where
         &'a self,
         state: &'a mut S,
         hooks: &'a mut crate::operation::hooks::CallHooks<S>,
-        operation: crate::operation::Operation,
+        operation: crate::operation::AktorOperation,
         reply: bool,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
@@ -155,9 +158,16 @@ where
 
     fn close(&self, reply: bool) {
         let function = self.data.lock().function.take();
+        #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
         let discarded = function.is_some();
+
         let finish = || {
-            if reply {
+            if !reply {
+                return;
+            }
+
+            #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+            {
                 let error = if discarded {
                     RemoteOutcome::Discarded
                 } else {
@@ -168,6 +178,8 @@ where
                     self.admission.as_ref().and_then(|a| a.lost.get().cloned()),
                 )));
             }
+            #[cfg(not(all(feature = "remote", unix, not(target_family = "wasm"))))]
+            self.finish(Err(()));
         };
 
         if let Some((function, input)) = function {

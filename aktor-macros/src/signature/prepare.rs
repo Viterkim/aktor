@@ -13,7 +13,6 @@ pub fn output(signature: &Signature) -> Type {
     output
 }
 
-// The written capture list must not include our generated target.
 pub fn dispatch_output(mut output: Type) -> Type {
     DispatchOutput.visit_type_mut(&mut output);
     output

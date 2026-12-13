@@ -24,7 +24,6 @@ pub(super) fn codec<T, E: core::error::Error + 'static>(
     }
 }
 
-/// Wire format and handshake name used by a remote client and its server.
 pub trait Codec<T> {
     const NAME: &'static str;
 

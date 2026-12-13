@@ -5,7 +5,7 @@ use syn::ext::IdentExt;
 use syn::visit_mut::VisitMut;
 use syn::{FnArg, ReturnType, parse_quote};
 
-pub fn supports(function: &input::Function) -> syn::Result<bool> {
+pub fn supports(function: &input::Function) -> bool {
     if function
         .signature
         .generics
@@ -13,13 +13,12 @@ pub fn supports(function: &input::Function) -> syn::Result<bool> {
         .iter()
         .any(|param| !matches!(param, syn::GenericParam::Lifetime(_)))
     {
-        return Ok(false);
+        return false;
     }
 
-    let state = input::parse::state(&function.signature.inputs[0])?;
     let mut unsupported = References(false);
 
-    syn::visit::Visit::visit_type(&mut unsupported, &state.ty);
+    syn::visit::Visit::visit_type(&mut unsupported, &function.state.ty);
 
     for argument in function.signature.inputs.iter().skip(1) {
         if let FnArg::Typed(argument) = argument {
@@ -28,7 +27,7 @@ pub fn supports(function: &input::Function) -> syn::Result<bool> {
     }
 
     syn::visit::Visit::visit_return_type(&mut unsupported, &function.signature.output);
-    Ok(!unsupported.0)
+    !unsupported.0
 }
 
 pub fn expand(options: input::Options, mut function: input::Function) -> syn::Result<TokenStream> {
@@ -49,7 +48,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         .map_or_else(|| quote!(()), |role| quote!(#role));
     let mut names = names::Names::new(&function.signature, &function.body, quote!(#aktor #role));
 
-    let state = input::parse::state(&function.signature.inputs[0])?;
+    let state = &function.state;
     let state_type = &state.ty;
     let serve = serve_cfg(state_type);
     let (implementation, invoke) =
@@ -121,12 +120,12 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let adapter = names::binding(&mut names.reserved, "__AktorExport");
     let body = names::binding(&mut names.reserved, "__aktor_call");
     let latest_body_fn = names::binding(&mut names.reserved, "__aktor_latest_call");
+    let lease_fn = names::binding(&mut names.reserved, "__aktor_with_lease");
     let dispatch_trait = if state.mutable {
         quote!(WriteDispatch)
     } else {
         quote!(ReadDispatch)
     };
-    // Built from whichever crate path applies where it lands, the module sees a relocated one.
     let codec = |aktor: &dyn quote::ToTokens| {
         if remote {
             quote!(#aktor::dispatch::RemoteCodec<#aktor::dispatch::DataCodec>)
@@ -137,11 +136,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let outer_codec = codec(&aktor);
 
     let latest_factory = names::binding(&mut names.reserved, "__AktorLatestFactory");
-    let latest_state = names::binding(&mut names.reserved, "__AktorLatestState");
-    let latest_input = names::binding(&mut names.reserved, "__AktorLatestInput");
-    let latest_output = names::binding(&mut names.reserved, "__AktorLatestOutput");
-    let latest_role = names::binding(&mut names.reserved, "__AktorLatestRole");
-    let latest_lease = names::binding(&mut names.reserved, "__AktorLatestLease");
+    let lease = names::binding(&mut names.reserved, "__AktorLease");
     let latest_future = names::binding(&mut names.reserved, "__AktorLatestFuture");
     let latest_inner = names::binding(&mut names.reserved, "__AktorLatestInner");
 
@@ -184,7 +179,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
     let wrapper_latest = match options.latest {
         true => quote!(#name::#latest_factory<
-            #state_type, #input_type, #output, #role, #target::Lease,
+            #target::Lease,
             impl ::core::future::Future<Output = (#target::Lease, #output)>
                 + #future_lifetime
         >),
@@ -192,7 +187,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     };
 
     function.signature.asyncness = None;
-    function.signature.output = parse_quote!(-> #aktor::call::Call<
+    function.signature.output = parse_quote!(-> #aktor::AktorCall<
         #target,
         #input_type,
         #target::Request<
@@ -208,7 +203,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let attributes = input::attributes::wrapper(&function.attributes)?;
     let lints = input::attributes::lints(&function.attributes)?;
 
-    // Real docs here let `forbid(missing_docs)` crates use `pub` functions too.
     let module_docs = format!(
         "Call helpers for `{}`.",
         function
@@ -219,30 +213,25 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     );
 
     let input = arguments(&bindings);
-    let inner_bindings = &names.arguments;
-    let unpack = arguments(inner_bindings);
-    let lease_factory = quote!(|#lease_binding: #target::Lease, #input_name: #input_type| async move {
-        let #unpack = #input_name;
-        let #output_name = #name::#invoke(#lease_reference, #(#inner_bindings),*).await;
-        (#state_name, #output_name)
-    });
+    let unpack = arguments(&names.arguments);
+    let lease_factory = quote!(#name::#lease_fn::<#target::Lease>);
     let factory = if options.latest {
-        quote!(#name::#latest_factory { factory: #lease_factory, marker: ::core::marker::PhantomData })
+        quote!(#name::#latest_factory(#lease_factory))
     } else {
         quote!(#aktor::latest::AddAktorLatest)
     };
-    let operation = quote!(#aktor::operation::Operation {
+    let operation = quote!(#aktor::AktorOperation {
         name: #name::NAME, caller: ::core::panic::Location::caller()
     });
     let wrapper = quote! {
         #(#attributes)*
         #[track_caller]
         #visibility #signature {
-            #aktor::call::Call::new(
+            #aktor::AktorCall::new(
                 #parameter, #input, #operation,
-                |#parameter, #input_name, #operation_name| <#target as #aktor::dispatch::#dispatch_trait<
-                    #mode, #state_type, #input_type, #output, #role, #outer_codec
-                >>::request(#parameter, #input_name, #operation_name, #name::#body, #lease_factory),
+                |#parameter, #input_name, #operation_name| #aktor::dispatch::#dispatch_trait::request(
+                    #parameter, #input_name, #operation_name, #name::#body, #lease_factory
+                ),
                 #factory,
             )
         }
@@ -258,14 +247,16 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         let mut page_signature = signature.clone();
         page_signature.generics = parse_quote!(<#target: #transport, #mode>);
         page_signature.output =
-            parse_quote!(-> #aktor::call::Call<#target, #input_type, #target::Request, #page_factory>);
+            parse_quote!(-> #aktor::AktorCall<#target, #input_type, #target::Request, #page_factory>);
         quote! {
             #(#attributes)*
             #[track_caller]
             #visibility #page_signature {
-                #aktor::call::Call::new(
+                #aktor::AktorCall::new(
                     #parameter, #input, #operation,
-                    |#parameter, #input_name, #operation_name| <#target as #transport>::request(#parameter, #operation_name, #input_name),
+                    |#parameter, #input_name, #operation_name| #aktor::dispatch::Transport::request(
+                        #parameter, #operation_name, #input_name
+                    ),
                     #page_factory,
                 )
             }
@@ -326,10 +317,10 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
 
     let wire = codec(&aktor);
 
-    let state_reference = if state.mutable {
-        quote!(&mut #state_type)
+    let (state_reference, deref) = if state.mutable {
+        (quote!(&#future_lifetime mut #state_type), quote!(DerefMut))
     } else {
-        quote!(&#state_type)
+        (quote!(&#future_lifetime #state_type), quote!(Deref))
     };
 
     let bindings = &names.arguments;
@@ -339,8 +330,10 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
         (
             &latest_body_fn,
             quote! {
-                async fn #latest_body_fn(#state_name: &mut #state_type, #input_name: #input_type) -> #output {
-                    #body(#state_name, #input_name).await
+                fn #latest_body_fn<#future_lifetime>(
+                    #state_name: &#future_lifetime mut #state_type, #input_name: #input_type
+                ) -> impl ::core::future::Future<Output = #output> + #future_lifetime {
+                    #body(#state_name, #input_name)
                 }
             },
         )
@@ -356,50 +349,33 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             quote!(#aktor::dispatch::ReadState<#state_type, #role, #mode>)
         };
 
-        let generated_bindings = &names.arguments;
-        let latest_body = quote!(|#lease_binding: <#target as #latest_lease_trait>::Lease, #input_name: #input_type| async move {
-            let #unpack = #input_name;
-            let #output_name = #invoke(#lease_reference, #(#generated_bindings),*).await;
-            (#state_name, #output_name)
-        });
-
-        let inner_sender = quote!(<#target as #aktor::latest::TypedSession<
-            #state_type, #input_type, #output, #latest_lease, #role, #wire
-        >>::Sender<#latest_future>);
+        let inner_sender = quote!(#target::Sender<#latest_future>);
 
         select(
             &nested_path,
             quote! {
                     #[doc(hidden)]
-                    #factory_visibility struct #latest_factory<#latest_state, #latest_input, #latest_output, #latest_role, #latest_lease, #latest_future> {
-                        pub factory: fn(#latest_lease, #latest_input) -> #latest_future,
-                        pub marker: ::core::marker::PhantomData<fn() -> (#latest_state, #latest_input, #latest_output, #latest_role)>,
-                    }
-                    impl<#target, #latest_lease, #latest_future> #aktor::latest::Factory<#target, #input_type>
-                        for #latest_factory<
-                            #state_type, #input_type, #output, #role, #latest_lease, #latest_future
-                        >
+                    #factory_visibility struct #latest_factory<#lease, #latest_future>(
+                        pub fn(#lease, #input_type) -> #latest_future
+                    );
+
+                    impl<#target, #lease, #latest_future> #aktor::latest::Factory<#target, #input_type>
+                        for #latest_factory<#lease, #latest_future>
                     where
-                        #target: #aktor::latest::TypedSession<#state_type, #input_type, #output, #latest_lease, #role, #wire>,
-                        #latest_future: ::core::future::Future<Output = (#latest_lease, #output)>,
+                        #target: #aktor::latest::TypedSession<#state_type, #input_type, #output, #lease, #role, #wire>,
+                        #latest_future: ::core::future::Future<Output = (#lease, #output)>,
                         #inner_sender: #aktor::latest::InstallSender<#input_type>,
                     {
                         type Sender = Sender<<#inner_sender as #aktor::latest::InstallSender<#input_type>>::Stored>;
-                        type Results = <#target as #aktor::latest::TypedSession<
-                            #state_type, #input_type, #output, #latest_lease, #role, #wire
-                        >>::Results;
+                        type Results = #target::Results;
 
                         fn create(
                             self,
                             #parameter: #target,
-                            #operation_name: #aktor::operation::Operation
+                            #operation_name: #aktor::AktorOperation
                         ) -> (Self::Sender, Self::Results) {
-                            let (#inner_name, #results_name) = <#target as #aktor::latest::TypedSession<
-                                #state_type, #input_type, #output, #latest_lease, #role, #wire
-                            >>::session(
-                                #parameter, #operation_name,
-                                #latest_call,
-                                self.factory,
+                            let (#inner_name, #results_name) = #aktor::latest::TypedSession::session(
+                                #parameter, #operation_name, #latest_call, self.0,
                             );
                             let #sender_name = Sender { inner: #aktor::latest::InstallSender::install(#inner_name) };
                             (#sender_name, #results_name)
@@ -409,35 +385,24 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     /// Keep only the newest input and read the results as they finish.
                     #[track_caller]
                     pub fn latest<#future_lifetime, #mode, #target>(#parameter: #target) -> (
-                        Sender<
-                            <#target as #aktor::latest::TypedSession<
-                                #state_type, #input_type, #output,
-                                <#target as #latest_lease_trait>::Lease, #role, #wire
-                            >>::Sender<
-                                impl ::core::future::Future<
-                                    Output = (<#target as #latest_lease_trait>::Lease, #output)
-                                > + #future_lifetime
-                            >
-                        >,
-                        <#target as #aktor::latest::TypedSession<
-                            #state_type, #input_type, #output, <#target as #latest_lease_trait>::Lease, #role, #wire
-                        >>::Results
+                        Sender<#target::Sender<
+                            impl ::core::future::Future<Output = (#target::Lease, #output)> + #future_lifetime
+                        >>,
+                        #target::Results
                     )
                     where
                         #target: #latest_lease_trait,
-                        <#target as #latest_lease_trait>::Lease: #future_lifetime,
+                        #target::Lease: #future_lifetime,
                         #target: #aktor::latest::TypedSession<
                             #state_type, #input_type, #output,
                             <#target as #latest_lease_trait>::Lease, #role, #wire
                         >,
                     {
-                        let (#inner_name, #results_name) = <#target as #aktor::latest::TypedSession<
-                            #state_type, #input_type, #output, <#target as #latest_lease_trait>::Lease, #role, #wire
-                        >>::session(
+                        let (#inner_name, #results_name) = #aktor::latest::TypedSession::session(
                             #parameter,
-                            #aktor::operation::Operation { name: NAME, caller: ::core::panic::Location::caller() },
+                            #aktor::AktorOperation { name: NAME, caller: ::core::panic::Location::caller() },
                             #latest_call,
-                            #latest_body,
+                            #lease_fn,
                         );
                         (Sender { inner: #inner_name }, #results_name)
                     }
@@ -454,7 +419,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                             type Sender = Sender<#target::Sender>;
                             type Results = #target::Results;
 
-                            fn create(self, #parameter: #target, #operation_name: #aktor::operation::Operation) -> (Self::Sender, Self::Results) {
+                            fn create(self, #parameter: #target, #operation_name: #aktor::AktorOperation) -> (Self::Sender, Self::Results) {
                                 let (#inner_name, #results_name) = #parameter.open_session(#operation_name);
                                 (Sender { inner: #inner_name }, #results_name)
                             }
@@ -466,7 +431,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                         where
                             #target: #aktor::latest::WorkerSession<#state_type, #input_type, #output, #role, #wire>,
                         {
-                            #aktor::latest::Factory::create(#latest_factory, #parameter, #aktor::operation::Operation {
+                            #aktor::latest::Factory::create(#latest_factory, #parameter, #aktor::AktorOperation {
                                 name: NAME, caller: ::core::panic::Location::caller(),
                             })
                         }
@@ -529,9 +494,17 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             #[doc(hidden)]
             pub struct #body_type;
 
-            pub(super) async fn #body(#state_name: #state_reference, #input_name: #input_type) -> #output {
-                let #unpack = #input_name;
-                #invoke(#state_name, #(#bindings),*).await
+            pub(super) fn #body<#future_lifetime>(
+                #state_name: #state_reference, #unpack: #input_type
+            ) -> impl ::core::future::Future<Output = #output> + #future_lifetime {
+                #invoke(#state_name, #(#bindings),*)
+            }
+
+            pub(super) async fn #lease_fn<#lease: ::core::ops::#deref<Target = #state_type>>(
+                #lease_binding: #lease, #input_name: #input_type
+            ) -> (#lease, #output) {
+                let #output_name = #body(#lease_reference, #input_name).await;
+                (#state_name, #output_name)
             }
             #latest_decl
         },
@@ -621,7 +594,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     Ok(items)
 }
 
-// AktorData covers tuples up to twelve fields. A wider call nests its remaining arguments.
 fn arguments<T: quote::ToTokens>(args: &[T]) -> TokenStream {
     if args.len() <= 12 {
         return quote!((#(#args,)*));
@@ -648,7 +620,6 @@ fn serve_cfg(ty: &syn::Type) -> TokenStream {
     }
 }
 
-// Borrowed args can't use the worker path, `'static` still can since it doesn't borrow from the call.
 struct References(bool);
 impl<'ast> syn::visit::Visit<'ast> for References {
     fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {
@@ -722,7 +693,6 @@ impl<'ast> syn::visit::Visit<'ast> for ExplicitLifetimes<'_, 'ast> {
     fn visit_bound_lifetimes(&mut self, _: &'ast syn::BoundLifetimes) {}
 }
 
-// Use one type for the dispatch projection wherever a callback binds its own argument lifetimes.
 struct Callbacks(bool);
 impl<'ast> syn::visit::Visit<'ast> for Callbacks {
     fn visit_type_fn_ptr(&mut self, _: &'ast syn::TypeFnPtr) {

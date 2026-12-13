@@ -1,37 +1,6 @@
 use super::super::*;
 
 impl Inner {
-    pub fn cancel_queued(&self, id: u64) {
-        if self.active.get() == Some(id) {
-            return;
-        }
-
-        let work = self.outstanding.borrow_mut().remove(&id);
-        self.trim_queue();
-
-        drop(work);
-    }
-
-    fn trim_queue(&self) {
-        let outstanding = self.outstanding.borrow();
-        let mut queue = self.queue.borrow_mut();
-
-        while queue
-            .front()
-            .is_some_and(|id| !outstanding.contains_key(id))
-        {
-            queue.pop_front();
-        }
-        while queue.back().is_some_and(|id| !outstanding.contains_key(id)) {
-            queue.pop_back();
-        }
-
-        // Remaining holes cost a scan only once they outnumber the live calls.
-        if queue.len() > outstanding.len().saturating_mul(2) {
-            queue.retain(|id| outstanding.contains_key(id));
-        }
-    }
-
     fn wake_sessions(&self) {
         let callbacks: Vec<_> = {
             let mut sessions = self.sessions.borrow_mut();
@@ -62,18 +31,8 @@ impl Inner {
         sessions.push(Rc::downgrade(callback));
     }
 
-    pub fn recorded_failure(&self) -> Option<WireFailure> {
-        self.finished
-            .borrow()
-            .as_ref()
-            .and_then(|result| result.as_ref().err())
-            .cloned()
-            .or_else(|| self.failure.borrow().as_ref().cloned())
-    }
-
-    pub fn reject_recorded(self: &Rc<Self>, error: WireFailure) {
+    pub fn remember_failure(&self, error: WireFailure) {
         self.failure.borrow_mut().get_or_insert(error);
-        self.shutdown();
     }
 
     fn record(&self, error: &mut WireFailure) {
@@ -219,7 +178,6 @@ impl Inner {
     }
 
     pub fn fail_start(self: &Rc<Self>, mut failure: ReadyFailure) {
-        // A JavaScript catch can report the same error again with only its text.
         if self.ready.borrow().is_some() {
             self.fail(WorkerCause::Protocol);
             return;
@@ -366,7 +324,6 @@ impl Inner {
         }
 
         for _ in 0..64 {
-            self.trim_queue();
             let next = self.queue.borrow_mut().pop_front();
             let Some(id) = next else {
                 if self.closed.get()
@@ -392,12 +349,11 @@ impl Inner {
                     .take()
                     .er_with(|err| WorkerError::new(err.cause.clone()))
                 {
-                    Ok(Some(input)) => Some(Incoming::Call {
+                    Ok(input) => Some(Incoming::Call {
                         id,
                         operation: service.operation().into(),
                         input,
                     }),
-                    Ok(None) => None,
                     Err(error) => {
                         self.active.set(None);
                         let record = |mut error: WireFailure| {
@@ -407,7 +363,7 @@ impl Inner {
                         if let Some(error) =
                             service.answer(Err(WireFailure::from_tree(error)), &record)
                         {
-                            self.reject_recorded(error);
+                            self.remember_failure(error);
                         }
 
                         continue;
@@ -488,7 +444,6 @@ impl Inner {
             return;
         }
 
-        // Accepted calls still run. Wake the active worker turn if a missing reply holds its state.
         if (self.active.get().is_some() || !self.queue.borrow().is_empty())
             && let Err(error) = post(self.worker.as_ref(), &self.buffers, &Incoming::Closing)
         {

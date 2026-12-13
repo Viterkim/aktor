@@ -13,7 +13,6 @@ pub trait Product: RunnerSend + 'static {
 
 pub struct Token;
 
-// Page runners stay on one thread so their products can hold `JsValue`s.
 #[cfg(not(target_family = "wasm"))]
 pub trait RunnerSend: Send {}
 #[cfg(not(target_family = "wasm"))]

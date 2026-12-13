@@ -1,32 +1,33 @@
 mod impls;
 
 use super::*;
-use crate::worker::browser::{opened, retirement_signal};
+use crate::worker::browser::{WorkerControl, opened};
 use crate::{
     AktorFailureInput, AktorGroup, AktorPhase, AktorStuck, AktorWorkerContract, AktorWorkerPhase,
     OwnerOutcome,
-    worker::{Options, Worker},
+    worker::{AktorWorker, AktorWorkerOptions},
 };
 use alloc::rc::Rc;
 use core::cell::Cell;
 
 pub struct AktorWorkerNew<C: AktorWorkerContract> {
     pub name: String,
-    pub kind: kind::BrowserWebWorker<C>,
+    pub program: String,
+    pub stuck: AktorStuck,
     pub config: C::Config,
-    pub options: Options,
+    pub options: AktorWorkerOptions,
 }
 
 fn launch_worker<C: AktorWorkerContract>(
     setup: AktorWorkerNew<C>,
     context: AktorStartContext<AktorGroup>,
-) -> Result<Worker<C>, StartFailure<C::StartError>> {
+) -> Result<AktorWorker<C>, StartFailure<C::StartError>> {
     let kill = context.group.killswitch();
-    let worker = Worker::configured(
-        &setup.kind.program,
+    let worker = AktorWorker::configured(
+        &setup.program,
         setup.options,
         &setup.config,
-        setup.kind.stuck,
+        setup.stuck,
         (&setup.name, kill.clone()),
     );
     let worker = match worker {
@@ -50,7 +51,8 @@ fn launch_worker<C: AktorWorkerContract>(
             return Err(er_new!(start, error));
         }
     };
-    register_worker(&worker, setup.name, setup.kind.stuck, context)
+    register_worker(worker.control(), setup.name, setup.stuck, context)
+        .inspect_err(|_| worker.control().shutdown())
         .er_with(|err| LaunchError::new(err.reason))?;
 
     Ok(worker)
@@ -60,22 +62,20 @@ fn launch_worker<C: AktorWorkerContract>(
 struct RegisterWorkerErr {
     reason: AktorStartReason,
 }
-fn register_worker<C: AktorWorkerContract>(
-    worker: &Worker<C>,
+fn register_worker(
+    control: WorkerControl,
     name: String,
     stuck: AktorStuck,
     mut context: AktorStartContext<AktorGroup>,
 ) -> ErResult<(), RegisterWorkerErr> {
-    let control = worker.control();
     let shutdown = control.clone();
     let cancel = control.clone();
     let abandoned = control.clone();
     let owner = control;
-    let confirming = retirement_signal(worker);
     let timed_out = Rc::new(Cell::new(false));
     let forced = timed_out.clone();
 
-    if let Err(error) = context
+    context
         .group
         .register_owner(
             crate::group::shutdown::OwnerRegistration {
@@ -86,17 +86,16 @@ fn register_worker<C: AktorWorkerContract>(
             Box::new(move || {
                 shutdown.shutdown();
             }),
-            Box::new(move |last_cut| {
-                if last_cut && stuck == AktorStuck::Leave {
-                    abandoned.abandon();
-                }
+            Box::new(move |last_cut| match stuck {
+                AktorStuck::Leave if last_cut => abandoned.abandon(),
+                AktorStuck::Leave | AktorStuck::Kill => {}
             }),
             Some(Box::new(move || {
                 forced.set(true);
                 cancel.give_up(stuck)
             })),
             Box::pin(async move {
-                let retirement = confirming.await;
+                let retirement = owner.retirement().await;
 
                 OwnerOutcome {
                     retirement,
@@ -106,10 +105,4 @@ fn register_worker<C: AktorWorkerContract>(
             }),
         )
         .er_with(|error| RegisterWorkerErr::new(error.start_reason()))
-    {
-        worker.control().shutdown();
-        return Err(error);
-    }
-
-    Ok(())
 }

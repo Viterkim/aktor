@@ -92,7 +92,7 @@ impl crate::InitState {
             (Ready, _) | (_, Ready) => Ready,
             (Entered, _) | (_, Entered) => Entered,
             (NeverEntered, _) | (_, NeverEntered) => NeverEntered,
-            _ => Unknown,
+            (Unknown, Unknown) => Unknown,
         }
     }
 }
@@ -279,6 +279,9 @@ impl crate::Recorder {
                 kind,
                 phase,
             },
+            AktorFailureSource::AppFailed { error_type } => {
+                AktorFailureSource::AppFailed { error_type }
+            }
             AktorFailureSource::GroupDriver => AktorFailureSource::GroupDriver,
             #[cfg(any(aktor_dedicated, feature = "bevy"))]
             AktorFailureSource::ApplicationTask => AktorFailureSource::ApplicationTask,

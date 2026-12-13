@@ -1,6 +1,5 @@
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) mod group;
-/// Callback output types for the setup and background job bounds.
 pub mod output;
 #[cfg(any(
     aktor_dedicated,
@@ -48,7 +47,6 @@ mod internal {
     }
 }
 
-/// Invalid setup option, like a zero queue capacity.
 #[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorSetupError {
@@ -64,10 +62,8 @@ pub enum AktorJob {
     DropAtStop,
 }
 
-// Kept inside a pub(crate) module so lib.rs's glob export leaves it under setup::AktorExecution.
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) mod execution {
-    /// Which runtime or target an actor runs on.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum AktorExecution {
         TokioThread,
@@ -96,7 +92,6 @@ pub trait AktorWorkerContract: 'static {
     type Config: AktorData + 'static;
     type Ready: AktorData + 'static;
     type StartError: AktorData + 'static;
-    type EndError: AktorData + 'static;
 }
 
 #[derive(Clone, Er)]
@@ -113,7 +108,7 @@ pub enum AktorProcess {
     End,
 }
 
-/// Final report returned by `on_close` and `wait_until_closed()`.
+/// Final report passed to `on_close` and returned by `wait_until_closed()`.
 #[derive(Clone)]
 pub struct AktorShutdownReport {
     pub(crate) failures: Vec<AktorFailure>,
@@ -134,7 +129,6 @@ pub(crate) struct Recorder {
 }
 
 mod failure_id {
-    /// Identifies one failure, including when its report crosses a process boundary.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct FailureId {
         pub(super) producer: [u8; 16],
@@ -402,6 +396,9 @@ pub(crate) enum AktorFailureSource<Id = ActorId> {
     },
     #[cfg(any(aktor_dedicated, feature = "bevy"))]
     ApplicationTask,
+    AppFailed {
+        error_type: &'static str,
+    },
     GroupDriver,
     ShutdownCallback,
 }
@@ -508,7 +505,13 @@ mod prepared {
     pub(crate) use crate::setup::LaunchError;
     pub use crate::setup::{AktorBranch, AktorKind, AktorStart, AktorStartError};
 
-    /// Run code on a timer or around every call. Use [`AktorHooks::NONE`] when you don't need hooks.
+    /// The actor keeps `state` and the caller of `aktor_start` or `aktor_run` gets `ready`.
+    pub struct AktorReady<S, R> {
+        pub state: S,
+        pub ready: R,
+    }
+
+    /// Run code on a timer or around every call. Use `..AktorHooks::NONE` for intervals alone.
     pub struct AktorHooks<S: 'static, Kind: AktorMode, Before = (), After = ()> {
         pub intervals: Vec<AktorInterval<S, Kind>>,
         pub before_each: Before,
@@ -520,25 +523,32 @@ mod prepared {
         pub(crate) run: Box<Kind::Interval<S>>,
     }
 
-    /// Setup for one actor. Every field is required so `end` and `capacity` aren't skipped by accident.
-    pub struct AktorNew<
-        S: 'static,
-        Start,
-        Kind: AktorMode,
-        End = (),
-        Signature = (),
-        Before = (),
-        After = (),
-    > {
+    // No builders except `.capacity(n)` and `.hooks(..)` since almost nobody sets those.
+    /// Setup for one actor. Every field is required so `end` isn't skipped by accident.
+    pub struct AktorNew<S: 'static, Start, Kind: AktorMode, End = (), Signature = ()> {
         pub name: String,
         pub kind: Kind,
         pub start: Start,
-        pub end: <() as crate::setup::EndCallback<End, Signature>>::Function,
-        pub hooks: AktorHooks<S, Kind, Before, After>,
-        pub capacity: usize,
+        pub end: <() as crate::setup::EndCallback<End, (S, Signature)>>::Function,
     }
 
-    /// Shutdown grace window and process policy for a native app.
+    pub struct AktorConfigured<
+        S: 'static,
+        Start,
+        Kind: AktorMode,
+        End,
+        Signature,
+        Before = (),
+        After = (),
+    > {
+        pub(crate) name: String,
+        pub(crate) kind: Kind,
+        pub(crate) start: Start,
+        pub(crate) end: <() as crate::setup::EndCallback<End, Signature>>::Function,
+        pub(crate) hooks: AktorHooks<S, Kind, Before, After>,
+        pub(crate) capacity: usize,
+    }
+
     #[cfg(all(
         any(feature = "std_thread", feature = "tokio"),
         not(target_family = "wasm")
@@ -549,18 +559,27 @@ mod prepared {
         pub process: crate::AktorProcess,
     }
 
-    pub struct AktorSetup<Setups: Member<Inputs = ()>, Shutdown, ShutdownOutput>
+    #[cfg(feature = "local")]
+    pub struct AktorLocalGrace<Spawn = fn(crate::message::LocalFuture<'static, ()>)> {
+        pub duration: Duration,
+        pub spawn: Spawn,
+    }
+
+    pub struct AktorSetup<
+        Setups: Member<Inputs = ()>,
+        Shutdown,
+        ShutdownOutput = (),
+        Grace = <<Setups as Member>::Group as AktorSetupGroup>::Grace,
+    >
     where
         Shutdown: FnOnce(AktorShutdownReport) -> ShutdownOutput,
     {
         #[cfg(aktor_host_producer)]
         pub producer: core::num::NonZeroU128,
         pub actors: Setups,
-        /// Receives the shutdown report before the wait returns. Both sync and async notifications return `()`.
         pub on_close: Shutdown,
         /// How long each actor gets to finish calls, jobs and `end`.
-        /// Native groups also choose what happens if an actor outlives the deadline.
-        pub grace: <Setups::Group as AktorSetupGroup>::Grace,
+        pub grace: Grace,
     }
 
     pub use crate::setup::AktorStarted;

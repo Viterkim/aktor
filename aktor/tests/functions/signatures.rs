@@ -239,9 +239,9 @@ mod shadowed {
 }
 
 #[aktor]
-async fn r#type(_: &usize, __aktor_state: usize, __aktor_input: usize) -> usize {
+async fn r#type(_: &usize, __aktor_state: usize, __aktor_input: usize) -> (usize, usize) {
     let _size = std::mem::size_of::<__AktorTarget>();
-    __aktor_state + __aktor_input
+    (__aktor_state, __aktor_input)
 }
 
 #[aktor(latest)]
@@ -253,9 +253,9 @@ async fn locals(
     results: usize,
     input: usize,
     r#state: usize,
-) -> usize {
-    *function = operation + inner + sender + results + input + r#state;
-    *function
+) -> (usize, usize, usize, usize, usize, usize) {
+    *function = operation;
+    (*function, inner, sender, results, input, r#state)
 }
 
 #[aktor(latest)]
@@ -267,19 +267,23 @@ async fn generic_locals<T: Into<usize> + Send + 'static>(
     input: usize,
     function: usize,
     state: usize,
-) -> usize {
-    *operation = inner.into() + sender + results + input + function + state;
-    *operation
+) -> (usize, usize, usize, usize, usize, usize) {
+    *operation = inner.into();
+    (*operation, sender, results, input, function, state)
 }
 
 #[tokio::test]
 async fn names() -> ErTest {
     let mut state = 0;
 
-    assert_eq!(locals(&mut state, 1, 2, 3, 4, 5, 6).await, 21);
-    assert_eq!(generic_locals(&mut state, 1usize, 2, 3, 4, 5, 6).await, 21);
+    let expected = (1, 2, 3, 4, 5, 6);
+    assert_eq!(locals(&mut state, 1, 2, 3, 4, 5, 6).await, expected);
+    assert_eq!(
+        generic_locals(&mut state, 1usize, 2, 3, 4, 5, 6).await,
+        expected
+    );
 
-    assert_eq!(r#type(&0, 1, 2).await, 3);
+    assert_eq!(r#type(&0, 1, 2).await, (1, 2));
     assert_eq!(identity(&0).await("text"), "text");
     assert_eq!(collision(&Target(1), T(2), M(3)).await, 6);
 
@@ -342,8 +346,6 @@ async fn inputs() -> ErTest {
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async || std::rc::Rc::new(0)),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     });
 
     let (sender, mut results) = by_name(&handle, String::from("search")).latest();
@@ -389,8 +391,6 @@ async fn state() -> ErTest {
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async || std::rc::Rc::<str>::from("BingoManden")),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     });
 
     assert_eq!(state_length::<std::rc::Rc<str>, _, _>(&handle).await, 11);
@@ -477,18 +477,22 @@ mod helpers {
 async fn latest_names() -> ErTest {
     let (handle, app) = thread_actor(0usize);
 
-    assert_eq!(locals(&handle, 1, 2, 3, 4, 5, 6).await, 21);
-    assert_eq!(generic_locals(&handle, 1usize, 2, 3, 4, 5, 6).await, 21);
+    let expected = (1, 2, 3, 4, 5, 6);
+    assert_eq!(locals(&handle, 1, 2, 3, 4, 5, 6).await, expected);
+    assert_eq!(
+        generic_locals(&handle, 1usize, 2, 3, 4, 5, 6).await,
+        expected
+    );
 
     let (sender, mut output) = locals(&handle, 1, 2, 3, 4, 5, 6).latest();
 
-    assert_eq!(output.next().await, Some(21));
+    assert_eq!(output.next().await, Some(expected));
     drop(sender);
     drop(output);
 
     let (sender, mut output) = generic_locals(&handle, 1usize, 2, 3, 4, 5, 6).latest();
 
-    assert_eq!(output.next().await, Some(21));
+    assert_eq!(output.next().await, Some(expected));
     drop(sender);
     drop(output);
 

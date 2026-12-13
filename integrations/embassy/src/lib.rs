@@ -79,50 +79,30 @@ pub async fn local_search(_: &Sensor, text: impl AsRef<str>) -> alloc::string::S
     text.as_ref().into()
 }
 
-#[embassy_executor::task(pool_size = 2)]
-async fn setup_driver(driver: aktor::message::LocalFuture<'static, ()>) {
+#[embassy_executor::task]
+pub async fn setup_driver(driver: aktor::message::LocalFuture<'static, ()>) {
     driver.await;
 }
 
-#[derive(Er)]
-struct SpawnDriverErr;
-
-pub fn sensor_setup(
-    spawner: embassy_executor::Spawner,
-) -> impl aktor::embassy::AktorDefinition<aktor::embassy::Handle<Sensor, ()>> {
+pub fn sensor_setup() -> impl aktor::embassy::AktorDefinition<aktor::AktorEmbassy<Sensor, ()>> {
     AktorNew {
         name: "sensor".into(),
-        kind: AktorKind::EmbassyLocal(move |future| {
-            let task = setup_driver(future).er(())?;
-
-            spawner.spawn(task);
-            Ok::<(), (SpawnDriverErr, String)>(())
-        }),
+        kind: AktorKind::EmbassyLocal,
         start: AktorStart::Ready(async || Sensor {
             readings: Rc::new(RefCell::new(Vec::new())),
         }),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 32,
     }
 }
 
-pub fn shared_sensor_setup(
-    spawner: embassy_executor::Spawner,
-) -> impl aktor::embassy::AktorDefinition<aktor::cross_core::Handle<Sensor>> {
+pub fn shared_sensor_setup() -> impl aktor::embassy::AktorDefinition<aktor::AktorCrossCore<Sensor>>
+{
     AktorNew {
         name: "shared sensor".into(),
-        kind: AktorKind::EmbassyCrossCore(move |future| {
-            let task = setup_driver(future).er(())?;
-
-            spawner.spawn(task);
-            Ok::<(), (SpawnDriverErr, String)>(())
-        }),
+        kind: AktorKind::EmbassyCrossCore,
         start: AktorStart::Ready(async || Sensor {
             readings: Rc::new(RefCell::new(Vec::new())),
         }),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity: 1,
     }
 }

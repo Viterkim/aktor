@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Worker round trips</title>
+<link rel="modulepreload" href="./page/aktor_workers.js">
+<link rel="preload" href="./page/aktor_workers_bg.wasm" as="fetch" crossorigin>
+<script type="module">
+    import init, { Workers } from './page/aktor_workers.js';
+    import initShared, { Shared } from './shared/aktor_workers.js';
+
+    window.waitForPageReady = async () => {
+        await Promise.all([init(), initShared()]);
+
+        const workers = await Workers.open();
+        const shared = await Shared.open(new URL('./shared/aktor_workers.js', location.href).href);
+
+        window.round = (name, input, calls) => name === 'Shared Wasm thread'
+            ? shared.run(input, calls)
+            : workers.run(name, input, calls);
+
+        window.shutdown = () => Promise.all([workers.close(), shared.close()]);
+    };
+</script>

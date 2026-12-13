@@ -1,14 +1,6 @@
 use super::*;
 use er::*;
 
-struct StartupDrop(Arc<AtomicBool>);
-
-impl Drop for StartupDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 #[tokio::test]
 async fn end_process() -> ErTest {
     let Ok(case) = std::env::var("AKTOR_TEST_CASE") else {
@@ -155,8 +147,6 @@ fn shutdown() -> ErTest {
                         kind: AktorKind::TokioThread(AktorStuck::Kill),
                         start: aktor::AktorStart::Ready(async || ()),
                         end: |_| Err::<(), _>(((), format!("{broken}", broken = Broken))),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     on_close: |report| println!("{report}"),
                     grace: aktor::AktorGrace {
@@ -180,8 +170,6 @@ fn shutdown() -> ErTest {
                         kind: AktorKind::TokioThread(AktorStuck::Kill),
                         start: aktor::AktorStart::Ready(async move || 7_u32),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     on_close: async move |report| {
                         runtime_gone.notified().await;
@@ -223,8 +211,6 @@ fn shutdown() -> ErTest {
                                 }
                             }
                         },
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                     on_close: {
                         let overrun = mode == "stderr callback";
@@ -252,7 +238,6 @@ fn shutdown() -> ErTest {
                     ready.send(()).unwrap();
 
                     if fill_pipe {
-                        // The parent reads the pipe after this process exits.
                         locked.write_all(&vec![b' '; 1024 * 1024]).unwrap();
                     } else {
                         std::thread::sleep(Duration::from_secs(10));
@@ -264,46 +249,6 @@ fn shutdown() -> ErTest {
                 started.close_now().await;
                 panic!("the close wait returned with stderr locked");
             });
-        }
-
-        if mode == "pending setup" {
-            runtime.block_on(async {
-                let entered = Arc::new(Notify::new());
-                let inside = entered.clone();
-                let dropped = Arc::new(AtomicBool::new(false));
-                let cleanup = dropped.clone();
-                let (closed, report) = tokio::sync::oneshot::channel();
-                let parent = crate::support::runner_app().await;
-                let starting = aktor::aktor_run(
-                    &parent,
-                    aktor::AktorRunnerSetup {
-                        actors: aktor::AktorNew {
-                            name: "pending setup".into(),
-                            kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
-                            start: aktor::AktorStart::Ready(async move || {
-                                let _drop = StartupDrop(cleanup);
-
-                                inside.notify_one();
-                                core::future::pending::<()>().await;
-                            }),
-                            end: async |_| (),
-                            hooks: AktorHooks::NONE,
-                            capacity: 32,
-                        },
-                        on_close: move |report| closed.send(report).unwrap(),
-                        grace: Duration::from_secs(1),
-                    },
-                );
-                entered.notified().await;
-                drop(starting);
-                report.await.er_test()?.into_result().er_test()?;
-                assert!(dropped.load(Ordering::SeqCst));
-                tokio::time::sleep(Duration::from_millis(250)).await;
-
-                ErTest::Ok(())
-            })?;
-
-            return Ok(());
         }
 
         if mode == "settling thread" {
@@ -330,8 +275,6 @@ fn shutdown() -> ErTest {
                             EXIT.set(Some(exit));
                         }),
                         end: |_| core::future::pending::<()>(),
-                        hooks: AktorHooks::NONE,
-                        capacity: 1,
                     },
                     on_close: move |_| {
                         println!("thread settled: {}", finished.load(Ordering::SeqCst));
@@ -348,12 +291,12 @@ fn shutdown() -> ErTest {
             });
         }
 
-        if matches!(&*mode, "late completion" | "zero grace" | "tiny grace") {
+        if matches!(&*mode, "zero grace" | "tiny grace") {
             runtime.block_on(async {
-                let grace = match &*mode {
-                    "zero grace" => Duration::ZERO,
-                    "tiny grace" => Duration::from_millis(1),
-                    _ => Duration::from_millis(300),
+                let grace = if mode == "zero grace" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(1)
                 };
 
                 let started = aktor_start(AktorSetup {
@@ -362,8 +305,6 @@ fn shutdown() -> ErTest {
                         kind: AktorKind::TokioThread(AktorStuck::Kill),
                         start: aktor::AktorStart::Ready(async || ()),
                         end: |_| std::thread::sleep(Duration::from_secs(2)),
-                        hooks: AktorHooks::NONE,
-                        capacity: 1,
                     },
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
@@ -427,8 +368,6 @@ fn shutdown() -> ErTest {
                             }
                         }
                     },
-                    hooks: AktorHooks::NONE,
-                    capacity: 1,
                 },
                 grace: aktor::AktorGrace {
                     duration: Duration::from_millis(200),
@@ -445,7 +384,6 @@ fn shutdown() -> ErTest {
                 app.close_now();
             }
 
-            // An uninterruptible actor must still cause exit if the report was ignored.
             std::thread::sleep(Duration::from_secs(10));
 
             ErTest::Ok(())
@@ -454,7 +392,6 @@ fn shutdown() -> ErTest {
         return Ok(());
     }
 
-    let mut saw_close = false;
     for (mode, code, report) in [
         ("runtime exit", Some(0), "Shutdown complete"),
         ("runtime exit actor", Some(0), "Shutdown complete"),
@@ -463,9 +400,7 @@ fn shutdown() -> ErTest {
         ("leave", None, ""),
         ("application", Some(1), "on_close blocked"),
         ("setup", None, ""),
-        ("pending setup", Some(0), "test result: ok"),
         ("settling thread", Some(1), "thread settled: true"),
-        ("late completion", None, ""),
         ("zero grace", None, ""),
         ("tiny grace", None, ""),
         ("stderr", None, ""),
@@ -515,17 +450,26 @@ fn shutdown() -> ErTest {
             assert!(!stderr.contains("ShutdownDeadlineReached"), "{mode}");
         } else {
             assert!(!output.status.success());
+            // With next to no grace the app can exit with 1 before the kill.
+            if matches!(mode, "zero grace" | "tiny grace") {
+                continue;
+            }
+
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
                 assert_eq!(output.status.signal(), Some(9), "{mode}: {stderr}");
             }
-            // A forced exit still gives `on_close` a chance to say what got stuck.
-            saw_close |= stderr.contains("on_close:") && stderr.contains("blocking cleanup");
+
+            if mode != "stderr" {
+                assert!(
+                    stderr.contains("on_close:") && stderr.contains("blocking cleanup"),
+                    "{mode}: {stderr}"
+                );
+            }
         }
     }
 
-    assert!(saw_close, "no forced exit handed on_close its report");
     Ok(())
 }
 

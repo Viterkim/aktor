@@ -3,7 +3,7 @@ mod impls;
 pub use impls::{RequestErr, RetryOptionsErr};
 
 use crate::{AktorDeliveryOutcome, Cause, client::Inner};
-use aktor::{data::frame::Payload, operation::Operation, worker::Codec};
+use aktor::{AktorOperation, data::frame::Payload, worker::Codec};
 use er::*;
 use std::{
     future::Future,
@@ -15,7 +15,6 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-/// Retry count and timeout for a remote call or latest session.
 #[derive(Clone, Copy, Debug)]
 pub struct AktorRetryOptions {
     /// Total attempts, including the first one.
@@ -37,7 +36,7 @@ struct Execution {
 #[must_use = "await the request or explicitly send it"]
 pub struct Request<I, O, C> {
     inner: Arc<Inner>,
-    operation: Operation,
+    operation: AktorOperation,
     input: Option<Box<I>>,
     options: watch::Sender<AktorRetryOptions>,
     running: Option<Execution>,

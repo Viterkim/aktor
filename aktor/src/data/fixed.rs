@@ -47,10 +47,10 @@ pub fn encode_array<T: bytemuck::NoUninit + super::AktorData, const N: usize>(
 ) -> Result<(), DataError> {
     if cfg!(target_endian = "little")
         && writer.depth < super::MAX_DEPTH
-        && writer.values < super::value_budget(writer.bytes.len())
+        && writer.values.count < super::value_budget(writer.bytes.len())
     {
         writer.bytes.extend_from_slice(bytemuck::cast_slice(values));
-        writer.values += N;
+        writer.values.count += N;
         return Ok(());
     }
 
@@ -62,13 +62,13 @@ pub fn decode_array<T: bytemuck::Pod + super::AktorData + Default, const N: usiz
 ) -> Result<[T; N], DataError> {
     if cfg!(target_endian = "little")
         && reader.depth < super::MAX_DEPTH
-        && reader.values < super::value_budget(reader.total - reader.rest.len())
+        && reader.values.count < super::value_budget(reader.total - reader.rest.len())
         && let Some((bytes, rest)) = reader.rest.split_at_checked(size_of::<[T; N]>())
     {
         let mut values = [T::default(); N];
         bytemuck::cast_slice_mut(&mut values).copy_from_slice(bytes);
         reader.rest = rest;
-        reader.values += N;
+        reader.values.count += N;
         return Ok(values);
     }
 

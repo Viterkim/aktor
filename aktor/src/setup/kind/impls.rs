@@ -1,12 +1,12 @@
 use super::*;
-use crate::{operation::Operation, setup::AktorIntervalLogic};
+use crate::{operation::AktorOperation, setup::AktorIntervalLogic};
 
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 mod tokio {
     use super::*;
 
     impl AktorMode for TokioTask {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation) + Send;
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
         type Interval<S: 'static> = dyn crate::task::hooks::AktorTaskInterval<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::TokioTask;
@@ -14,7 +14,7 @@ mod tokio {
     }
 
     impl AktorMode for TokioThread {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation) + Send;
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
         type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::TokioThread;
@@ -23,7 +23,7 @@ mod tokio {
 
     #[cfg(feature = "local")]
     impl AktorMode for TokioLocal<'_> {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::TokioLocal;
@@ -35,7 +35,7 @@ mod standard {
     use super::*;
 
     impl AktorMode for StdThread {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation) + Send;
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
         type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::StdThread;
@@ -48,14 +48,14 @@ mod bevy {
     use super::*;
 
     impl AktorMode for BevyLocal<'_> {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::BevyLocal;
     }
 
     impl AktorMode for BevyTask<'_> {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation) + Send;
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
         type Interval<S: 'static> = dyn crate::task::hooks::AktorTaskInterval<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::BevyTask;
@@ -64,18 +64,24 @@ mod bevy {
 }
 
 #[cfg(feature = "local")]
-fn spawn_failed<E, X: Into<(E, alloc::string::String)>>(error: X) -> ErTree<SpawnErr> {
-    let (data, report) = error.into();
-    let tree = SpawnErr.er_save("spawn", report);
+pub(crate) fn spawner<E, O: crate::AktorJobOutput<E, Value = ()>>(
+    spawn: impl Fn(LocalFuture<'static, ()>) -> O + 'static,
+) -> LocalSpawner {
+    Rc::new(move |future| {
+        let Err((data, report)) = spawn(future).into_job() else {
+            return Ok(());
+        };
+        let tree = SpawnErr.er_save("spawn", report);
 
-    #[cfg(feature = "std")]
-    if let Some(panic) = crate::panic::drop_error(data) {
-        return tree.er_add(panic);
-    }
-    #[cfg(not(feature = "std"))]
-    drop(data);
+        #[cfg(feature = "std")]
+        if let Some(panic) = crate::panic::drop_error(data) {
+            return Err(tree.er_add(panic));
+        }
+        #[cfg(not(feature = "std"))]
+        drop(data);
 
-    tree
+        Err(tree)
+    })
 }
 
 #[cfg(feature = "local")]
@@ -83,52 +89,30 @@ mod local {
     use super::*;
 
     #[allow(non_snake_case)]
-    pub fn Custom<
-        Clock: crate::local::clock::AktorGroupClock,
-        Runner,
-        E: Send + Sync + 'static,
-        X: Into<(E, alloc::string::String)>,
-    >(
+    pub fn Custom<Clock: AktorGroupClock, Runner>(
         _clock: Clock,
-        spawn: impl Fn(crate::message::LocalFuture<'static, ()>) -> Result<(), X> + 'static,
         runner: Runner,
     ) -> Custom<Clock, Runner> {
         Custom {
-            spawn: alloc::rc::Rc::new(move |future| match spawn(future) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(spawn_failed(error)),
-            }),
             runner,
-            clock: core::marker::PhantomData,
+            clock: PhantomData,
         }
     }
 
     #[allow(non_snake_case)]
-    pub fn Local<
-        Clock: crate::local::clock::AktorGroupClock,
-        E: Send + Sync + 'static,
-        X: Into<(E, alloc::string::String)>,
-    >(
-        spawn: impl Fn(crate::message::LocalFuture<'static, ()>) -> Result<(), X> + 'static,
-    ) -> Local<Clock> {
-        Local {
-            spawn: alloc::rc::Rc::new(move |future| match spawn(future) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(spawn_failed(error)),
-            }),
-            clock: core::marker::PhantomData,
-        }
+    pub fn Local<Clock: AktorGroupClock>() -> Local<Clock> {
+        Local { clock: PhantomData }
     }
 
-    impl<Clock: crate::local::clock::AktorGroupClock, Runner> AktorMode for Custom<Clock, Runner> {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+    impl<Clock: AktorGroupClock, Runner> AktorMode for Custom<Clock, Runner> {
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::Custom;
     }
 
-    impl<Clock: crate::local::clock::AktorGroupClock> AktorMode for Local<Clock> {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+    impl<Clock: AktorGroupClock> AktorMode for Local<Clock> {
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::Local;
@@ -142,61 +126,31 @@ pub use local::*;
 mod embassy {
     use super::*;
 
-    #[allow(non_snake_case)]
-    pub fn EmbassyLocal<E: Send + Sync + 'static, X: Into<(E, alloc::string::String)>>(
-        spawn: impl Fn(crate::message::LocalFuture<'static, ()>) -> Result<(), X> + 'static,
-    ) -> EmbassyLocal {
-        EmbassyLocal {
-            spawn: alloc::rc::Rc::new(move |future| match spawn(future) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(spawn_failed(error)),
-            }),
-        }
-    }
-
     impl AktorMode for EmbassyLocal {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::EmbassyLocal;
     }
 }
 
-#[cfg(feature = "embassy")]
-pub use embassy::*;
-
 #[cfg(feature = "embassy_cross_core")]
 mod cross_core {
     use super::*;
 
-    #[allow(non_snake_case)]
-    pub fn EmbassyCrossCore<E: Send + Sync + 'static, X: Into<(E, alloc::string::String)>>(
-        spawn: impl Fn(crate::message::LocalFuture<'static, ()>) -> Result<(), X> + 'static,
-    ) -> EmbassyCrossCore {
-        EmbassyCrossCore {
-            spawn: alloc::rc::Rc::new(move |future| match spawn(future) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(spawn_failed(error)),
-            }),
-        }
-    }
-
     impl AktorMode for EmbassyCrossCore {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
         const EXECUTION: AktorExecution = AktorExecution::EmbassyCrossCore;
     }
 }
-
-#[cfg(feature = "embassy_cross_core")]
-pub use cross_core::*;
 
 #[cfg(aktor_browser_local)]
 mod browser {
     use super::*;
 
     impl AktorMode for BrowserLocal {
-        type Each<S: 'static> = dyn FnMut(&mut S, Operation);
+        type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::BrowserLocal;
@@ -208,36 +162,12 @@ mod browser {
     target_family = "wasm",
     target_os = "unknown"
 ))]
-mod worker {
-    use super::*;
-    use crate::AktorWorkerContract;
+impl<C: crate::AktorWorkerContract> AktorMode for BrowserWebWorker<C> {
+    type Each<T: 'static> = dyn FnMut(&mut T, AktorOperation);
+    type Interval<T: 'static> = dyn AktorIntervalLogic<T>;
 
-    #[allow(non_snake_case)]
-    pub fn BrowserWebWorker<C: AktorWorkerContract>(
-        program: impl Into<alloc::string::String>,
-        stuck: crate::AktorStuck,
-    ) -> BrowserWebWorker<C> {
-        BrowserWebWorker {
-            stuck,
-            program: program.into(),
-            state: PhantomData,
-        }
-    }
-
-    impl<C: AktorWorkerContract> AktorMode for BrowserWebWorker<C> {
-        type Each<T: 'static> = dyn FnMut(&mut T, Operation);
-        type Interval<T: 'static> = dyn AktorIntervalLogic<T>;
-
-        const EXECUTION: AktorExecution = AktorExecution::BrowserWebWorker;
-    }
+    const EXECUTION: AktorExecution = AktorExecution::BrowserWebWorker;
 }
-
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub use worker::*;
 
 #[cfg(all(
     feature = "wasm_threads",
@@ -246,7 +176,7 @@ pub use worker::*;
     target_feature = "atomics"
 ))]
 impl AktorMode for BrowserThread {
-    type Each<S: 'static> = dyn FnMut(&mut S, Operation) + Send;
+    type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
     type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;
 
     const EXECUTION: AktorExecution = AktorExecution::BrowserThread;

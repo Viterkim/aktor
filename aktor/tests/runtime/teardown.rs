@@ -53,31 +53,28 @@ fn teardown() -> ErTest {
         if mode == "thread unpolled" {
             let (handle, app) = thread_actor((), 1).await;
             let primary = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let _request = task_discard(&handle, Broken(count)).into_future();
+                let _request = task_discard(&handle, Broken(count.clone())).into_future();
                 panic!("caller failed");
             }))
             .unwrap_err();
 
             assert_eq!(primary.downcast_ref::<&str>(), Some(&"caller failed"));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
             app.close_now().await;
             return ErTest::Ok(());
         }
 
         if mode.starts_with("cross") {
-            let (handle, mut owner) = cross_core::channel::<()>(3).unwrap();
-
-            if mode.ends_with("queue") {
-                crash(&handle).cast().await.unwrap();
-
-                for _ in 0..2 {
-                    task_discard(&handle, Broken(count.clone()))
-                        .cast()
-                        .await
-                        .unwrap();
-                }
-            } else if mode.ends_with("intervals") {
-                let mut intervals = Vec::new();
-
+            let hooks =
+                mode.ends_with("hooks") || mode.ends_with("cancelled") || mode.ends_with("setup");
+            let before = hooks.then(|| Broken(count.clone()));
+            let after = hooks.then(|| Broken(count.clone()));
+            let setup_fails = mode.ends_with("setup");
+            let dropped = count.clone();
+            let at_end = Arc::new(AtomicUsize::new(0));
+            let observed = at_end.clone();
+            let mut intervals = Vec::new();
+            if mode.ends_with("intervals") {
                 for _ in 0..2 {
                     let capture = Broken(count.clone());
                     intervals.push(AktorInterval::new(
@@ -87,116 +84,93 @@ fn teardown() -> ErTest {
                         },
                     ));
                 }
-
-                owner.set_intervals(intervals);
-                drop(handle.shutdown());
-            } else {
-                let before = Broken(count.clone());
-                let after = Broken(count.clone());
-
-                owner.hooks.before_each = Some(Box::new(move |_, _| {
-                    std::hint::black_box(&before);
-                }));
-                owner.hooks.after_each = Some(Box::new(move |_, _| {
-                    std::hint::black_box(&after);
-                }));
-                drop(handle.shutdown());
             }
 
-            if mode.ends_with("cancelled") {
-                let payload =
-                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(owner))).unwrap_err();
-                assert_eq!(
-                    payload.downcast_ref::<&str>(),
-                    Some(&"independent destructor")
-                );
-
-                er_assert_err!(
-                    handle.completion().await,
-                    cross_core::OwnerError::Completion
-                );
-                assert_eq!(count.load(Ordering::SeqCst), 2);
-                return ErTest::Ok(());
-            }
-
-            if mode.ends_with("setup") {
-                let result = owner
-                    .run_with(
-                        async || Err((cross_core::OwnerError::Setup, "primary setup".into())),
-                        async |_| Ok(()),
-                    )
-                    .await;
-
-                assert!(er_assert_err!(result).1.contains("primary setup"));
-                let (error, report) = er_assert_err!(handle.completion().await);
-                assert!(matches!(error, cross_core::OwnerError::Completion));
-                assert!(report.contains("primary setup"));
-                assert_eq!(count.load(Ordering::SeqCst), 2);
-                return ErTest::Ok(());
-            }
-
-            let queued = mode.ends_with("queue");
-            let dropped = count.clone();
-            let payload = er_assert_err!(
-                AssertUnwindSafe(owner.run_with(
-                    async || Ok(()),
-                    async move |_| {
-                        if queued {
-                            assert_eq!(dropped.load(Ordering::SeqCst), 2);
-                        }
-
+            let setup = AktorNew {
+                name: "teardown cross core".into(),
+                kind: AktorKind::EmbassyCrossCore,
+                start: AktorStart::Try(async move || {
+                    if setup_fails {
+                        Err(((), String::from("primary setup")))
+                    } else {
                         Ok(())
-                    },
-                ))
-                .catch_unwind()
-                .await
-            );
+                    }
+                }),
+                end: async move |()| {
+                    observed.store(dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+                },
+            }
+            .hooks(AktorHooks {
+                before_each: move |_: &mut (), _: AktorOperation| {
+                    std::hint::black_box(&before);
+                },
+                after_each: move |_: &mut (), _: AktorOperation| {
+                    std::hint::black_box(&after);
+                },
+                intervals,
+            });
 
-            assert_eq!(
-                payload.downcast_ref::<&str>(),
-                Some(&if mode.ends_with("queue") {
-                    "primary operation"
-                } else {
-                    "independent destructor"
+            let executor = tokio::task::LocalSet::new();
+            let started = executor
+                .run_until(async {
+                    aktor_start(AktorSetup {
+                        actors: setup,
+                        grace: AktorLocalGrace {
+                            duration: Duration::from_secs(5),
+                            spawn: |future| {
+                                tokio::task::spawn_local(future);
+                            },
+                        },
+                        on_close: |_| {},
+                    })
+                    .await
                 })
-            );
-            er_assert_err!(
-                handle.completion().await,
-                cross_core::OwnerError::Completion
+                .await;
+            if setup_fails {
+                let (_, report) = er_assert_err!(started);
+                assert!(report.contains("primary setup"), "{report}");
+                assert_eq!(count.load(Ordering::SeqCst), 2);
+                return ErTest::Ok(());
+            }
+
+            let (app, _) = started.er_test()?;
+            let report = if mode.ends_with("queue") {
+                crash(&app).cast().await.er_test()?;
+                for _ in 0..2 {
+                    task_discard(&app, Broken(count.clone()))
+                        .cast()
+                        .await
+                        .er_test()?;
+                }
+
+                let report = executor.run_until(app.wait_until_closed()).await;
+                assert_eq!(at_end.load(Ordering::SeqCst), 2);
+                assert!(report.to_string().contains("primary operation"), "{report}");
+                report
+            } else if mode.ends_with("cancelled") {
+                drop(executor);
+                app.wait_until_closed().await
+            } else {
+                executor.run_until(app.close_now()).await
+            };
+
+            assert!(
+                report.to_string().contains("independent destructor"),
+                "{report}"
             );
         } else {
             let before = (mode.ends_with("hooks") || mode.ends_with("before"))
                 .then(|| Broken(count.clone()));
             let after = mode.ends_with("hooks").then(|| Broken(count.clone()));
             let panic_before = mode.ends_with("before");
-            let mut setup = AktorNew {
-                name: "teardown task".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: AktorStuck::Kill,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: aktor::AktorStart::Ready(async || ()),
-                end: (),
-                hooks: AktorHooks {
-                    before_each: move |_: &mut (), _: operation::Operation| {
-                        std::hint::black_box(&before);
-                        if panic_before {
-                            panic!("primary hook");
-                        }
-                    },
-                    after_each: move |_: &mut (), _: operation::Operation| {
-                        std::hint::black_box(&after);
-                    },
-                    intervals: Vec::new(),
-                },
-                capacity: 3,
-            };
-
+            let dropped = count.clone();
+            let (observed, at_end) = tokio::sync::oneshot::channel();
+            let mut intervals = Vec::new();
             if mode.ends_with("intervals") {
                 for _ in 0..2 {
                     let capture = Broken(count.clone());
 
-                    setup.hooks.intervals.push(AktorInterval::new(
+                    intervals.push(AktorInterval::new(
                         Duration::from_secs(60),
                         move |_: AktorTaskState<()>| {
                             std::hint::black_box(&capture);
@@ -205,6 +179,28 @@ fn teardown() -> ErTest {
                     ));
                 }
             }
+
+            let setup = AktorNew {
+                name: "teardown task".into(),
+                kind: AktorKind::TokioTask {
+                    stuck: AktorStuck::Kill,
+                    runtime: tokio::runtime::Handle::current(),
+                },
+                start: aktor::AktorStart::Ready(async || ()),
+                end: move |()| observed.send(dropped.load(Ordering::SeqCst)).unwrap(),
+            }
+            .hooks(AktorHooks {
+                before_each: move |_: &mut (), _: AktorOperation| {
+                    std::hint::black_box(&before);
+                    if panic_before {
+                        panic!("primary hook");
+                    }
+                },
+                after_each: move |_: &mut (), _: AktorOperation| {
+                    std::hint::black_box(&after);
+                },
+                intervals,
+            });
 
             let actors = aktor_start(AktorSetup {
                 actors: setup,
@@ -241,6 +237,9 @@ fn teardown() -> ErTest {
 
             let report = actors.wait_until_closed().await;
 
+            if mode.ends_with("queue") {
+                assert_eq!(at_end.await?, 2);
+            }
             assert!(report.failed(), "{report}");
             assert_eq!(
                 report.to_string().matches("independent destructor").count(),

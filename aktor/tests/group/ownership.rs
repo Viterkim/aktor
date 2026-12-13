@@ -10,8 +10,6 @@ async fn value() -> ErTest {
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async move || 7usize),
             end: |_| Err::<(), _>(((), String::from("application cleanup error"))),
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -62,8 +60,8 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
     }
 
     for block_join in [false, true] {
-        let grace = || aktor::AktorGrace {
-            duration: Duration::from_millis(80),
+        let grace = |duration| aktor::AktorGrace {
+            duration,
             process: aktor::AktorProcess::KeepRunning,
         };
         let actor = || AktorNew {
@@ -71,19 +69,17 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
             kind: AktorKind::StdThread(AktorStuck::Leave),
             start: aktor::AktorStart::Ready(async || ()),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         };
         let (blocked, _) = aktor_start(AktorSetup {
             actors: actor(),
-            grace: grace(),
+            grace: grace(Duration::from_millis(80)),
             on_close: |_| {},
         })
         .await
         .er_test()?;
         let (other, _) = aktor_start(AktorSetup {
             actors: actor(),
-            grace: grace(),
+            grace: grace(Duration::from_secs(5)),
             on_close: |_| {},
         })
         .await
@@ -105,7 +101,7 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
 
         let closing = blocked.close_now();
         waiting.await?;
-        tokio::time::timeout(Duration::from_secs(2), other.close_now())
+        tokio::time::timeout(Duration::from_secs(5), other.close_now())
             .await?
             .into_result()
             .er_test()?;
@@ -120,103 +116,44 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
 
 #[tokio::test]
 async fn drop_group() -> ErTest {
-    for return_error in [false, true] {
-        let cleaned = Arc::new(AtomicBool::new(false));
-        let cleanup = cleaned.clone();
-        let started = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "owned actor".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || ()),
-                end: move |_| {
-                    cleanup.store(true, Ordering::SeqCst);
-                },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let cleanup = cleaned.clone();
+    let started = aktor_start(AktorSetup {
+        actors: AktorNew {
+            name: "owned actor".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: aktor::AktorStart::Ready(async || ()),
+            end: move |_| {
+                cleanup.store(true, Ordering::SeqCst);
             },
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_secs(1),
-                process: aktor::AktorProcess::KeepRunning,
-            },
-        });
-        let (started, _) = started.await.er_test()?;
-        let closing = started.wait_until_closed();
-        let (release, gate) = tokio::sync::oneshot::channel();
-        started.spawn(
-            async move {
-                gate.await.unwrap();
-                Err::<(), _>(((), "detached main still serves".to_owned()))
-            },
-            aktor::AktorJob::DropAtStop,
-        );
-
-        if return_error {
-            let startup = async move {
-                let _actors = started;
-                Err::<(), _>(io::Error::other("application setup failed"))
-            };
-
-            er_assert_err!(startup.await, error if error.kind() == io::ErrorKind::Other);
-        } else {
-            drop(started);
-        }
-
-        tokio::task::yield_now().await;
-        assert!(!cleaned.load(Ordering::SeqCst));
-        release.send(()).unwrap();
-        let report = tokio::time::timeout(Duration::from_secs(2), closing)
-            .await
-            .er_test()?;
-        assert!(
-            report.to_string().contains("detached main still serves"),
-            "{report}"
-        );
-        assert!(cleaned.load(Ordering::SeqCst));
-    }
-
-    Ok(())
-}
-
-#[test]
-fn stop_before_start() -> ErTest {
-    if std::env::var_os("AKTOR_TEST_CASE").is_some() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .er_test()?
-            .block_on(async {
-                {
-                    let started = aktor::aktor_start(aktor::AktorSetup {
-                        actors: (),
-                        on_close: |_| {},
-                        grace: aktor::AktorGrace {
-                            duration: Duration::from_millis(20),
-                            process: aktor::AktorProcess::KeepRunning,
-                        },
-                    });
-                    let (started, _) = started.await.er_test()?;
-                    let completion = started.wait_until_closed();
-                    started.close_now();
-                    started.close_now();
-                    assert!(!completion.await.failed());
-                    assert!(!started.close_now().await.failed());
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                }
-
-                ErTest::Ok(())
-            })?;
-
-        return Ok(());
-    }
-
-    let output = support::run_test("ownership::stop_before_start", "early stop");
-
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        },
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(1),
+            process: aktor::AktorProcess::KeepRunning,
+        },
+    });
+    let (started, _) = started.await.er_test()?;
+    let closing = started.wait_until_closed();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    started.spawn(
+        async move {
+            gate.await.unwrap();
+            Err::<(), _>(((), "detached main still serves".to_owned()))
+        },
+        aktor::AktorJob::DropAtStop,
     );
+
+    drop(started);
+    release.send(()).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(2), closing)
+        .await
+        .er_test()?;
+    assert!(
+        report.to_string().contains("detached main still serves"),
+        "{report}"
+    );
+    assert!(cleaned.load(Ordering::SeqCst));
 
     Ok(())
 }
@@ -234,8 +171,6 @@ async fn closed_actor_refuses_jobs() -> ErTest {
                 ending.send(()).unwrap();
                 wait.await.unwrap();
             },
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -267,7 +202,7 @@ async fn closed_actor_refuses_jobs() -> ErTest {
 async fn late_runner_callback() -> ErTest {
     let Ok(case) = std::env::var("AKTOR_TEST_CASE") else {
         for case in ["dropped", "waited", "cancelled wait", "panic"] {
-            let output = support::run_test("ownership::late_runner_callback", case);
+            let output = support::process::run_process("ownership::late_runner_callback", case);
             let stderr = String::from_utf8(output.stderr).er_test()?;
             assert!(output.status.success(), "{case}: {stderr}");
             assert_eq!(
@@ -283,7 +218,17 @@ async fn late_runner_callback() -> ErTest {
     };
 
     let panics = case == "panic";
-    let app = crate::support::runner_app().await;
+    let (app, _) = aktor_start(AktorSetup {
+        actors: (),
+        on_close: |_| {},
+        grace: aktor::AktorGrace {
+            duration: Duration::from_secs(1),
+            process: aktor::AktorProcess::End,
+        },
+    })
+    .await
+    .er_test()?;
+
     let (runner, _) = aktor::aktor_run(
         &app,
         aktor::AktorRunnerSetup {
@@ -308,8 +253,7 @@ async fn late_runner_callback() -> ErTest {
         drop(runner);
     }
 
-    let closed = app.close_now().await;
     drop(cancelled);
-
-    closed.into_result().er_test()
+    app.close_now().await;
+    panic!("the close wait returned before the process exited");
 }

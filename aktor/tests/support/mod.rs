@@ -37,16 +37,15 @@ pub fn thread_actor<S: Send + 'static>(
     state: S,
     capacity: usize,
 ) -> impl aktor::AktorDefinition<aktor::Aktor<S>> {
-    use aktor::{AktorHooks, AktorKind, AktorNew, AktorStuck};
+    use aktor::{AktorKind, AktorNew, AktorStuck};
 
     AktorNew {
         name: "test".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async move || state),
         end: (),
-        hooks: AktorHooks::NONE,
-        capacity,
     }
+    .capacity(capacity)
 }
 
 #[cfg(feature = "tokio")]

@@ -61,8 +61,6 @@ fn caller_runtime() -> ErTest {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     cleaned.send(()).unwrap();
                 },
-                hooks: AktorHooks::NONE,
-                capacity: 32,
             },
             on_close: |_| {},
             grace: aktor::AktorGrace {
@@ -117,25 +115,23 @@ fn caller_runtime() -> ErTest {
                     finishing.take().unwrap().await.unwrap();
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 },
-                hooks: AktorHooks {
-                    intervals: if case == "live" {
-                        vec![AktorInterval::new(
-                            Duration::from_millis(1),
-                            async move |state: &mut usize| {
-                                if interval_closed.load(std::sync::atomic::Ordering::Acquire) {
-                                    // The test can finish receiving ticks before the interval stops.
-                                    let _ = ticked.send(*state);
-                                }
-                            },
-                        )]
-                    } else {
-                        Vec::new()
-                    },
-                    before_each: (),
-                    after_each: (),
+            }
+            .hooks(AktorHooks {
+                intervals: if case == "live" {
+                    vec![AktorInterval::new(
+                        Duration::from_millis(1),
+                        async move |state: &mut usize| {
+                            if interval_closed.load(std::sync::atomic::Ordering::Acquire) {
+                                let _ = ticked.send(*state);
+                            }
+                        },
+                    )]
+                } else {
+                    Vec::new()
                 },
-                capacity: 32,
-            },
+                before_each: (),
+                after_each: (),
+            }),
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
@@ -231,18 +227,17 @@ async fn counter() -> ErTest {
         end: async move |counter: Counter| {
             end.lock().unwrap().push(("end", counter.0.get()));
         },
-        hooks: AktorHooks {
-            intervals: vec![],
-            before_each: move |counter: &mut Counter, operation: operation::Operation| {
-                assert!(operation.name.contains("add"));
-                before.lock().unwrap().push(("before", counter.0.get()));
-            },
-            after_each: move |counter: &mut Counter, _: operation::Operation| {
-                after.lock().unwrap().push(("after", counter.0.get()));
-            },
+    }
+    .hooks(AktorHooks {
+        intervals: vec![],
+        before_each: move |counter: &mut Counter, operation: AktorOperation| {
+            assert!(operation.name.contains("add"));
+            before.lock().unwrap().push(("before", counter.0.get()));
         },
-        capacity: 32,
-    };
+        after_each: move |counter: &mut Counter, _: AktorOperation| {
+            after.lock().unwrap().push(("after", counter.0.get()));
+        },
+    });
 
     let actors = tokio::spawn(async {
         let actors = aktor_start(AktorSetup {
@@ -313,8 +308,6 @@ async fn multiple() -> ErTest {
             end: async move |_: Counter| {
                 cleaned.notify_one();
             },
-            hooks: AktorHooks::NONE,
-            capacity: 32,
         }
     }
 
@@ -351,8 +344,6 @@ async fn multiple() -> ErTest {
                     kind: AktorKind::TokioThread(AktorStuck::Kill),
                     start: AktorStart::Ready(async || 1_u32),
                     end: (),
-                    hooks: AktorHooks::NONE,
-                    capacity: 32,
                 },
                 aktor::AktorRole {
                     role: aktors::Archive,
@@ -361,8 +352,6 @@ async fn multiple() -> ErTest {
                         kind: AktorKind::TokioThread(AktorStuck::Kill),
                         start: AktorStart::Ready(async || 85_u32),
                         end: (),
-                        hooks: AktorHooks::NONE,
-                        capacity: 32,
                     },
                 },
             ),
@@ -424,27 +413,26 @@ fn standard() -> ErTest {
                     );
                     end.lock().unwrap().push(("end", counter.0.get()));
                 },
-                hooks: AktorHooks {
-                    intervals: vec![AktorInterval::new(
-                        Duration::from_millis(10),
-                        async move |_: &mut Counter| {
-                            assert!(tokio::runtime::Handle::try_current().is_err());
-                            assert_eq!(
-                                *interval_thread.lock().unwrap(),
-                                Some(std::thread::current().id())
-                            );
-                            ping.notify_one();
-                        },
-                    )],
-                    before_each: move |counter: &mut Counter, _: operation::Operation| {
-                        before.lock().unwrap().push(("before", counter.0.get()));
+            }
+            .hooks(AktorHooks {
+                intervals: vec![AktorInterval::new(
+                    Duration::from_millis(10),
+                    async move |_: &mut Counter| {
+                        assert!(tokio::runtime::Handle::try_current().is_err());
+                        assert_eq!(
+                            *interval_thread.lock().unwrap(),
+                            Some(std::thread::current().id())
+                        );
+                        ping.notify_one();
                     },
-                    after_each: move |counter: &mut Counter, _: operation::Operation| {
-                        after.lock().unwrap().push(("after", counter.0.get()));
-                    },
+                )],
+                before_each: move |counter: &mut Counter, _: AktorOperation| {
+                    before.lock().unwrap().push(("before", counter.0.get()));
                 },
-                capacity: 32,
-            },
+                after_each: move |counter: &mut Counter, _: AktorOperation| {
+                    after.lock().unwrap().push(("after", counter.0.get()));
+                },
+            }),
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(5),
@@ -509,11 +497,12 @@ async fn definition_inputs_and_opened() -> ErTest {
             name: "first".into(),
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: AktorStart::TryOpened(async || {
-                Ok::<_, (std::io::Error, String)>((Counter(Rc::new(Cell::new(5))), 42_u32))
+                Ok::<_, (std::io::Error, String)>(AktorReady {
+                    state: Counter(Rc::new(Cell::new(5))),
+                    ready: 42_u32,
+                })
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 4,
         }
     }
 
@@ -526,8 +515,6 @@ async fn definition_inputs_and_opened() -> ErTest {
                 Ok::<_, (std::io::Error, String)>(value)
             }),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 4,
         }
     }
 

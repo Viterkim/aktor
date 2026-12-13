@@ -6,16 +6,16 @@ use crate::setup::intervals::{LocalInterval, LocalIntervals};
 use crate::{
     AktorStuck, OwnerOutcome,
     group::shutdown::{contain_drop, drop_panic},
-    local::{self, Handle, hooks::CallHooks},
+    local::{self, AktorLocal, hooks::CallHooks},
     message::LocalFuture,
-    operation::Operation,
+    operation::AktorOperation,
     setup::closures::AktorEndCall,
 };
 use core::ops::AsyncFnOnce;
 use er::*;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 #[derive(Er)]
 enum LocalOwnerErr {
@@ -24,7 +24,6 @@ enum LocalOwnerErr {
 impl Completion {
     fn publish(&mut self, outcome: OwnerOutcome) {
         if let Some(completed) = self.completed.take() {
-            // The group may have published at its shutdown deadline.
             let _ = completed.send(outcome);
         }
     }
@@ -32,7 +31,6 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         if self.completed.is_some() {
-            // This sits in the same future as the state, the executor dropping one drops both.
             self.publish(OwnerOutcome {
                 retirement: crate::OwnerExit::Terminated,
                 init: crate::InitState::Unknown,
@@ -46,7 +44,7 @@ pub fn closed_local_handle<S: 'static, Clock: 'static>(
     name: &str,
     group: &crate::AktorGroup,
     kind: crate::AktorExecution,
-) -> Handle<S, (), Clock> {
+) -> AktorLocal<S, (), Clock> {
     let (handle, owner) = local::closed_channel::<S, Clock>();
     let handle = handle.manage_on(name.into(), kind, group.killswitch());
     drop(owner);
@@ -54,7 +52,7 @@ pub fn closed_local_handle<S: 'static, Clock: 'static>(
 }
 
 type LocalReady<E> = oneshot::Receiver<Result<(), StartFailure<E>>>;
-type LocalLaunch<S, Clock, E> = Result<(Handle<S, (), Clock>, LocalReady<E>), StartFailure<E>>;
+type LocalLaunch<S, Clock, E> = Result<(AktorLocal<S, (), Clock>, LocalReady<E>), StartFailure<E>>;
 
 pub fn launch_local<S, Start, Kind, Clock, End, CM, E>(
     setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
@@ -66,7 +64,7 @@ where
     S: 'static,
     Clock: local::clock::AktorGroupClock,
     Kind: crate::setup::kind::AktorMode<
-            Each<S> = dyn FnMut(&mut S, Operation),
+            Each<S> = dyn FnMut(&mut S, AktorOperation),
             Interval<S> = dyn AktorIntervalLogic<S>,
         >,
     Start: AsyncFnOnce() -> Result<S, (E, String)> + 'static,
@@ -74,7 +72,7 @@ where
     End: AktorEndCall<S, CM> + 'static,
     End::Error: 'static,
 {
-    let AktorNew {
+    let AktorConfigured {
         name,
         kind: _,
         start,
@@ -114,8 +112,9 @@ where
     let handle = handle.manage_on(name.clone(), Kind::EXECUTION, kill.clone());
 
     let control = handle.downgrade();
-    let (closing, mut closed) = watch::channel(false);
-    let (forcing, mut forced) = watch::channel(false);
+    let (closing, closed) = oneshot::channel();
+    let (forcing, forced) = oneshot::channel();
+    let mut forcing = Some(forcing);
     let (completed, outcome) = oneshot::channel();
     let label = name.clone();
     let observer = kill.clone();
@@ -129,10 +128,12 @@ where
                 stuck: AktorStuck::Kill,
             },
             Box::new(move || {
-                closing.send_replace(true);
+                let _ = closing.send(());
             }),
             Box::new(move |_| {
-                forcing.send_replace(true);
+                if let Some(forcing) = forcing.take() {
+                    let _ = forcing.send(());
+                }
             }),
             None,
             Box::pin(async move {
@@ -173,7 +174,6 @@ where
         move |result| {
             let sender = publishing.borrow_mut().take();
             if let Some(sent) = sender {
-                // The caller may already have dropped the pending start.
                 let _ = sent.send(result);
             }
         },
@@ -217,14 +217,16 @@ where
             ran_past_grace: false,
         };
 
+        let mut closed = closed.fuse();
+        let mut forced = forced.fuse();
         let result = loop {
             tokio::select! {
                 biased;
                 result = &mut driver => {
                     break Some(result);
                 },
-                Ok(()) = closed.changed() => control.shutdown(),
-                Ok(()) = forced.changed() => {
+                Ok(()) = &mut closed => control.shutdown(),
+                Ok(()) = &mut forced => {
                     control.cancel_calls();
                     break (&mut driver).now_or_never();
                 },
@@ -291,7 +293,6 @@ where
                     LocalSetupErr::Stopped
                 ),
             };
-            // The startup failure is already in the group report.
             let _ = sent.send(Err(failure));
         }
 
@@ -347,8 +348,8 @@ fn schedule<S: 'static, Clock: 'static>(
                 break;
             };
             let callback = callback.clone();
-            let operation = Operation::INTERVAL;
-            let request = local::Request::new(
+            let operation = AktorOperation::INTERVAL;
+            let request = local::AktorLocalRequest::new(
                 &strong,
                 operation,
                 async move |state: &mut S, ()| {

@@ -22,5 +22,7 @@ done
 
 cargo update --offline -p aktor -p aktor-macros -p aktor-remote
 cargo update --offline --manifest-path integrations/Cargo.toml -p aktor -p aktor-macros -p aktor-remote
+cargo update --offline --manifest-path extras/Cargo.toml -p aktor -p aktor-macros -p aktor-remote
+cargo update --offline --manifest-path extras/workers/Cargo.toml -p aktor -p aktor-macros
 
 printf 'aktor + aktor-macros + aktor-remote are now %s\n' "$version"

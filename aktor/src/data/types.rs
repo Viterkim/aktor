@@ -2,7 +2,6 @@ use super::WireShape;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use er::*;
 
-/// Error text that crosses a worker. Literals go in as they are, the far side decodes it owned.
 pub type AktorMsg = alloc::borrow::Cow<'static, str>;
 
 /// Wire format for worker arguments and results. Derive it with `#[derive(AktorData)]` (supports `#[aktor(skip)]` and `#[aktor(max_len = N)]`).
@@ -17,6 +16,9 @@ pub trait AktorData: Sized {
 
     /// Extra memory charged per value beyond its wire bytes. Types whose bytes already cover it set 0.
     const MEMORY: usize = Self::INLINE;
+
+    /// Raise this when you change a format you wrote by hand or a type it writes, so the other side refuses the old one.
+    const VERSION: usize = 0;
 
     #[doc(hidden)]
     fn wire_shape(shape: &mut WireShape) {
@@ -36,7 +38,6 @@ pub trait AktorData: Sized {
         super::impls::decode_vec(reader, max)
     }
 
-    /// Encode a fixed array without a length prefix.
     fn encode_array<const N: usize>(
         values: &[Self; N],
         writer: &mut Writer,
@@ -49,11 +50,15 @@ pub trait AktorData: Sized {
     }
 }
 
-/// Output buffer for one encoded message, enforcing the same limits as [`Reader`].
+pub struct Values {
+    pub count: usize,
+    pub limit: usize,
+}
+
 pub struct Writer {
     pub(super) bytes: Vec<u8>,
     pub(super) depth: usize,
-    pub(super) values: usize,
+    pub(super) values: Values,
 }
 
 pub struct Reader<'a> {
@@ -61,7 +66,7 @@ pub struct Reader<'a> {
     pub(super) rest: &'a [u8],
     pub(super) total: usize,
     pub(super) depth: usize,
-    pub(super) values: usize,
+    pub(super) values: Values,
 }
 
 #[derive(Er)]

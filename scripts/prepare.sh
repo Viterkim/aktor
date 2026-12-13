@@ -41,6 +41,8 @@ sed -i -E \
     -e "s@\]\((\./)?\.\./README\.md@](${release_url}/README.md@g" \
     -e "s@\]\((\./)?\.\./aktor/@](${release_url}/aktor/@g" \
     "$release_dir/aktor-macros/README.md"
+sed -i -E "s@\]\((\./)?\.\./integrations/@](${release_url}/integrations/@g" \
+    "$release_dir/aktor-remote/README.md"
 
 cd -- "$release_dir"
 bash checks/package.sh

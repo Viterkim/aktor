@@ -2,7 +2,6 @@ use super::{AktorTaskFuture, AktorTaskState};
 use alloc::boxed::Box;
 use core::future::Future;
 
-/// An interval run with an exclusive lease on the task state.
 pub trait AktorTaskInterval<S> {
     fn run(&mut self, state: AktorTaskState<S>) -> AktorTaskFuture<'static, ()>;
 }

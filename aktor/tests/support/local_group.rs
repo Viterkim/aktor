@@ -1,6 +1,6 @@
 extern crate alloc;
 use aktor::{
-    AktorKind, AktorSetup, AktorShutdownReport, AktorStarted,
+    AktorLocalGrace, AktorSetup, AktorShutdownReport, AktorStarted,
     local::{AktorGroup, clock::AktorGroupClock},
     message::LocalFuture,
 };
@@ -9,13 +9,11 @@ use core::{cell::RefCell, time::Duration};
 
 type Opening<C, A> = Result<
     (
-        AktorStarted<((), <A as aktor::setup::Member>::Handles), AktorGroup<C>>,
-        ((), <A as aktor::setup::Member>::Opened),
+        AktorStarted<<A as aktor::setup::Member>::Handles, AktorGroup<C>>,
+        <A as aktor::setup::Member>::Opened,
     ),
     (
-        aktor::AktorStartError<
-            aktor::AktorBranch<core::convert::Infallible, <A as aktor::setup::Member>::Error>,
-        >,
+        aktor::AktorStartError<<A as aktor::setup::Member>::Error>,
         String,
     ),
 >;
@@ -38,19 +36,20 @@ where
 {
     let scheduled = Rc::new(RefCell::new(None));
     let executor = scheduled.clone();
-    let kind = AktorKind::Local::<C, _, _>(move |future| {
-        *executor.borrow_mut() = Some(future);
-        Ok::<(), ((), String)>(())
-    });
     let snapshot = Rc::new(core::cell::OnceCell::new());
     let observed = snapshot.clone();
     let opening = aktor::aktor_start(AktorSetup {
-        actors: (kind, actors),
+        actors,
         on_close: move |report: AktorShutdownReport| {
             observed.set(report.clone()).unwrap();
             on_close(report)
         },
-        grace,
+        grace: AktorLocalGrace {
+            duration: grace,
+            spawn: move |future| {
+                *executor.borrow_mut() = Some(future);
+            },
+        },
         #[cfg(target_family = "wasm")]
         producer,
     });

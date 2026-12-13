@@ -1,4 +1,4 @@
-use aktor::{Aktor, AktorHooks, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor, aktor_start};
+use aktor::{Aktor, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor, aktor_start};
 use er::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -68,8 +68,6 @@ async fn counter() -> (
             kind: AktorKind::TokioThread(AktorStuck::Kill),
             start: aktor::AktorStart::Ready(async || 0),
             end: (),
-            hooks: AktorHooks::NONE,
-            capacity: 1,
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
