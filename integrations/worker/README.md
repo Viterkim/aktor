@@ -44,7 +44,7 @@ let (db, opened) = aktor_start(AktorSetup {
 With `wasm_browser_worker_server` enabled in the worker crate, you open SQLite in `start` and return the connection along with its ready payload (or use `AktorStart::Try` and just return the state when `type Ready = ();`):
 
 ```rust
-worker::serve_setup::<MainDb>(|config| {
+aktor_serve::<MainDb>(|config| {
     AktorServe {
         start: AktorStart::TryOpened(async move || -> ErResult<_, OpenErr> {
             let (db, opened) = opening(config).await?;
@@ -57,7 +57,7 @@ worker::serve_setup::<MainDb>(|config| {
 .await.er(())?;
 ```
 
-`serve_setup` runs until cleanup finishes. Capacity and byte limits come from the page's `options`, the worker never sets its own.
+`aktor_serve` runs until cleanup finishes. Capacity and byte limits come from the page's `options`, the worker never sets its own.
 
 On the page, `opened` holds the ready payload (match `AktorStartError::Initializer { error }` for `OpenErr` on failure), and `db` takes ordinary actor calls:
 

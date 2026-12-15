@@ -202,6 +202,28 @@ impl crate::Recorder {
         AktorShutdownReport {
             actors: self.actors.clone(),
             failures: self.failures.clone(),
+            ended: self.ended(),
+        }
+    }
+
+    fn ended(&self) -> Option<String> {
+        use crate::StopCause::*;
+
+        match self.stop_cause? {
+            #[cfg(any(
+                all(
+                    any(feature = "tokio", feature = "std_thread"),
+                    not(target_family = "wasm")
+                ),
+                feature = "bevy",
+                aktor_browser_local
+            ))]
+            Retired(id) => self
+                .actors
+                .iter()
+                .find(|actor| actor.id == id)
+                .map(|actor| actor.name.clone()),
+            Requested | Failure(_) | StartupFailure(_) => None,
         }
     }
 
@@ -345,6 +367,10 @@ impl fmt::Display for AktorShutdownReport {
         } else {
             "Shutdown complete"
         })?;
+        #[cfg(any(aktor_shared_group, feature = "local"))]
+        if let Some(name) = &self.ended {
+            write!(f, " after {name} ended")?;
+        }
         for failure in &self.failures {
             let report = crate::report::failure_report(failure);
             write!(f, "\n{report}")?;

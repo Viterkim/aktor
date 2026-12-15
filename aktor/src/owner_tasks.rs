@@ -307,10 +307,11 @@ pin_project_lite::pin_project! {
 
 /// Run work beside this actor's calls. Use `FinishBeforeEnd` when cleanup needs the job to finish.
 #[track_caller]
-pub fn aktor_spawn<O, E>(work: impl Future<Output = O> + Send + 'static, policy: AktorJob)
+pub fn aktor_spawn<O, Form>(work: impl Future<Output = O> + Send + 'static, policy: AktorJob)
 where
-    O: AktorJobOutput<E> + 'static,
-    E: 'static,
+    Form: 'static,
+    O: AktorJobOutput<Form> + 'static,
+    O::Error: 'static,
     O::Value: 'static,
 {
     let caller = core::panic::Location::caller();
@@ -337,17 +338,17 @@ pub enum Handover {
 }
 
 #[track_caller]
-pub fn spawn<O, E, L>(
+pub fn spawn<O, Form: 'static, L>(
     work: impl Future<Output = O> + Send + 'static,
     policy: AktorJob,
     caller: &'static core::panic::Location<'static>,
-    save: impl FnOnce(Result<O::Value, E>) -> L + Send + 'static,
+    save: impl FnOnce(Result<O::Value, O::Error>) -> L + Send + 'static,
     handover: Handover,
 ) where
-    O: AktorJobOutput<E> + 'static,
-    E: 'static,
-    L: 'static,
+    O: AktorJobOutput<Form> + 'static,
+    O::Error: 'static,
     O::Value: 'static,
+    L: 'static,
 {
     let active = ACTIVE.with(|active| active.borrow().clone());
     match active {
@@ -379,10 +380,11 @@ pub fn spawn<O, E, L>(
     not(target_family = "wasm")
 ))]
 #[track_caller]
-pub fn aktor_spawn_local<O, E>(work: impl Future<Output = O> + 'static, policy: AktorJob)
+pub fn aktor_spawn_local<O, Form>(work: impl Future<Output = O> + 'static, policy: AktorJob)
 where
-    O: AktorJobOutput<E> + 'static,
-    E: 'static,
+    Form: 'static,
+    O: AktorJobOutput<Form> + 'static,
+    O::Error: 'static,
     O::Value: 'static,
 {
     spawn_local(
@@ -396,17 +398,17 @@ where
 
 #[cfg(aktor_dedicated)]
 #[track_caller]
-pub fn spawn_local<O, E, L>(
+pub fn spawn_local<O, Form: 'static, L>(
     work: impl Future<Output = O> + 'static,
     policy: AktorJob,
     caller: &'static core::panic::Location<'static>,
-    save: impl FnOnce(Result<O::Value, E>) -> L + 'static,
+    save: impl FnOnce(Result<O::Value, O::Error>) -> L + 'static,
     handover: Handover,
 ) where
-    O: AktorJobOutput<E> + 'static,
-    E: 'static,
-    L: 'static,
+    O: AktorJobOutput<Form> + 'static,
+    O::Error: 'static,
     O::Value: 'static,
+    L: 'static,
 {
     if let Some(Active::Local(context)) = ACTIVE.with(|active| active.borrow().clone())
         && POLLING.get()
@@ -497,19 +499,19 @@ impl<W> Context<W> {
 macro_rules! inside_spawn {
     ($work:ty $(, $send:ident)?) => {
         impl Context<$work> {
-            fn spawn<O, E, L>(
+            fn spawn<O, Form: 'static, L>(
                 &self,
                 work: impl Future<Output = O> $(+ $send)? + 'static,
                 policy: AktorJob,
                 caller: &'static core::panic::Location<'static>,
-                save: impl FnOnce(Result<O::Value, E>) -> L $(+ $send)? + 'static,
+                save: impl FnOnce(Result<O::Value, O::Error>) -> L $(+ $send)? + 'static,
                 handover: Handover,
             )
             where
-                O: AktorJobOutput<E> + 'static,
-                E: 'static,
-                L: 'static,
+                O: AktorJobOutput<Form> + 'static,
+                O::Error: 'static,
                 O::Value: 'static,
+                L: 'static,
             {
                 let shared = Arc::new(Shared::new(policy, caller));
 
@@ -628,19 +630,19 @@ impl Shared {
         }
     }
 
-    fn run<O, E, L, F, Save>(
+    fn run<O, Form: 'static, L, F, Save>(
         self: &Arc<Self>,
         work: F,
         owner: Arc<JobOwner>,
         save: Save,
         handover: Handover,
-    ) -> impl Future<Output = ()> + use<O, E, L, F, Save>
+    ) -> impl Future<Output = ()> + use<O, Form, L, F, Save>
     where
         F: Future<Output = O> + 'static,
-        Save: FnOnce(Result<O::Value, E>) -> L,
-        O: AktorJobOutput<E> + 'static,
+        Save: FnOnce(Result<O::Value, O::Error>) -> L,
+        O: AktorJobOutput<Form> + 'static,
         O::Value: 'static,
-        E: 'static,
+        O::Error: 'static,
     {
         let job = self.clone();
         let finish = move |value: O| {
@@ -652,7 +654,7 @@ impl Shared {
                 Ok(_) => {}
                 Err((error, report)) => {
                     let failed = JobFailed {
-                        error_type: core::any::type_name::<E>(),
+                        error_type: core::any::type_name::<O::Error>(),
                         spawned_at: job.caller,
                     };
                     let failure = er_new!(

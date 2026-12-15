@@ -73,15 +73,15 @@ fn build<M: Send + 'static>(capacity: usize) -> (Arc<HandleInner<M>>, Mailbox<M>
 
 impl<M> HandleInner<M> {
     #[track_caller]
-    pub fn spawn<O, E>(
+    pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
         policy: AktorJob,
         from: JobFrom,
-    ) -> AktorOwnerTask<O::Value, E>
+    ) -> AktorOwnerTask<O::Value, O::Error>
     where
-        O: AktorJobOutput<E> + 'static,
-        E: Send + 'static,
+        O: AktorJobOutput<Form> + 'static,
+        O::Error: Send + 'static,
         O::Value: Send + 'static,
     {
         External::spawn(&self.jobs, &self.admission, work, policy, from)

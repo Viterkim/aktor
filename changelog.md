@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.17
+
+`aktor::worker::serve_setup` is now `aktor_serve`.
+
+When an actor ends by itself and closes the rest, the report says which one (`Shutdown complete after encoder ended`).
+
+You can pass any std error to `start`, `end`, `work`, jobs and `close_with` now, and you see its sources in the report. You can delete your `From<YourError> for (YourError, String)`, with it you get "type annotations needed" on `start` and `close_with`. You can't pass something that's only `Debug + Display` to `close_with` anymore, map an `anyhow::Error` into the pair like for `start`.
+
 ## 0.0.16
 
 `AktorNew` is now `{ name, kind, start, end }` with optional `.capacity(n)` (64 without it) and `.hooks(..)`. `AktorWork::run` is now `AktorWorkNew { name, kind, work, job }`. For `AktorStart::Opened` and `TryOpened`, return `AktorReady { state, ready }` from `start`.

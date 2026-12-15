@@ -142,7 +142,7 @@ where
         force,
         job_owner,
         start: async move {
-            let state = start().await?;
+            let state = Box::pin(start()).await?;
 
             let lease = AktorTaskState {
                 value: Some(Box::new(state)),

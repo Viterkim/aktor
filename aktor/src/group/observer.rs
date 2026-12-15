@@ -164,15 +164,11 @@ type CallbackWorker = std::sync::mpsc::SyncSender<CloseFuture<()>>;
 pub struct DispatchObserverErr;
 #[cfg(not(target_family = "wasm"))]
 fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
-    static IDLE: std::sync::Mutex<Option<CallbackWorker>> = std::sync::Mutex::new(None);
+    static IDLE: parking_lot::Mutex<Option<CallbackWorker>> = parking_lot::Mutex::new(None);
 
     #[cfg(test)]
     crate::executor::check_spawn("aktor shutdown notification").er(())?;
-    if let Some(worker) = IDLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take()
-    {
+    if let Some(worker) = IDLE.lock().take() {
         return Ok(worker);
     }
 
@@ -190,7 +186,7 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
                 #[cfg(not(any(feature = "tokio", feature = "wasm_browser_workers")))]
                 crate::executor::block_on(future);
 
-                let mut idle = IDLE.lock().unwrap_or_else(|error| error.into_inner());
+                let mut idle = IDLE.lock();
                 if idle.is_some() {
                     return;
                 }

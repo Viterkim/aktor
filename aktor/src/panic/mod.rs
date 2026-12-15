@@ -95,17 +95,14 @@ pub fn dispose_with(payload: Payload, mut report: impl FnMut(&Payload)) {
     dispose(payload, &mut report);
 }
 
-pub fn drop_error<T>(value: T) -> Option<ErTree<PanicErr>> {
+pub fn drop_error<T>(value: T) -> ErResult<(), PanicErr> {
     let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(value))) else {
-        return None;
+        return Ok(());
     };
 
-    let mut tree = panic_tree(&payload);
+    let tree = panic_tree(&payload);
     let mut later = Vec::new();
     dispose_with(payload, |secondary| later.push(panic_tree(secondary)));
 
-    for panic in later {
-        tree = tree.er_add(panic);
-    }
-    Some(tree)
+    Err(tree.er_add(later))
 }

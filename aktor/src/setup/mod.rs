@@ -1,6 +1,6 @@
 // A macro because returning `impl AsyncFnOnce` would capture `Kind`'s lifetime and break `'static`.
 macro_rules! pair_start {
-    ($setup:expr, $inputs:expr, $context:ident, $invoke:ident, $convert:path, $end:ty) => {{
+    ($setup:expr, $inputs:expr, $context:ident, $invoke:ident, $end:ty, $form:ty) => {{
         let crate::AktorConfigured {
             name,
             kind,
@@ -15,10 +15,11 @@ macro_rules! pair_start {
         crate::AktorConfigured::<_, _, _, _, $end, _, _> {
             name,
             kind,
-            start: $convert(move || async move {
+            start: move || async move {
                 prerequisites.await;
-                start.0.$invoke($inputs).await
-            }),
+                let result = start.0.$invoke($inputs).await;
+                crate::AktorJobOutput::<$form>::into_job(result)
+            },
             end,
             hooks: crate::AktorHooks {
                 intervals: hooks.intervals,
@@ -183,6 +184,7 @@ mod tuple;
 ))]
 mod worker;
 
+pub use crate::types::output::AktorAppError;
 pub use crate::types::{AktorConfigured, AktorHooks, AktorInterval, AktorNew, AktorSetup};
 pub use closures::{AktorIntervalLogic, AktorIntervalShape};
 #[cfg(aktor_shared_group)]
@@ -283,16 +285,6 @@ pub struct AktorStarted<
     group: G,
 }
 
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` can't go in the close report",
-    label = "needs `Debug` and `Display`, or a conversion into `(YourError, String)`"
-)]
-pub trait AktorAppError<Form> {
-    type Error;
-
-    fn into_report(self) -> (Self::Error, String);
-}
-
 /// Await this to get the started actors. Dropping it starts shutdown.
 pub type AktorStarting<S> = StartReceipt<
     <S as Member>::Handles,
@@ -327,7 +319,7 @@ pub struct AktorClosed<
 
 // Gives `Sync` without `unsafe` since the mutex is never locked, only reached via `get_mut`.
 #[cfg(feature = "std")]
-struct Exclusive<F>(std::sync::Mutex<F>);
+struct Exclusive<F>(parking_lot::Mutex<F>);
 #[cfg(not(feature = "std"))]
 struct Exclusive<F>(F);
 

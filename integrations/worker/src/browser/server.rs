@@ -28,24 +28,12 @@ pub async fn timer(_: &Connection, millis: Rc<u32>) -> u32 {
 }
 
 #[derive(Er)]
-pub enum CloseErr {
-    Database,
-    Storage,
-}
+pub struct CloseErr;
 fn close_database(db: Connection, pool: &OpfsSAHPoolUtil) -> ErResult<(), CloseErr> {
-    let close = match db.close() {
-        Ok(()) => Ok(()),
-        Err((db, error)) => {
-            drop(db);
-            Err(er_new!(CloseErr::Database, error))
-        }
-    };
-    let pause = pool.pause().er(CloseErr::storage);
-    match (close, pause) {
-        (Ok(()), result) => result,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(pause)) => Err(error.er_add(pause)),
-    }
+    let closed = db.close().map_err(|(_, error)| error);
+
+    er_all!((), [closed, pool.pause()])?;
+    Ok(())
 }
 
 #[derive(Er)]
@@ -111,16 +99,13 @@ async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), Open
     })();
     match setup {
         Ok((db, opened)) => Ok((db, pool, opened)),
-        Err(error) => match pool.pause().er(OpenErr::storage) {
-            Ok(()) => Err(error),
-            Err(pause) => Err(error.er_add(pause)),
-        },
+        Err(error) => Err(error.er_add(pool.pause().er(OpenErr::storage))),
     }
 }
 
 #[wasm_bindgen]
 pub async fn start_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<Database>(|()| {
+    aktor_serve::<Database>(|()| {
         let pool = Rc::new(RefCell::new(None));
         let opened = pool.clone();
         AktorServe {

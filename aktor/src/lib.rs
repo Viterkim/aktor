@@ -6,12 +6,8 @@
 extern crate alloc;
 extern crate self as aktor;
 
-// Cargo enables parking_lot via tokio on worker builds without using it, so silence unused warnings.
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    target_family = "wasm",
-    not(aktor_browser_local)
-))]
+// Not every std build takes a lock, so silence unused warnings.
+#[cfg(feature = "std")]
 use parking_lot as _;
 
 mod impls;
@@ -269,7 +265,7 @@ pub use setup::{AktorGroupMember, AktorWorkerNew};
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use worker::{AktorServe, AktorServeWithHooks};
+pub use worker::{AktorServe, AktorServeWithHooks, aktor_serve};
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",

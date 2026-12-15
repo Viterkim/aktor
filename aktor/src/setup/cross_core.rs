@@ -25,7 +25,7 @@ fn cleanup_failure<E>(
     ));
 
     #[cfg(feature = "std")]
-    if let Some(panic) = crate::panic::drop_error(error) {
+    if let Err(panic) = crate::panic::drop_error(error) {
         kill.fail(AktorFailureInput::from_tree(er_new!(
             source(crate::AktorPhase::Drop),
             panic
@@ -40,15 +40,15 @@ fn cleanup_failure<E>(
     )
 }
 
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, E), Before, After>
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, SM), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
@@ -57,21 +57,21 @@ where
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::embassy::AktorGroup;
-    type Error = E;
+    type Error = X::Error;
     type Handles = cross_core::AktorCrossCore<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, E), Before, After>
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, SM), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
@@ -97,14 +97,7 @@ where
         inputs: Args,
     ) -> AktorLaunch<Self> {
         let id = context.group.killswitch().actor_id();
-        let setup = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let setup = pair_start!(self, inputs, context, local_call, EM, SM);
 
         let capacity = setup.capacity;
         let start = setup.start;

@@ -19,7 +19,7 @@ use core::{
 };
 use er::*;
 
-/// Give functions test responses. Each actor gets its own handlers.
+/// Give functions test responses. Each actor has its own handlers.
 pub struct Preset<S, Role = ()> {
     handlers: Handlers,
     state: PhantomData<fn() -> (S, Role)>,

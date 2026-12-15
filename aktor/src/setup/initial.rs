@@ -2,6 +2,7 @@
 use super::arguments::CallStart;
 use super::arguments::LocalStart;
 use crate::{AktorReady, AktorStartReason};
+#[cfg(feature = "local")]
 use alloc::string::String;
 use core::convert::Infallible;
 use er::*;
@@ -14,8 +15,6 @@ pub struct AktorStart<F, Args = ()>(pub(crate) F, core::marker::PhantomData<fn(A
 pub struct OpenedInit<F, Args>(pub F, core::marker::PhantomData<fn(Args)>);
 
 pub struct ReadyInit<F>(pub F);
-
-type ReadyResult<S> = Result<S, (Infallible, String)>;
 
 #[allow(non_snake_case)]
 impl<F> AktorStart<F> {
@@ -61,7 +60,7 @@ impl<F: CallStart<Args>, Args> CallStart<Args> for ReadyInit<F> {
 }
 
 impl<F: LocalStart<Args>, Args> LocalStart<Args> for ReadyInit<F> {
-    type Output = ReadyResult<F::Output>;
+    type Output = Result<F::Output, Infallible>;
 
     async fn local_call(self, args: Args) -> Self::Output {
         Ok(self.0.local_call(args).await)
@@ -78,7 +77,7 @@ pin_project_lite::pin_project! {
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 impl<F: core::future::Future> core::future::Future for ReadyState<F> {
-    type Output = Result<F::Output, (Infallible, String)>;
+    type Output = Result<F::Output, Infallible>;
 
     fn poll(
         self: core::pin::Pin<&mut Self>,

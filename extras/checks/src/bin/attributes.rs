@@ -8,16 +8,6 @@ use std::{
     time::Duration,
 };
 
-fn compiler(toolchain: &str) -> Command {
-    if toolchain.is_empty() {
-        Command::new("rustc")
-    } else {
-        let mut command = Command::new("rustup");
-        command.args(["run", toolchain, "rustc"]);
-        command
-    }
-}
-
 fn checked(command: Command) -> Result<Vec<u8>> {
     let output = process::output(command, Duration::from_secs(30))?;
 
@@ -32,8 +22,8 @@ fn checked(command: Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn filename(toolchain: &str, name: &str, kind: &str, source: &Path) -> Result<String> {
-    let mut command = compiler(toolchain);
+fn filename(name: &str, kind: &str, source: &Path) -> Result<String> {
+    let mut command = Command::new("rustc");
     command.args([
         "--crate-name",
         name,
@@ -49,10 +39,7 @@ fn filename(toolchain: &str, name: &str, kind: &str, source: &Path) -> Result<St
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    let messages = args
-        .next()
-        .ok_or("usage: attributes CARGO_ARTIFACTS [TOOLCHAIN]")?;
-    let toolchain = args.next().unwrap_or_default();
+    let messages = args.next().ok_or("usage: attributes CARGO_ARTIFACTS")?;
     let messages: Vec<Value> = fs::read_to_string(messages)?
         .lines()
         .map(serde_json::from_str)
@@ -105,12 +92,11 @@ fn main() -> Result<()> {
     let calls_source = Path::new("aktor/tests/attributes/calls.rs");
     let probe = directory
         .path()
-        .join(filename(&toolchain, "probe", "proc-macro", probe_source)?);
-    let composition =
-        directory
-            .path()
-            .join(filename(&toolchain, "composition", "bin", calls_source)?);
-    let mut command = compiler(&toolchain);
+        .join(filename("probe", "proc-macro", probe_source)?);
+    let composition = directory
+        .path()
+        .join(filename("composition", "bin", calls_source)?);
+    let mut command = Command::new("rustc");
     command.args([
         "--edition=2024",
         "--crate-type=proc-macro",
@@ -128,7 +114,7 @@ fn main() -> Result<()> {
                 .arg(format!("dependency={}", directory.display()));
         }
     };
-    let mut command = compiler(&toolchain);
+    let mut command = Command::new("rustc");
     command.args(["--edition=2024", "--test", "--extern"]);
     command.arg(format!("aktor={}", library.display()));
     command.arg("--extern").arg(format!("er={}", er.display()));
@@ -177,7 +163,7 @@ fn main() -> Result<()> {
             continue;
         }
 
-        let mut command = compiler(&toolchain);
+        let mut command = Command::new("rustc");
         command.args(["--edition=2024", "--crate-type=lib", "--extern"]);
         command.arg(format!("aktor={}", library.display()));
         search(&mut command);

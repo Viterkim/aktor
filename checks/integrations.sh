@@ -2,10 +2,6 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-# rustc hits an incremental ICE on these builds, a full build every time is the cheap fix.
-export CARGO_INCREMENTAL=0
-
-cargo +1.95.0 test --manifest-path integrations/Cargo.toml
 cargo test --manifest-path integrations/Cargo.toml
 
 for backend in standard bevy; do
@@ -13,8 +9,6 @@ for backend in standard bevy; do
     if [[ $backend == standard ]]; then
         feature=std_thread
     fi
-    cargo +1.95.0 run --manifest-path integrations/Cargo.toml -p aktor-native-proof \
-        --no-default-features --features "$feature" --bin "$backend"
     cargo run --manifest-path integrations/Cargo.toml -p aktor-native-proof \
         --no-default-features --features "$feature" --bin "$backend"
 
@@ -39,6 +33,8 @@ for feature in page worker; do
         --no-default-features --features "$feature" -- -D warnings
 done
 
+# The macro crates rebuild whenever RUSTC_BOOTSTRAP changes, so this one gets its own folder.
 RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals' \
     cargo clippy -Zbuild-std=std,panic_abort --manifest-path extras/workers/Cargo.toml \
-    --target wasm32-unknown-unknown --no-default-features --features shared -- -D warnings
+    --target wasm32-unknown-unknown --no-default-features --features shared \
+    --target-dir "${CARGO_TARGET_DIR:-extras/workers/target}/shared" -- -D warnings

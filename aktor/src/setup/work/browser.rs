@@ -8,19 +8,20 @@ use crate::{
     },
 };
 
-impl<Work, Args, O, E, End, EM> Member
-    for AktorWorkWithEnd<AktorWorkNew<BrowserLocal, Work, Args, E>, End, EM>
+impl<Work, Args, O, Form, End, EM> Member
+    for AktorWorkWithEnd<AktorWorkNew<BrowserLocal, Work, Args, Form>, End, EM>
 where
     Work: LocalStart<Args, Output = O> + 'static,
     Args: 'static,
-    O: WorkOutput<E> + 'static,
-    E: 'static,
+    O: WorkOutput<Form> + 'static,
+    O::Error: 'static,
+    Form: 'static,
     WorkEnd<End>: AktorEndCall<(), EM, Error: 'static> + 'static,
     EM: 'static,
 {
     type Inputs = Args;
     type Dependency = AktorLocal<(), (), local::clock::Browser>;
-    type Membership = AktorWorkNew<BrowserLocal, Work, Args, E>;
+    type Membership = AktorWorkNew<BrowserLocal, Work, Args, Form>;
     type Group = AktorGroup;
     type Handles = Working<Self::Dependency, WorkProduct<O::Product>>;
     type Pending = Self::Handles;
@@ -28,13 +29,14 @@ where
     type Error = Infallible;
 }
 
-impl<Work, Args, O, E, End, EM> Launch
-    for AktorWorkWithEnd<AktorWorkNew<BrowserLocal, Work, Args, E>, End, EM>
+impl<Work, Args, O, Form, End, EM> Launch
+    for AktorWorkWithEnd<AktorWorkNew<BrowserLocal, Work, Args, Form>, End, EM>
 where
     Work: LocalStart<Args, Output = O> + 'static,
     Args: 'static,
-    O: WorkOutput<E> + 'static,
-    E: 'static,
+    O: WorkOutput<Form> + 'static,
+    O::Error: 'static,
+    Form: 'static,
     WorkEnd<End>: AktorEndCall<(), EM, Error: 'static> + 'static,
     EM: 'static,
 {
@@ -49,7 +51,7 @@ where
         } = self.setup;
         let kill = context.group.killswitch();
         let caller = context.caller;
-        let setup = AktorNew::<(), _, _, _, (EM, Infallible)> {
+        let setup = AktorNew::<(), _, _, _, (EM, _)> {
             name,
             kind,
             start: AktorStart::Ready(async || ()),

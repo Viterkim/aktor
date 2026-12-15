@@ -464,7 +464,7 @@ fn record_end(report: &mut Report, ended: Ending) {
 
             let delivery = report.failed(report.source(AktorPhase::End).er_add(saved));
             report.first_failure.get_or_insert(delivery);
-            if let Some(panic) = failure.drop_panic {
+            if let Err(panic) = failure.dropped {
                 report.failed(report.source(AktorPhase::Drop).er_add(panic));
             }
         }

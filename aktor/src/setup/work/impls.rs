@@ -1,4 +1,5 @@
 use super::*;
+use crate::setup::AktorAppError;
 use crate::setup::closures::{AktorCleanupCallback, AktorCleanupSync, AktorEndCall};
 #[cfg(all(aktor_dedicated, feature = "tokio"))]
 use crate::setup::closures::{AktorEndFuture, AktorSendEnd};
@@ -8,7 +9,7 @@ use crate::setup::{arguments::CallStart, kind};
 #[cfg(aktor_dedicated)]
 use core::future::Future;
 
-impl<Kind: AktorMode, Work, Args, E> AktorWorkNew<Kind, Work, Args, E> {
+impl<Kind: AktorMode, Work, Args, Form> AktorWorkNew<Kind, Work, Args, Form> {
     /// Run cleanup when the owner stops, even if the work got cut short.
     pub fn end<F, EM>(self, end: F) -> AktorWorkWithEnd<Self, F, EM> {
         AktorWorkWithEnd {
@@ -19,8 +20,9 @@ impl<Kind: AktorMode, Work, Args, E> AktorWorkNew<Kind, Work, Args, E> {
 }
 
 bare!(
-    [Kind, Work, Args, E]
-    AktorWorkNew<Kind, Work, Args, E> => AktorWorkWithEnd<AktorWorkNew<Kind, Work, Args, E>, (), AktorNoCleanup>,
+    [Kind, Work, Args, Form]
+    AktorWorkNew<Kind, Work, Args, Form> =>
+        AktorWorkWithEnd<AktorWorkNew<Kind, Work, Args, Form>, (), AktorNoCleanup>,
     setup => setup.end(())
 );
 
@@ -31,25 +33,25 @@ impl AktorEndCall<(), AktorNoCleanup> for WorkEnd<()> {
         Ok(())
     }
 }
-impl<F, O, E> AktorEndCall<(), AktorCleanupSync<E>> for WorkEnd<F>
+impl<F, O, Form> AktorEndCall<(), AktorCleanupSync<Form>> for WorkEnd<F>
 where
     F: FnOnce() -> O,
-    O: AktorJobOutput<E, Value = ()>,
+    O: AktorJobOutput<Form, Value = ()>,
 {
-    type Error = E;
+    type Error = O::Error;
 
-    async fn run_typed(self, (): ()) -> Result<(), (E, String)> {
+    async fn run_typed(self, (): ()) -> Result<(), (Self::Error, String)> {
         (self.0)().into_job()
     }
 }
-impl<F, O, E> AktorEndCall<(), AktorCleanupCallback<E>> for WorkEnd<F>
+impl<F, O, Form> AktorEndCall<(), AktorCleanupCallback<Form>> for WorkEnd<F>
 where
     F: AsyncFnOnce() -> O,
-    O: AktorJobOutput<E, Value = ()>,
+    O: AktorJobOutput<Form, Value = ()>,
 {
-    type Error = E;
+    type Error = O::Error;
 
-    async fn run_typed(self, (): ()) -> Result<(), (E, String)> {
+    async fn run_typed(self, (): ()) -> Result<(), (Self::Error, String)> {
         (self.0)().await.into_job()
     }
 }
@@ -61,30 +63,32 @@ impl AktorSendEnd<(), AktorNoCleanup> for WorkEnd<()> {
     }
 }
 #[cfg(all(aktor_dedicated, feature = "tokio"))]
-impl<F, O, E: 'static> AktorSendEnd<(), AktorCleanupSync<E>> for WorkEnd<F>
+impl<F, O, Form> AktorSendEnd<(), AktorCleanupSync<Form>> for WorkEnd<F>
 where
     F: FnOnce() -> O + Send + 'static,
-    O: AktorJobOutput<E, Value = ()>,
+    O: AktorJobOutput<Form, Value = ()> + 'static,
+    O::Error: 'static,
 {
     fn finish(self, (): ()) -> AktorEndFuture {
-        let end = move |()| (self.0)().into_job();
-        AktorSendEnd::<(), AktorCleanupSync<E>>::finish(end, ())
+        let end = move |()| (self.0)();
+        AktorSendEnd::<(), AktorCleanupSync<Form>>::finish(end, ())
     }
 }
 #[cfg(all(aktor_dedicated, feature = "tokio"))]
-impl<F, Fut, O, E: 'static> AktorSendEnd<(), AktorCleanupCallback<E>> for WorkEnd<F>
+impl<F, Fut, O, Form> AktorSendEnd<(), AktorCleanupCallback<Form>> for WorkEnd<F>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = O> + Send + 'static,
-    O: AktorJobOutput<E, Value = ()> + 'static,
+    O: AktorJobOutput<Form, Value = ()> + 'static,
+    O::Error: 'static,
 {
     fn finish(self, (): ()) -> AktorEndFuture {
-        let end = move |()| async move { (self.0)().await.into_job() };
-        AktorSendEnd::<(), AktorCleanupCallback<E>>::finish(end, ())
+        let end = move |()| async move { (self.0)().await };
+        AktorSendEnd::<(), AktorCleanupCallback<Form>>::finish(end, ())
     }
 }
 
-impl WorkOutput<Infallible> for () {
+impl WorkOutput<()> for () {
     type Product = ();
 
     fn product(job: Result<(), Infallible>) {
@@ -94,20 +98,23 @@ impl WorkOutput<Infallible> for () {
         }
     }
 }
-impl<T: RunnerSend + 'static, E: RunnerSend + 'static, X: Into<(E, String)>> WorkOutput<E>
-    for Result<T, X>
+impl<T: RunnerSend + 'static, X, Form> WorkOutput<Form> for Result<T, X>
+where
+    X: AktorAppError<Form>,
+    X::Error: RunnerSend + 'static,
 {
-    type Product = Result<T, E>;
+    type Product = Result<T, X::Error>;
 
-    fn product(job: Result<T, E>) -> Self::Product {
+    fn product(job: Result<T, X::Error>) -> Self::Product {
         job
     }
 }
 
-impl<E, O: AktorJobOutput<E>> AktorJobOutput<E> for Ran<O> {
+impl<Form, O: AktorJobOutput<Form>> AktorJobOutput<Form> for Ran<O> {
     type Value = Option<O::Value>;
+    type Error = O::Error;
 
-    fn into_job(self) -> Result<Option<O::Value>, (E, String)> {
+    fn into_job(self) -> Result<Option<O::Value>, (O::Error, String)> {
         match self.0 {
             Some(output) => output.into_job().map(Some),
             None => Ok(None),
@@ -161,20 +168,21 @@ where
 #[cfg(aktor_dedicated)]
 macro_rules! working {
     ($kind:ident, $handle:ident, $spawn:ident, $end:path $(, $send:ident)?) => {
-        impl<Work, Args, Fut, O, E, End, EM> Member
-            for AktorWorkWithEnd<AktorWorkNew<kind::$kind, Work, Args, E>, End, EM>
+        impl<Work, Args, Fut, O, Form, End, EM> Member
+            for AktorWorkWithEnd<AktorWorkNew<kind::$kind, Work, Args, Form>, End, EM>
         where
             Work: CallStart<Args, Future = Fut> + Send + 'static,
             Args: Send + 'static,
             Fut: Future<Output = O> + 'static $(+ $send)?,
-            O: WorkOutput<E> + 'static,
-            E: 'static,
+            O: WorkOutput<Form> + 'static,
+            O::Error: 'static,
+            Form: 'static,
             WorkEnd<End>: $end + Send + 'static,
             EM: 'static,
         {
             type Inputs = Args;
             type Dependency = crate::$handle<()>;
-            type Membership = AktorWorkNew<kind::$kind, Work, Args, E>;
+            type Membership = AktorWorkNew<kind::$kind, Work, Args, Form>;
             type Group = AktorGroup;
             type Handles = Working<Self::Dependency, WorkProduct<O::Product>>;
             type Pending = Self::Handles;
@@ -182,14 +190,15 @@ macro_rules! working {
             type Error = Infallible;
         }
 
-        impl<Work, Args, Fut, O, E, End, EM> Launch
-            for AktorWorkWithEnd<AktorWorkNew<kind::$kind, Work, Args, E>, End, EM>
+        impl<Work, Args, Fut, O, Form, End, EM> Launch
+            for AktorWorkWithEnd<AktorWorkNew<kind::$kind, Work, Args, Form>, End, EM>
         where
             Work: CallStart<Args, Future = Fut> + Send + 'static,
             Args: Send + 'static,
             Fut: Future<Output = O> + 'static $(+ $send)?,
-            O: WorkOutput<E> + 'static,
-            E: 'static,
+            O: WorkOutput<Form> + 'static,
+            O::Error: 'static,
+            Form: 'static,
             WorkEnd<End>: $end + Send + 'static,
             EM: 'static,
         {
@@ -206,7 +215,7 @@ macro_rules! working {
                 let waiting = wait_commit(gate, kill.clone());
                 let caller = context.caller;
 
-                let setup = AktorNew::<(), _, _, _, (EM, Infallible)> {
+                let setup = AktorNew::<(), _, _, _, (EM, _)> {
                     name,
                     kind,
                     start: AktorStart::Ready(move || async move {

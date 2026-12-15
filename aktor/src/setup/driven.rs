@@ -11,16 +11,17 @@ use crate::{
 use core::ops::AsyncFnOnce;
 #[cfg(feature = "embassy")]
 use kind::EmbassyLocal;
+use kind::Local;
 
 #[cfg(feature = "embassy")]
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, E), Before, After>
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
@@ -29,21 +30,21 @@ where
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::embassy::AktorGroup;
-    type Error = E;
+    type Error = X::Error;
     type Handles = crate::embassy::AktorEmbassy<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 #[cfg(feature = "embassy")]
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, E), Before, After>
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
@@ -62,14 +63,7 @@ where
         mut context: AktorStartContext<crate::embassy::AktorGroup>,
         inputs: Args,
     ) -> AktorLaunch<Self> {
-        let this = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let this = pair_start!(self, inputs, context, local_call, EM, SM);
 
         launch_custom(this, context, |_| local::serve)
     }
@@ -81,20 +75,17 @@ impl<
     Clock: AktorGroupClock,
     End,
     EM: 'static,
-    E,
+    SM,
     X,
     Before,
     After,
-> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, kind::Local<Clock>, End, (EM, E), Before, After>
+> Member for AktorConfigured<S, AktorStart<Start, Args>, Local<Clock>, End, (EM, SM), Before, After>
 where
-    Before:
-        crate::setup::closures::EachHook<<kind::Local<Clock> as crate::setup::AktorMode>::Each<S>>,
-    After:
-        crate::setup::closures::EachHook<<kind::Local<Clock> as crate::setup::AktorMode>::Each<S>>,
+    Before: crate::setup::closures::EachHook<<Local<Clock> as crate::setup::AktorMode>::Each<S>>,
+    After: crate::setup::closures::EachHook<<Local<Clock> as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
@@ -103,7 +94,7 @@ where
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = local::AktorGroup<Clock>;
-    type Error = E;
+    type Error = X::Error;
     type Handles = local::AktorLocal<S, (), Clock>;
     type Opened = ();
     type Pending = Self::Handles;
@@ -116,20 +107,17 @@ impl<
     Clock: AktorGroupClock,
     End,
     EM: 'static,
-    E,
+    SM,
     X,
     Before,
     After,
-> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, kind::Local<Clock>, End, (EM, E), Before, After>
+> Launch for AktorConfigured<S, AktorStart<Start, Args>, Local<Clock>, End, (EM, SM), Before, After>
 where
-    Before:
-        crate::setup::closures::EachHook<<kind::Local<Clock> as crate::setup::AktorMode>::Each<S>>,
-    After:
-        crate::setup::closures::EachHook<<kind::Local<Clock> as crate::setup::AktorMode>::Each<S>>,
+    Before: crate::setup::closures::EachHook<<Local<Clock> as crate::setup::AktorMode>::Each<S>>,
+    After: crate::setup::closures::EachHook<<Local<Clock> as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
 {
@@ -148,14 +136,7 @@ where
         mut context: AktorStartContext<local::AktorGroup<Clock>>,
         inputs: Args,
     ) -> AktorLaunch<Self> {
-        let this = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let this = pair_start!(self, inputs, context, local_call, EM, SM);
 
         launch_custom(this, context, |_| local::serve)
     }
@@ -180,7 +161,7 @@ pub fn launch_custom<
     Clock: AktorGroupClock,
     Runner,
     RunnerOutput,
-    RunnerError,
+    RunnerForm,
     End,
     CM,
     E,
@@ -199,7 +180,7 @@ where
     End: crate::setup::closures::AktorEndCall<S, CM> + 'static,
     End::Error: 'static,
     Runner: for<'a> AsyncFnOnce(local::AktorInbox<'a, S>) -> RunnerOutput + 'static,
-    RunnerOutput: crate::AktorJobOutput<RunnerError, Value = ()>,
+    RunnerOutput: crate::AktorJobOutput<RunnerForm, Value = ()>,
 {
     let runner = runner(setup.kind);
     let capacity = setup.capacity;

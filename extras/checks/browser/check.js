@@ -79,6 +79,16 @@ async function stopClient() {
 
 async function holdSqlite(start = () => client.hold()) {
     const gate = new BroadcastChannel('aktor-sqlite');
+
+    // Chromium opens the channel in another process, a fast worker can answer before it's there.
+    const opened = new Promise(resolve => {
+        gate.onmessage = resolve;
+    });
+    const probe = new BroadcastChannel('aktor-sqlite');
+    probe.postMessage('open');
+    await opened;
+    probe.close();
+
     const entered = new Promise(resolve => {
         gate.onmessage = resolve;
     });

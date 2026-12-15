@@ -13,16 +13,16 @@ impl Default for External {
 
 impl External {
     #[track_caller]
-    pub fn spawn<O, E>(
+    pub fn spawn<O, Form: 'static>(
         external: &Weak<Self>,
         admission: &Arc<Admission>,
         work: impl Future<Output = O> + Send + 'static,
         policy: AktorJob,
         from: JobFrom,
-    ) -> AktorOwnerTask<O::Value, E>
+    ) -> AktorOwnerTask<O::Value, O::Error>
     where
-        O: AktorJobOutput<E> + 'static,
-        E: Send + 'static,
+        O: AktorJobOutput<Form> + 'static,
+        O::Error: Send + 'static,
         O::Value: Send + 'static,
     {
         let receipt = AktorOwnerTask::new(policy);

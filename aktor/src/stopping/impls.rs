@@ -18,10 +18,8 @@ use core::{
     target_os = "unknown",
     target_feature = "atomics"
 )))]
-fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn guard<T>(mutex: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    mutex.lock()
 }
 
 impl AktorStopping {
@@ -139,7 +137,7 @@ impl StopFlag {
         !self.lock().callbacks.is_empty()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Waits> {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Waits> {
         guard(&self.waits)
     }
 }
@@ -204,7 +202,7 @@ impl LocalStop {
         core::mem::take(&mut caught.panics)
     }
 
-    fn caught(&self) -> std::sync::MutexGuard<'_, Caught> {
+    fn caught(&self) -> parking_lot::MutexGuard<'_, Caught> {
         guard(&self.caught)
     }
 }

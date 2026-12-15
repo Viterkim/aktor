@@ -102,7 +102,7 @@ pub async fn listen<A: Endpoint>(
                 errors.retain(|error| error.top != ServerFailure::ActorClosed);
             }
 
-            er_all!(ServerError, errors).er_split()
+            er_all!(ServerError, errors).map(drop).er_split()
         },
         AktorJob::FinishBeforeEnd,
     );

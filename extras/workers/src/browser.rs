@@ -39,7 +39,7 @@ mod server {
 
     #[wasm_bindgen]
     pub async fn serve() -> Result<(), String> {
-        worker::serve_setup::<Echo>(|()| AktorServe {
+        aktor_serve::<Echo>(|()| AktorServe {
             start: AktorStart::Ready(async || ()),
             end: (),
         })

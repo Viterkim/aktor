@@ -1,5 +1,5 @@
 use super::*;
-use aktor::{AktorServe, worker};
+use aktor::{AktorServe, aktor_serve};
 
 #[wasm_bindgen(inline_js = r#"
 export function crash_initializer() {
@@ -65,7 +65,7 @@ impl Drop for PendingInit {
 
 #[wasm_bindgen]
 pub async fn start_unready_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<GatedWorker>(|state| {
+    aktor_serve::<GatedWorker>(|state| {
         let start = async move || {
             let _pending = PendingInit;
             note_configured();
@@ -105,13 +105,13 @@ async fn group_worker(
     fail_data: bool,
 ) -> ErResult<(), GroupWorkerErr> {
     let served = if fail_data {
-        worker::serve_setup::<BrokenWorker>(|()| AktorServe {
+        aktor_serve::<BrokenWorker>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: async |_| Err((BrokenData, String::from("backup folder is read only"))),
         })
         .await
     } else if wrong_data {
-        worker::serve_setup::<WrongDataWorker>(|()| AktorServe {
+        aktor_serve::<WrongDataWorker>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: async |_| {
                 Err((
@@ -122,7 +122,7 @@ async fn group_worker(
         })
         .await
     } else {
-        worker::serve_setup::<GroupWorker>(|()| AktorServe {
+        aktor_serve::<GroupWorker>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: async move |_| {
                 note_cleanup();
@@ -156,7 +156,7 @@ async fn group_worker(
 
 #[wasm_bindgen]
 pub async fn start_role_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<RoleWorker>(|()| AktorServe {
+    aktor_serve::<RoleWorker>(|()| AktorServe {
         start: aktor::AktorStart::Ready(async || 17u32),
         end: (),
     })
@@ -195,7 +195,7 @@ pub async fn start_registration_worker(signature: bool) -> Result<(), JsValue> {
         C: AktorWorkerContract<State = u32, Role = R, Ready = (), Config = (), StartError = ()>,
         R,
     >() -> Result<(), String> {
-        worker::serve_setup::<C>(|()| AktorServe {
+        aktor_serve::<C>(|()| AktorServe {
             start: aktor::AktorStart::Ready(async || 0u32),
             end: (),
         })
@@ -213,7 +213,7 @@ pub async fn start_registration_worker(signature: bool) -> Result<(), JsValue> {
 
 #[wasm_bindgen]
 pub async fn typed_setup_failed() -> Result<(), JsValue> {
-    worker::serve_setup::<GroupWorker>(|()| AktorServe {
+    aktor_serve::<GroupWorker>(|()| AktorServe {
         start: aktor::AktorStart::Try(async || {
             Err::<u32, _>((
                 CleanupData {
@@ -239,7 +239,7 @@ pub async fn start_group_setup_worker(mode: String) -> Result<(), JsValue> {
             async |_: &mut u32| {},
         ));
     }
-    worker::serve_setup::<GroupWorker>(move |()| {
+    aktor_serve::<GroupWorker>(move |()| {
         AktorServe {
             start: aktor::AktorStart::Try(async move || {
                 if mode == "crash" {

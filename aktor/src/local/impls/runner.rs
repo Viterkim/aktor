@@ -236,7 +236,7 @@ impl<S> Owner<S> {
         CleanupFuture,
         Runner,
         RunnerOutput,
-        RunnerError,
+        RunnerForm,
     >(
         mut self,
         setup: Setup,
@@ -250,7 +250,7 @@ impl<S> Owner<S> {
         CleanupFuture: Future,
         CleanupFuture::Output: LocalCleanupOutput<E>,
         Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput,
-        RunnerOutput: AktorJobOutput<RunnerError, Value = ()>,
+        RunnerOutput: AktorJobOutput<RunnerForm, Value = ()>,
     {
         let inner = self.inner.clone();
         let changed = inner.jobs.closed.listen();
@@ -414,7 +414,7 @@ impl<S> Owner<S> {
         }
     }
 
-    async fn run_calls<Runner, RunnerOutput, RunnerError>(
+    async fn run_calls<Runner, RunnerOutput, RunnerForm>(
         &mut self,
         state: &mut S,
         runner: Runner,
@@ -423,7 +423,7 @@ impl<S> Owner<S> {
     ) -> ErResult<(), OwnerError>
     where
         Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput,
-        RunnerOutput: AktorJobOutput<RunnerError, Value = ()>,
+        RunnerOutput: AktorJobOutput<RunnerForm, Value = ()>,
     {
         let discarded = Rc::new(Cell::new(false));
         let waiting = Cell::new(false);
@@ -537,7 +537,7 @@ impl<S> Owner<S> {
 
                     // Drop the error after saving its report so a panicking Drop can't lose the report.
                     #[cfg(feature = "std")]
-                    if let Some(panic) = crate::panic::drop_error(error) {
+                    if let Err(panic) = crate::panic::drop_error(error) {
                         return Poll::Ready(Err(failure.er_add(panic)));
                     }
                     #[cfg(not(feature = "std"))]
@@ -578,7 +578,7 @@ impl<S> Owner<S> {
         })
     }
 
-    async fn run_state<E, Cleanup, CleanupFuture, Runner, RunnerOutput, RunnerError>(
+    async fn run_state<E, Cleanup, CleanupFuture, Runner, RunnerOutput, RunnerForm>(
         mut self,
         mut state: S,
         cleanup: Cleanup,
@@ -588,7 +588,7 @@ impl<S> Owner<S> {
         CleanupFuture: Future,
         CleanupFuture::Output: LocalCleanupOutput<E>,
         Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput,
-        RunnerOutput: AktorJobOutput<RunnerError, Value = ()>,
+        RunnerOutput: AktorJobOutput<RunnerForm, Value = ()>,
     {
         self.inner.init_evidence(crate::InitState::Ready);
         *self.inner.jobs.completion.ready.borrow_mut() = Some(Ok(()));

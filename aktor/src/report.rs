@@ -187,10 +187,10 @@ pub fn failure_report(failure: &crate::AktorFailure) -> String {
 mod late {
     use crate::AktorFailure;
     use er::*;
+    use parking_lot::Mutex;
     use std::{
         io::{self, Write},
         sync::{
-            Mutex, TryLockError,
             atomic::{AtomicUsize, Ordering},
             mpsc::{self, Receiver, SyncSender, TrySendError},
         },
@@ -233,20 +233,16 @@ mod late {
         failure: &AktorFailure,
         start: impl FnOnce() -> io::Result<SyncSender<AktorFailure>>,
     ) {
-        let mut writer = match writer.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(err)) => err.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+        let Some(mut writer) = writer.try_lock() else {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         };
 
         if writer.is_none() {
             match start() {
                 Ok(sender) => *writer = Some(sender),
                 Err(error) => {
-                    lock(unstarted).push(er_new!(LateWriterErr, error));
+                    unstarted.lock().push(er_new!(LateWriterErr, error));
                     dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -297,19 +293,11 @@ mod late {
             dropped.fetch_sub(count, Ordering::Relaxed);
         }
 
-        let mut errors = core::mem::take(&mut *lock(unstarted));
+        let mut errors = core::mem::take(&mut *unstarted.lock());
         errors.retain(|error| writeln!(output, "{}", error.er_report()).is_err());
         if !errors.is_empty() {
-            lock(unstarted).extend(errors);
+            unstarted.lock().extend(errors);
         }
-    }
-
-    fn lock(
-        unstarted: &Mutex<Vec<ErTree<LateWriterErr>>>,
-    ) -> std::sync::MutexGuard<'_, Vec<ErTree<LateWriterErr>>> {
-        unstarted
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[cfg(test)]
@@ -519,7 +507,7 @@ pub const LOST_REPORT: &str = "Shutdown failed because its final report was unav
 pub fn summary(
     shutdown: &crate::AktorShutdownReport,
     skip: Option<crate::FailureId>,
-) -> Option<ErTree<Shutdown>> {
+) -> ErResult<(), Shutdown> {
     let mut report: ErTree<_> = Shutdown.into();
 
     for failure in &shutdown.failures {
@@ -554,7 +542,11 @@ pub fn summary(
         }
     }
 
-    (!report.sub.is_empty()).then_some(report)
+    if report.sub.is_empty() {
+        return Ok(());
+    }
+
+    Err(report)
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]

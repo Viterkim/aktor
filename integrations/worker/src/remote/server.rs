@@ -27,7 +27,7 @@ extern "C" {
 
 #[wasm_bindgen]
 pub async fn start_setup_worker() -> Result<(), JsValue> {
-    worker::serve_setup::<Counter>(|config| {
+    aktor_serve::<Counter>(|config| {
         note_setup();
         let start = async move || -> ErResult<_, CounterErr> {
             if config.setup_delay != 0 {

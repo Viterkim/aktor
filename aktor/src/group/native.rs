@@ -6,8 +6,8 @@ use crate::OwnerExit;
 use er::*;
 
 struct Watchdog {
-    watched: std::sync::Mutex<Watched>,
-    wake: std::sync::Condvar,
+    watched: parking_lot::Mutex<Watched>,
+    wake: parking_lot::Condvar,
 }
 
 struct Watched {
@@ -24,19 +24,16 @@ struct Watch {
 }
 
 static WATCHDOG: Watchdog = Watchdog {
-    watched: std::sync::Mutex::new(Watched {
+    watched: parking_lot::Mutex::new(Watched {
         groups: Vec::new(),
         poked: false,
         started: false,
     }),
-    wake: std::sync::Condvar::new(),
+    wake: parking_lot::Condvar::new(),
 };
 
-fn watched() -> std::sync::MutexGuard<'static, Watched> {
-    WATCHDOG
-        .watched
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+fn watched() -> parking_lot::MutexGuard<'static, Watched> {
+    WATCHDOG.watched.lock()
 }
 
 pub fn poke(kill: &AktorKillSwitch) {
@@ -170,21 +167,13 @@ fn watch() {
             continue;
         }
 
-        watched = match next {
+        match next {
             Some(at) => {
                 let remaining = at.saturating_duration_since(Instant::now());
-
-                WATCHDOG
-                    .wake
-                    .wait_timeout(watched, remaining)
-                    .unwrap_or_else(|error| error.into_inner())
-                    .0
+                WATCHDOG.wake.wait_for(&mut watched, remaining);
             }
-            None => WATCHDOG
-                .wake
-                .wait(watched)
-                .unwrap_or_else(|error| error.into_inner()),
-        };
+            None => WATCHDOG.wake.wait(&mut watched),
+        }
     }
 }
 

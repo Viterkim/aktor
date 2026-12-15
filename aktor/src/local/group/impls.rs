@@ -296,7 +296,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         Kind: crate::setup::kind::AktorMode,
         Runner,
         RunnerOutput,
-        RunnerError,
+        RunnerForm,
         SetupOutput,
         CleanupOutput,
     >(
@@ -312,7 +312,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         SetupOutput: crate::local::impls::runner::LocalSetupOutput<S, E>,
         CleanupOutput: crate::local::impls::runner::LocalCleanupOutput<E>,
         Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RunnerOutput + 'static,
-        RunnerOutput: crate::AktorJobOutput<RunnerError, Value = ()>,
+        RunnerOutput: crate::AktorJobOutput<RunnerForm, Value = ()>,
     {
         let kind = Kind::EXECUTION;
         if self.killswitch().is_stopping() {
@@ -682,11 +682,11 @@ enum WaitFor {
     Rollback,
 }
 
-impl<Clock, Spawn, O, E> Create<AktorLocalGrace<Spawn>, E> for AktorGroup<Clock>
+impl<Clock, Spawn, O, Form> Create<AktorLocalGrace<Spawn>, Form> for AktorGroup<Clock>
 where
     Clock: AktorGroupClock,
     Spawn: Fn(LocalFuture<'static, ()>) -> O + 'static,
-    O: AktorJobOutput<E, Value = ()>,
+    O: AktorJobOutput<Form, Value = ()>,
 {
     fn create(
         _: crate::start_context::GroupCreation,

@@ -127,7 +127,7 @@ fn main() -> ErMain {
 
     drop((network, local));
     let closed = runtime.block_on(app.close_now()).into_result();
-    let (times, _) = er_try!((), [times, closed])?;
+    let (times, _) = er_all!((), [times, closed])?;
 
     let mut rows: Vec<_> = names.into_iter().zip(times).collect();
     rows.sort_by(|a, b| a.1.total_cmp(&b.1));

@@ -244,7 +244,7 @@ The callback runs when the actor stops, or right away if it's already stopping.
 
 ## Setup and cleanup errors
 
-`start`, `end` and `work` take errors as `(E, String)`: your typed error and its report. `ErResult` converts automatically.
+`start`, `end`, `work` and `close_with` take any std error, or `(E, String)`: your typed error and its report. `ErResult` converts automatically.
 
 ```rust
 async fn open_database() -> ErResult<Connection, OpenErr> {
@@ -259,20 +259,13 @@ let database = AktorNew {
 };
 ```
 
-With `thiserror`, implement `From` into the pair once and pass your normal `Result`:
+With `thiserror` you just pass your normal `Result`, and you see its sources in the report too:
 
 ```rust
 #[derive(Debug, thiserror::Error)]
 enum DbError {
-    #[error("could not open the database: {0}")]
+    #[error("could not open the database")]
     Open(#[from] rusqlite::Error),
-}
-
-impl From<DbError> for (DbError, String) {
-    fn from(error: DbError) -> Self {
-        let report = error.to_string();
-        (error, report)
-    }
 }
 
 async fn open_database() -> Result<Connection, DbError> {
@@ -282,7 +275,7 @@ async fn open_database() -> Result<Connection, DbError> {
 start: AktorStart::Try(open_database),
 ```
 
-With `anyhow`, you can't write that `From` impl, so map once with `.map_err(|e| { let report = format!("{e:?}"); (e, report) })`.
+`anyhow::Error` isn't a std error, so map once with `.map_err(|e| { let report = format!("{e:?}"); (e, report) })`.
 
 Failed startup returns `(AktorStartError<E>, String)` (match `Initializer { error }` for your own error). On native threads, Tokio tasks and browser workers, `AktorStart::Opened` and `TryOpened` let startup hand an extra value back to the caller as `AktorReady { state, ready }`.
 

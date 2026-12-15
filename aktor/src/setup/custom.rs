@@ -6,13 +6,13 @@ use crate::{
 };
 use core::ops::AsyncFnOnce;
 
-impl<S, Args, Start, Clock, Runner, RO, RE, End, EM, E, X, Before, After> Member
+impl<S, Args, Start, Clock, Runner, RO, RunnerForm, End, EM, SM, X, Before, After> Member
     for AktorConfigured<
         S,
         AktorStart<Start, Args>,
         kind::Custom<Clock, Runner>,
         End,
-        (EM, E, RE),
+        (EM, SM, RunnerForm),
         Before,
         After,
     >
@@ -28,31 +28,31 @@ where
         >,
     Clock: AktorGroupClock,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
     Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RO + 'static,
-    RO: AktorJobOutput<RE, Value = ()>,
+    RO: AktorJobOutput<RunnerForm, Value = ()>,
 {
     type Inputs = Args;
 
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = local::AktorGroup<Clock>;
-    type Error = E;
+    type Error = X::Error;
     type Handles = local::AktorLocal<S, (), Clock>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
-impl<S, Args, Start, Clock, Runner, RO, RE, End, EM, E, X, Before, After> Launch
+impl<S, Args, Start, Clock, Runner, RO, RunnerForm, End, EM, SM, X, Before, After> Launch
     for AktorConfigured<
         S,
         AktorStart<Start, Args>,
         kind::Custom<Clock, Runner>,
         End,
-        (EM, E, RE),
+        (EM, SM, RunnerForm),
         Before,
         After,
     >
@@ -68,12 +68,12 @@ where
         >,
     Clock: AktorGroupClock,
     Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Error: 'static,
     Runner: for<'a> AsyncFnOnce(AktorInbox<'a, S>) -> RO + 'static,
-    RO: AktorJobOutput<RE, Value = ()>,
+    RO: AktorJobOutput<RunnerForm, Value = ()>,
 {
     actor_fields!();
 
@@ -90,14 +90,7 @@ where
         mut context: AktorStartContext<local::AktorGroup<Clock>>,
         inputs: Args,
     ) -> AktorLaunch<Self> {
-        let this = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let this = pair_start!(self, inputs, context, local_call, EM, SM);
 
         super::driven::launch_custom(this, context, |kind| kind.runner)
     }

@@ -859,7 +859,7 @@ async fn worker_failure(
     if same_worker {
         let (app, _) = aktor::aktor_start(aktor::AktorSetup {
             actors: primary,
-            grace: Duration::from_secs(5),
+            grace: Duration::from_secs(1),
             on_close: |_| {},
         })
         .await
@@ -870,7 +870,7 @@ async fn worker_failure(
 
     let (app, _) = aktor::aktor_start(aktor::AktorSetup {
         actors: (primary, managed_worker("secondary", url, prepared)),
-        grace: Duration::from_secs(5),
+        grace: Duration::from_secs(1),
         on_close: |_| {},
     })
     .await

@@ -4,7 +4,7 @@ use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 #[cfg(feature = "local")]
 use core::cell::RefCell;
 use core::{sync::atomic::AtomicBool, task::Waker};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 #[cfg(feature = "local")]
 use {
     alloc::{rc::Rc, string::String},

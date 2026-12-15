@@ -1,6 +1,6 @@
 use core::{future::Future, pin::Pin};
 use er::*;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -16,7 +16,7 @@ pub(crate) fn spawn(work: Work) -> ErResult<(), SharedErr> {
 
     static SHARED: Mutex<Option<mpsc::UnboundedSender<Work>>> = Mutex::new(None);
 
-    let mut shared = SHARED.lock().unwrap_or_else(|error| error.into_inner());
+    let mut shared = SHARED.lock();
 
     if let Some(sender) = &*shared {
         if let Err(mpsc::error::SendError(_)) = sender.send(work) {

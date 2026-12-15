@@ -18,14 +18,14 @@ impl<S: 'static> Aktor<S> {
 }
 impl<S, Role> Aktor<S, Role> {
     #[track_caller]
-    pub fn spawn<O, E>(
+    pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
         policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, E>
+    ) -> crate::AktorOwnerTask<O::Value, O::Error>
     where
-        O: crate::AktorJobOutput<E> + 'static,
-        E: Send + 'static,
+        O: crate::AktorJobOutput<Form> + 'static,
+        O::Error: Send + 'static,
         O::Value: Send + 'static,
     {
         self.handle
