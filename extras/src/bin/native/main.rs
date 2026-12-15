@@ -245,7 +245,7 @@ fn main() -> ErMain {
     let actors = start(&bench).er(())?;
     let result = run(&bench, &actors);
     let closed = shutdown(&bench, actors);
-    er_try!((), [result, closed])?;
+    er_all!((), [result, closed])?;
 
     Ok(())
 }

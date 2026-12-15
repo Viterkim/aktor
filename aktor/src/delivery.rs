@@ -6,7 +6,11 @@
 ))]
 use er::*;
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(any(
+    aktor_dedicated,
+    feature = "bevy",
+    all(feature = "remote", unix, not(target_family = "wasm"))
+))]
 #[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
 #[derive(Clone, Copy, Er, PartialEq, Eq)]
 pub enum RemoteOutcome {

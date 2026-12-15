@@ -6,7 +6,7 @@ Write normal functions and organize them however you want, without java style gi
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.16", features = ["tokio"] }
+aktor = { version = "0.0.17", features = ["tokio"] }
 ```
 
 [Full examples / usage patterns](aktor/docs/examples.md)

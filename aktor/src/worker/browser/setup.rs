@@ -2,13 +2,13 @@ use super::*;
 use crate::{
     AktorHooks, AktorJobOutput, AktorReady, AktorStart, AktorWorkerContract,
     local::hooks::CallHooks,
-    setup::{OpenedInit, ReadyInit, closures::AktorEndCall, kind::BrowserWebWorker},
+    setup::{AktorAppError, OpenedInit, ReadyInit, closures::AktorEndCall, kind::BrowserWebWorker},
     stopping::{LocalStop, WORKER},
 };
 use server::{ServerSetup, WorkerInterval, respond, scope};
 use wasm_bindgen::JsCast;
 
-/// The setup that a worker runs. Pass `serve_setup` a function that builds it from the app's config.
+/// The setup that a worker runs. Pass `aktor_serve` a function that builds it from the app's config.
 pub struct AktorServe<Init, End = ()> {
     pub start: Init,
     /// Return `()` when cleanup always succeeds. A failed cleanup sends its full report to the page.
@@ -177,7 +177,7 @@ fn install_panic_hook() {
 }
 
 /// Build an [`AktorServe`] from the page's config and serve until cleanup finishes.
-pub async fn serve_setup<C: AktorWorkerContract>(
+pub async fn aktor_serve<C: AktorWorkerContract>(
     logic: impl SetupFn<C::Config, Init: WorkerInit<C, impl Sized>>,
 ) -> Result<(), String> {
     install_panic_hook();
@@ -289,23 +289,22 @@ where
     }
 }
 
-pub struct Fallible;
-impl<C, F, X> InitializeWorker<C, Fallible> for AktorStart<F>
+impl<C, F, X, Form> InitializeWorker<C, (Form,)> for AktorStart<F>
 where
     C: AktorWorkerContract<Ready = ()>,
     F: AsyncFnOnce() -> Result<C::State, X>,
-    X: Into<(C::StartError, String)>,
+    X: AktorAppError<Form, Error = C::StartError>,
 {
     async fn initialize(self) -> WorkerStart<C> {
         let state = (self.0)().await.into_job()?;
         Ok(AktorReady { state, ready: () })
     }
 }
-impl<C, F, X> InitializeWorker<C, Fallible> for OpenedInit<F, ()>
+impl<C, F, X, Form> InitializeWorker<C, (Form,)> for OpenedInit<F, ()>
 where
     C: AktorWorkerContract,
     F: AsyncFnOnce() -> Result<AktorReady<C::State, C::Ready>, X>,
-    X: Into<(C::StartError, String)>,
+    X: AktorAppError<Form, Error = C::StartError>,
 {
     async fn initialize(self) -> WorkerStart<C> {
         (self.0)().await.into_job()

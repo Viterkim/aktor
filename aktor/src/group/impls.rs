@@ -234,10 +234,7 @@ impl AktorGroup {
         outcome: CloseFuture,
     ) -> ErResult<(), AktorGroupError> {
         #[cfg(not(target_family = "wasm"))]
-        let mut entries = self
-            .actors
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut entries = self.actors.lock();
         #[cfg(target_family = "wasm")]
         let mut entries = self.actors.borrow_mut();
         let mut state = self.control.lock();
@@ -595,7 +592,7 @@ impl AktorGroup {
         while !kill.is_stopping() {
             {
                 #[cfg(not(target_family = "wasm"))]
-                let entries = self.actors.lock().unwrap_or_else(|e| e.into_inner());
+                let entries = self.actors.lock();
                 #[cfg(target_family = "wasm")]
                 let entries = self.actors.borrow();
                 for entry in &entries[observed..] {
@@ -1290,7 +1287,7 @@ impl Control {
         self.completed.send_replace(Some(report));
     }
 
-    pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
         #[cfg(all(
             feature = "wasm_threads",
             target_family = "wasm",
@@ -1303,7 +1300,7 @@ impl Control {
             target_family = "wasm",
             target_feature = "atomics"
         )))]
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock()
     }
 }
 

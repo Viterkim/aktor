@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aktor"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "aktor-macros",
  "bytemuck",
@@ -12,7 +12,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "getrandom 0.4.4",
- "gloo-timers 0.4.1",
+ "gloo-timers 0.3.0",
  "inventory",
  "js-sys",
  "parking_lot",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-macros"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -198,18 +198,18 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "er"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "209bc8b4ecafd469fbc1cf560b3c6c3baa91ad2af22f42563b30fffa7eb19723"
+checksum = "7dbb19adb7a9fdd8407821e4680479dbd37e792e320c366a503a01653a7b67b3"
 dependencies = [
  "er-macros",
 ]
 
 [[package]]
 name = "er-macros"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edca8798afeb9762478adb59ecaa2c12beba4d90b48466af6bb3e77fa174200f"
+checksum = "64e362e9aed7e9c3ca3764f413721ddb5844ec5eb55e45eea08536ac8221222b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -635,16 +635,6 @@ name = "gloo-timers"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "gloo-timers"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
 dependencies = [
  "futures-channel",
  "futures-core",

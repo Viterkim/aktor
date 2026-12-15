@@ -17,7 +17,7 @@ count = ["dep:allocation-counter"]
 aktor = { path = "../aktor", features = ["tokio", "local", "std_thread", "transport"] }
 aktor-checks = { path = "checks" }
 aktor-remote = { path = "../aktor-remote" }
-er = "0.11"
+er = "0.12"
 actify = "0.9"
 allocation-counter = { version = "0.8", optional = true }
 kameo = { version = "0.22", default-features = false, features = ["macros"] }

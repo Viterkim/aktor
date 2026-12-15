@@ -50,7 +50,7 @@ pub(crate) use {crate::threads::lock::Mutex, signal as watch};
     target_family = "wasm",
     target_feature = "atomics"
 )))]
-pub(crate) use {std::sync::Mutex, tokio::sync::watch};
+pub(crate) use {parking_lot::Mutex, tokio::sync::watch};
 
 pub struct AktorGroup {
     stop_on_drop: bool,

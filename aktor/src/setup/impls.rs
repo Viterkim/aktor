@@ -56,54 +56,6 @@ bare!(
     actor => actor.hooks(AktorHooks::NONE)
 );
 
-pub(crate) fn pair_start<S, Start, X, E>(
-    start: Start,
-) -> impl AsyncFnOnce() -> Result<S, (E, String)>
-where
-    Start: AsyncFnOnce() -> Result<S, X>,
-    X: Into<(E, String)>,
-{
-    async move || match start().await {
-        Ok(state) => Ok(state),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(any(feature = "bevy", all(feature = "tokio", not(target_family = "wasm"))))]
-pub(crate) fn pair_start_fn<Start, Fut, E>(start: Start) -> impl FnOnce() -> PairStart<Fut, E>
-where
-    Start: FnOnce() -> Fut,
-{
-    move || PairStart {
-        started: Box::pin(start()),
-        error: core::marker::PhantomData,
-    }
-}
-
-#[cfg(any(feature = "bevy", all(feature = "tokio", not(target_family = "wasm"))))]
-pub(crate) struct PairStart<Fut, E> {
-    started: core::pin::Pin<Box<Fut>>,
-    error: core::marker::PhantomData<fn() -> E>,
-}
-#[cfg(any(feature = "bevy", all(feature = "tokio", not(target_family = "wasm"))))]
-impl<Fut, S, X, E> Future for PairStart<Fut, E>
-where
-    Fut: Future<Output = Result<S, X>>,
-    X: Into<(E, String)>,
-{
-    type Output = Result<S, (E, String)>;
-
-    fn poll(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        self.started.as_mut().poll(cx).map(|result| match result {
-            Ok(state) => Ok(state),
-            Err(error) => Err(error.into()),
-        })
-    }
-}
-
 impl<S: 'static, Kind: AktorMode> AktorInterval<S, Kind> {
     pub fn new<Shape>(every: Duration, run: impl AktorIntervalShape<Kind, S, Shape>) -> Self {
         Self {
@@ -273,7 +225,7 @@ impl<G: AktorSetupGroup> Future for AktorClosed<G> {
 impl<F> Exclusive<F> {
     pub fn new(future: F) -> Self {
         #[cfg(feature = "std")]
-        return Self(std::sync::Mutex::new(future));
+        return Self(parking_lot::Mutex::new(future));
         #[cfg(not(feature = "std"))]
         Self(future)
     }
@@ -284,31 +236,11 @@ impl<F: Future + Unpin> Future for Exclusive<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<F::Output> {
         #[cfg(feature = "std")]
-        let future = self
-            .get_mut()
-            .0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let future = self.get_mut().0.get_mut();
         #[cfg(not(feature = "std"))]
         let future = &mut self.get_mut().0;
 
         Pin::new(future).poll(cx)
-    }
-}
-
-impl<E, X: Into<(E, String)>> AktorAppError<(E,)> for X {
-    type Error = E;
-
-    fn into_report(self) -> (E, String) {
-        self.into()
-    }
-}
-impl<X: core::fmt::Debug + core::fmt::Display> AktorAppError<()> for X {
-    type Error = X;
-
-    fn into_report(self) -> (X, String) {
-        let report = alloc::format!("{self:?}");
-        (self, report)
     }
 }
 
@@ -381,10 +313,10 @@ pub trait AktorMainSetup<M> {
     fn launch_group(self, token: GroupCreation) -> AktorStarting<Self::Actors>;
 }
 
-impl<S, F, O, M, Path, Grace, E> AktorMainSetup<(M, Path, E)> for AktorSetup<S, F, O, Grace>
+impl<S, F, O, M, Path, Grace, Form> AktorMainSetup<(M, Path, Form)> for AktorSetup<S, F, O, Grace>
 where
     S: AktorActors<Path>,
-    S::Group: shutdown::AktorShutdown<F, O, M> + group::Create<Grace, E>,
+    S::Group: shutdown::AktorShutdown<F, O, M> + group::Create<Grace, Form>,
     F: FnOnce(crate::AktorShutdownReport) -> O + 'static,
 {
     type Actors = S;

@@ -3,16 +3,16 @@ use crate::setup::arguments::CallStart;
 use crate::{AktorTask, task};
 use kind::TokioTask;
 
-impl<S, Args: 'static + Send, Start, Fut, End, EM: 'static, E, X, Before, After> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioTask, End, (EM, E), Before, After>
+impl<S, Args: 'static + Send, Start, Fut, End, EM: 'static, SM, X, Before, After> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioTask, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
     S: Send + 'static,
     Start: CallStart<Args, Future = Fut> + Send + 'static,
     Fut: Future<Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + Send + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + Send + 'static,
+    X::Error: Send + 'static,
     End: crate::setup::closures::AktorSendEnd<S, EM>,
 {
     type Inputs = Args;
@@ -20,22 +20,22 @@ where
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
-    type Error = E;
+    type Error = X::Error;
     type Handles = AktorTask<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
-impl<S, Args: 'static + Send, Start, Fut, End, EM: 'static, E, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioTask, End, (EM, E), Before, After>
+impl<S, Args: 'static + Send, Start, Fut, End, EM: 'static, SM, X, Before, After> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioTask, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioTask as crate::setup::AktorMode>::Each<S>>,
     S: Send + 'static,
     Start: CallStart<Args, Future = Fut> + Send + 'static,
     Fut: Future<Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + Send + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + Send + 'static,
+    X::Error: Send + 'static,
     End: crate::setup::closures::AktorSendEnd<S, EM>,
 {
     actor_fields!();
@@ -54,14 +54,7 @@ where
         inputs: Args,
     ) -> AktorLaunch<Self> {
         let id = context.group.killswitch().actor_id();
-        let this = pair_start!(
-            self,
-            inputs,
-            context,
-            call,
-            crate::setup::impls::pair_start_fn,
-            EM
-        );
+        let this = pair_start!(self, inputs, context, call, EM, SM);
 
         let (handle, started) = task::start_sync(this, &mut context.group)?;
         let ready = task::ready(started, context.group);

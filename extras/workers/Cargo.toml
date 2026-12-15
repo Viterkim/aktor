@@ -19,7 +19,7 @@ shared = ["aktor/wasm_threads"]
 
 [dependencies]
 aktor = { path = "../../aktor", default-features = false, features = ["macros"] }
-er = "0.11"
+er = "0.12"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -92,12 +92,7 @@ impl AktorGroup {
         let hard_deadline = kill.hard_deadline();
 
         #[cfg(not(target_family = "wasm"))]
-        let mut entries = std::mem::take(
-            &mut *self
-                .actors
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
+        let mut entries = std::mem::take(&mut *self.actors.lock());
         #[cfg(target_family = "wasm")]
         let mut entries = std::mem::take(&mut *self.actors.borrow_mut());
 

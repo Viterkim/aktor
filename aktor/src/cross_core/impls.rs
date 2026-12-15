@@ -112,7 +112,7 @@ fn build<S, Member>(
                 saved: None,
                 #[cfg(feature = "std")]
                 phase: None,
-                cleanup_failure: None,
+                cleanup_failed: false,
             })),
             changed: Arc::new(Event::default()),
         }),
@@ -755,7 +755,7 @@ impl Completion {
     pub(crate) fn cleanup_failed(&self) -> bool {
         self.status
             .state
-            .lock(|state| state.borrow().cleanup_failure.is_some())
+            .lock(|state| state.borrow().cleanup_failed)
     }
 
     #[cfg(all(
@@ -1358,14 +1358,13 @@ impl<S> Owner<S> {
                 let mut state = state.borrow_mut();
                 state.ran_out |= ran_out;
                 state.cleanup_completed = !ran_out;
-                if let Err((_, error)) = &result {
-                    #[cfg(feature = "std")]
-                    if primary.is_some() {
-                        state.diagnostics.push(error.clone());
-                    }
-                    if !ran_out {
-                        state.cleanup_failure = Some(error.clone());
-                    }
+                state.cleanup_failed |= result.is_err() && !ran_out;
+
+                #[cfg(feature = "std")]
+                if primary.is_some()
+                    && let Err((_, error)) = &result
+                {
+                    state.diagnostics.push(error.clone());
                 }
             });
             result

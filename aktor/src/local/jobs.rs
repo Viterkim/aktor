@@ -131,13 +131,14 @@ type Returned<T, E> = Result<T, (E, ErTree<crate::AktorPhase>)>;
 
 impl<S: 'static, Role, Clock, Member> AktorLocal<S, Role, Clock, Member> {
     #[track_caller]
-    pub fn spawn<O: AktorJobOutput<E> + 'static, E: 'static>(
+    pub fn spawn<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         job: impl Future<Output = O> + 'static,
         policy: AktorJob,
-    ) -> AktorLocalJob<O::Value, E>
+    ) -> AktorLocalJob<O::Value, O::Error>
     where
         O::Value: 'static,
+        O::Error: 'static,
     {
         self.admit_job(
             job,
@@ -147,15 +148,16 @@ impl<S: 'static, Role, Clock, Member> AktorLocal<S, Role, Clock, Member> {
         )
     }
 
-    pub(crate) fn admit_job<O: AktorJobOutput<E> + 'static, E: 'static>(
+    pub(crate) fn admit_job<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         job: impl Future<Output = O> + 'static,
         policy: AktorJob,
         caller: &'static core::panic::Location<'static>,
         from: JobFrom,
-    ) -> AktorLocalJob<O::Value, E>
+    ) -> AktorLocalJob<O::Value, O::Error>
     where
         O::Value: 'static,
+        O::Error: 'static,
     {
         let receipt = Rc::new(JobState {
             result: RefCell::new(None),
@@ -165,7 +167,7 @@ impl<S: 'static, Role, Clock, Member> AktorLocal<S, Role, Clock, Member> {
         });
 
         let state = receipt.clone();
-        let output = move |owner: &Completed, returned: Returned<O::Value, E>| match returned {
+        let output = move |owner: &Completed, returned| match returned {
             Ok(value) => state.finish(Ok(value), None),
             Err((data, failure)) => {
                 let delivery = owner.record_cause(failure);
@@ -181,16 +183,17 @@ impl<S: 'static, Role, Clock, Member> AktorLocal<S, Role, Clock, Member> {
     }
 
     #[cfg(aktor_browser_local)]
-    pub(crate) fn admit_work<O: AktorJobOutput<E> + 'static, E: 'static, L>(
+    pub(crate) fn admit_work<O: AktorJobOutput<Form> + 'static, Form: 'static, L>(
         &self,
         work: impl Future<Output = O> + 'static,
         policy: AktorJob,
         caller: &'static core::panic::Location<'static>,
-        save: impl FnOnce(Result<O::Value, E>) -> L + 'static,
+        save: impl FnOnce(Result<O::Value, O::Error>) -> L + 'static,
     ) where
         O::Value: 'static,
+        O::Error: 'static,
     {
-        let output = move |owner: &Completed, returned: Returned<O::Value, E>| match returned {
+        let output = move |owner: &Completed, returned| match returned {
             Ok(value) => drop(save(Ok(value))),
             Err((data, failure)) => drop(owner.record_keeping(failure, move || save(Err(data)))),
         };
@@ -217,15 +220,16 @@ impl Jobs {
     }
 
     #[cfg(any(aktor_dedicated, feature = "bevy"))]
-    pub fn spawn<O: AktorJobOutput<E> + 'static, E: 'static>(
+    pub fn spawn<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         work: impl Future<Output = O> + 'static,
         policy: AktorJob,
         caller: &'static core::panic::Location<'static>,
     ) where
         O::Value: 'static,
+        O::Error: 'static,
     {
-        let output = |owner: &Completed, returned: Returned<O::Value, E>| {
+        let output = |owner: &Completed, returned| {
             if let Err((_, failure)) = returned {
                 owner.record_cause(failure);
             }
@@ -233,16 +237,17 @@ impl Jobs {
         self.queue_job(work, policy, caller, JobFrom::Member, None, output);
     }
 
-    fn queue_job<O: AktorJobOutput<E> + 'static, E: 'static>(
+    fn queue_job<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         job: impl Future<Output = O> + 'static,
         policy: AktorJob,
         caller: &'static core::panic::Location<'static>,
         from: JobFrom,
-        receipt: Option<Rc<JobState<O::Value, E>>>,
-        output: impl FnOnce(&Completed, Returned<O::Value, E>) + 'static,
+        receipt: Option<Rc<JobState<O::Value, O::Error>>>,
+        output: impl FnOnce(&Completed, Returned<O::Value, O::Error>) + 'static,
     ) where
         O::Value: 'static,
+        O::Error: 'static,
     {
         let runner_closing = match from {
             JobFrom::Member => false,
@@ -279,7 +284,7 @@ impl Jobs {
                     Ok(value) => Ok(value),
                     Err((data, report)) => {
                         let failed = JobFailed {
-                            error_type: core::any::type_name::<E>(),
+                            error_type: core::any::type_name::<O::Error>(),
                             spawned_at: caller,
                         };
                         let failure =

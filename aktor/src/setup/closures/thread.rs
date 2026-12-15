@@ -1,21 +1,22 @@
 use super::AktorEndFuture;
-use crate::AktorCleanupFailure;
+use crate::{AktorCleanupFailure, AktorJobOutput};
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::{future::Future, marker::PhantomData};
 
 pub struct AktorNoCleanup;
-pub struct AktorCleanupCallback<E>(PhantomData<E>);
-pub struct AktorCleanupCallbackUnit;
-pub struct AktorCleanupSync<E>(PhantomData<E>);
-pub struct AktorCleanupSyncUnit;
+pub struct AktorCleanupCallback<Form>(PhantomData<Form>);
+pub struct AktorCleanupSync<Form>(PhantomData<Form>);
 
-fn failed<E: 'static, X: Into<(E, String)>>(error: X) -> AktorCleanupFailure {
-    let (data, report) = error.into();
+fn cleanup<E: 'static>(result: Result<(), (E, String)>) -> Result<(), AktorCleanupFailure> {
+    let Err((data, report)) = result else {
+        return Ok(());
+    };
+
     #[cfg(not(any(aktor_dedicated, feature = "bevy")))]
     drop(data);
 
-    AktorCleanupFailure {
+    Err(AktorCleanupFailure {
         #[cfg(any(
             aktor_dedicated,
             feature = "bevy",
@@ -37,8 +38,8 @@ fn failed<E: 'static, X: Into<(E, String)>>(error: X) -> AktorCleanupFailure {
         )))]
         _report: report,
         #[cfg(any(aktor_dedicated, feature = "bevy"))]
-        drop_panic: crate::panic::drop_error(data),
-    }
+        dropped: crate::panic::drop_error(data),
+    })
 }
 
 pub trait AktorEndCall<S, Mode> {
@@ -50,12 +51,7 @@ pub trait AktorEndCall<S, Mode> {
         Self: Sized,
         Self::Error: 'static,
     {
-        async move {
-            match self.run_typed(state).await {
-                Ok(()) => Ok(()),
-                Err(error) => Err(failed(error)),
-            }
-        }
+        async move { cleanup(self.run_typed(state).await) }
     }
 }
 impl<S> AktorEndCall<S, AktorNoCleanup> for () {
@@ -66,55 +62,26 @@ impl<S> AktorEndCall<S, AktorNoCleanup> for () {
         Ok(())
     }
 }
-impl<S, F, X, E> AktorEndCall<S, AktorCleanupCallback<E>> for F
+impl<S, F, O, Form> AktorEndCall<S, AktorCleanupCallback<Form>> for F
 where
-    F: AsyncFnOnce(S) -> Result<(), X>,
-    X: Into<(E, String)>,
+    F: AsyncFnOnce(S) -> O,
+    O: AktorJobOutput<Form, Value = ()>,
 {
-    type Error = E;
+    type Error = O::Error;
 
     async fn run_typed(self, state: S) -> Result<(), (Self::Error, String)> {
-        match self(state).await {
-            Ok(()) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        self(state).await.into_job()
     }
 }
-impl<S, F> AktorEndCall<S, AktorCleanupCallbackUnit> for F
+impl<S, F, O, Form> AktorEndCall<S, AktorCleanupSync<Form>> for F
 where
-    F: AsyncFnOnce(S),
+    F: FnOnce(S) -> O,
+    O: AktorJobOutput<Form, Value = ()>,
 {
-    type Error = core::convert::Infallible;
+    type Error = O::Error;
 
     async fn run_typed(self, state: S) -> Result<(), (Self::Error, String)> {
-        self(state).await;
-        Ok(())
-    }
-}
-
-impl<S, F, X, E> AktorEndCall<S, AktorCleanupSync<E>> for F
-where
-    F: FnOnce(S) -> Result<(), X>,
-    X: Into<(E, String)>,
-{
-    type Error = E;
-
-    async fn run_typed(self, state: S) -> Result<(), (Self::Error, String)> {
-        match self(state) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-impl<S, F> AktorEndCall<S, AktorCleanupSyncUnit> for F
-where
-    F: FnOnce(S),
-{
-    type Error = core::convert::Infallible;
-
-    async fn run_typed(self, state: S) -> Result<(), (Self::Error, String)> {
-        self(state);
-        Ok(())
+        self(state).into_job()
     }
 }
 
@@ -129,62 +96,26 @@ impl<S: Send + 'static> AktorSendEnd<S, AktorNoCleanup> for () {
         })
     }
 }
-impl<S: Send + 'static, F, Fut, X, E> AktorSendEnd<S, AktorCleanupCallback<E>> for F
+impl<S: Send + 'static, F, Fut, O, Form> AktorSendEnd<S, AktorCleanupCallback<Form>> for F
 where
     F: FnOnce(S) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(), X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
+    Fut: Future<Output = O> + Send + 'static,
+    O: AktorJobOutput<Form, Value = ()> + 'static,
+    O::Error: 'static,
 {
     fn finish(self, state: S) -> AktorEndFuture {
         let future = self(state);
 
-        Box::pin(async move {
-            match future.await {
-                Ok(()) => Ok(()),
-                Err(error) => Err(failed(error)),
-            }
-        })
+        Box::pin(async move { cleanup(future.await.into_job()) })
     }
 }
-impl<S: Send + 'static, F, Fut> AktorSendEnd<S, AktorCleanupCallbackUnit> for F
+impl<S: Send + 'static, F, O, Form> AktorSendEnd<S, AktorCleanupSync<Form>> for F
 where
-    F: FnOnce(S) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    F: FnOnce(S) -> O + Send + 'static,
+    O: AktorJobOutput<Form, Value = ()> + 'static,
+    O::Error: 'static,
 {
     fn finish(self, state: S) -> AktorEndFuture {
-        let future = self(state);
-
-        Box::pin(async move {
-            future.await;
-            Ok(())
-        })
-    }
-}
-
-impl<S: Send + 'static, F, X, E> AktorSendEnd<S, AktorCleanupSync<E>> for F
-where
-    F: FnOnce(S) -> Result<(), X> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: 'static,
-{
-    fn finish(self, state: S) -> AktorEndFuture {
-        Box::pin(async move {
-            match self(state) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(failed(error)),
-            }
-        })
-    }
-}
-impl<S: Send + 'static, F> AktorSendEnd<S, AktorCleanupSyncUnit> for F
-where
-    F: FnOnce(S) + Send + 'static,
-{
-    fn finish(self, state: S) -> AktorEndFuture {
-        Box::pin(async move {
-            self(state);
-            Ok(())
-        })
+        Box::pin(async move { cleanup(self(state).into_job()) })
     }
 }

@@ -114,7 +114,7 @@ impl<I: Send, O: 'static, C: Codec<I> + Codec<O>> Request<I, O, C> {
     fn encode_input(&mut self) -> ErResult<Vec<u8>, InputErr> {
         let input = self.input.take().er(InputErr::already_consumed)?;
         <C as Codec<I>>::encode(&input)
-            .map_err(aktor::data::DataError::into_parts)
+            .er_fix(aktor::data::DataError::into_parts)
             .er(InputErr::encode)
     }
 
@@ -170,7 +170,7 @@ impl<I: Send, O: 'static, C: Codec<I> + Codec<O>> Request<I, O, C> {
 
 fn decode<O, C: Codec<O>>(bytes: Payload<'static>) -> ErResult<O, RequestErr> {
     C::decode(&bytes)
-        .map_err(aktor::data::DataError::into_parts)
+        .er_fix(aktor::data::DataError::into_parts)
         .er(RequestErr::decode_reply)
 }
 

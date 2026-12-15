@@ -125,7 +125,7 @@ fn codec<'a, T: PartialEq, B: AsRef<[u8]> + 'a>(
 #[derive(Er)]
 struct TableErr;
 fn table(input: &str, codecs: [ErResult<Codec, RoundTripErr>; 7]) -> ErResult<(), TableErr> {
-    let codecs: Vec<_> = codecs.into_iter().er_collect(())?;
+    let codecs: Vec<_> = codecs.into_iter().er_collect_until_err(())?;
 
     let encode = measure(&codecs, |codec, n| (codec.encode)(n)).er(())?;
     let decode = measure(&codecs, |codec, n| (codec.decode)(n)).er(())?;

@@ -59,10 +59,10 @@ use tokio::sync::oneshot;
 
 /// After startup, `work` runs once with any earlier tuple handles it asks for.
 /// Return `()` or a `Result`. An `Err` fails the runner and still goes to `result()`.
-pub struct AktorWorkNew<Kind: AktorMode, Work, Args = (), E = Infallible> {
+pub struct AktorWorkNew<Kind: AktorMode, Work, Args = (), Form = ()> {
     pub name: String,
     pub kind: Kind,
-    pub work: <() as EndCallback<Work, (Args, E)>>::Function,
+    pub work: <() as EndCallback<Work, (Args, Form)>>::Function,
     pub job: AktorJob,
 }
 
@@ -77,10 +77,10 @@ struct WorkEnd<F>(F);
     message = "runner work can't return `{Self}`",
     label = "return `()`, or `Ok(value)` from a `Result` like an `aktor_spawn` job"
 )]
-pub trait WorkOutput<E>: AktorJobOutput<E> {
+pub trait WorkOutput<Form>: AktorJobOutput<Form> {
     type Product: RunnerSend + 'static;
 
-    fn product(job: Result<Self::Value, E>) -> Self::Product;
+    fn product(job: Result<Self::Value, Self::Error>) -> Self::Product;
 }
 
 pub struct Ran<O>(Option<O>);

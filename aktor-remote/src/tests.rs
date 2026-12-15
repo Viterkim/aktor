@@ -112,6 +112,7 @@ impl Server {
         let failures = errors.iter().map(|error| error.top.clone()).collect();
 
         er_all!(ServerError, errors)
+            .map(drop)
             .er_split()
             .map_err(|(_, report)| (Failed(failures), report))
     }

@@ -4,8 +4,8 @@
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.16", features = ["tokio"] }
-aktor-remote = "0.0.16"
+aktor = { version = "0.0.17", features = ["tokio"] }
+aktor-remote = "0.0.17"
 ```
 
 ## Shared functions

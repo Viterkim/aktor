@@ -13,10 +13,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use std::{
-    rc::Rc,
-    sync::{Arc, PoisonError},
-};
+use std::{rc::Rc, sync::Arc};
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
@@ -71,11 +68,7 @@ impl<H: RunnerMember, P> AktorRunner<H, P> {
     where
         P: 'static,
     {
-        let taken = self
-            .product
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let taken = self.product.lock().take();
         let Some(product) = taken else {
             panic!("the runner's product was already taken by an earlier result()");
         };
@@ -103,7 +96,7 @@ impl<H: RunnerMember, P> AktorRunner<H, P> {
 impl<P> Drop for Taken<P> {
     fn drop(&mut self) {
         if let Some(product) = self.product.take() {
-            *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(product);
+            *self.slot.lock() = Some(product);
         }
     }
 }
@@ -150,14 +143,14 @@ impl<S: Member<Group = AktorGroup, Handles: RunnerMember>> Future for AktorRunne
 #[cfg(not(target_family = "wasm"))]
 impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
     #[track_caller]
-    pub fn spawn<O, E>(
+    pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
         policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, E>
+    ) -> crate::AktorOwnerTask<O::Value, O::Error>
     where
-        O: crate::AktorJobOutput<E> + 'static,
-        E: Send + 'static,
+        O: crate::AktorJobOutput<Form> + 'static,
+        O::Error: Send + 'static,
         O::Value: Send + 'static,
     {
         self.handle
@@ -170,14 +163,14 @@ impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 impl<S, Role> AktorRunnerHandle<crate::AktorTask<S, Role>> {
     #[track_caller]
-    pub fn spawn<O, E>(
+    pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
         policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, E>
+    ) -> crate::AktorOwnerTask<O::Value, O::Error>
     where
-        O: crate::AktorJobOutput<E> + 'static,
-        E: Send + 'static,
+        O: crate::AktorJobOutput<Form> + 'static,
+        O::Error: Send + 'static,
         O::Value: Send + 'static,
     {
         self.handle
@@ -191,14 +184,14 @@ impl<S: 'static, Role>
     AktorRunnerHandle<crate::local::AktorLocal<S, Role, crate::local::clock::Browser>>
 {
     #[track_caller]
-    pub fn spawn<O, E>(
+    pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + 'static,
         policy: crate::AktorJob,
-    ) -> crate::local::AktorLocalJob<O::Value, E>
+    ) -> crate::local::AktorLocalJob<O::Value, O::Error>
     where
-        O: crate::AktorJobOutput<E> + 'static,
-        E: 'static,
+        O: crate::AktorJobOutput<Form> + 'static,
+        O::Error: 'static,
         O::Value: 'static,
     {
         self.handle.admit_job(

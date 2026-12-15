@@ -10,9 +10,10 @@ pub(crate) enum RuntimeError {
 
 #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
 pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
-    static SHARED: std::sync::Mutex<Option<tokio::runtime::Handle>> = std::sync::Mutex::new(None);
+    static SHARED: parking_lot::Mutex<Option<tokio::runtime::Handle>> =
+        parking_lot::Mutex::new(None);
 
-    let mut shared = SHARED.lock().unwrap_or_else(|error| error.into_inner());
+    let mut shared = SHARED.lock();
 
     if let Some(handle) = &*shared {
         return Ok(handle.clone());

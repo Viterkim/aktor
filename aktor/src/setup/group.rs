@@ -32,7 +32,7 @@ pub trait Launch<Path = ()>: Member {
 
     #[cfg(feature = "std")]
     fn discard_opened(group: &Self::Group, opened: (Self::Handles, Self::Opened)) {
-        if let Some(panic) = crate::panic::drop_error(opened) {
+        if let Err(panic) = crate::panic::drop_error(opened) {
             let source = crate::AktorFailureSource::GroupDriver;
             Self::Group::fail_startup(
                 &group.killswitch(GroupCreation),
@@ -53,7 +53,7 @@ pub trait Launch<Path = ()>: Member {
     ) -> AktorLaunch<Self>;
 }
 
-pub trait Create<Grace, E = ()> {
+pub trait Create<Grace, Form = ()> {
     fn create(
         _: super::GroupCreation,
         #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,

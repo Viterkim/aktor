@@ -18,8 +18,8 @@ use super::kind::TokioThread;
 use crate::AktorFailureInput;
 
 #[cfg(feature = "tokio")]
-impl<S, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioThread, End, (EM, E), Before, After>
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioThread as crate::setup::AktorMode>::Each<S>>,
@@ -27,23 +27,23 @@ where
     End: AktorEndCall<S, EM> + Send + 'static,
     End::Error: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: Send + 'static,
 {
     type Inputs = Args;
 
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
-    type Error = E;
+    type Error = X::Error;
     type Handles = Aktor<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 #[cfg(feature = "tokio")]
-impl<S, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioThread, End, (EM, E), Before, After>
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioThread as crate::setup::AktorMode>::Each<S>>,
@@ -51,8 +51,8 @@ where
     End: AktorEndCall<S, EM> + Send + 'static,
     End::Error: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: Send + 'static,
 {
     actor_fields!();
 
@@ -69,14 +69,7 @@ where
         mut context: AktorStartContext<crate::AktorGroup>,
         inputs: Args,
     ) -> AktorLaunch<Self> {
-        let this = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let this = pair_start!(self, inputs, context, local_call, EM, SM);
 
         launch_thread(
             this.kind.0,
@@ -87,8 +80,8 @@ where
     }
 }
 #[cfg(feature = "std_thread")]
-impl<S, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, kind::StdThread, End, (EM, E), Before, After>
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::StdThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<kind::StdThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<kind::StdThread as crate::setup::AktorMode>::Each<S>>,
@@ -96,23 +89,23 @@ where
     End: AktorEndCall<S, EM> + Send + 'static,
     End::Error: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: Send + 'static,
 {
     type Inputs = Args;
 
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = crate::AktorGroup;
-    type Error = E;
+    type Error = X::Error;
     type Handles = Aktor<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
 #[cfg(feature = "std_thread")]
-impl<S, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, kind::StdThread, End, (EM, E), Before, After>
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::StdThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<kind::StdThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<kind::StdThread as crate::setup::AktorMode>::Each<S>>,
@@ -120,8 +113,8 @@ where
     End: AktorEndCall<S, EM> + Send + 'static,
     End::Error: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: Send + 'static,
 {
     actor_fields!();
 
@@ -138,14 +131,7 @@ where
         mut context: AktorStartContext<crate::AktorGroup>,
         inputs: Args,
     ) -> AktorLaunch<Self> {
-        let this = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let this = pair_start!(self, inputs, context, local_call, EM, SM);
 
         launch_thread(this.kind.0, this, context, crate::owner::ThreadBackend::Std)
     }

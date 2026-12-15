@@ -64,7 +64,7 @@ mod bevy {
 }
 
 #[cfg(feature = "local")]
-pub(crate) fn spawner<E, O: crate::AktorJobOutput<E, Value = ()>>(
+pub(crate) fn spawner<Form, O: crate::AktorJobOutput<Form, Value = ()>>(
     spawn: impl Fn(LocalFuture<'static, ()>) -> O + 'static,
 ) -> LocalSpawner {
     Rc::new(move |future| {
@@ -74,7 +74,7 @@ pub(crate) fn spawner<E, O: crate::AktorJobOutput<E, Value = ()>>(
         let tree = SpawnErr.er_save("spawn", report);
 
         #[cfg(feature = "std")]
-        if let Some(panic) = crate::panic::drop_error(data) {
+        if let Err(panic) = crate::panic::drop_error(data) {
             return Err(tree.er_add(panic));
         }
         #[cfg(not(feature = "std"))]

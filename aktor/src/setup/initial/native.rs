@@ -1,13 +1,14 @@
 mod impls;
 
+use super::OpenedInit;
 use crate::setup::{
-    AktorGroupMember, AktorLaunch, AktorMode, InvalidMember, StartFailure, closures::EachHook, kind,
+    AktorAppError, AktorGroupMember, AktorLaunch, AktorMode, InvalidMember, Member, StartFailure,
+    arguments::CallStart, closures::EachHook, group::Launch, kind,
 };
-use crate::setup::{Member, arguments::CallStart, group::Launch};
 use crate::start_context::GroupCreation;
 use crate::{
-    AktorConfigured, AktorFailureSource, AktorGroup, AktorJobOutput, AktorKillSwitch, AktorPhase,
-    AktorReady, AktorStart, AktorStartReason, start_context::AktorStartContext,
+    AktorConfigured, AktorFailureSource, AktorGroup, AktorKillSwitch, AktorPhase, AktorReady,
+    AktorStart, AktorStartReason, start_context::AktorStartContext,
 };
 use core::future::Future;
 use er::*;
@@ -31,15 +32,15 @@ pub fn opened<H, R, E: 'static>(
 
 macro_rules! initializer {
     ($kind:ident, $handle:ident, $end:path $(, $send:ident)?) => {
-        impl<S, Args: Send + 'static, Init, Opening, IE, X, R, End, EM, Before, After> Member for
-            AktorConfigured<S, super::OpenedInit<Init, Args>, kind::$kind, End, (EM, IE), Before, After>
+        impl<S, Args: Send + 'static, Init, Opening, SM, X, R, End, EM, Before, After> Member for
+            AktorConfigured<S, OpenedInit<Init, Args>, kind::$kind, End, (EM, SM), Before, After>
         where
             S: 'static $(+ $send)?,
             Init: CallStart<Args, Future = Opening> + Send + 'static,
             Opening: Future<Output = Result<AktorReady<S, R>, X>> + 'static $(+ $send)?,
             R: Send + 'static,
-            IE: Send + 'static,
-            X: Into<(IE, String)> + 'static $(+ $send)?,
+            X: AktorAppError<SM> + 'static $(+ $send)?,
+            X::Error: Send + 'static,
             End: $end + Send + 'static,
             EM: 'static,
             Before: EachHook<<kind::$kind as AktorMode>::Each<S>>,
@@ -53,18 +54,18 @@ macro_rules! initializer {
             type Handles = crate::$handle<S>;
             type Pending = (Self::Handles, Option<oneshot::Receiver<Unread<R>>>);
             type Opened = R;
-            type Error = IE;
+            type Error = X::Error;
         }
 
-        impl<S, Args: Send + 'static, Init, Opening, IE, X, R, End, EM, Before, After> Launch for
-            AktorConfigured<S, super::OpenedInit<Init, Args>, kind::$kind, End, (EM, IE), Before, After>
+        impl<S, Args: Send + 'static, Init, Opening, SM, X, R, End, EM, Before, After> Launch for
+            AktorConfigured<S, OpenedInit<Init, Args>, kind::$kind, End, (EM, SM), Before, After>
         where
             S: 'static $(+ $send)?,
             Init: CallStart<Args, Future = Opening> + Send + 'static,
             Opening: Future<Output = Result<AktorReady<S, R>, X>> + 'static $(+ $send)?,
             R: Send + 'static,
-            IE: Send + 'static,
-            X: Into<(IE, String)> + 'static $(+ $send)?,
+            X: AktorAppError<SM> + 'static $(+ $send)?,
+            X::Error: Send + 'static,
             End: $end + Send + 'static,
             EM: 'static,
             Before: EachHook<<kind::$kind as AktorMode>::Each<S>>,
@@ -91,14 +92,14 @@ macro_rules! initializer {
                     (), self.name.clone(), <kind::$kind as AktorMode>::EXECUTION, AktorPhase::Drop,
                 );
 
-                let setup = AktorConfigured::<_, _, _, _, (EM, IE), _, _> {
+                let setup = AktorConfigured::<_, _, _, _, (EM, SM), _, _> {
                     name: self.name,
                     kind: self.kind,
                     start: AktorStart::Try(move || async move {
-                        let AktorReady { state, ready } = self.start.0.call(inputs).await.into_job()?;
+                        let AktorReady { state, ready } = self.start.0.call(inputs).await?;
 
                         let _ = opened.send(Unread { value: Some(ready), kill, source });
-                        Ok::<_, (IE, String)>(state)
+                        Ok::<_, X>(state)
                     }),
                     end: self.end,
                     hooks: self.hooks,

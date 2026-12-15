@@ -6,8 +6,8 @@ use crate::{
     local::panic::Payload,
     threads::lock::Mutex,
 };
+use parking_lot::MutexGuard;
 use portable_atomic_util::Arc;
-use std::sync::MutexGuard;
 
 struct Shared<T> {
     state: Mutex<State<T>>,

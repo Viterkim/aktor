@@ -27,7 +27,8 @@ use alloc::{boxed::Box, string::String};
 #[cfg(target_family = "wasm")]
 use core::{future::Future, pin::Pin};
 use er::*;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 /// Returned on calls or `result()` when the runner stopped before answering.
 #[derive(Clone, Copy, PartialEq, Eq, Er)]

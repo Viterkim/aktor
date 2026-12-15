@@ -18,6 +18,9 @@ if [[ -n "$(git status --porcelain)" ]]; then
     exit 1
 fi
 
+# cargo publish builds here too when you run it in this shell.
+export CARGO_TARGET_DIR="$PWD/target/packaged"
+
 release_dir=$(mktemp -d "${TMPDIR:-/tmp}/aktor-release.XXXXXX")
 git archive HEAD | tar -xf - -C "$release_dir"
 release_url="https://github.com/Viterkim/aktor/blob/$(git rev-parse HEAD)"
@@ -49,8 +52,8 @@ bash checks/package.sh
 
 printf '\nDry run bingo! You are in %s\n' "$release_dir"
 printf 'Bash:\n'
-printf 'cargo publish -p aktor-macros && cargo publish -p aktor && cargo publish -p aktor-remote\n'
+printf 'cargo publish -p aktor-macros && cargo publish -p aktor --features tokio && cargo publish -p aktor-remote\n'
 printf 'Nushell:\n'
-printf 'cargo publish -p aktor-macros; cargo publish -p aktor; cargo publish -p aktor-remote\n'
+printf 'cargo publish -p aktor-macros; cargo publish -p aktor --features tokio; cargo publish -p aktor-remote\n'
 printf 'exit this shell when you are done.\n\n'
 exec "${SHELL:-bash}" -i

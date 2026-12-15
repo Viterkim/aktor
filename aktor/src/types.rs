@@ -114,6 +114,9 @@ pub struct AktorShutdownReport {
     pub(crate) failures: Vec<AktorFailure>,
     #[cfg(any(aktor_shared_group, feature = "local"))]
     pub(crate) actors: Vec<AktorOutcome>,
+    /// The actor that finished by itself, which closed the rest.
+    #[cfg(any(aktor_shared_group, feature = "local"))]
+    pub(crate) ended: Option<String>,
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -505,7 +508,7 @@ mod prepared {
     pub(crate) use crate::setup::LaunchError;
     pub use crate::setup::{AktorBranch, AktorKind, AktorStart, AktorStartError};
 
-    /// The actor keeps `state` and the caller of `aktor_start` or `aktor_run` gets `ready`.
+    /// `state` stays with the actor, and you get `ready` back from `aktor_start` or `aktor_run`.
     pub struct AktorReady<S, R> {
         pub state: S,
         pub ready: R,

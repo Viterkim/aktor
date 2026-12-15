@@ -22,7 +22,7 @@ pub use browser::{
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use browser::{AktorServe, AktorServeWithHooks, serve_setup};
+pub use browser::{AktorServe, AktorServeWithHooks, aktor_serve};
 #[doc(hidden)]
 pub use inventory;
 pub use registry::Operations;

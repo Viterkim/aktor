@@ -255,7 +255,7 @@ impl<I, O> Shared<I, O> {
         };
         let encoded = encode(&input)
             .map(Arc::new)
-            .map_err(aktor::data::DataError::into_parts)
+            .er_fix(aktor::data::DataError::into_parts)
             .er(())
             .er_share();
 

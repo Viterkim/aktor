@@ -348,7 +348,7 @@ async fn connected<I: Send, O: Send>(
                         let output = match output {
                             Ok(_) if shared.discard_reply(revision) => continue,
                             Ok(bytes) => decode(&bytes)
-                                .map_err(aktor::data::DataError::into_parts)
+                                .er_fix(aktor::data::DataError::into_parts)
                                 .er((
                                     AktorDeliveryOutcome::OutcomeUnknown,
                                     Cause::Codec,

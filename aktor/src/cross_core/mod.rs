@@ -173,7 +173,7 @@ struct State {
     saved: Option<OwnerFailure>,
     #[cfg(feature = "std")]
     phase: Option<Activity>,
-    cleanup_failure: Option<OwnerFailure>,
+    cleanup_failed: bool,
 }
 
 #[cfg(feature = "std")]

@@ -18,14 +18,14 @@ enum BrowserThreadErr {
     Exited(crate::js::JsData),
     Destroy(crate::js::JsData),
 }
-impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Member
-    for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, E), Before, After>
+impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Member
+    for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: Send + 'static,
     End: closures::AktorEndCall<S, EM> + Send + 'static,
     End::Error: 'static,
 {
@@ -34,20 +34,20 @@ where
     type Dependency = Self::Handles;
     type Membership = crate::setup::AktorGroupMember;
     type Group = AktorGroup;
-    type Error = E;
+    type Error = X::Error;
     type Handles = cross_core::AktorCrossCore<S>;
     type Opened = ();
     type Pending = Self::Handles;
 }
 
-impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, E, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, E), Before, After>
+impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Launch
+    for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: Into<(E, String)> + 'static,
-    E: Send + 'static,
+    X: AktorAppError<SM> + 'static,
+    X::Error: Send + 'static,
     End: closures::AktorEndCall<S, EM> + Send + 'static,
     End::Error: 'static,
 {
@@ -60,14 +60,7 @@ where
     }
 
     fn launch(self, mut context: AktorStartContext<AktorGroup>, inputs: Args) -> AktorLaunch<Self> {
-        let setup = pair_start!(
-            self,
-            inputs,
-            context,
-            local_call,
-            crate::setup::impls::pair_start,
-            EM
-        );
+        let setup = pair_start!(self, inputs, context, local_call, EM, SM);
 
         let name = setup.name;
         let stuck = setup.kind.stuck;
