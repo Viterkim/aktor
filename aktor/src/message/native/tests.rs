@@ -10,7 +10,7 @@ use std::{
     task::{Wake, Waker},
 };
 
-type TestPacket = Packet<fn(&mut (), ()), (), ()>;
+type TestPacket = Packet<(), fn(&mut (), ()), (), ()>;
 
 #[tokio::test]
 async fn admit_during_shutdown() -> ErTest {
@@ -57,7 +57,7 @@ async fn latest_without_results() -> ErTest {
     );
 
     sender.send(1);
-    let mut state = 0;
+    let mut state: Box<dyn Any> = Box::new(0_usize);
     let mut hooks = CallHooks::NONE;
     let mut first = mailbox.receiver.try_recv()?;
 
@@ -76,7 +76,7 @@ async fn latest_without_results() -> ErTest {
         .try_recv()?
         .run(&mut state, &mut hooks)
         .await;
-    assert_eq!(state, 3);
+    assert_eq!(state.downcast_ref::<usize>(), Some(&3));
 
     Ok(())
 }
@@ -123,7 +123,7 @@ async fn latest_publication() -> ErTest {
         mailbox.receiver.close();
     }
 
-    let mut state = 0;
+    let mut state: Box<dyn Any> = Box::new(0_usize);
     let mut hooks = CallHooks::NONE;
 
     if entered {
@@ -143,7 +143,11 @@ async fn latest_publication() -> ErTest {
     sending.join().unwrap();
 
     assert!(entered, "first sender never reached publication");
-    assert_eq!(state, 1000, "shutdown lost the completed latest send");
+    assert_eq!(
+        state.downcast_ref::<usize>(),
+        Some(&1000),
+        "shutdown lost the completed latest send"
+    );
     drop(results);
 
     Ok(())
@@ -223,7 +227,7 @@ fn close_after_wake_panics() {
         }
     }
 
-    let packet = Packet::new(async |_: &mut (), _: BrokenInput| (), BrokenInput);
+    let packet = Packet::<(), _, _, ()>::new(async |_: &mut (), _: BrokenInput| (), BrokenInput);
     let waker = Waker::from(Arc::new(BrokenWake));
     assert!(packet.poll(&mut Context::from_waker(&waker)).is_pending());
 

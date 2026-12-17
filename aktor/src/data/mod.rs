@@ -18,7 +18,8 @@ pub use encode::encode;
 pub(crate) use encode::encode_value;
 #[doc(hidden)]
 pub use impls::WireShape;
-pub use types::{AktorData, AktorMsg, DataError, DataReason, Reader, Writer};
+pub(crate) use types::DataReason;
+pub use types::{AktorData, AktorMsg, DataError, Reader, Writer};
 
 #[cfg(feature = "transport")]
 use core::cell::Cell;
@@ -95,7 +96,7 @@ pub fn memory_budget(bytes: usize) -> usize {
 #[cfg(feature = "transport")]
 std::thread_local! {
     static LEFT: Cell<usize> = const { Cell::new(IDLE) };
-    // Only written on failure so the hot path stays one counter.
+    // On a successful `charge` we can leave this flag alone and just update LEFT.
     static OVER: Cell<bool> = const { Cell::new(false) };
     static DECODING: Cell<bool> = const { Cell::new(false) };
 }
@@ -112,7 +113,7 @@ fn charge(_size: usize) -> bool {
 #[cfg(feature = "transport")]
 #[inline]
 fn charge(size: usize) -> bool {
-    // 64 values per byte is all the value budget allows, at 4 bytes that's the 256 anyway.
+    // Per input byte we allow 64 more values and 256 more bytes of memory, enough for 4 bytes per value.
     if size <= 4 {
         return true;
     }
@@ -159,7 +160,7 @@ pub trait AktorMaxLen: sealed::Sealed + AktorData {
     fn max_len_count(&self) -> usize;
 }
 
-// The derive trusts `decode_max` to check the length, so only aktor's own types get to say yes.
+// We only implement this in aktor because the derived code relies on `decode_max` to enforce `max_len`.
 mod sealed {
     pub trait Sealed {}
 }

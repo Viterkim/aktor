@@ -4,14 +4,18 @@ use crate::{
     AktorSetupError, AktorStartReason, AktorStuck, OwnerExit, OwnerOutcome,
     executor::{Driver, Spawner},
     group::shutdown::drop_panic,
-    message::Message,
+    message::{LocalFuture, Message, consumed},
     operation::hooks::CallHooks,
     owner_tasks::{JobOwner, LocalWork},
     panic::panic_tree,
     serve::{self, Interval, Registered, Serve, Served, Started},
 };
-use core::{future::Future, ops::AsyncFnOnce};
+use core::{any::Any, future::Future, ops::AsyncFnOnce};
 use tokio::sync::mpsc;
+
+type State = Box<dyn Any>;
+type ThreadStart = LocalFuture<'static, serve::Init<State>>;
+type ThreadEnd = Box<dyn FnOnce(State) -> LocalFuture<'static, Result<(), AktorCleanupFailure>>>;
 
 pub type ThreadStarted<E> = ErResult<Started<E>, DriverErr>;
 
@@ -38,7 +42,7 @@ pub struct ThreadSetup<S> {
     pub backend: ThreadBackend,
     pub stuck: AktorStuck,
     pub hooks: CallHooks<S>,
-    pub intervals: Vec<Interval<Message<S>>>,
+    pub intervals: Vec<Interval<Message>>,
 }
 
 #[derive(Er)]
@@ -63,7 +67,7 @@ where
     E: Send + 'static,
     Start: AsyncFnOnce() -> Result<S, (E, String)> + Send + 'static,
     End: FnOnce(S) -> EndFuture + Send + 'static,
-    EndFuture: Future<Output = Result<(), AktorCleanupFailure>>,
+    EndFuture: Future<Output = Result<(), AktorCleanupFailure>> + 'static,
 {
     let (kind, spawner) = prepare(group, backend, &name)?;
     let kill = group.killswitch();
@@ -98,29 +102,32 @@ where
             }
         };
 
-        driver.block_on(serve::serve::<S, Message<S>, LocalWork, E, _, _, _, _>(
-            Serve {
-                report: serve::Report::new(
-                    owner_served,
-                    job_owner.clone(),
-                    mailbox.admission.clone(),
-                ),
-                mailbox,
-                handle: Arc::downgrade(&owner),
-                force,
-                job_owner,
-                start: async move { start().await },
-                end,
-                hooks,
-                intervals,
-                stuck,
-                clock: driver.clock(),
-                yields: false,
-                ready: move |started| {
-                    let _ = tell.send(Ok(started));
-                },
-            },
-        ));
+        let actor = Serve::<Message, ThreadStart, ThreadEnd> {
+            report: serve::Report::new(owner_served, job_owner.clone(), mailbox.admission.clone()),
+            mailbox,
+            handle: Arc::downgrade(&owner),
+            force,
+            job_owner,
+            start: Box::pin(async move {
+                match start().await {
+                    Ok(state) => Ok(Box::new(state) as State),
+                    Err((error, report)) => Err((Box::new(error) as serve::InitError, report)),
+                }
+            }),
+            end: Box::new(move |state| {
+                let state = state.downcast::<S>().unwrap_or_else(|_| consumed());
+                Box::pin(end(*state))
+            }),
+            hooks: serve::hooks(hooks),
+            intervals,
+            stuck,
+            clock: driver.clock(),
+            yields: false,
+            ready: Box::new(move |started| {
+                let _ = tell.send(Ok(started.typed::<E>()));
+            }),
+        };
+        run(&driver, actor);
 
         Some(())
     });
@@ -147,6 +154,10 @@ where
         owner: registered,
         started,
     })
+}
+
+fn run(driver: &Driver, actor: Serve<Message, ThreadStart, ThreadEnd>) {
+    driver.block_on(serve::serve::<Message, LocalWork, _, _, _>(actor));
 }
 
 fn prepare(
@@ -187,7 +198,6 @@ fn observe(
     let observer = owner.clone();
     let observer_served = served.clone();
 
-    // Join the thread as soon as the actor finishes, and catch panics before observer_served drops.
     let observing = spawner.spawn_named("aktor observer", async move {
         use futures_util::FutureExt;
 

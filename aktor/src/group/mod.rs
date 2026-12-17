@@ -6,27 +6,30 @@ use crate::start_context::Observer;
 mod shared;
 pub(crate) mod shutdown;
 
+#[cfg(aktor_dedicated)]
+mod calls;
 #[cfg(target_family = "wasm")]
 mod clock;
 mod impls;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 mod observer;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
+#[cfg(aktor_browser_threads)]
 pub(crate) mod signal;
 
 use crate::AktorFailureInput;
 use crate::AktorShutdownReport;
+#[cfg(aktor_dedicated)]
+pub(crate) use calls::CallWait;
 #[cfg(target_family = "wasm")]
 pub use clock::Instant;
 pub(crate) use impls::{AktorKillSwitch, shutdown_deadline};
 
+use crate::lock::Mutex;
 use crate::{FailureId, OwnerOutcome, StopCause};
 use core::{future::Future, pin::Pin};
+#[cfg(aktor_browser_threads)]
+pub(crate) use signal as watch;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 #[cfg(target_family = "wasm")]
@@ -39,18 +42,8 @@ use std::{
     },
     time::Duration,
 };
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
-pub(crate) use {crate::threads::lock::Mutex, signal as watch};
-#[cfg(not(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-)))]
-pub(crate) use {parking_lot::Mutex, tokio::sync::watch};
+#[cfg(not(aktor_browser_threads))]
+pub(crate) use tokio::sync::watch;
 
 pub struct AktorGroup {
     stop_on_drop: bool,
@@ -75,6 +68,8 @@ struct Control {
     state: Mutex<State>,
     changed: watch::Sender<Option<Instant>>,
     completed: watch::Sender<Option<Arc<AktorShutdownReport>>>,
+    #[cfg(aktor_dedicated)]
+    callers: calls::Callers,
     grace: Duration,
     #[cfg(not(target_family = "wasm"))]
     process: crate::AktorProcess,
@@ -170,6 +165,8 @@ type Owners = Rc<RefCell<Vec<Entry>>>;
 struct Entry {
     stuck: crate::AktorStuck,
     id: crate::ActorId,
+    #[cfg(aktor_browser_threads)]
+    release_parent: Option<Box<dyn FnOnce() -> Vec<String>>>,
     start: Option<Action>,
     cancel: Cancel,
     give_up: Option<GiveUp>,

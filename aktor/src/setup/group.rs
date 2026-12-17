@@ -153,7 +153,7 @@ pub async fn both<A, B>(
     first_primary: impl Fn() -> bool,
     second_primary: impl Fn() -> bool,
 ) -> Result<(), StartFailure<AktorBranch<A, B>>> {
-    // Only failures without your error wait here, so nothing of `A` or `B` is held across a wait.
+    // We only store failures without an initializer error here so we never hold an `A` or `B` across the await.
     let mut first_done: Option<Result<(), StartFailure>> = None;
     let mut second_done: Option<Result<(), StartFailure>> = None;
 

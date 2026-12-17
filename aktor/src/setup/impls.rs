@@ -245,7 +245,7 @@ impl<F: Future + Unpin> Future for Exclusive<F> {
 }
 
 impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
-    /// Starts closing now and returns the wait, which stays pending with `AktorProcess::End` because the process exits after `on_close`.
+    /// Closing starts as soon as you call this. With `AktorProcess::End` the process exits after `on_close`, so the future never resolves.
     pub fn close_now(&self) -> AktorClosed<G> {
         G::stop(&self.group.killswitch(GroupCreation));
         self.wait_until_closed()
@@ -299,7 +299,7 @@ impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
     }
 }
 
-/// Start an actor app. Await it to get the handles and any opened values.
+/// Await this to get the handles and any opened values.
 pub fn aktor_start<T, Path>(setup: T) -> AktorStarting<T::Actors>
 where
     T: AktorMainSetup<Path>,

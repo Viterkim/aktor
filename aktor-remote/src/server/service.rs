@@ -48,7 +48,7 @@ impl<S> Service<S> {
         (self.run)(&self.registry, state, name, input)
             .await
             .er_with(|err| {
-                // After dispatch a codec can fail on either side of the actor's operation.
+                // A codec error could mean we failed to decode the input or to encode the reply after the call ran.
                 let outcome = match &err.cause {
                     WorkerCause::UnknownOperation(_) => AktorDeliveryOutcome::Discarded,
                     _ => AktorDeliveryOutcome::OutcomeUnknown,

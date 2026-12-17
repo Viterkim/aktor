@@ -1,6 +1,6 @@
 use super::*;
 
-/// Tag an actor with a role when two earlier members share a handle type so a later `start` can tell them apart.
+/// When two earlier actors have the same handle type, you can give them roles to tell them apart in `start`.
 pub struct AktorRole<A, R> {
     pub actor: A,
     pub role: R,

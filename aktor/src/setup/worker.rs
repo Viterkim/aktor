@@ -82,6 +82,8 @@ fn register_worker(
                 name,
                 kind: AktorExecution::BrowserWebWorker,
                 stuck,
+                #[cfg(aktor_browser_threads)]
+                release_parent: None,
             },
             Box::new(move || {
                 shutdown.shutdown();

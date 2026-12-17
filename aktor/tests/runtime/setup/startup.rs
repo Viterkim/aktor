@@ -276,10 +276,7 @@ async fn existing_local() -> ErTest {
             assert_eq!(error_report.matches("local rollback refused").count(), 1);
             assert!(matches!(
                 error,
-                aktor::AktorStartError::Initializer {
-                    error: AktorBranch::Second(()),
-                    ..
-                }
+                aktor::AktorStartError::Application(AktorBranch::Second(()))
             ));
 
             assert_eq!(cleaned.get(), 1);
@@ -368,7 +365,7 @@ async fn origin() -> ErTest {
             assert!(matches!(reason, AktorStartError::Failed), "{report}");
         } else {
             match mode {
-                0 => assert!(matches!(reason, AktorStartError::Initializer { error: () })),
+                0 => assert!(matches!(reason, AktorStartError::Application(()))),
                 1 => assert!(matches!(reason, AktorStartError::Failed)),
                 _ => unreachable!(),
             }
@@ -458,7 +455,7 @@ async fn overlapping() -> ErTest {
     .await
     .er_test()?;
     let (failure, text) = er_assert_err!(first);
-    assert!(matches!(failure, AktorStartError::Initializer { .. }));
+    assert!(matches!(failure, AktorStartError::Application(_)));
     assert_eq!(text.matches("first initialization refused").count(), 1);
     let (second, _) = second.er_test()?;
     assert!(!second.close_now().await.failed());

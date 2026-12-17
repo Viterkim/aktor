@@ -2,11 +2,11 @@ macro_rules! runner_targets {
     ($implementation:ident) => {
         $implementation!(AktorRunnerHandle<H>, H);
         $implementation!(AktorRunnerOwner<H>, H: RunnerMember<Calls = AktorRunnerHandle<H>>);
-        $implementation!(AktorRunner<H, P>, H: RunnerMember<Calls = AktorRunnerHandle<H>>, P);
+        $implementation!(AktorRunner<H, P, E>, H: RunnerMember<Calls = AktorRunnerHandle<H>>, P, E);
         $implementation!(std::sync::Arc<AktorRunnerOwner<H>>, H: RunnerMember<Calls = AktorRunnerHandle<H>>);
-        $implementation!(std::sync::Arc<AktorRunner<H, P>>, H: RunnerMember<Calls = AktorRunnerHandle<H>>, P);
+        $implementation!(std::sync::Arc<AktorRunner<H, P, E>>, H: RunnerMember<Calls = AktorRunnerHandle<H>>, P, E);
         $implementation!(std::rc::Rc<AktorRunnerOwner<H>>, H: RunnerMember<Calls = AktorRunnerHandle<H>>);
-        $implementation!(std::rc::Rc<AktorRunner<H, P>>, H: RunnerMember<Calls = AktorRunnerHandle<H>>, P);
+        $implementation!(std::rc::Rc<AktorRunner<H, P, E>>, H: RunnerMember<Calls = AktorRunnerHandle<H>>, P, E);
     };
 }
 
@@ -16,39 +16,47 @@ mod latest;
 pub use latest::AktorLatestResults;
 
 use super::{
-    AktorStarting, Member,
+    AktorBranch, AktorStarting, Member,
     group::{Create, Launch},
     membership::{Membership, Product},
 };
 use crate::{
-    AktorGroup, AktorKillSwitch, AktorShutdownReport, AktorStartError, start_context::GroupCreation,
+    AktorGroup, AktorKillSwitch, AktorShutdownReport, AktorStartError,
+    lock::{Mutex, lock},
+    start_context::GroupCreation,
 };
 use alloc::{boxed::Box, string::String};
+use core::convert::Infallible;
 #[cfg(target_family = "wasm")]
 use core::{future::Future, pin::Pin};
 use er::*;
-use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Returned on calls or `result()` when the runner stopped before answering.
+/// Returned on calls when the runner stopped before answering.
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub struct AktorRunnerEnded;
 
+#[derive(Er)]
+pub enum AktorRunnerError<E = Infallible> {
+    Application(#[er(fmt_skip)] E),
+    Ended,
+}
+
 /// Dropping the runner starts shutdown. Wait for it to close before reusing its resource.
 #[must_use]
-pub struct AktorRunner<H: RunnerMember, P = ()> {
+pub struct AktorRunner<H: RunnerMember, P = (), E = Infallible> {
     owner: AktorRunnerOwner<H>,
-    product: ProductSlot<P>,
+    product: ProductSlot<P, E>,
 }
 
-type ProductSlot<P> = Arc<Mutex<Option<TakeProduct<P>>>>;
+type ProductSlot<P, E> = Arc<Mutex<Option<TakeProduct<P, E>>>>;
 
-struct Taken<P> {
-    product: Option<TakeProduct<P>>,
-    slot: ProductSlot<P>,
+struct Taken<P, E> {
+    product: Option<TakeProduct<P, E>>,
+    slot: ProductSlot<P, E>,
 }
 
-/// Keeps a runner alive when you only need its calls and close report.
+/// Use `runner.into_owner()` to keep the runner alive when you only need its calls and close report.
 #[must_use]
 pub struct AktorRunnerOwner<H: RunnerMember> {
     lifetime: Lifetime,
@@ -56,18 +64,20 @@ pub struct AktorRunnerOwner<H: RunnerMember> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-type TakeProduct<P> = Box<dyn FnOnce() -> Option<P> + Send>;
+type TakeProduct<P, E> = Box<dyn FnOnce() -> Result<Option<P>, E> + Send>;
 #[cfg(not(target_family = "wasm"))]
 type Waiting<T> = super::AktorThreadFuture<T>;
 
 #[cfg(target_family = "wasm")]
-type TakeProduct<P> = Box<dyn FnOnce() -> Option<P>>;
+type TakeProduct<P, E> = Box<dyn FnOnce() -> Result<Option<P>, E>>;
 #[cfg(target_family = "wasm")]
 type Waiting<T> = Pin<Box<dyn Future<Output = T>>>;
 
+type WorkResult<P, E> = Result<P, (AktorRunnerError<E>, String)>;
+
 #[must_use]
-pub struct AktorRunnerResult<P> {
-    future: super::Exclusive<Waiting<Result<P, AktorRunnerEnded>>>,
+pub struct AktorRunnerResult<P, E = Infallible> {
+    future: super::Exclusive<Waiting<WorkResult<P, E>>>,
 }
 
 struct Lifetime {
@@ -104,20 +114,24 @@ pub struct AktorRunnerSetup<A, F: FnOnce(AktorShutdownReport) -> O, O = ()> {
 
 type Running<H, O, E> = Result<
     (
-        AktorRunner<<H as RunnerMember>::Actor, <<H as Membership>::Product as Product>::Output>,
+        AktorRunner<
+            <H as RunnerMember>::Actor,
+            <<H as Membership>::Product as Product>::Output,
+            <<H as Membership>::Product as Product>::Error,
+        >,
         O,
     ),
     (AktorStartError<E>, String),
 >;
 
-/// Await this to get the started runner. Dropping it starts shutdown.
+/// If you drop this during startup, the runner shuts down.
 #[must_use]
 pub struct AktorRunnerStarting<S: Member<Group = AktorGroup>> {
     start: AktorStarting<S>,
     kill: AktorKillSwitch,
 }
 
-/// Launch the runner. Await it to get the initialized handles and their opened values.
+/// Await this to get the runner and any opened values.
 #[track_caller]
 pub fn aktor_run<A: AktorApp + ?Sized, S, F, O, SM, Path>(
     app: &A,

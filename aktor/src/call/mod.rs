@@ -47,7 +47,7 @@ macro_rules! __aktor_remote {
 use crate::{latest::Factory, operation::AktorOperation};
 use core::future::IntoFuture;
 
-/// The call returned by an #[aktor] function. Use `.into_future()` to pin or poll it yourself.
+/// You can use `.into_future()` to pin or poll the call from an `#[aktor]` function yourself.
 #[must_use = "await the call, send or push it, or make a latest session"]
 pub struct AktorCall<T, I, R, L = ()> {
     target: T,

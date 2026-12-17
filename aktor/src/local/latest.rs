@@ -187,6 +187,10 @@ where
 }
 impl<S, I, O, F, Role, Clock> Output<O> for Shared<S, I, O, F, Role, Clock> {
     fn poll(&self, cx: &mut Context<'_>, dead: &mut Dead) -> Poll<Option<O>> {
+        let completion = &self.handle.inner.jobs.completion;
+        #[cfg(aktor_browser_local)]
+        let runner_closed = completion.runner_closed(dead, cx);
+
         let replacement = cx.waker().clone();
         let mut slot = self.state.borrow_mut();
 
@@ -208,13 +212,12 @@ impl<S, I, O, F, Role, Clock> Output<O> for Shared<S, I, O, F, Role, Clock> {
             .as_ref()
             .map(Result::is_err);
 
-        let completion = &self.handle.inner.jobs.completion;
         let in_flight = slot.pending.is_some() || slot.running || slot.scheduled;
         let drained = slot.senders == 0 && !in_flight;
         let lost = finished == Some(true);
         #[cfg(aktor_browser_local)]
         let lost = if completion.runner.get() {
-            finished.is_some() && !drained
+            (finished.is_some() || runner_closed) && !drained
         } else {
             lost
         };
@@ -234,9 +237,6 @@ impl<S, I, O, F, Role, Clock> Output<O> for Shared<S, I, O, F, Role, Clock> {
 
         drop(slot);
         drop(previous);
-        #[cfg(aktor_browser_local)]
-        return completion.waiting(dead, cx);
-        #[cfg(not(aktor_browser_local))]
         Poll::Pending
     }
 

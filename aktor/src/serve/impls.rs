@@ -1,13 +1,40 @@
 use super::*;
-use crate::AktorFailureInput;
-use crate::queue::Admission;
 use crate::{
-    OwnerExit,
+    AktorFailureInput, LaunchError, OwnerExit,
+    message::consumed,
+    operation::hooks::AktorEach,
     panic::{Failure, dispose_with, panic_tree},
+    queue::Admission,
     report::SHUTDOWN_CUT,
 };
 use core::sync::atomic::Ordering;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+pub fn hooks<S: 'static>(hooks: CallHooks<S>) -> CallHooks<dyn Any> {
+    fn hook<S: 'static>(mut run: AktorEach<S>) -> AktorEach<dyn Any> {
+        Box::new(move |state, operation| {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| consumed());
+            run(state, operation);
+        })
+    }
+
+    CallHooks {
+        before_each: hooks.before_each.map(hook),
+        after_each: hooks.after_each.map(hook),
+    }
+}
+
+impl Started<InitError> {
+    pub fn typed<E: 'static>(self) -> Started<E> {
+        match self {
+            Self::Ready => Started::Ready,
+            Self::Cut => Started::Cut,
+            Self::Init(failure) => Started::Init(LaunchError::project(failure, |value| {
+                value.map(|error| *error.downcast::<E>().unwrap_or_else(|_| consumed()))
+            })),
+        }
+    }
+}
 
 impl Report {
     pub fn new(

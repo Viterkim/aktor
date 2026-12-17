@@ -40,7 +40,8 @@ async fn data_codec() -> ErTest {
     let decoded: Record = data::decode(&bytes).er_test()?;
     assert_eq!(decoded.local, 0);
 
-    er_assert_err!(<DataCodec as Codec<Record>>::decode(&[255]), error if matches!(error.reason(), data::DataReason::Truncated));
+    let error = er_assert_err!(<DataCodec as Codec<Record>>::decode(&[255]));
+    assert!(error.er_report().contains("DataReason::Truncated"));
     assert!(worker::Operations::for_actor::<State, ()>().0[0].ends_with("[aktor-data]"));
 
     Ok(())

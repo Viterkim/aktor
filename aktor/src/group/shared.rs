@@ -1,3 +1,4 @@
+use crate::{aktor_slot, lock::Mutex};
 use er::*;
 
 #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
@@ -10,8 +11,7 @@ pub(crate) enum RuntimeError {
 
 #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
 pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
-    static SHARED: parking_lot::Mutex<Option<tokio::runtime::Handle>> =
-        parking_lot::Mutex::new(None);
+    static SHARED: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
 
     let mut shared = SHARED.lock();
 
@@ -19,18 +19,19 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
         return Ok(handle.clone());
     }
 
-    let (started, ready) = std::sync::mpsc::sync_channel(1);
+    let (mut started, mut ready) = aktor_slot();
 
-    std::thread::Builder::new()
-        .name("aktor".into())
-        .spawn(move || {
+    crate::impls::spawn_thread(
+        "aktor",
+        Box::new(move || {
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .er(RuntimeError::runtime)
             {
                 Ok(runtime) => {
-                    if started.send(Ok(runtime.handle().clone())).is_ok() {
+                    if started.send(Ok(runtime.handle().clone())).is_none() {
+                        drop(started);
                         runtime.block_on(core::future::pending::<()>());
                     }
                 }
@@ -38,10 +39,14 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
                     let _ = started.send(Err(error));
                 }
             }
-        })
-        .er(RuntimeError::thread)?;
+        }),
+    )
+    .er(RuntimeError::thread)?;
 
-    let started = ready.recv().er(RuntimeError::stopped)?;
+    let started = ready
+        .wait()
+        .ok_or(std::sync::mpsc::RecvError)
+        .er(RuntimeError::stopped)?;
     let handle = started?;
 
     *shared = Some(handle.clone());

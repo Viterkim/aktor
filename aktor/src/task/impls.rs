@@ -147,51 +147,83 @@ impl<S> Leased<S> {
     }
 }
 
-impl<S> Message<S> {
-    pub(super) fn new(operation: AktorOperation, job: impl Job<S> + Send + 'static) -> Self {
-        let named = Box::pin(Named { operation, job });
-        Self(named)
-    }
+pub fn message(operation: AktorOperation, job: impl Job + Send + 'static) -> Message {
+    let named = Box::pin(Named { operation, job });
+    Message(named)
 }
 
-impl<S: Send + 'static> Mail<S> for Message<S> {
-    type State = Leased<S>;
+impl Mail for Message {
+    type State = State;
 
     fn operation(&self) -> AktorOperation {
         self.0.operation
     }
 
-    async fn run<'a>(&'a mut self, state: &'a mut Leased<S>, hooks: &'a mut CallHooks<S>) {
-        let mut lease = state.lease.take();
-        if lease.is_none() {
-            lease = Some(poll_fn(|cx| Slot::recover(&state.owner, cx)).await);
-        }
-
-        let returned = poll_fn(|cx| {
+    async fn run<'a>(&'a mut self, state: &'a mut State, hooks: &'a mut CallHooks<dyn Any>) {
+        let mut first = true;
+        poll_fn(|cx| {
             let named = self.0.as_mut().project();
             named
                 .job
-                .poll(cx, lease.take(), &state.owner, hooks, *named.operation)
+                .poll(cx, &mut **state, &mut first, hooks, *named.operation)
         })
         .await;
+    }
+}
+
+impl<J: Job> Run for J {
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        state: &mut dyn Any,
+        first: &mut bool,
+        hooks: &mut CallHooks<dyn Any>,
+        operation: AktorOperation,
+    ) -> Poll<()> {
+        let state = state
+            .downcast_mut::<Leased<J::State>>()
+            .unwrap_or_else(|| consumed());
+
+        let lease = ready!(state.take(cx, first));
+        let returned = ready!(self.poll_job(cx, lease, &state.owner, hooks, operation));
 
         // A manually built request can return another actor's state.
         if Arc::ptr_eq(&returned.owner, &state.owner) {
             state.lease = Some(returned);
         }
+
+        Poll::Ready(())
+    }
+}
+
+impl<S> Leased<S> {
+    #[inline(never)]
+    fn take(&mut self, cx: &Context<'_>, first: &mut bool) -> Poll<Option<AktorTaskState<S>>> {
+        // Once the job starts, it can hold the lease across any number of polls.
+        if !*first {
+            return Poll::Ready(None);
+        }
+
+        let lease = match self.lease.take() {
+            Some(lease) => lease,
+            None => ready!(Slot::recover(&self.owner, cx)),
+        };
+
+        *first = false;
+        Poll::Ready(Some(lease))
     }
 }
 
 impl<I, Fut> CallState<I, Fut> {
-    pub fn start<S>(
+    pub fn start<S: 'static>(
         mut self: Pin<&mut Self>,
         mut state: AktorTaskState<S>,
         factory: fn(AktorTaskState<S>, I) -> Fut,
-        hooks: &mut CallHooks<S>,
+        hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
     ) {
-        // Keep the input in the job until a panicking before hook has unwound.
-        hooks.before(&mut state, operation);
+        // If the before hook panics, dropping the input while we're unwinding could cause a second panic.
+        hooks.before(&mut *state, operation);
         let CallStateOwn::Queued { input } = self.as_mut().project_replace(Self::Done) else {
             consumed()
         };
@@ -200,11 +232,11 @@ impl<I, Fut> CallState<I, Fut> {
         });
     }
 
-    pub fn poll<S, O>(
+    pub fn poll<S: 'static, O>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         owner: &Owner<S>,
-        hooks: &mut CallHooks<S>,
+        hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
     ) -> Poll<(AktorTaskState<S>, O)>
     where
@@ -213,32 +245,60 @@ impl<I, Fut> CallState<I, Fut> {
         let CallStateProj::Running { future } = self.as_mut().project() else {
             consumed()
         };
-        let (mut state, output) = core::task::ready!(future.poll(cx));
+        let (mut state, output) = ready!(future.poll(cx));
 
-        let (output, ()) = crate::panic::keep_during(output, || {
-            self.set(Self::Done);
-            if Arc::ptr_eq(&state.owner, owner) {
-                hooks.after(&mut state, operation);
-            }
-        });
-
+        let output = finish(
+            output,
+            &mut || self.set(Self::Done),
+            &mut state,
+            owner,
+            hooks,
+            operation,
+        );
         Poll::Ready((state, output))
     }
 }
 
-impl<S, I, O, Fut> Job<S> for Call<S, I, O, Fut>
+#[inline(never)]
+fn finish<S: 'static, O>(
+    output: O,
+    clear: &mut dyn FnMut(),
+    state: &mut AktorTaskState<S>,
+    owner: &Owner<S>,
+    hooks: &mut CallHooks<dyn Any>,
+    operation: AktorOperation,
+) -> O {
+    let (output, ()) = crate::panic::keep_during(output, || {
+        clear();
+        if Arc::ptr_eq(&state.owner, owner) {
+            hooks.after(&mut **state, operation);
+        }
+    });
+    output
+}
+
+#[inline(never)]
+fn reply<O>(sender: Option<oneshot::Sender<O>>, output: O) {
+    if let Some(sender) = sender {
+        let _ = sender.send(output);
+    }
+}
+
+impl<S, I, O, Fut> Job for Call<S, I, O, Fut>
 where
     S: Send + 'static,
     I: Send + 'static,
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    fn poll(
+    type State = S;
+
+    fn poll_job(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
         owner: &Owner<S>,
-        hooks: &mut CallHooks<S>,
+        hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
     ) -> Poll<AktorTaskState<S>> {
         let mut this = self.project();
@@ -251,27 +311,27 @@ where
 
         let (state, output) = core::task::ready!(this.state.poll(cx, owner, hooks, operation));
 
-        if let Some(reply) = this.reply.take() {
-            let _ = reply.send(output);
-        }
+        reply(this.reply.take(), output);
 
         Poll::Ready(state)
     }
 }
 
-impl<S: Send + 'static> Job<S> for IntervalJob<S> {
-    fn poll(
+impl<S: Send + 'static> Job for IntervalJob<S> {
+    type State = S;
+
+    fn poll_job(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
         owner: &Owner<S>,
-        hooks: &mut CallHooks<S>,
+        hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
     ) -> Poll<AktorTaskState<S>> {
         let this = self.get_mut();
 
         if let Some(mut state) = state {
-            hooks.before(&mut state, operation);
+            hooks.before(&mut *state, operation);
 
             let mut run = lock(&this.run).take().unwrap_or_else(|| consumed());
             let future = catch_unwind(AssertUnwindSafe(|| run.run(state)));
@@ -290,7 +350,7 @@ impl<S: Send + 'static> Job<S> for IntervalJob<S> {
         }
 
         let mut state = ready!(Slot::recover(owner, cx));
-        hooks.after(&mut state, operation);
+        hooks.after(&mut *state, operation);
 
         Poll::Ready(state)
     }

@@ -118,7 +118,6 @@ impl<S> Inner<S> {
             },
             |payload| self.jobs.save_panic(crate::AktorPhase::Drop, payload),
         ) {
-            // Drop impls notify too, a second panic while unwinding would abort.
             if std::thread::panicking() {
                 self.jobs.save_panic(crate::AktorPhase::Drop, &payload);
                 self.dispose_panic(payload);
@@ -345,8 +344,8 @@ impl Completed {
     }
 
     #[cfg(aktor_shared_group)]
-    pub fn waiting<T>(&self, dead: &mut Dead, cx: &mut core::task::Context<'_>) -> Poll<T> {
-        self.with_runner(|runner| dead.waiting_in_group(cx, runner))
+    pub fn runner_closed(&self, dead: &mut Dead, cx: &mut core::task::Context<'_>) -> bool {
+        self.with_runner(|runner| runner.is_some_and(|(group, _)| dead.runner_closed(cx, group)))
     }
 
     #[cfg(aktor_browser_local)]

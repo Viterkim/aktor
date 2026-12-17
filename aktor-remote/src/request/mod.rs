@@ -32,7 +32,8 @@ struct Execution {
     receipt: crate::receipt::Receipt,
 }
 
-/// Pending remote call that can be awaited directly, configured with `.retry(..)`, or sent for a [`Reply`].
+/// You can await the call directly or use `.send().await` for a [`Reply`].
+/// With `.retry(..)` a lost reply can mean running the same call twice.
 #[must_use = "await the request or explicitly send it"]
 pub struct Request<I, O, C> {
     inner: Arc<Inner>,

@@ -8,7 +8,7 @@ use aktor::AktorData;
 use er::*;
 use serde::{Deserialize, Serialize};
 
-// The page needs the state type to route calls, but never opens SQLite.
+// We need the state type on the page to route calls, even though we only open SQLite in the worker.
 #[cfg(all(target_family = "wasm", not(feature = "worker")))]
 pub enum Connection {}
 

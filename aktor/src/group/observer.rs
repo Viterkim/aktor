@@ -7,7 +7,14 @@ use er::*;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 
-pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownObserver>) {
+pub fn notify_observer(
+    kill: AktorKillSwitch,
+    observer: Option<ShutdownObserver>,
+) -> CloseFuture<()> {
+    Box::pin(notify(kill, observer))
+}
+
+async fn notify(kill: AktorKillSwitch, observer: Option<ShutdownObserver>) {
     if let Some(observer) = observer {
         let now = Instant::now();
         let budget = crate::report::callback_budget(kill.control.grace);
@@ -18,7 +25,7 @@ pub async fn notify_observer(kill: &AktorKillSwitch, observer: Option<ShutdownOb
         } else {
             kill.callback_window_end()
         };
-        deliver(kill, observer, until).await;
+        deliver(&kill, observer, until).await;
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -157,14 +164,14 @@ pub fn dispatch(
 }
 
 #[cfg(not(target_family = "wasm"))]
-type CallbackWorker = std::sync::mpsc::SyncSender<CloseFuture<()>>;
+type CallbackWorker = tokio::sync::mpsc::UnboundedSender<CloseFuture<()>>;
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(Er)]
 pub struct DispatchObserverErr;
 #[cfg(not(target_family = "wasm"))]
 fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
-    static IDLE: parking_lot::Mutex<Option<CallbackWorker>> = parking_lot::Mutex::new(None);
+    static IDLE: Mutex<Option<CallbackWorker>> = Mutex::new(None);
 
     #[cfg(test)]
     crate::executor::check_spawn("aktor shutdown notification").er(())?;
@@ -175,12 +182,13 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
     #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
     let runtime = super::shared::runtime().er(())?;
 
-    let (sender, inbox) = std::sync::mpsc::sync_channel(1);
+    // Only the caller that took this worker out of IDLE can send to it.
+    let (sender, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let worker = sender.clone();
-    std::thread::Builder::new()
-        .name("aktor shutdown notification".into())
-        .spawn(move || {
-            while let Ok(future) = inbox.recv() {
+    crate::impls::spawn_thread(
+        "aktor shutdown notification",
+        Box::new(move || {
+            while let Some(future) = inbox.blocking_recv() {
                 #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
                 runtime.block_on(future);
                 #[cfg(not(any(feature = "tokio", feature = "wasm_browser_workers")))]
@@ -192,8 +200,9 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
                 }
                 *idle = Some(worker.clone());
             }
-        })
-        .er(())?;
+        }),
+    )
+    .er(())?;
 
     Ok(sender)
 }

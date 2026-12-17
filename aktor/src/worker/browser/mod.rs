@@ -12,7 +12,7 @@ pub(crate) use impls::{WorkerControl, opened};
 pub use impls::{WorkerRequestCast, WorkerRequestSend};
 pub use latest::{AktorLatestResults, AktorWorkerLatestSender, WorkerResults};
 #[cfg(feature = "wasm_browser_worker_server")]
-pub use setup::{AktorServe, AktorServeWithHooks, aktor_serve};
+pub use setup::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
 
 use super::*;
 use crate::{

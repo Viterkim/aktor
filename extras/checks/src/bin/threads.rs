@@ -21,12 +21,13 @@ fn main() -> Result<()> {
 
             const run = async () => {
                 const result = await actor.check(program);
-                await actor.failures(program);
-                await actor.controls(program);
-                await actor.teardown_probe(program);
+                await actor.failures();
+                await actor.controls();
+                await actor.teardown_probe();
                 await actor.bootstrap(new URL('/slow.js', location.href).href);
 
-                return result;
+                const audio = await window.checkAudio();
+                return result + '. ' + audio;
             };
 
             return Promise.race([

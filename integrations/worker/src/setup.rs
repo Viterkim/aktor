@@ -290,7 +290,7 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
 
     let product = capture.result().await;
 
-    if !matches!(&product, Ok(Ok(value)) if **value == 7) {
+    if !matches!(&product, Ok(value) if **value == 7) {
         er_bail!("page runner product");
     }
 
@@ -314,10 +314,10 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
     .await
     .er("run failing")?;
 
-    let report = failing.wait_until_closed().await.to_string();
-
-    if !report.contains("page work failed") || failing.result().await != Ok((Err(7),)) {
-        er_bail!(PageRunnerErr::new("failed work report").er_save("report", report));
+    match failing.result().await {
+        Err((AktorRunnerError::Application(AktorBranch::First(7)), report))
+            if report.contains("page work failed") => {}
+        other => er_bail!("failed work report", other),
     }
 
     app.close_now().await;

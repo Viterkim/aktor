@@ -32,7 +32,7 @@ fn check(options: &ClientOptions) -> ErResult<(), ClientOptionsError> {
 }
 
 impl<S: 'static, Role: 'static> Client<S, Role> {
-    /// Checks the options right away and connects lazily on the first call.
+    /// You get option errors here. You don't connect until the first call.
     pub fn new(
         address: Address,
         options: ClientOptions,
@@ -534,7 +534,6 @@ impl Inner {
 }
 
 impl Inner {
-    /// Gives nothing once the call has become a cast.
     async fn next_reply(
         &self,
         stream: &mut BufferedStream,
@@ -562,7 +561,7 @@ impl Inner {
             }
         }
 
-        // Always read a reply to its end, the rest of it would look like the next one.
+        // If we stop halfway through a reply, the rest looks like the start of the next one.
         let mut reading = pin!(self.frames.read(stream, self.options.max_frame));
         let reply = tokio::select! {
             biased;

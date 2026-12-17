@@ -3,9 +3,9 @@ pub(crate) mod shared;
 
 mod impls;
 
+pub use impls::block_on;
 #[cfg(not(target_family = "wasm"))]
 pub use impls::sleep_until;
-pub use impls::{DriverError, block_on};
 #[cfg(test)]
 pub use impls::{FAIL_SPAWN, FAIL_SPAWN_AFTER, check_spawn};
 

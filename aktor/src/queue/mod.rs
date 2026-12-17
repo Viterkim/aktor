@@ -1,7 +1,6 @@
 pub type CallLoss = (crate::delivery::RemoteOutcome, Option<crate::Delivery>);
 
 pub mod latest;
-pub mod lock;
 pub mod mailbox;
 pub mod submit;
 
@@ -11,6 +10,7 @@ mod impls;
 pub use impls::{channel, closed_channel};
 
 use crate::group::watch;
+use crate::lock::Mutex;
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
 use er::*;
 use std::{
@@ -54,7 +54,7 @@ pub struct Admission {
     actor: std::sync::OnceLock<Actor>,
     receiver_closed: std::sync::atomic::AtomicBool,
     close_mailbox: Box<dyn Fn() + Send + Sync>,
-    state: lock::Mutex<AdmissionState>,
+    state: Mutex<AdmissionState>,
     pub stop: crate::stopping::StopFlag,
 }
 

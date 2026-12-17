@@ -23,6 +23,7 @@ pub async fn yew(value: Payload) -> Payload {
 #[cfg(feature = "worker")]
 mod server {
     use super::*;
+    use er::*;
     use gloo_worker::Registrable as _;
     use wasm_bindgen::prelude::*;
     use yew_agent::Registrable as _;
@@ -44,5 +45,6 @@ mod server {
             end: (),
         })
         .await
+        .er_report()
     }
 }

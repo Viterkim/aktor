@@ -32,12 +32,11 @@ use tokio::{
 
 type CodecResult<T> = Result<T, DataError>;
 
-/// Sends updates to a remote `#[aktor(latest)]` session, replacing any older queued input.
+/// In a `#[aktor(remote, latest)]` session, sending again replaces any pending input and drops any unread result.
 pub struct LatestSender<I> {
     input: Arc<dyn Input<I> + Send + Sync>,
 }
 
-/// Receives outputs from a remote `#[aktor(latest)]` session.
 pub struct LatestResults<I, O> {
     receipt: crate::receipt::Receipt,
     shared: Arc<Shared<I, O>>,

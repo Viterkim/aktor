@@ -35,10 +35,12 @@ dependencies = [
 
 [[package]]
 name = "aktor"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "aktor-macros",
  "bytemuck",
+ "critical-section",
+ "crossbeam-utils",
  "er",
  "futures-core",
  "futures-timer",
@@ -91,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-macros"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -101,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-remote"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "aktor",
  "er",
@@ -280,6 +282,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crypto-common"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,18 +379,18 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "er"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dbb19adb7a9fdd8407821e4680479dbd37e792e320c366a503a01653a7b67b3"
+checksum = "cd8e4ac41ba7fe129c6b85d1f17de073def3f23f26065749163a02e0a1d1bef2"
 dependencies = [
  "er-macros",
 ]
 
 [[package]]
 name = "er-macros"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64e362e9aed7e9c3ca3764f413721ddb5844ec5eb55e45eea08536ac8221222b"
+checksum = "4a1a54c6fccde737bc63ad57a287b777b63462fe77a5ad4d210b8138fbf8a7cb"
 dependencies = [
  "proc-macro2",
  "quote",

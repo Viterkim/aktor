@@ -23,7 +23,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let tokens = input.to_token_stream();
     let macro_syntax = names::collect(tokens.clone(), &mut reserved);
 
-    // Caller macros can hide names we can't see, so hash the tokens to avoid collisions.
+    // We can't see which names a macro will expand to, so we add a hash to avoid collisions.
     let suffix = macro_syntax.then(|| {
         let mut hash = DefaultHasher::new();
         tokens.to_string().hash(&mut hash);
@@ -77,7 +77,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         quote!(#data::field(#result, ::core::any::type_name::<Self>(), #name)?)
     };
 
-    // Span checked calls on the field type so missing AktorMaxLen errors point right at it.
+    // With the field type's span, missing AktorMaxLen errors point right at the field.
     let write = |field: &Member, value: TokenStream| {
         let result = match &field.max_len {
             Some(max) => {
@@ -226,7 +226,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         }
         Some(variants) if variants.is_empty() => (
             quote!(match *self {}),
-            quote!(::core::result::Result::Err(#data::DataError::from(#data::DataReason::EmptyEnum { ty: ::core::any::type_name::<Self>() }))),
+            quote!(::core::result::Result::Err(#data::DataError::empty_enum::<Self>())),
         ),
         Some(variants) => {
             let field_count = shapes
@@ -297,7 +297,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                         #(#reads,)*
                         #tag => {
                             return ::core::result::Result::Err(
-                                #data::DataError::from(#data::DataReason::Variant { ty: ::core::any::type_name::<Self>(), tag: #tag }),
+                                #data::DataError::variant::<Self>(#tag),
                             );
                         }
                     })
@@ -307,7 +307,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     };
 
     let (implementation, arguments, bounds) = generics.split_for_impl();
-    // Shadow param names so caller consts don't turn them into patterns, unless bounds have macros.
+    // A const in the caller's scope can turn a parameter into a pattern. We shadow it unless the bounds contain macros.
     let opaque_bounds =
         macro_syntax && names::collect(quote!(#implementation #bounds), &mut HashSet::new());
     let parameter_imports = (!opaque_bounds).then(|| {

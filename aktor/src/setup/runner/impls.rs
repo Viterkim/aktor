@@ -3,6 +3,7 @@ use super::*;
 use crate::dispatch::Transport;
 use crate::{
     dispatch::{CallOutput, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState},
+    message::consumed,
     operation::AktorOperation,
     request::PushRequest,
     setup::{AktorClosed, Exclusive, impls::poll_launch, membership::Token},
@@ -21,7 +22,7 @@ impl Drop for Lifetime {
     }
 }
 
-impl<H: RunnerMember, P> Deref for AktorRunner<H, P> {
+impl<H: RunnerMember, P, E> Deref for AktorRunner<H, P, E> {
     type Target = H::Calls;
 
     fn deref(&self) -> &H::Calls {
@@ -37,6 +38,16 @@ impl<H: RunnerMember> Deref for AktorRunnerOwner<H> {
 }
 
 impl<H: RunnerMember> AktorRunnerOwner<H> {
+    /// Doesn't compile. Through `Deref` this would clone the call handle, which doesn't keep
+    /// the runner alive. Write `(*owner).clone()` for a handle or share the owner in `Arc` or `Rc`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn clone(&self) -> Self
+    where
+        Self: Clone,
+    {
+        Clone::clone(self)
+    }
+
     pub fn close_now(&self) -> AktorClosed {
         self.lifetime.kill.stop_with(crate::StopCause::Requested);
         self.wait_until_closed()
@@ -49,7 +60,17 @@ impl<H: RunnerMember> AktorRunnerOwner<H> {
     }
 }
 
-impl<H: RunnerMember, P> AktorRunner<H, P> {
+impl<H: RunnerMember, P, E> AktorRunner<H, P, E> {
+    /// Doesn't compile. Through `Deref` this would clone the call handle, which doesn't keep
+    /// the runner alive. Write `(*runner).clone()` for a handle or share the runner in `Arc` or `Rc`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn clone(&self) -> Self
+    where
+        Self: Clone,
+    {
+        Clone::clone(self)
+    }
+
     pub fn close_now(&self) -> AktorClosed {
         self.owner.close_now()
     }
@@ -62,18 +83,20 @@ impl<H: RunnerMember, P> AktorRunner<H, P> {
         self.owner
     }
 
-    /// Wait for the runner to close and take what its work returned (panics if you already got it).
+    /// You get the work's output when the runner closes. Calling `result()` again panics
+    /// unless you dropped the previous future before it finished.
     #[track_caller]
-    pub fn result(&self) -> AktorRunnerResult<P>
+    pub fn result(&self) -> AktorRunnerResult<P, E>
     where
         P: 'static,
+        E: 'static,
     {
-        let taken = self.product.lock().take();
+        let taken = lock(&self.product).take();
         let Some(product) = taken else {
             panic!("the runner's product was already taken by an earlier result()");
         };
 
-        let closed = self.owner.lifetime.kill.completion();
+        let closed = self.owner.lifetime.kill.wait_until_closed();
         let mut taken = Taken {
             product: Some(product),
             slot: self.product.clone(),
@@ -81,22 +104,25 @@ impl<H: RunnerMember, P> AktorRunner<H, P> {
 
         AktorRunnerResult {
             future: Exclusive::new(Box::pin(async move {
-                closed.await;
+                let report = closed.await;
+                let product = taken.product.take().unwrap_or_else(|| consumed());
 
-                taken
-                    .product
-                    .take()
-                    .and_then(|product| product())
-                    .ok_or(AktorRunnerEnded)
+                let error = match product() {
+                    Ok(Some(value)) => return Ok(value),
+                    Ok(None) => AktorRunnerError::Ended,
+                    Err(error) => AktorRunnerError::Application(error),
+                };
+
+                Err((error, report.to_string()))
             })),
         }
     }
 }
 
-impl<P> Drop for Taken<P> {
+impl<P, E> Drop for Taken<P, E> {
     fn drop(&mut self) {
         if let Some(product) = self.product.take() {
-            *self.slot.lock() = Some(product);
+            *lock(&self.slot) = Some(product);
         }
     }
 }
@@ -109,8 +135,8 @@ impl<H: Clone> Clone for AktorRunnerHandle<H> {
     }
 }
 
-impl<P> Future for AktorRunnerResult<P> {
-    type Output = Result<P, AktorRunnerEnded>;
+impl<P, E> Future for AktorRunnerResult<P, E> {
+    type Output = WorkResult<P, E>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.future).poll(cx)
@@ -205,9 +231,10 @@ impl<S: 'static, Role>
 
 impl Product for () {
     type Output = ();
+    type Error = Infallible;
 
-    fn take(self, _: Token) -> Option<()> {
-        Some(())
+    fn take(self, _: Token) -> Result<Option<()>, Infallible> {
+        Ok(Some(()))
     }
 }
 
@@ -258,7 +285,7 @@ impl Membership for () {
 }
 
 macro_rules! members {
-    ($($ty:ident $index:tt $value:ident),+) => {
+    ($($ty:ident $index:tt $value:ident $case:ident),+) => {
         impl<$($ty: RunnerMember),+> RunnerMember for ($($ty,)+) {
             type Actor = ($($ty::Actor,)+);
         }
@@ -274,24 +301,32 @@ macro_rules! members {
 
         impl<$($ty: Product),+> Product for ($($ty,)+) {
             type Output = ($($ty::Output,)+);
+            type Error = AktorBranch<$($ty::Error),+>;
 
-            fn take(self, _: Token) -> Option<Self::Output> {
-                $(let $value = self.$index.take(Token);)+
+            fn take(self, _: Token) -> Result<Option<Self::Output>, Self::Error> {
+                // A stopped sibling mustn't hide the error that stopped it.
+                $(let $value = match self.$index.take(Token) {
+                    Ok(value) => value,
+                    Err(error) => return Err(AktorBranch::$case(error)),
+                };)+
 
-                Some(($($value?,)+))
+                Ok(match ($($value,)+) {
+                    ($(Some($value),)+) => Some(($($value,)+)),
+                    _ => None,
+                })
             }
         }
     };
 }
 
-members!(A 0 a);
-members!(A 0 a, B 1 b);
-members!(A 0 a, B 1 b, C 2 c);
-members!(A 0 a, B 1 b, C 2 c, D 3 d);
-members!(A 0 a, B 1 b, C 2 c, D 3 d, E 4 e);
-members!(A 0 a, B 1 b, C 2 c, D 3 d, E 4 e, F 5 f);
-members!(A 0 a, B 1 b, C 2 c, D 3 d, E 4 e, F 5 f, G 6 g);
-members!(A 0 a, B 1 b, C 2 c, D 3 d, E 4 e, F 5 f, G 6 g, J 7 j);
+members!(A 0 a First);
+members!(A 0 a First, B 1 b Second);
+members!(A 0 a First, B 1 b Second, C 2 c Third);
+members!(A 0 a First, B 1 b Second, C 2 c Third, D 3 d Fourth);
+members!(A 0 a First, B 1 b Second, C 2 c Third, D 3 d Fourth, E 4 e Fifth);
+members!(A 0 a First, B 1 b Second, C 2 c Third, D 3 d Fourth, E 4 e Fifth, F 5 f Sixth);
+members!(A 0 a First, B 1 b Second, C 2 c Third, D 3 d Fourth, E 4 e Fifth, F 5 f Sixth, G 6 g Seventh);
+members!(A 0 a First, B 1 b Second, C 2 c Third, D 3 d Fourth, E 4 e Fifth, F 5 f Sixth, G 6 g Seventh, J 7 j Eighth);
 
 impl<T: crate::start_context::Application> AktorApp for T {}
 
@@ -311,7 +346,7 @@ impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>> Target<H> for AktorRunnerOwn
         &self.calls.handle
     }
 }
-impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>, P> Target<H> for AktorRunner<H, P> {
+impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>, P, E> Target<H> for AktorRunner<H, P, E> {
     fn target(&self) -> &H {
         self.owner.target()
     }
@@ -321,7 +356,7 @@ impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>> Target<H> for Arc<AktorRunne
         self.as_ref().target()
     }
 }
-impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>, P> Target<H> for Arc<AktorRunner<H, P>> {
+impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>, P, E> Target<H> for Arc<AktorRunner<H, P, E>> {
     fn target(&self) -> &H {
         self.owner.target()
     }
@@ -331,7 +366,7 @@ impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>> Target<H> for Rc<AktorRunner
         self.as_ref().target()
     }
 }
-impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>, P> Target<H> for Rc<AktorRunner<H, P>> {
+impl<H: RunnerMember<Calls = AktorRunnerHandle<H>>, P, E> Target<H> for Rc<AktorRunner<H, P, E>> {
     fn target(&self) -> &H {
         self.owner.target()
     }

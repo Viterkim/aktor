@@ -44,6 +44,7 @@ type JobResult<T, E> = (Result<T, AktorJobError<E>>, Option<Delivery>);
 pub struct AktorLocalJob<T, E = Infallible>(Rc<JobState<T, E>>);
 
 struct JobState<T, E> {
+    caller: &'static core::panic::Location<'static>,
     result: RefCell<Option<JobResult<T, E>>>,
     joiner: RefCell<Option<Waker>>,
     aborted: Cell<bool>,
@@ -75,7 +76,7 @@ impl<T, E> JobState<T, E> {
 
         event::register(&self.job, cx.waker());
         if self.aborted.get() {
-            // Cloning the waker can abort before register installs it.
+            // The job can be aborted from inside clone, before we store the waker.
             drop(self.job.take());
             return true;
         }
@@ -94,7 +95,7 @@ impl Drop for WakeJob {
 }
 
 impl<T, E> AktorLocalJob<T, E> {
-    /// Cancel the job and resolve its receipt to `AktorJobError::Unfinished`. Does nothing if it already finished.
+    /// You keep the result if the job already finished. Otherwise you get `AktorJobError::Unfinished` when you await it.
     pub fn abort(&self) {
         let state = &self.0;
         if state.aborted.get() || state.result.borrow().is_some() {
@@ -120,10 +121,11 @@ impl<T, E: 'static> Future for AktorLocalJob<T, E> {
             return Poll::Pending;
         };
 
-        Poll::Ready(result.map_err(|error| match delivery {
-            Some(delivery) => (error, delivery.report()),
-            None => error.into(),
-        }))
+        Poll::Ready(match (result, delivery) {
+            (Ok(value), _) => Ok(value),
+            (Err(error), Some(delivery)) => Err((error, delivery.report())),
+            (Err(error), None) => Err(crate::report::refused(error, state.caller)),
+        })
     }
 }
 
@@ -160,6 +162,7 @@ impl<S: 'static, Role, Clock, Member> AktorLocal<S, Role, Clock, Member> {
         O::Error: 'static,
     {
         let receipt = Rc::new(JobState {
+            caller,
             result: RefCell::new(None),
             joiner: RefCell::new(None),
             aborted: Cell::new(false),

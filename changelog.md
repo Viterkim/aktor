@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.18
+
+Added `aktor_browser_thread` for Web Workers without an actor, `aktor_browser_frames` for drawing and `aktor_browser_audio_worklet` for sound. You can use `aktor_slot` for the newest value, `AktorBell` to wait on several slots and `aktor_samples` for audio.
+
+`AktorKind::BrowserThread { stuck, program }` is now `AktorKind::BrowserThread(stuck)`. If you bundle the bindings, serve the whole `pkg` folder and point `globalThis.aktorProgram` at the JS file before startup.
+
+`AktorStartError::Initializer { error }` is now `AktorStartError::Application(error)`. A finite work's own `Err` now comes out of `result()` itself as `AktorRunnerError::Application(error)` (or `Ended`) with the close report, so use `runner.result().await.er(())?` and drop the `.er_flat()` and any check on the product. For fallible work the type is `AktorRunner<H, P, E>` (`E` is an `AktorBranch` for tuples).
+
+`runner.clone()` and `owner.clone()` don't compile anymore, they cloned the call handle and the copy didn't keep the runner alive. Write `(*runner).clone()` for a handle, or put the runner in an `Arc` or `Rc` to share it.
+
+`aktor_serve` errors are now `(AktorServeError, String)`. Use `(E, String)` instead of `ErTree<E>` for `AktorData` and read codec errors in the report (`DataReason` is private).
+
+When a call finishes just as its runner closes, you get the result instead of `AktorRunnerEnded`.
+
 ## 0.0.17
 
 `aktor::worker::serve_setup` is now `aktor_serve`.

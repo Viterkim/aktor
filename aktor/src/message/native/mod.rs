@@ -14,13 +14,14 @@ pub(crate) use call::detached;
 pub use impls::request::{RequestCast, RequestSend};
 
 use super::*;
-use crate::queue::submit::Submission;
+use crate::{lock::Mutex, queue::submit::Submission};
 use core::{
+    any::Any,
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 #[must_use = "await the request, push it, send it or cast it"]
@@ -31,15 +32,15 @@ pub struct AktorRequest<S, O> {
 
 enum RequestState<S, O> {
     Fresh {
-        sender: Arc<crate::queue::HandleInner<Message<S>>>,
+        sender: Arc<crate::queue::HandleInner<Message>>,
         operation: crate::operation::AktorOperation,
         packet: Arc<dyn Prepared<S, O>>,
     },
-    Active(Submission<Message<S>>),
+    Active(Submission<Message>),
 }
 
-trait Prepared<S, O>: Job<S> + Answer<O> {}
-impl<S, O, P: Job<S> + Answer<O>> Prepared<S, O> for P {}
+trait Prepared<S, O>: Job + Answer<O> {}
+impl<S: 'static, F, I, O> Prepared<S, O> for Packet<S, F, I, O> where Self: Job + Answer<O> {}
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct AktorReply<O> {
@@ -55,25 +56,26 @@ trait Answer<O>: Send + Sync {
     fn abandon(&self);
 }
 
-pub(crate) struct Message<S> {
+pub(crate) struct Message {
     pub operation: crate::operation::AktorOperation,
-    job: Arc<dyn Job<S>>,
+    job: Arc<dyn Job>,
     finished: bool,
     reply: bool,
 }
 
-trait Job<S>: Send + Sync {
+trait Job: Send + Sync {
     fn run<'a>(
         &'a self,
-        state: &'a mut S,
-        hooks: &'a mut crate::operation::hooks::CallHooks<S>,
+        state: &'a mut dyn Any,
+        hooks: &'a mut crate::operation::hooks::CallHooks<dyn Any>,
         operation: crate::operation::AktorOperation,
         reply: bool,
     ) -> LocalFuture<'a, ()>;
     fn close(&self, reply: bool);
 }
 
-struct Packet<F, I, O> {
+struct Packet<S, F, I, O> {
+    state: PhantomData<fn(S) -> S>,
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     admission: Option<Arc<crate::queue::Admission>>,
     data: Mutex<Data<F, I, O>>,

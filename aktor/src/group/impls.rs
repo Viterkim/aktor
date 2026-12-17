@@ -7,6 +7,7 @@ use super::*;
 use crate::AktorGroupError;
 #[cfg(not(target_family = "wasm"))]
 use crate::AktorProcess;
+use crate::lock::lock;
 #[cfg(all(
     feature = "wasm_threads",
     target_family = "wasm",
@@ -227,7 +228,13 @@ impl AktorGroup {
     #[cfg(aktor_shared_group)]
     pub(crate) fn register_owner(
         &mut self,
-        OwnerRegistration { name, kind, stuck }: OwnerRegistration,
+        OwnerRegistration {
+            name,
+            kind,
+            stuck,
+            #[cfg(aktor_browser_threads)]
+            release_parent,
+        }: OwnerRegistration,
         start: Action,
         cancel: Cancel,
         give_up: Option<GiveUp>,
@@ -288,6 +295,8 @@ impl AktorGroup {
         entries.push(Entry {
             stuck,
             id,
+            #[cfg(aktor_browser_threads)]
+            release_parent,
             start: Some(start),
             cancel,
             give_up,
@@ -340,7 +349,7 @@ impl AktorGroup {
         };
         let root = state.report.root;
 
-        // Custom watch records panicking wakers in the group report, tokio's watch unwinds on send.
+        // A panic in a waker unwinds through Tokio's `send_replace`. With our watch you see it in the group report.
         #[cfg(all(
             feature = "wasm_threads",
             target_family = "wasm",
@@ -364,6 +373,8 @@ impl AktorGroup {
             state: Mutex::new(state),
             changed: watch::channel(None).0,
             completed: watch::channel(None).0,
+            #[cfg(aktor_dedicated)]
+            callers: Default::default(),
             grace,
             #[cfg(not(target_family = "wasm"))]
             process,
@@ -553,6 +564,9 @@ impl AktorGroup {
 
         self.stop_on_drop = true;
 
+        #[cfg(aktor_browser_threads)]
+        crate::threads::supervise_group(self.killswitch(), closing);
+        #[cfg(not(aktor_browser_threads))]
         wasm_bindgen_futures::spawn_local(closing);
         Ok(())
     }
@@ -913,13 +927,10 @@ impl AktorKillSwitch {
             };
             observer
         };
-        let kill = self.clone();
-        let notify = async move { super::observer::notify_observer(&kill, Some(observer)).await };
-        if let Some(notification) = super::observer::dispatch(
-            self,
-            crate::AktorFailureSource::GroupDriver,
-            Box::pin(notify),
-        ) {
+        let notify = super::observer::notify_observer(self.clone(), Some(observer));
+        if let Some(notification) =
+            super::observer::dispatch(self, crate::AktorFailureSource::GroupDriver, notify)
+        {
             crate::executor::block_on(notification);
         }
     }
@@ -1284,23 +1295,14 @@ impl Control {
             }
         }
 
+        #[cfg(aktor_dedicated)]
+        self.publish_calls(report);
+        #[cfg(not(aktor_dedicated))]
         self.completed.send_replace(Some(report));
     }
 
     pub fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
-        #[cfg(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        ))]
-        return self.state.guard();
-
-        #[cfg(not(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )))]
-        self.state.lock()
+        lock(&self.state)
     }
 }
 
@@ -1489,7 +1491,7 @@ mod tests {
                 panic!("thread failure didn't fail the start");
             };
 
-            let (AktorGroupError::StartFailed { report }, printed) = error.top.into() else {
+            let (AktorGroupError::StartFailed { report }, printed) = error.er_split() else {
                 panic!("group start lost its shutdown report");
             };
             assert!(report.failures[0].report().contains("injected"));

@@ -19,7 +19,7 @@ pub enum RemoteOutcome {
     NotAdmitted,
     /// The call was dropped before its operation ran.
     Discarded,
-    /// The operation may have run, but its answer was lost.
+    /// You can't tell whether the operation ran.
     OutcomeUnknown,
 }
 

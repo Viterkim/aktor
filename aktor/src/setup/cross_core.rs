@@ -162,7 +162,7 @@ where
                 })),
                 Box::new(move || completion.owner_status()),
                 Box::pin(async move {
-                    // The group owns the actor, its handle lives as long as the actor runs.
+                    // Without this extra handle the queue would close when the user dropped their last handle.
                     let _kept = kept;
                     let watching = watching;
                     let mut running = core::pin::pin!(async move {

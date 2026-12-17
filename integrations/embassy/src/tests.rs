@@ -268,7 +268,7 @@ async fn grouped() -> ErResult<(), GroupedErr> {
     );
     let (report, result) = futures_util::future::join(closing, opening).await;
     let (error, failure) = result.err().expect("failed initializer returned a handle");
-    assert!(matches!(error, AktorStartError::Initializer { .. }));
+    assert!(matches!(error, AktorStartError::Application(_)));
 
     assert!(failure.contains("could not open sensor"));
     assert!(report.is_none());

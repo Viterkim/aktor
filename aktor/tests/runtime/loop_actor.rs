@@ -59,7 +59,7 @@ async fn stop() -> ErTest {
         .into_result()
         .er_test()?;
 
-    assert!(capture.result().await.is_err());
+    er_assert_err!(capture.result().await, AktorRunnerError::Ended);
 
     parent.close_now().await.into_result().er_test()?;
     Ok(())
@@ -83,14 +83,9 @@ async fn keeps_error_type() -> ErTest {
     .await
     .er_test()?;
 
-    let DeviceLost = encoder.result().await.er_test()?.unwrap_err();
-    assert!(
-        encoder
-            .wait_until_closed()
-            .await
-            .to_string()
-            .contains("DeviceLost")
-    );
+    let (error, report) = er_assert_err!(encoder.result().await);
+    assert!(matches!(error, AktorRunnerError::Application(DeviceLost)));
+    assert!(report.contains("DeviceLost"));
 
     parent.close_now().await.into_result().er_test()?;
     Ok(())
@@ -144,12 +139,12 @@ async fn result_waits_after_drop() -> ErTest {
 
     tokio::time::timeout(Duration::from_secs(5), entered_wait).await??;
     drop(runner.result());
-    let done: AktorRunnerResult<_> = runner.result();
+    let done: AktorRunnerResult<_, DeviceLost> = runner.result();
     let waiter = tokio::spawn(done);
     drop(runner);
 
     let result = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
-    assert_eq!(result??, 42);
+    assert_eq!(result.er_test()?, 42);
 
     app.close_now().await.into_result().er_test()
 }
@@ -223,10 +218,12 @@ async fn sibling_errors() -> ErTest {
         .er_test()?;
     release.send(()).er_test()?;
 
-    let report = app.wait_until_closed().await.to_string();
+    let (error, report) = er_assert_err!(app.result().await);
+    assert!(matches!(
+        error,
+        AktorRunnerError::Application(AktorBranch::First(DeviceLost))
+    ));
     assert!(report.contains("DeviceLost") && report.contains("device lost"));
-    let (value, ()) = app.result().await?;
-    let DeviceLost = value.unwrap_err();
 
     parent.close_now().await.into_result().er_test()?;
     Ok(())
@@ -457,7 +454,7 @@ async fn late_product() -> ErTest {
             .await?
             .is_err()
     );
-    assert!(matches!(gpu.result().await, Err(AktorRunnerEnded)));
+    er_assert_err!(gpu.result().await, AktorRunnerError::Ended);
 
     parent.close_now().await.into_result().er_test()?;
     Ok(())
@@ -505,7 +502,7 @@ async fn finite_task_stops_sibling() -> ErTest {
 
     release.send(()).er_test()?;
     let (value, ()) = result.await.er_test()?;
-    assert_eq!(value?, 7);
+    assert_eq!(value, 7);
     parent.close_now().await.into_result().er_test()?;
     Ok(())
 }
@@ -701,7 +698,7 @@ async fn work_finishes_after_stop() -> ErTest {
     .er_test()?;
 
     runner.close_now();
-    assert_eq!(runner.result().await??, 42);
+    assert_eq!(runner.result().await.er_test()?, 42);
 
     app.close_now().await.into_result().er_test()
 }
@@ -738,7 +735,7 @@ async fn work_is_cut_at_grace() -> ErTest {
     let report = tokio::time::timeout(Duration::from_secs(5), runner.close_now())
         .await?
         .to_string();
-    assert!(matches!(runner.result().await, Err(AktorRunnerEnded)));
+    er_assert_err!(runner.result().await, AktorRunnerError::Ended);
     // A cut job's future drops when its task next runs, which can be after the report is out.
     assert!(
         tokio::time::timeout(Duration::from_secs(5), dropped)

@@ -1,7 +1,5 @@
-use super::{
-    HandleInner, Phase,
-    lock::{Mutex, MutexGuard, lock},
-};
+use super::{HandleInner, Phase};
+use crate::lock::{Mutex, MutexGuard, lock};
 use crate::{delivery::RemoteOutcome, latest::SendLatest, operation::AktorOperation};
 use core::{
     future::{Future, poll_fn},

@@ -19,15 +19,14 @@ pub use request::{AktorTaskCast, AktorTaskReply, AktorTaskRequest, AktorTaskSend
 
 use crate::{
     AktorKillSwitch,
+    lock::{Mutex, lock},
     operation::{AktorOperation, hooks::CallHooks},
     owner_tasks::JobOwner,
-    queue::{
-        HandleInner,
-        lock::{Mutex, lock},
-    },
+    queue::HandleInner,
     serve::Clock,
 };
 use core::{
+    any::Any,
     future::{Future, poll_fn},
     marker::PhantomData,
     pin::Pin,
@@ -46,9 +45,9 @@ pub(crate) struct TaskOwner {
 }
 
 pub struct AktorTask<S, Role = ()> {
-    pub(crate) inner: Arc<HandleInner<Message<S>>>,
+    pub(crate) inner: Arc<HandleInner<Message>>,
     kill: AktorKillSwitch,
-    role: PhantomData<fn() -> Role>,
+    role: PhantomData<fn(S) -> (S, Role)>,
 }
 
 pub struct AktorTaskState<S> {
@@ -78,7 +77,9 @@ pub struct Leased<S> {
 
 pub type AktorTaskFuture<'a, O> = Pin<Box<dyn Future<Output = O> + Send + 'a>>;
 
-pub struct Message<S>(Pin<Box<Named<dyn Job<S> + Send>>>);
+type State = Box<dyn Any + Send>;
+
+pub struct Message(Pin<Box<Named<dyn Run + Send>>>);
 
 pin_project! {
     struct Named<J: ?Sized> {
@@ -88,15 +89,28 @@ pin_project! {
     }
 }
 
-trait Job<S> {
+trait Run {
     fn poll(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        state: Option<AktorTaskState<S>>,
-        owner: &Owner<S>,
-        hooks: &mut CallHooks<S>,
+        state: &mut dyn Any,
+        first: &mut bool,
+        hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
-    ) -> Poll<AktorTaskState<S>>;
+    ) -> Poll<()>;
+}
+
+trait Job {
+    type State: Send + 'static;
+
+    fn poll_job(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        state: Option<AktorTaskState<Self::State>>,
+        owner: &Owner<Self::State>,
+        hooks: &mut CallHooks<dyn Any>,
+        operation: AktorOperation,
+    ) -> Poll<AktorTaskState<Self::State>>;
 }
 
 pin_project! {

@@ -9,14 +9,11 @@ pub struct Shared {
 }
 #[wasm_bindgen]
 impl Shared {
-    pub async fn open(program: &str) -> Result<Self, String> {
+    pub async fn open() -> Result<Self, String> {
         let (actor, _) = aktor_start(AktorSetup {
             actors: AktorNew {
                 name: "shared echo".into(),
-                kind: AktorKind::BrowserThread {
-                    stuck: AktorStuck::Kill,
-                    program: program.into(),
-                },
+                kind: AktorKind::BrowserThread(AktorStuck::Kill),
                 start: AktorStart::Ready(async || ()),
                 end: (),
             },

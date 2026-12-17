@@ -130,7 +130,7 @@ impl<S> Drop for AktorCustomCall<'_, S> {
     }
 }
 
-/// Serve the inbox until it closes, yielding every 32 calls so a busy actor won't starve the executor or browser page.
+/// Serve the inbox until it closes, yielding every 32 calls while it's busy so the executor or browser page won't starve.
 pub async fn serve<S>(mut inbox: AktorInbox<'_, S>) {
     let waiting = inbox.waiting;
     let mut remaining = 32;
@@ -172,7 +172,7 @@ async fn next<S>(inner: &Inner<S>, wake: &mut Option<Rc<Waker>>) -> Option<Messa
             return next;
         }
 
-        // Reusing the executor waker avoids two atomic reference counts per call.
+        // Reusing the executor waker can save an atomic increment and decrement per call.
         if let Some(owner) = wake.as_ref()
             && waker::same(owner, cx.waker())
         {
@@ -455,7 +455,7 @@ impl<S> Owner<S> {
                     changed.register(cx);
                     inner.poll_jobs(cx);
 
-                    // A later actor's end may need this one before its own inbox closes.
+                    // When the group starts closing, we still need this inbox open for calls from a later actor's `end`.
                     #[cfg(feature = "std")]
                     if let Some(wait) = stopping.as_mut().as_pin_mut()
                         && wait.poll(cx).is_ready()

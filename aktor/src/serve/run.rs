@@ -35,17 +35,17 @@ struct Inbox<M> {
     forced: bool,
 }
 
-// Drops each piece in isolation so a panicking destructor won't abort on the next one.
-struct Parts<S, M: Mail<S>, W: Work, End> {
+// We catch panics one field at a time because two panicking destructors would abort the process.
+struct Parts<M: Mail, W: Work, End> {
     owner: Arc<JobOwner>,
     inbox: Inbox<M>,
-    hooks: CallHooks<S>,
+    hooks: CallHooks<dyn Any>,
     intervals: Vec<Interval<M>>,
     spawned: Option<Spawned<W>>,
     state: Option<M::State>,
     end: Option<End>,
 }
-impl<S, M: Mail<S>, W: Work, End> Drop for Parts<S, M, W, End> {
+impl<M: Mail, W: Work, End> Drop for Parts<M, W, End> {
     fn drop(&mut self) {
         use crate::group::shutdown::contain_with;
         let source = || self.owner.source(AktorPhase::Drop);
@@ -67,16 +67,13 @@ impl<S, M: Mail<S>, W: Work, End> Drop for Parts<S, M, W, End> {
     }
 }
 
-pub(crate) async fn serve<S, M, W, E, Start, End, EndFuture, Ready>(
-    serve: Serve<S, M, Start, End, Ready>,
-) where
-    M: Mail<S> + Send + 'static,
+pub(crate) async fn serve<M, W, Start, End, EndFuture>(serve: Serve<M, Start, End>)
+where
+    M: Mail + Send + 'static,
     W: Work,
-    E: 'static,
-    Start: Future<Output = Result<M::State, (E, String)>>,
+    Start: Future<Output = Init<M::State>>,
     End: FnOnce(M::State) -> EndFuture,
     EndFuture: Future<Output = Result<(), AktorCleanupFailure>>,
-    Ready: FnOnce(Started<E>),
 {
     let Serve {
         mailbox,
@@ -314,10 +311,10 @@ fn start_panicked(
     });
 }
 
-async fn receive<S, M: Mail<S>, W: Work>(
+async fn receive<M: Mail, W: Work>(
     state: &mut M::State,
     inbox: &mut Inbox<M>,
-    hooks: &mut CallHooks<S>,
+    hooks: &mut CallHooks<dyn Any>,
     spawned: &mut Spawned<W>,
     report: &mut Report,
     kill: &AktorKillSwitch,
@@ -349,7 +346,7 @@ async fn receive<S, M: Mail<S>, W: Work>(
                 report.panicked(AktorPhase::Background, payload);
                 break;
             },
-            next = inbox.receiver.next::<S>() => match next {
+            next = inbox.receiver.next() => match next {
                 Received::Message(message) => message,
                 Received::Closed => break,
                 Received::Nudged => continue,
@@ -360,7 +357,7 @@ async fn receive<S, M: Mail<S>, W: Work>(
 
         let mut call = pin!(AssertUnwindSafe(message.run(state, hooks)).catch_unwind());
 
-        // Poll the call first so anything it spawns gets a turn in the same poll.
+        // If the call goes pending, we can still run a job it just spawned in the same poll.
         let mut turn = crate::turn::Turn::default();
         let mut polled = false;
         let ran = loop {
@@ -491,7 +488,7 @@ fn record_end(report: &mut Report, ended: Ending) {
     }
 }
 
-fn let_go<S, M: Mail<S>, W: Work, End>(report: &mut Report, mut parts: Parts<S, M, W, End>) {
+fn let_go<M: Mail, W: Work, End>(report: &mut Report, mut parts: Parts<M, W, End>) {
     report.dispose(parts.spawned.take());
     report.dispose(parts.hooks.before_each.take());
     report.dispose(parts.hooks.after_each.take());

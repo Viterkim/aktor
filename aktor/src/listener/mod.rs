@@ -14,8 +14,8 @@ use std::{sync::Arc, thread};
 use tokio::sync::watch;
 
 pub struct Handle<S, Role = ()> {
-    pub(crate) inner: Arc<HandleInner<Message<S>>>,
-    role: PhantomData<fn() -> Role>,
+    pub(crate) inner: Arc<HandleInner<Message>>,
+    role: PhantomData<fn(S) -> (S, Role)>,
 }
 
 pub(crate) struct Dedicated<S> {

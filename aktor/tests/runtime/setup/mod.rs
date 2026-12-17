@@ -329,10 +329,7 @@ async fn multiple() -> ErTest {
     let (failure, _) = er_assert_err!(result);
     assert!(matches!(
         failure,
-        aktor::AktorStartError::Initializer {
-            error: AktorBranch::Second(_),
-            ..
-        }
+        aktor::AktorStartError::Application(AktorBranch::Second(_))
     ));
     assert!(futures_util::FutureExt::now_or_never(cleaned.notified()).is_some());
 

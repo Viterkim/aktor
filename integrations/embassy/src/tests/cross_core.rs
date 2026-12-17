@@ -794,7 +794,7 @@ async fn stuck_call_end(spawner: Spawner) {
         actors: setup,
         on_close: |_| {},
         grace: AktorLocalGrace {
-            duration: Duration::from_millis(10),
+            duration: Duration::from_millis(200),
             spawn: move |driver| spawn_driver(spawner, driver),
         },
     });

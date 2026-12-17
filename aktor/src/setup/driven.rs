@@ -236,12 +236,13 @@ where
             runner,
         )
         .er_with(|error| {
+            let invalid =
+                AktorStartReason::InvalidSetup(AktorSetupError::InvalidCapacity(capacity));
             LaunchError::new(match error {
                 crate::message::AktorStateError::Closed => AktorStartReason::Stopping,
-                crate::message::AktorStateError::ZeroCapacity
-                | crate::message::AktorStateError::CapacityTooLarge => {
-                    AktorStartReason::InvalidSetup(AktorSetupError::InvalidCapacity(capacity))
-                }
+                crate::message::AktorStateError::ZeroCapacity => invalid,
+                #[cfg(any(aktor_dedicated, feature = "bevy"))]
+                crate::message::AktorStateError::CapacityTooLarge => invalid,
                 crate::message::AktorStateError::NotStarted => AktorStartReason::NotStarted,
             })
         });

@@ -235,7 +235,7 @@ async fn data() -> ErTest {
     let (failure, printed) = er_assert_err!(result);
     assert_eq!(printed.matches("setup data").count(), 1);
     assert_eq!(printed.matches("rollback cleanup refused").count(), 1);
-    assert!(matches!(failure, AktorStartError::Initializer { .. }));
+    assert!(matches!(failure, AktorStartError::Application(_)));
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     Ok(())

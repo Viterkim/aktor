@@ -12,8 +12,6 @@ use alloc::{
 use core::any::type_name;
 #[cfg(feature = "std")]
 use core::hash::{BuildHasher, Hash};
-#[cfg(feature = "transport")]
-use er::*;
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
 
@@ -29,7 +27,7 @@ impl Default for Values {
 impl Values {
     #[inline]
     pub fn enter(&mut self, bytes: usize) -> Result<(), DataError> {
-        // Bytes already consumed can only raise the limit. Recount at the boundary.
+        // The limit can only go up as we read, so there's no need to recalculate it until we hit it.
         if self.count >= self.limit {
             return self.extend(bytes);
         }
@@ -137,21 +135,42 @@ impl DataError {
         .into()
     }
 
-    pub fn reason(&self) -> &DataReason {
+    #[doc(hidden)]
+    #[cold]
+    pub fn empty_enum<T>() -> Self {
+        DataReason::EmptyEnum {
+            ty: type_name::<T>(),
+        }
+        .into()
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    pub fn variant<T>(tag: usize) -> Self {
+        DataReason::Variant {
+            ty: type_name::<T>(),
+            tag,
+        }
+        .into()
+    }
+
+    #[cfg(feature = "transport")]
+    pub(super) fn memory_exceeded(&self) -> bool {
         let mut reason = self.reason.as_ref();
         while let DataReason::Field { error, .. } = reason {
             reason = &error.reason;
         }
-        reason
+        matches!(reason, DataReason::Memory(_))
     }
 
+    #[doc(hidden)]
     pub fn into_parts(mut self) -> (Self, String) {
         let mut reason = self.reason.as_mut();
         let report = loop {
             match reason {
-                DataReason::Field { error, .. } | DataReason::MemoryDuringDecode { error, .. } => {
-                    reason = &mut error.reason
-                }
+                DataReason::Field { error, .. } => reason = &mut error.reason,
+                #[cfg(feature = "transport")]
+                DataReason::MemoryDuringDecode { error, .. } => reason = &mut error.reason,
                 DataReason::External { report, .. } => break report.take().unwrap_or_default(),
                 _ => break String::new(),
             }
@@ -162,9 +181,7 @@ impl DataError {
     #[cfg(feature = "transport")]
     #[track_caller]
     pub(super) fn reported(self) -> (Self, String) {
-        let tree = crate::report::codec_error(self);
-        let text = tree.er_report();
-        (tree.top, text)
+        crate::report::codec_error(self).er_split()
     }
 }
 
@@ -823,27 +840,6 @@ impl<T: AktorData> AktorData for Option<T> {
             1 => reader.read().map(Some),
             value => Err(DataError::from(super::DataReason::OptionTag(value))),
         }
-    }
-}
-
-#[cfg(feature = "transport")]
-impl<E: AktorData + core::error::Error + 'static> AktorData for ErTree<E> {
-    const INLINE: usize = super::aggregate_size::<Self>(&[&[E::INLINE, 8, 24]]);
-
-    fn wire_shape(shape: &mut WireShape) {
-        shape.ty::<E>();
-    }
-
-    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
-        writer.write(&self.top)?;
-        writer.write(&self.er_report())
-    }
-
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
-        let error: E = reader.read()?;
-        let report: String = reader.read()?;
-
-        Ok(error.er_save("worker", report))
     }
 }
 

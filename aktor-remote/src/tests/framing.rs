@@ -139,7 +139,7 @@ async fn reuse_received_frame() -> ErTest {
 async fn compressed() -> ErTest {
     use crate::{packet, wire::Message};
 
-    // Mix in random bytes so the ratio stays under MAX_RATIO, a flat buffer goes uncompressed.
+    // All zeroes would compress so well we'd exceed MAX_RATIO and send the buffer uncompressed.
     let mut seed = 17_u32;
     let value: Vec<u8> = (0..65536)
         .map(|index| {

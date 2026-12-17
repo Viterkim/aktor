@@ -13,8 +13,9 @@ impl<Work, Args, O, Form, End, EM> Member
 where
     Work: LocalStart<Args, Output = O> + 'static,
     Args: 'static,
-    O: WorkOutput<Form> + 'static,
-    O::Error: 'static,
+    O: AktorJobOutput<Form> + 'static,
+    O::Value: RunnerSend + 'static,
+    O::Error: RunnerSend + 'static,
     Form: 'static,
     WorkEnd<End>: AktorEndCall<(), EM, Error: 'static> + 'static,
     EM: 'static,
@@ -23,7 +24,7 @@ where
     type Dependency = AktorLocal<(), (), local::clock::Browser>;
     type Membership = AktorWorkNew<BrowserLocal, Work, Args, Form>;
     type Group = AktorGroup;
-    type Handles = Working<Self::Dependency, WorkProduct<O::Product>>;
+    type Handles = Working<Self::Dependency, WorkProduct<O::Value, O::Error>>;
     type Pending = Self::Handles;
     type Opened = ();
     type Error = Infallible;
@@ -34,8 +35,9 @@ impl<Work, Args, O, Form, End, EM> Launch
 where
     Work: LocalStart<Args, Output = O> + 'static,
     Args: 'static,
-    O: WorkOutput<Form> + 'static,
-    O::Error: 'static,
+    O: AktorJobOutput<Form> + 'static,
+    O::Value: RunnerSend + 'static,
+    O::Error: RunnerSend + 'static,
     Form: 'static,
     WorkEnd<End>: AktorEndCall<(), EM, Error: 'static> + 'static,
     EM: 'static,
@@ -74,7 +76,7 @@ where
             product: slot.clone(),
         };
         let retiring = kill.clone();
-        let save = save(kill, slot, O::product, move || retiring.retire_self());
+        let save = save(kill, slot, move || retiring.retire_self());
         actor.admit_work(run, job, caller, save);
 
         let working = Working {

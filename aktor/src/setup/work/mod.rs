@@ -49,16 +49,16 @@ use super::{
 };
 use crate::{
     AktorGroup, AktorJob, AktorJobOutput, AktorKillSwitch, AktorNew, AktorStart,
+    lock::{Mutex, lock},
     start_context::{AktorStartContext, GroupCreation},
 };
 use alloc::string::String;
 use core::convert::Infallible;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// After startup, `work` runs once with any earlier tuple handles it asks for.
-/// Return `()` or a `Result`. An `Err` fails the runner and still goes to `result()`.
+/// After startup, `work` runs once with any earlier tuple handles you listed as arguments.
+/// Return `()` or a `Result`. An `Err` fails the runner and you still get it from `result()`.
 pub struct AktorWorkNew<Kind: AktorMode, Work, Args = (), Form = ()> {
     pub name: String,
     pub kind: Kind,
@@ -73,20 +73,10 @@ pub struct AktorWorkWithEnd<Setup, End, EM> {
 
 struct WorkEnd<F>(F);
 
-#[diagnostic::on_unimplemented(
-    message = "runner work can't return `{Self}`",
-    label = "return `()`, or `Ok(value)` from a `Result` like an `aktor_spawn` job"
-)]
-pub trait WorkOutput<Form>: AktorJobOutput<Form> {
-    type Product: RunnerSend + 'static;
-
-    fn product(job: Result<Self::Value, Self::Error>) -> Self::Product;
-}
-
 pub struct Ran<O>(Option<O>);
 
-pub struct WorkProduct<P> {
-    product: Slot<P>,
+pub struct WorkProduct<T, E> {
+    product: Slot<T, E>,
 }
 
 pub struct Working<H, P, Bound = H> {
@@ -96,7 +86,7 @@ pub struct Working<H, P, Bound = H> {
     product: P,
 }
 
-type Slot<P> = Arc<Mutex<Option<P>>>;
+type Slot<T, E> = Arc<Mutex<Option<Result<T, E>>>>;
 
 async fn wait_commit(mut gate: oneshot::Receiver<()>, kill: AktorKillSwitch) -> bool {
     tokio::select! {
@@ -109,24 +99,23 @@ async fn wait_commit(mut gate: oneshot::Receiver<()>, kill: AktorKillSwitch) -> 
     }
 }
 
-// Returns the slot on `Err` so a dropped runner's error drops outside the report lock.
-fn save<V, E, P>(
+// On `Err` we return the slot so the error drops outside the report lock even if the runner is already gone.
+fn save<V, E>(
     kill: AktorKillSwitch,
-    slot: Slot<P>,
-    product: fn(Result<V, E>) -> P,
+    slot: Slot<V, E>,
     retire: impl FnOnce(),
-) -> impl FnOnce(Result<Option<V>, E>) -> Option<Slot<P>> {
+) -> impl FnOnce(Result<Option<V>, E>) -> Option<Slot<V, E>> {
     move |job| match job {
         Ok(None) => None,
         // Ignore a product that arrives after the close report froze so `result()` matches the report.
         Ok(Some(value)) => {
-            kill.before_report(|| *slot.lock() = Some(product(Ok(value))));
+            kill.before_report(|| *lock(&slot) = Some(Ok(value)));
             retire();
 
             None
         }
         Err(error) => {
-            *slot.lock() = Some(product(Err(error)));
+            *lock(&slot) = Some(Err(error));
 
             Some(slot)
         }

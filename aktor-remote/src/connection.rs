@@ -19,14 +19,13 @@ pub enum Address<U = PathBuf> {
     Udp(SocketAddr),
 }
 
-/// A Unix listener sets the socket and lock file mode when binding.
+/// Use `permissions` to set the mode of both the socket and its lock file when you bind.
 #[derive(Clone, Debug)]
 pub struct UnixListenerOptions {
     pub path: PathBuf,
     pub permissions: u32,
 }
 
-/// Address for [`listen`](crate::listen), with permissions for Unix sockets.
 pub type ListenAddress = Address<UnixListenerOptions>;
 
 pub enum Stream {

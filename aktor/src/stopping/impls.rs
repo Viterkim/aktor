@@ -1,26 +1,10 @@
 use super::*;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
-use crate::threads::lock::guard;
+use crate::lock::lock;
 use core::{
     pin::Pin,
     sync::atomic::Ordering,
     task::{Context, Poll},
 };
-
-#[cfg(not(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-)))]
-fn guard<T>(mutex: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
-    mutex.lock()
-}
 
 impl AktorStopping {
     pub fn is_stopping(&self) -> bool {
@@ -41,7 +25,7 @@ impl AktorStopping {
         }
     }
 
-    /// Wakes a blocking wait when the actor stops. Runs immediately if it already stopped.
+    /// You can wake a blocking wait from this callback. It runs immediately if the actor is already stopping.
     pub fn on_stop(&self, callback: impl FnOnce() + StopSend + 'static) -> AktorStopGuard {
         match &self.0 {
             #[cfg(any(aktor_dedicated, feature = "bevy"))]
@@ -138,7 +122,7 @@ impl StopFlag {
     }
 
     fn lock(&self) -> parking_lot::MutexGuard<'_, Waits> {
-        guard(&self.waits)
+        lock(&self.waits)
     }
 }
 
@@ -203,7 +187,7 @@ impl LocalStop {
     }
 
     fn caught(&self) -> parking_lot::MutexGuard<'_, Caught> {
-        guard(&self.caught)
+        lock(&self.caught)
     }
 }
 
@@ -219,7 +203,7 @@ impl Future for StopWait<'_> {
         let replaced = {
             let mut waits = self.flag.lock();
 
-            // The close took every waker under this lock, so a stop can't slip between.
+            // We drain the wakers under this same lock, so we can't miss a stop between checking and registering.
             if self.flag.is_stopping() {
                 return Poll::Ready(());
             }

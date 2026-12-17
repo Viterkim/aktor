@@ -1,17 +1,16 @@
 mod impls;
 
+use crate::lock::Mutex;
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 #[cfg(feature = "local")]
 use core::cell::RefCell;
 use core::{sync::atomic::AtomicBool, task::Waker};
-use parking_lot::Mutex;
 #[cfg(feature = "local")]
 use {
     alloc::{rc::Rc, string::String},
     std::sync::Arc,
 };
 
-/// Shutdown signal for the running actor, returned by [`aktor_stopping`].
 #[derive(Clone)]
 pub struct AktorStopping(Stop);
 
@@ -119,7 +118,7 @@ pub fn local_jobs() -> Option<Rc<crate::local::Jobs>> {
     LOCAL.with_borrow(Clone::clone)
 }
 
-/// How long a job of the current actor gets to finish once it stops.
+/// The part of the current actor's grace you can use for a `FinishBeforeEnd` job.
 #[cfg(all(feature = "remote", unix, aktor_dedicated))]
 pub fn stop_budget() -> Option<core::time::Duration> {
     crate::owner_tasks::native_stopping().map(|stopping| stopping.budget())

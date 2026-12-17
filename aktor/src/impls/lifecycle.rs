@@ -323,13 +323,7 @@ impl crate::Recorder {
 }
 
 impl AktorShutdownReport {
-    /// Returns the error and printed report when [`failed()`](Self::failed) is true. A clean shutdown returns `Ok(())` even past grace.
-    ///
-    /// ```ignore
-    /// if let Err((_, report)) = started.close_now().await.into_result() {
-    ///     eprintln!("{report}");
-    /// }
-    /// ```
+    /// You get `Ok(())` for a clean shutdown even past grace, or the error and report when [`failed()`](Self::failed) is true.
     pub fn into_result(self) -> Result<(), (crate::AktorShutdownError, String)> {
         if !self.failed() {
             return Ok(());

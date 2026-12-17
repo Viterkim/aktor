@@ -50,6 +50,7 @@ impl<S: Send + 'static> Dedicated<S> {
         } else {
             name
         };
+        let owner: Box<dyn FnOnce() -> Option<S> + Send> = Box::new(owner);
         let thread = thread::Builder::new().name(name).spawn(owner)?;
 
         // A guard inside the thread would let go before its thread local destructors ran.

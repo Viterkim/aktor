@@ -19,12 +19,13 @@ mod register;
 mod run;
 
 pub use clock::Clock;
+pub use impls::hooks;
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 pub use register::{Join, TaskJoin};
 pub(crate) use register::{Registered, register};
 pub(crate) use run::serve;
 
-pub trait Mail<S>: Sized {
+pub trait Mail: Sized {
     type State;
 
     fn operation(&self) -> AktorOperation;
@@ -32,25 +33,28 @@ pub trait Mail<S>: Sized {
     fn run<'a>(
         &'a mut self,
         state: &'a mut Self::State,
-        hooks: &'a mut CallHooks<S>,
+        hooks: &'a mut CallHooks<dyn Any>,
     ) -> impl Future<Output = ()> + 'a;
 }
 
-pub(crate) struct Serve<S, M, Start, End, Ready> {
+pub(crate) struct Serve<M, Start, End> {
     pub mailbox: Mailbox<M>,
     pub handle: Weak<HandleInner<M>>,
     pub job_owner: Arc<JobOwner>,
     pub force: watch::Receiver<bool>,
     pub start: Start,
     pub end: End,
-    pub hooks: CallHooks<S>,
+    pub hooks: CallHooks<dyn Any>,
     pub intervals: Vec<Interval<M>>,
     pub stuck: AktorStuck,
     pub clock: Clock,
     pub yields: bool,
-    pub ready: Ready,
+    pub ready: Box<dyn FnOnce(Started<InitError>) + Send>,
     pub report: Report,
 }
+
+pub type InitError = Box<dyn Any + Send>;
+pub type Init<S> = Result<S, (InitError, String)>;
 
 pub(crate) enum Started<E> {
     Ready,

@@ -81,6 +81,10 @@ impl<E: core::error::Error + 'static> AktorAppError<()> for E {
     }
 }
 
+#[diagnostic::on_unimplemented(
+    message = "aktor can't run work that returns `{Self}`",
+    label = "return `()`, or `Ok(value)` from a `Result`"
+)]
 pub trait AktorJobOutput<Form> {
     type Value;
     type Error;

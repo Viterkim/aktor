@@ -1,6 +1,8 @@
 # Embassy + alloc
 
-Running `aktor` on embedded (`no_std` + `alloc`) with Embassy timers and executors.
+With `embassy` and an allocator you can use `EmbassyLocal` on your board's executor (`no_std` + `alloc`). The state can hold `Rc`.
+
+Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorSetup.producer` so failure IDs stay unique across reboots.
 
 ```rust
 use core::time::Duration;
@@ -16,6 +18,7 @@ let (sensor, _) = aktor_start(AktorSetup {
         duration: Duration::from_secs(5),
         spawn: move |driver| {
             spawner.spawn(setup_driver(driver).er(())?);
+
             Ok::<(), (SpawnDriverErr, String)>(())
         },
     },
@@ -24,8 +27,6 @@ let (sensor, _) = aktor_start(AktorSetup {
 let count = record_many(&sensor, [4, 5]).await.er(())?;
 ```
 
-With the `embassy` feature and an allocator, `EmbassyLocal` keeps the actor on your executor so its state can hold `Rc` (keep polling the driver through shutdown). Enable `embassy_cross_core` with a cross core critical section to call it from another core (see `shared_sensor_setup` in the example).
+Keep polling the driver through shutdown. To call the actor from another core, enable `embassy_cross_core` with a cross core critical section (see `shared_sensor_setup` in the [example](src/lib.rs)).
 
-Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorSetup.producer` so failure IDs stay unique across reboots. Run the checks from the repo root with `bash scripts/check.sh embassy`.
-
-[Example](src/lib.rs)
+Run the checks from the repo root with `bash scripts/check.sh embassy`.

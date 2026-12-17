@@ -6,34 +6,42 @@ use core::{
 };
 
 impl<O> AktorWorkerReply<O> {
-    pub(in crate::worker::browser) fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<O> {
+    fn lost(&mut self, cx: &mut Context<'_>) -> Poll<O> {
         let runner = self.runner.as_ref().map(|(group, name)| (group, &**name));
+        self.dead.pending_in_group(cx, runner)
+    }
 
+    pub(in crate::worker::browser) fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<O> {
         match self.status {
             ReplyStatus::Waiting => {}
-            ReplyStatus::Lost => {
-                return self.dead.pending_in_group(cx, runner);
-            }
+            ReplyStatus::Lost => return self.lost(cx),
             ReplyStatus::Taken => crate::message::consumed(),
         }
 
         let Some((_, response)) = &mut self.response else {
-            return self.dead.pending_in_group(cx, runner);
+            return self.lost(cx);
         };
-        let received = match Pin::new(response).poll(cx) {
-            Poll::Ready(received) => received,
-            Poll::Pending => {
-                return self.dead.waiting_in_group(cx, runner);
-            }
-        };
-        match received {
-            Ok(value) => {
+
+        match Pin::new(response).poll(cx) {
+            Poll::Ready(Ok(value)) => {
                 self.status = ReplyStatus::Taken;
                 Poll::Ready(value)
             }
-            Err(_) => {
+            Poll::Ready(Err(_)) => {
                 self.status = ReplyStatus::Lost;
-                self.dead.pending_in_group(cx, runner)
+                self.lost(cx)
+            }
+            Poll::Pending => {
+                if let Some((group, _)) = &self.runner
+                    && self.dead.runner_closed(cx, group)
+                {
+                    return match self.try_take() {
+                        Some(value) => Poll::Ready(value),
+                        None => self.lost(cx),
+                    };
+                }
+
+                Poll::Pending
             }
         }
     }

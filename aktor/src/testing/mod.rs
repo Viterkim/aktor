@@ -11,13 +11,12 @@ mod native;
 pub use native::{Mock, drive};
 
 use crate::{dispatch::Export, message::LocalFuture};
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     any::{Any, TypeId},
     marker::PhantomData,
     ops::AsyncFnMut,
 };
-use er::*;
 
 /// Give functions test responses. Each actor has its own handlers.
 pub struct Preset<S, Role = ()> {
@@ -35,11 +34,6 @@ struct Callback<E, F, C> {
     export: PhantomData<fn() -> (E, C)>,
 }
 
-#[derive(Er)]
-pub struct MissingHandler {
-    pub operation: String,
-}
-
 type Value = Box<dyn Any>;
 
 #[derive(Default)]
@@ -54,7 +48,7 @@ struct Entry {
 }
 
 trait Run {
-    fn run(&mut self, input: Value) -> LocalFuture<'_, Result<Value, MissingHandler>>;
+    fn run(&mut self, input: Value) -> LocalFuture<'_, Option<Value>>;
 }
 
 #[doc(hidden)]

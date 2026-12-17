@@ -12,7 +12,7 @@ use core::task::{Context, Poll, ready};
 use std::time::Duration;
 
 pub struct Prepared<S, I, Fut> {
-    sender: Arc<HandleInner<Message<S>>>,
+    sender: Arc<HandleInner<Message>>,
     operation: AktorOperation,
     input: I,
     factory: fn(AktorTaskState<S>, I) -> Fut,
@@ -39,7 +39,7 @@ where
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    fn submit(self, reply: Option<oneshot::Sender<O>>) -> (Submission<Message<S>>, Wait) {
+    fn submit(self, reply: Option<oneshot::Sender<O>>) -> (Submission<Message>, Wait) {
         let job = Call {
             state: CallState::Queued { input: self.input },
             factory: self.factory,
@@ -56,7 +56,7 @@ where
         };
         let submission = Submission::Unsent {
             sender: self.sender,
-            message: Message::new(self.operation, job),
+            message: super::impls::message(self.operation, job),
         };
 
         (submission, wait)
@@ -77,6 +77,7 @@ where
         let (submission, wait) = self.submit(Some(sender));
 
         AktorTaskRequest {
+            state: PhantomData,
             submission,
             reply: AktorTaskReply {
                 receiver,
@@ -95,7 +96,7 @@ where
     pub fn cast(self) -> AktorTaskCast<S> {
         let (submission, wait) = self.submit(None);
 
-        AktorTaskCast(submission, wait)
+        AktorTaskCast(submission, wait, PhantomData)
     }
 }
 
@@ -106,9 +107,9 @@ struct Wait {
 }
 
 impl Wait {
-    fn poll_submit<S: 'static>(
+    fn poll_submit(
         &mut self,
-        submission: &mut Submission<Message<S>>,
+        submission: &mut Submission<Message>,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
         match submission.poll(cx) {
@@ -138,7 +139,8 @@ impl Wait {
 
 #[must_use = "await the request, push it, send it or cast it"]
 pub struct AktorTaskRequest<S, O> {
-    submission: Submission<Message<S>>,
+    state: PhantomData<fn(S) -> S>,
+    submission: Submission<Message>,
     reply: AktorTaskReply<O>,
 }
 impl<S: Send + 'static, O: Send + 'static> AktorTaskRequest<S, O> {
@@ -181,7 +183,7 @@ impl<S: 'static, O> PushRequest for AktorTaskRequest<S, O> {
 }
 impl<S> AktorTaskRequest<S, ()> {
     pub fn cast(self) -> AktorTaskCast<S> {
-        AktorTaskCast(self.submission, self.reply.wait)
+        AktorTaskCast(self.submission, self.reply.wait, PhantomData)
     }
 }
 impl<S: 'static, O> Future for AktorTaskRequest<S, O> {
@@ -212,12 +214,12 @@ impl<S: 'static, O> Future for AktorTaskSend<S, O> {
 }
 
 #[must_use = "futures do nothing unless you await or poll them"]
-pub struct AktorTaskCast<S>(Submission<Message<S>>, Wait);
+pub struct AktorTaskCast<S>(Submission<Message>, Wait, PhantomData<fn(S) -> S>);
 impl<S: 'static> Future for AktorTaskCast<S> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self(submission, wait) = self.get_mut();
+        let Self(submission, wait, _) = self.get_mut();
 
         wait.poll_submit(submission, cx)
     }

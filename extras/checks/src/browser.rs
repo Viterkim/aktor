@@ -34,6 +34,7 @@ impl Browser {
             "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-popup-blocking",
+            "--autoplay-policy=no-user-gesture-required",
             "--remote-debugging-port=0",
         ]);
         command.arg(format!("--user-data-dir={}", profile.path().display()));

@@ -2,12 +2,10 @@ mod impls;
 
 pub use impls::channel;
 
-use super::{
-    Admission, HandleInner,
-    lock::{Mutex, lock},
-};
+use super::{Admission, HandleInner};
 use crate::{
     AktorOperation,
+    lock::{Mutex, lock},
     panic::Failure,
     report::{PushWatch, Stuck, piled_up},
 };

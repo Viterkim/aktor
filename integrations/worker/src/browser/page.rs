@@ -25,7 +25,7 @@ pub fn startup<E: 'static>(
 ) -> Result<(), (serde_json::Value, String)> {
     result.map_err(|(error, report)| {
         let reason = match error {
-            AktorStartError::Initializer { error, .. } => initializer(error),
+            AktorStartError::Application(error) => initializer(error),
             AktorStartError::Failed => serde_json::Value::Null,
         };
         (reason, report)

@@ -1,5 +1,4 @@
 use super::*;
-use crate::setup::AktorAppError;
 use crate::setup::closures::{AktorCleanupCallback, AktorCleanupSync, AktorEndCall};
 #[cfg(all(aktor_dedicated, feature = "tokio"))]
 use crate::setup::closures::{AktorEndFuture, AktorSendEnd};
@@ -88,28 +87,6 @@ where
     }
 }
 
-impl WorkOutput<()> for () {
-    type Product = ();
-
-    fn product(job: Result<(), Infallible>) {
-        match job {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-    }
-}
-impl<T: RunnerSend + 'static, X, Form> WorkOutput<Form> for Result<T, X>
-where
-    X: AktorAppError<Form>,
-    X::Error: RunnerSend + 'static,
-{
-    type Product = Result<T, X::Error>;
-
-    fn product(job: Result<T, X::Error>) -> Self::Product {
-        job
-    }
-}
-
 impl<Form, O: AktorJobOutput<Form>> AktorJobOutput<Form> for Ran<O> {
     type Value = Option<O::Value>;
     type Error = O::Error;
@@ -122,11 +99,12 @@ impl<Form, O: AktorJobOutput<Form>> AktorJobOutput<Form> for Ran<O> {
     }
 }
 
-impl<P: RunnerSend + 'static> Product for WorkProduct<P> {
-    type Output = P;
+impl<T: RunnerSend + 'static, E: RunnerSend + 'static> Product for WorkProduct<T, E> {
+    type Output = T;
+    type Error = E;
 
-    fn take(self, _: Token) -> Option<P> {
-        self.product.lock().take()
+    fn take(self, _: Token) -> Result<Option<T>, E> {
+        lock(&self.product).take().transpose()
     }
 }
 
@@ -174,8 +152,9 @@ macro_rules! working {
             Work: CallStart<Args, Future = Fut> + Send + 'static,
             Args: Send + 'static,
             Fut: Future<Output = O> + 'static $(+ $send)?,
-            O: WorkOutput<Form> + 'static,
-            O::Error: 'static,
+            O: AktorJobOutput<Form> + 'static,
+            O::Value: RunnerSend + 'static,
+            O::Error: RunnerSend + 'static,
             Form: 'static,
             WorkEnd<End>: $end + Send + 'static,
             EM: 'static,
@@ -184,7 +163,7 @@ macro_rules! working {
             type Dependency = crate::$handle<()>;
             type Membership = AktorWorkNew<kind::$kind, Work, Args, Form>;
             type Group = AktorGroup;
-            type Handles = Working<Self::Dependency, WorkProduct<O::Product>>;
+            type Handles = Working<Self::Dependency, WorkProduct<O::Value, O::Error>>;
             type Pending = Self::Handles;
             type Opened = ();
             type Error = Infallible;
@@ -196,8 +175,9 @@ macro_rules! working {
             Work: CallStart<Args, Future = Fut> + Send + 'static,
             Args: Send + 'static,
             Fut: Future<Output = O> + 'static $(+ $send)?,
-            O: WorkOutput<Form> + 'static,
-            O::Error: 'static,
+            O: AktorJobOutput<Form> + 'static,
+            O::Value: RunnerSend + 'static,
+            O::Error: RunnerSend + 'static,
             Form: 'static,
             WorkEnd<End>: $end + Send + 'static,
             EM: 'static,
@@ -231,7 +211,7 @@ macro_rules! working {
                             run,
                             job,
                             caller,
-                            save(kill, slot, O::product, crate::owner_tasks::aktor_retire),
+                            save(kill, slot, crate::owner_tasks::aktor_retire),
                             crate::owner_tasks::Handover::WithReport,
                         );
                     }),

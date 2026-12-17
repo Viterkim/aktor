@@ -22,7 +22,7 @@ pub use browser::{
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use browser::{AktorServe, AktorServeWithHooks, aktor_serve};
+pub use browser::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
 #[doc(hidden)]
 pub use inventory;
 pub use registry::Operations;
@@ -46,10 +46,9 @@ pub const VERSION: u32 = 0;
 
 #[derive(Debug, Clone, aktor_macros::AktorData)]
 pub struct AktorWorkerOptions {
-    /// Ordinary calls waiting for replies, including the running call.
+    /// Queued and running calls. `push()` and `latest()` don't count towards either limit.
     pub max_outstanding_calls: usize,
-    /// Soft byte budget for admitted calls. Oversized calls use the whole budget.
-    /// Waiting inputs and latest sessions are outside it.
+    /// Soft byte budget for admitted calls. Oversized calls use the whole budget. Waiting inputs don't count.
     pub max_outstanding_bytes: usize,
 }
 

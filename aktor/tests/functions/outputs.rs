@@ -250,7 +250,7 @@ async fn runner_calls() -> ErTest {
     release.send(()).unwrap();
     assert_eq!(reply.await.er_test()?, 9);
 
-    let handle = runner.clone();
+    let handle = (*runner).clone();
     let owner: AktorRunnerOwner<Aktor<usize>> = runner.into_owner();
     let output = indices(&owner)
         .timeout(Duration::from_secs(10))
@@ -295,7 +295,7 @@ async fn role_work() -> ErTest {
     .er_test()?;
 
     let _: &AktorRunnerHandle<Aktor<(), Reader>> = &runner;
-    assert_eq!(runner.result().await.er_test()?, Ok(7));
+    assert_eq!(runner.result().await.er_test()?, 7);
     app.close_now().await.into_result().er_test()?;
     Ok(())
 }
