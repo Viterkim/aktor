@@ -56,4 +56,36 @@ When something in main dies, the app closes, no restart. That's why there's no "
 
 If something starts later and can finish or go down while the app keeps running (like a video player or a connection to someone else's server), you can start it as a runner with `aktor_run`.
 
-[Full examples / usage patterns](aktor/docs/examples.md)
+## Docs
+
+[Examples / Patterns](aktor/docs/examples.md)
+
+[Good and bad](aktor/docs/good-and-bad.md)
+
+[Changelog](changelog.md)
+
+[The same SQLite query with tokio-rusqlite and Aktor](aktor/docs/compare-libs.md)
+
+[Performance](aktor/docs/performance.md)
+
+[Browser SQLite](integrations/worker/README.md)
+
+[Shared memory browser threads](integrations/threads/README.md)
+
+[Remote services](aktor-remote/README.md)
+
+[Embassy](integrations/embassy/README.md)
+
+## Links
+
+[Docs.rs](https://docs.rs/aktor/latest/aktor/)
+
+[Crates.io for the lib](https://crates.io/crates/aktor)
+
+[Crates.io for the macros](https://crates.io/crates/aktor-macros/)
+
+[Crates.io for aktor-remote](https://crates.io/crates/aktor-remote)
+
+[Libs.rs](https://lib.rs/crates/aktor)
+
+[GitHub Repo](https://github.com/Viterkim/aktor)
