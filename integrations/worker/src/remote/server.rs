@@ -84,7 +84,8 @@ pub async fn start_setup_worker() -> Result<(), JsValue> {
             },
         })
     })
-    .await?;
+    .await
+    .er_report()?;
 
     Ok(())
 }

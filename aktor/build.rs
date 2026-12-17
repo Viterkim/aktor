@@ -20,8 +20,24 @@ fn main() -> Result<(), env::VarError> {
     println!("cargo::rustc-check-cfg=cfg(aktor_cross_core)");
     let atomics = env::var("CARGO_CFG_TARGET_FEATURE")
         .is_ok_and(|features| features.split(',').any(|feature| feature == "atomics"));
-    if feature("EMBASSY_CROSS_CORE") || (wasm && atomics && feature("WASM_THREADS")) {
+    let browser_threads = wasm && atomics && feature("WASM_THREADS");
+    if feature("EMBASSY_CROSS_CORE") || browser_threads {
         println!("cargo::rustc-cfg=aktor_cross_core");
+    }
+
+    println!("cargo::rustc-check-cfg=cfg(aktor_browser_threads)");
+    if browser_threads {
+        println!("cargo::rustc-cfg=aktor_browser_threads");
+    }
+
+    println!("cargo::rustc-check-cfg=cfg(aktor_native_slots)");
+    println!("cargo::rustc-check-cfg=cfg(aktor_atomic_slots)");
+    let native_slots = !wasm && feature("STD");
+    if native_slots {
+        println!("cargo::rustc-cfg=aktor_native_slots");
+    }
+    if native_slots || browser_threads {
+        println!("cargo::rustc-cfg=aktor_atomic_slots");
     }
 
     println!("cargo::rustc-check-cfg=cfg(aktor_main_turn)");

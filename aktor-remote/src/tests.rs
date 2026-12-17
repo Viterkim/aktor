@@ -1000,7 +1000,7 @@ async fn retry_limit() -> ErTest {
 
     tokio::time::pause();
     tokio::time::advance(options.timeout).await;
-    // Process the expired timer before polling into backoff.
+    // The timeout can still be pending right after advance(), and we need the next poll to start the retry delay.
     tokio::time::sleep(Duration::from_millis(1)).await;
     let backoff = poll_fn(|cx| Poll::Ready(Pin::new(&mut request).poll(cx))).await;
     let mut request = request.retry(AktorRetryOptions {

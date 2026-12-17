@@ -280,7 +280,7 @@ async fn drive<S: 'static, Role: 'static>(
                         break;
                     }
                 }
-                // One extra handshake can retire a latest connection at capacity.
+                // Even when we're full, we need one more handshake to replace a `latest` connection.
                 accepted = &mut accepting, if clients.len() <= options.max_connections.get() => {
                     let stream = match accepted {
                         Ok(accepted) => accepted,

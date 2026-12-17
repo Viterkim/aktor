@@ -152,6 +152,11 @@ impl AktorGroup {
                 match bounded(until, &mut outcome).await {
                     Some(result) => Some(result),
                     None => {
+                        #[cfg(aktor_browser_threads)]
+                        if entry.leave_children(&kill) {
+                            continue;
+                        }
+
                         kill.control.lock().report.past_grace(id);
                         if until < cutoff && entry.cut(&kill, until, cutoff) {
                             kill.control
@@ -175,7 +180,7 @@ impl AktorGroup {
             }
         }
 
-        // A cut wakes the owner. Close every missed turn before any of them can run end.
+        // A cut wakes the owner, so we mark every missed turn first or `end` could still run.
         entries.retain(|entry| {
             let mut state = kill.control.lock();
             let waiting = state
@@ -270,6 +275,35 @@ async fn settled(
 }
 
 impl Entry {
+    #[cfg(aktor_browser_threads)]
+    fn leave_children(&mut self, kill: &AktorKillSwitch) -> bool {
+        let Some(release) = self.release_parent.take() else {
+            return false;
+        };
+
+        let names = release();
+        if names.is_empty() {
+            return false;
+        }
+
+        let mut state = kill.control.lock();
+        state.report.set_exit(self.id, crate::OwnerExit::Released);
+        for name in names {
+            let child = state.report.attempt(
+                crate::ActorId::next(),
+                &name,
+                crate::AktorExecution::BrowserThread,
+                crate::InitState::Unknown,
+            );
+            child.owner = Some(crate::AktorOwnerOutcome {
+                retirement: crate::OwnerExit::LeftRunning,
+                ran_past_grace: true,
+            });
+        }
+
+        true
+    }
+
     fn cut(&mut self, kill: &AktorKillSwitch, at: Instant, cutoff: Instant) -> bool {
         let source = crate::AktorFailureSource::GroupDriver;
         let last_cut = at >= cutoff;
@@ -297,7 +331,7 @@ pub async fn notify(group: &AktorGroup) {
     #[cfg(target_family = "wasm")]
     let observer = group.shutdown_hook.borrow_mut().take();
 
-    super::observer::notify_observer(&kill, observer).await;
+    super::observer::notify_observer(kill, observer).await;
 }
 
 impl AktorKillSwitch {
@@ -441,11 +475,19 @@ pub fn catch_panics(
     action: impl FnOnce(),
     mut record: impl FnMut(&Box<dyn core::any::Any + Send>),
 ) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
+    #[cold]
+    fn caught(
+        payload: Box<dyn core::any::Any + Send>,
+        record: &mut dyn FnMut(&Box<dyn core::any::Any + Send>),
+    ) {
         each(payload, |payload, _| {
             record(&payload);
-            dispose_with(payload, &mut record);
+            dispose_with(payload, &mut *record);
         });
+    }
+
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
+        caught(payload, &mut record);
     }
 }
 
@@ -554,6 +596,8 @@ pub struct OwnerRegistration {
     pub name: String,
     pub kind: crate::AktorExecution,
     pub stuck: crate::AktorStuck,
+    #[cfg(aktor_browser_threads)]
+    pub release_parent: Option<Box<dyn FnOnce() -> Vec<String>>>,
 }
 
 pub fn wait_rollback(

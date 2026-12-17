@@ -2,18 +2,18 @@
 
 Lifetime helper for sharing code between platforms, actor style (tokio, std threads, the browser and embassy).
 
-Write normal functions and organize them however you want, without java style giant impls. Go to definition takes you to the SQL or whatever you wrote, not 4 layers of Request/Response enums where each call only ever gets one variant back anyway.
+You can write normal functions and organize them however you want, without java style giant impls. 
+
+Go to definition works and goes to the SQL or whatever you wrote instead of digging through 4 layers of Request/Response enums where you only ever get one variant back anyway.
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.17", features = ["tokio"] }
+aktor = { version = "0.0.18", features = ["tokio"] }
 ```
-
-[Full examples / usage patterns](aktor/docs/examples.md)
 
 ## Normal functions on a SQLite connection
 
-Write a function that takes `&Connection` and put `#[aktor]` on it. You can call it through an actor handle, or pass a `&Connection` or `&Transaction` directly to run it right there.
+First arg like `&Connection` decides if its the listener/handle, and `#[aktor]` is all you need for that function in most cases. You can call it through an actor handle to queue it on the database thread, or pass a `&Connection` or `&Transaction` directly.
 
 ```rust
 use aktor::*;
@@ -23,7 +23,6 @@ use std::time::Duration;
 
 #[derive(Er)]
 struct DbErr;
-
 #[aktor]
 async fn add_note(db: &Connection, body: String) -> ErResult<(), DbErr> {
     db.execute("INSERT INTO notes(body) VALUES (?1)", [body]).er(())?;
@@ -31,24 +30,9 @@ async fn add_note(db: &Connection, body: String) -> ErResult<(), DbErr> {
 }
 ```
 
-Main is for things that stay up with your app, like your database. You start them once at boot, and every field on `AktorNew` is required so you don't accidentally skip `end`.
+Main is for things that stay up with your app, like your database. You start them once at boot, and every field on `AktorNew` is required so you don't accidentally skip `end`. On quit or a crash, `end` runs in reverse start order and you get one report in `on_close`.
 
 ```rust
-async fn start_db() -> ErResult<Connection, DbErr> {
-    let db = Connection::open("tiny.db").er(())?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS notes(body TEXT)").er(())?;
-
-    Ok(db)
-}
-
-fn end_db(db: Connection) -> ErResult<(), DbErr> {
-    if let Err((_db, error)) = db.close() {
-        er_bail!(DbErr, error);
-    }
-
-    Ok(())
-}
-
 let (app, _) = aktor_start(AktorSetup {
     actors: AktorNew {
         name: "db".into(),
@@ -63,110 +47,13 @@ let (app, _) = aktor_start(AktorSetup {
     on_close: |report| eprintln!("{report}"),
 }).await.er(())?;
 
-if let Err(error) = add_note(&app, "frame 1".into()).await {
-    eprintln!("{}", error.er_report());
-}
+let result = add_note(&app, "frame 1".into()).await;
+
+app.close_with(result).await;
 ```
 
-A call on main returns whatever your function declares, with no "database gone" wrapper around every query. Inside a query, pass the `&Connection` you already have instead of your own handle (calling your own handle queues behind yourself and deadlocks).
-
-## Runners (things that come and go)
+When something in main dies, the app closes, no restart. That's why there's no "database gone" wrapper around every query, there's nothing useful left to do without your database anyway.
 
 If something starts later and can finish or go down while the app keeps running (like a video player or a connection to someone else's server), you can start it as a runner with `aktor_run`.
 
-```rust
-#[derive(Er)]
-struct AppErr;
-async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
-    let (player, _) = aktor_run(db, AktorRunnerSetup {
-        actors: AktorNew {
-            name: "player".into(),
-            kind: AktorKind::TokioTask {
-                stuck: AktorStuck::Kill,
-                runtime: tokio::runtime::Handle::current(),
-            },
-            start: AktorStart::Ready(async || Player(0)),
-            end: (),
-        },
-        grace: Duration::from_secs(1),
-        on_close: |report| {
-            if report.failed() {
-                eprintln!("{report}");
-            }
-        },
-    }).await.er(())?;
-
-    let Ok(frame) = next_frame(&player).await else {
-        return Ok(());
-    };
-
-    add_note(db, format!("frame {frame}")).await.er(())?;
-
-    Ok(())
-}
-```
-
-Since a runner can end while the app stays up, calls through it wrap your function's result in `Result<_, AktorRunnerEnded>` (`call.await.er_flat().er(())?` with er, or `call.await??` with thiserror or anyhow). Dropping a runner closes it, and its own `on_close` gets its report. Reconnecting is just starting a new runner.
-
-## Closing the app
-
-When something in main dies, the app closes, no restart. That's why the main calls up top have no "actor gone" error to check on every call, there's nothing useful left to do without your database anyway. A crash and your own quit take the same path. Live runners stop first on their own grace, then main actors run `end` in reverse start order, and `on_close` gets one report.
-
-Dropping `app` doesn't close anything like dropping a runner does, once `main` returns nothing is left to wait for the saves in your `end`. So you close it yourself with `close_with`, called from Ctrl+C and from the end of `main` so both ways out do the same thing.
-
-```rust
-let signal_app = app.clone();
-tokio::spawn(async move {
-    signal_app.close_with(tokio::signal::ctrl_c().await);
-});
-
-app.close_with(play(&app).await).await;
-```
-
-With `AktorProcess::End` the process ends right after `on_close`, exit code 0 for a clean close and 1 if something failed, even when `main` is stuck in a call to an actor that crashed. Tests and programs that keep going after the close pick `KeepRunning`, and then `close_now().await` hands you the report.
-
-If you want to try the full notes and player example, run `cargo run -p aktor --features tokio --example tiny`. It plays one frame through a runner, writes it to `tiny.db` and closes. [Complete example](aktor/examples/tiny.rs)
-
-## Where work belongs
-
-If the program can't do anything useful without it, it's main, like your database or the worker holding your storage. Making everything a runner because it feels safer puts `Result<_, AktorRunnerEnded>` on every call again, for failures nobody can do anything about anyway.
-
-- Same tuple: actors that live and die together, like a recorder and its meter in one runner. Put the database before anything that writes to it so the writer can still flush in `end`.
-- Background job (`aktor_spawn`): work tied to one actor, using `AktorJob::DropAtStop` for loops or `AktorJob::FinishBeforeEnd` for writes that need to finish before `end`.
-- Runner (`aktor_run`): anything with its own lifetime, grace and report.
-
-In the browser, closing the tab can kill every worker without running `end`, so save edits when they're made.
-
-## Docs
-
-[Examples / Patterns](aktor/docs/examples.md)
-
-[Good and bad](aktor/docs/good-and-bad.md)
-
-[Changelog](changelog.md)
-
-[The same SQLite query with tokio-rusqlite and Aktor](aktor/docs/compare-libs.md)
-
-[Performance](aktor/docs/performance.md)
-
-[Browser SQLite](integrations/worker/README.md)
-
-[Shared memory browser threads](integrations/threads/README.md)
-
-[Remote services](aktor-remote/README.md)
-
-[Embassy](integrations/embassy/README.md)
-
-## Links
-
-[Docs.rs](https://docs.rs/aktor/latest/aktor/)
-
-[Crates.io for the lib](https://crates.io/crates/aktor)
-
-[Crates.io for the macros](https://crates.io/crates/aktor-macros/)
-
-[Crates.io for aktor-remote](https://crates.io/crates/aktor-remote)
-
-[Libs.rs](https://lib.rs/crates/aktor)
-
-[GitHub Repo](https://github.com/Viterkim/aktor)
+[Full examples / usage patterns](aktor/docs/examples.md)

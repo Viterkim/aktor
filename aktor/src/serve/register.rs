@@ -1,7 +1,7 @@
 use super::*;
-use crate::AktorFailureInput;
 use crate::{
-    AktorFailureSource, AktorGroup, AktorStartReason, OwnerExit, group::shutdown::contain,
+    AktorFailureInput, AktorFailureSource, AktorGroup, AktorStartReason, OwnerExit,
+    group::shutdown::contain, queue::Admission,
 };
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 use tokio::sync::oneshot;
@@ -35,6 +35,25 @@ enum ObserveErr {
     Join,
 }
 
+trait Control: Send + Sync {
+    fn admission(&self) -> &Arc<Admission>;
+    fn close(&self);
+    fn nudge(&self);
+}
+impl<M: Send> Control for HandleInner<M> {
+    fn admission(&self) -> &Arc<Admission> {
+        &self.admission
+    }
+
+    fn close(&self) {
+        self.request_close();
+    }
+
+    fn nudge(&self) {
+        self.sender.nudge();
+    }
+}
+
 #[derive(Er)]
 pub(crate) struct RegisterErr {
     pub reason: AktorStartReason,
@@ -46,24 +65,33 @@ pub(crate) fn register<M: Send + 'static>(
     handle: &Arc<HandleInner<M>>,
     stuck: AktorStuck,
 ) -> ErResult<Registered, RegisterErr> {
+    register_owner(group, name, kind, handle.clone(), stuck)
+}
+
+fn register_owner(
+    group: &mut AktorGroup,
+    name: String,
+    kind: AktorExecution,
+    handle: Arc<dyn Control>,
+    stuck: AktorStuck,
+) -> ErResult<Registered, RegisterErr> {
     let (forcing, force) = watch::channel(false);
     let (served, outcome) = mpsc::unbounded_channel();
     #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
     let (join, joined) = oneshot::channel::<Join>();
-    let closing = handle.clone();
-    let cancelled = handle.clone();
+    let admission = handle.admission();
     let kill = group.killswitch();
     #[cfg(aktor_dedicated)]
-    handle.admission.manage(kill.clone(), &name);
+    admission.manage(kill.clone(), &name);
 
     let job_owner = Arc::new(JobOwner {
         starting: true.into(),
-        admission: Arc::downgrade(&handle.admission),
+        admission: Arc::downgrade(admission),
         name: name.clone(),
         kind,
         kill,
     });
-    if handle.admission.owner.set(job_owner.clone()).is_err() {
+    if admission.owner.set(job_owner.clone()).is_err() {
         er_bail!(
             RegisterErr::new(AktorStartReason::SpawnFailed),
             "Actor jobs already have an owner"
@@ -74,16 +102,24 @@ pub(crate) fn register<M: Send + 'static>(
     let starting = job_owner.clone();
     let cleanup = forcing.clone();
     #[cfg(not(target_family = "wasm"))]
-    let admission = handle.admission.clone();
+    let admission = admission.clone();
+    let closing = handle.clone();
+    let cancelled = handle;
 
-    // Waking a caller runs its waker which can panic, so isolate it and keep shutting down.
+    // A caller's waker can panic halfway through shutdown, so we catch each panic separately.
     group
         .register_owner(
-            crate::group::shutdown::OwnerRegistration { name, kind, stuck },
+            crate::group::shutdown::OwnerRegistration {
+                name,
+                kind,
+                stuck,
+                #[cfg(aktor_browser_threads)]
+                release_parent: None,
+            },
             Box::new(move || {
                 cleanup.send_replace(false);
                 contain(
-                    || closing.request_close(),
+                    || closing.close(),
                     &starting.kill,
                     AktorFailureSource::ApplicationTask,
                 );
@@ -91,7 +127,7 @@ pub(crate) fn register<M: Send + 'static>(
             Box::new(move |last_cut| {
                 let cut = || {
                     contain(
-                        || cancelled.admission.cut_jobs(&cutting, last_cut),
+                        || cancelled.admission().cut_jobs(&cutting, last_cut),
                         &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
@@ -103,7 +139,7 @@ pub(crate) fn register<M: Send + 'static>(
                         AktorFailureSource::ApplicationTask,
                     );
                     contain(
-                        || cancelled.sender.nudge(),
+                        || cancelled.nudge(),
                         &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
@@ -111,7 +147,7 @@ pub(crate) fn register<M: Send + 'static>(
 
                 if last_cut {
                     contain(
-                        || cancelled.admission.close(&cut),
+                        || cancelled.admission().close(&cut),
                         &cutting.kill,
                         AktorFailureSource::ApplicationTask,
                     );
@@ -143,7 +179,7 @@ pub(crate) fn register<M: Send + 'static>(
 async fn observe(
     owner: Arc<JobOwner>,
     mut outcome: mpsc::UnboundedReceiver<Served>,
-    #[cfg(not(target_family = "wasm"))] admission: Arc<crate::queue::Admission>,
+    #[cfg(not(target_family = "wasm"))] admission: Arc<Admission>,
     #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
     joined: oneshot::Receiver<Join>,
 ) -> OwnerOutcome {

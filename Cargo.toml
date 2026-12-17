@@ -7,13 +7,13 @@ exclude = ["integrations", "extras"]
 license = "MIT-0"
 readme = "README.md"
 repository = "https://github.com/Viterkim/aktor"
-version = "0.0.17"
+version = "0.0.18"
 edition = "2024"
 rust-version = "1.95"
 publish = true
 
 [workspace.dependencies]
-aktor-macros = { version = "=0.0.17", path = "aktor-macros" }
+aktor-macros = { version = "=0.0.18", path = "aktor-macros" }
 er = { version = "0.12", default-features = false, features = ["macros", "src_locations"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1.0"
@@ -32,6 +32,7 @@ embassy-sync = "0.9"
 portable-atomic = { version = "1", default-features = false, features = ["critical-section"] }
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 critical-section = "1"
+crossbeam-utils = "0.8"
 # Wasm constructor rooting uses inventory's node layout.
 inventory = "=0.3.25"
 bytemuck = { version = "1", default-features = false }

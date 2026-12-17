@@ -10,7 +10,7 @@ use crate::{
 use core::{future::Future, ops::AsyncFnOnce};
 use er::*;
 
-/// Drive a test's calls until they finish. A crashed actor fails the test with its close report.
+/// Fail the test with the close report if the app closes before your calls finish.
 pub async fn drive<H, F: core::future::IntoFuture>(
     app: &crate::AktorStarted<H>,
     calls: F,
@@ -232,6 +232,11 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role, C>
     }
 }
 
+#[derive(Er)]
+struct MissingHandler {
+    operation: &'static str,
+}
+
 async fn invoke<I: Send + 'static, O: Send + 'static>(
     handlers: &mut Handlers,
     body: TypeId,
@@ -239,9 +244,10 @@ async fn invoke<I: Send + 'static, O: Send + 'static>(
     input: I,
 ) -> O {
     let output = handlers
-        .run_local(body, operation.name, Box::new(input))
+        .run_local(body, Box::new(input))
         .await
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|| panic!("{}", MissingHandler::new(operation.name)));
+
     *output
         .downcast::<O>()
         .unwrap_or_else(|_| panic!("incorrect test output for {}", operation.name))

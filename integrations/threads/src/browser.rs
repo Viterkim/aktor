@@ -1,20 +1,85 @@
 use aktor::*;
 use core::{
     future::{Ready, ready},
+    pin::pin,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
 };
 use er::*;
+use futures_util::FutureExt;
 use std::{cell::Cell, rc::Rc, sync::Arc};
+use tokio::sync::oneshot;
 use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(thread_local_v2, js_name = "import.meta.url")]
+    static BINDINGS_URL: js_sys::JsString;
+}
 
 #[wasm_bindgen(inline_js = "export function clock() { return performance.now(); }")]
 extern "C" {
-    fn clock() -> f64;
+    pub fn clock() -> f64;
 }
 
 #[wasm_bindgen(inline_js = r#"
 let previousWorker;
 let trackedWorker;
+
+export function bootWhileBlocked() {
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const code = `
+        self.onmessage = ({ data }) => {
+            Atomics.store(data, 0, 1);
+            Atomics.notify(data, 0);
+            self.close();
+        };
+    `;
+    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+
+    try {
+        const worker = new Worker(url, { type: 'module' });
+        worker.postMessage(flag);
+        return Atomics.wait(flag, 0, 0, 5000) !== 'timed-out';
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+export function setProgram(program) {
+    globalThis.aktorProgram = program;
+}
+
+export function restoreProgram() {
+    delete globalThis.aktorProgram;
+}
+
+export function markWait(memory, address) {
+    const wait = Atomics.wait;
+    Atomics.wait = (...args) => {
+        Atomics.wait = wait;
+        Atomics.store(new Uint32Array(memory.buffer, address, 1), 0, 1);
+        return wait(...args);
+    };
+}
+
+export function echoPort() {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = ({ data }) => port1.postMessage(data);
+
+    return port2;
+}
+
+export function roundTrip(port) {
+    return new Promise(resolve => {
+        port.onmessage = ({ data }) => {
+            port.close();
+            resolve(data);
+        };
+
+        port.postMessage(85);
+    });
+}
 
 export function trackThread() {
     previousWorker = globalThis.Worker;
@@ -40,7 +105,7 @@ export function delayedProbe(memory, address) {
     globalThis.Error = class extends PreviousError {
         constructor(message, options) {
             super(message, options);
-            if (message === 'actor worker already stopped') Atomics.add(view, 1, 1);
+            if (message === 'browser thread already stopped') Atomics.add(view, 1, 1);
         }
     };
     let pending = Promise.resolve();
@@ -53,6 +118,18 @@ export function delayedProbe(memory, address) {
 }
 "#)]
 extern "C" {
+    #[wasm_bindgen(js_name = bootWhileBlocked)]
+    fn boot_while_blocked() -> bool;
+    #[wasm_bindgen(js_name = setProgram)]
+    fn set_program(program: &str);
+    #[wasm_bindgen(js_name = restoreProgram)]
+    fn restore_program();
+    #[wasm_bindgen(js_name = markWait)]
+    fn mark_wait(memory: JsValue, address: u32);
+    #[wasm_bindgen(js_name = echoPort)]
+    fn echo_port() -> web_sys::MessagePort;
+    #[wasm_bindgen(js_name = roundTrip)]
+    fn round_trip(port: &web_sys::MessagePort) -> js_sys::Promise;
     #[wasm_bindgen(js_name = delayedProbe)]
     fn delayed_probe(memory: JsValue, address: u32) -> js_sys::Promise;
     #[wasm_bindgen(js_name = trackThread)]
@@ -124,7 +201,7 @@ async fn block(_: &State, entered: Arc<AtomicBool>, release: Arc<AtomicBool>) {
 }
 
 #[aktor]
-async fn stop(_: &State, requested: tokio::sync::oneshot::Sender<()>) {
+async fn stop(_: &State, requested: oneshot::Sender<()>) {
     requested.send(()).unwrap();
 }
 
@@ -159,18 +236,16 @@ fn close(state: State) -> Result<(), (std::io::Error, String)> {
     Ok(())
 }
 
+type Opened = Ready<Result<State, (std::io::Error, String)>>;
+
 fn setup(
-    program: &str,
     name: &str,
-    start: fn() -> Ready<Result<State, (std::io::Error, String)>>,
+    start: fn() -> Opened,
     end: fn(State) -> Result<(), (std::io::Error, String)>,
 ) -> impl AktorDefinition<AktorCrossCore<State>, std::io::Error> {
     AktorNew {
         name: name.into(),
-        kind: AktorKind::BrowserThread {
-            stuck: AktorStuck::Kill,
-            program: program.into(),
-        },
+        kind: AktorKind::BrowserThread(AktorStuck::Kill),
         start: AktorStart::Try(start),
         end,
     }
@@ -179,20 +254,470 @@ fn setup(
 
 #[wasm_bindgen]
 pub async fn check(program: String) -> Result<String, JsValue> {
-    Ok(shared_check(&program).await.er_report()?)
+    // Starting any worker first would already install the panic hook.
+    crate::audio::panic_report().await?;
+    plain_threads(program).await.er_report()?;
+    returning_parent().await.er_report()?;
+    failed_parent().await.er_report()?;
+    child_grace().await.er_report()?;
+    nested_group().await.er_report()?;
+    let booted = blocking_parent().await.er_report()?;
+    cancel_import().await.er_report()?;
+
+    let result = shared_check().await.er_report()?;
+    if crate::STARTS.load(Ordering::SeqCst) != 1 {
+        return Err("a worker ran main again".into());
+    }
+
+    Ok(format!(
+        "{result}. Raw worker booted while parent blocked: {booted}"
+    ))
+}
+
+pub fn result_channel<T>() -> (impl FnOnce(T), oneshot::Receiver<T>) {
+    let (send, received) = oneshot::channel();
+    let on_result = move |result| {
+        // The check may have already failed and dropped its receiver.
+        let _ = send.send(result);
+    };
+
+    (on_result, received)
+}
+
+#[derive(Er)]
+struct ParentErr {
+    msg: &'static str,
+}
+async fn returning_parent() -> ErResult<(), ParentErr> {
+    let (started, running) = oneshot::channel();
+    let (cleaned, mut child_result) = result_channel();
+    let (on_result, returned) = result_channel();
+    let _parent = aktor_browser_thread(AktorBrowserThread {
+        name: "returning parent".into(),
+        hand_over: (),
+        body: AktorThreadBody::EventLoop(async move |_, _| -> ErResult<(), ParentErr> {
+            let child = aktor_browser_thread(AktorBrowserThread {
+                name: "slow cleanup".into(),
+                hand_over: (),
+                body: AktorThreadBody::EventLoop(async move |_, stop| -> ErResult<(), ParentErr> {
+                    let _ = started.send(());
+                    if aktor_browser_sleep(Duration::from_secs(60)).await || !stop.is_stopping() {
+                        er_bail!("child woke before stop");
+                    }
+
+                    gloo_timers::future::TimeoutFuture::new(20).await;
+                    Ok(())
+                }),
+                on_result: cleaned,
+            })
+            .er("start child")?;
+
+            running.await.er("child never ran")?;
+            wasm_bindgen_futures::spawn_local(async move {
+                child.wait_until_closed().await;
+            });
+            Ok(())
+        }),
+        on_result,
+    })
+    .er("start parent")?;
+
+    returned.await.er_flat().er("returning parent")?;
+    child_result
+        .try_recv()
+        .er_flat()
+        .er("parent ended before child cleanup")
+}
+
+async fn decoder(wait: oneshot::Receiver<()>) -> ErResult<AktorThreadOwner, ParentErr> {
+    let (started, running) = oneshot::channel();
+    let child = aktor_browser_thread(AktorBrowserThread {
+        name: "decoder".into(),
+        hand_over: (),
+        body: AktorThreadBody::EventLoop(async move |_, _| {
+            let _ = started.send(());
+            let _ = wait.await;
+        }),
+        on_result: |result| result.unwrap(),
+    })
+    .er("start decoder")?;
+
+    running.await.er("decoder never ran")?;
+    Ok(child)
+}
+
+async fn failed_parent() -> ErResult<(), ParentErr> {
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Returned,
+        Panic,
+        Wait,
+        DuringClose,
+    }
+
+    for failure in [
+        Failure::Returned,
+        Failure::Panic,
+        Failure::Wait,
+        Failure::DuringClose,
+    ] {
+        let (release, wait) = oneshot::channel();
+        let (on_result, returned) = result_channel();
+        let _parent = aktor_browser_thread(AktorBrowserThread {
+            name: "failing parent".into(),
+            hand_over: (),
+            body: AktorThreadBody::EventLoop(async move |_, _| -> ErResult<(), ParentErr> {
+                let _child = decoder(wait).await?;
+
+                match failure {
+                    Failure::Returned => er_bail!("parent refused"),
+                    Failure::Panic => panic!("parent panicked before close"),
+                    Failure::Wait => {
+                        let (_sender, mut frames) = aktor_slot::<()>();
+                        let _ = frames.wait();
+                    }
+                    Failure::DuringClose => wasm_bindgen_futures::spawn_local(async {
+                        gloo_timers::future::TimeoutFuture::new(10).await;
+                        panic!("parent panicked during close");
+                    }),
+                }
+
+                Ok(())
+            }),
+            on_result,
+        })
+        .er("start failing parent")?;
+
+        let end = returned.await.er("lost parent result")?;
+        let _ = release.send(());
+
+        match (failure, &end) {
+            (Failure::Returned, Err((AktorThreadError::Application(_), report)))
+                if report.contains("parent refused") => {}
+            (Failure::Wait, Err((AktorThreadError::Failed, report)))
+                if report.contains("next().await") => {}
+            (Failure::Panic, Err((AktorThreadError::Failed, report)))
+                if report.contains("failing parent")
+                    && report.contains("parent panicked before close") => {}
+            (Failure::DuringClose, Err((AktorThreadError::Failed, report)))
+                if report.contains("parent panicked during close") => {}
+            _ => er_bail!("lost parent failure", end),
+        }
+    }
+
+    Ok(())
+}
+
+async fn child_grace() -> ErResult<(), ParentErr> {
+    let before = CLEANED.load(Ordering::SeqCst);
+    let (release, wait) = oneshot::channel();
+    let painter = AktorNew {
+        name: "painter".into(),
+        kind: AktorKind::BrowserThread(AktorStuck::Kill),
+        start: AktorStart::Try(async move || decoder(wait).await),
+        end: (),
+    };
+    let (actors, _) = aktor_start(AktorSetup {
+        actors: (setup("db", open, close), painter),
+        on_close: |_| {},
+        grace: std::time::Duration::from_millis(300),
+    })
+    .await
+    .er("start db and painter")?;
+
+    let report = actors.close_now().await.to_string();
+    let _ = release.send(());
+
+    if !report.contains("decoder")
+        || report.contains("painter")
+        || CLEANED.load(Ordering::SeqCst) == before
+    {
+        er_bail!(ParentErr::new("decoder missed grace").er_save("report", report));
+    }
+
+    Ok(())
+}
+
+async fn nested_group() -> ErResult<(), ParentErr> {
+    let closed = Arc::new(AtomicBool::new(false));
+    let observed = closed.clone();
+    let (on_result, returned) = result_channel();
+    let _parent = aktor_browser_thread(AktorBrowserThread {
+        name: "group owner".into(),
+        hand_over: (),
+        body: AktorThreadBody::EventLoop(async move |_, _| -> ErResult<(), ParentErr> {
+            let _group = aktor_start(AktorSetup {
+                actors: setup("nested", open, bad_cleanup),
+                on_close: async move |report: AktorShutdownReport| {
+                    gloo_timers::future::TimeoutFuture::new(10).await;
+                    let failed = report.to_string().contains("shared cleanup refused");
+                    observed.store(failed, Ordering::Release);
+                },
+                grace: std::time::Duration::from_secs(2),
+            })
+            .await
+            .er("start nested group")?;
+
+            Ok(())
+        }),
+        on_result,
+    })
+    .er("start group owner")?;
+
+    returned.await.er_flat().er("group owner")?;
+    if !closed.load(Ordering::Acquire) {
+        er_bail!("lost nested on_close");
+    }
+
+    Ok(())
+}
+
+#[derive(Er)]
+struct BlockingErr {
+    msg: &'static str,
+}
+async fn blocking_parent() -> ErResult<bool, BlockingErr> {
+    let booted = Arc::new(AtomicBool::new(false));
+    let probe = booted.clone();
+    let sleeping = Arc::new(AtomicUsize::new(0));
+    let marker = sleeping.clone();
+    let mut bell = AktorBell::new();
+    let wake = std::task::Waker::from(bell.ringer());
+    let (mut frames, mut newest) = aktor_slot();
+    let (mut echo, mut echoed) = aktor_slot();
+
+    let (on_result, returned) = result_channel();
+    let parent = aktor_browser_thread(AktorBrowserThread {
+        name: "blocking parent".into(),
+        hand_over: (),
+        body: AktorThreadBody::Blocking(move |_, stop| -> ErResult<(), BlockingErr> {
+            probe.store(boot_while_blocked(), Ordering::Release);
+            let child = aktor_browser_thread(AktorBrowserThread {
+                name: "child of blocking parent".into(),
+                hand_over: (),
+                body: AktorThreadBody::Blocking(|_, _| ()),
+                on_result: |_| panic!("callback after a failed start"),
+            });
+            if !matches!(child, Err((_, report)) if report.contains("EventLoop")) {
+                er_bail!("Blocking allowed a child it cannot monitor");
+            }
+
+            for _ in 0..3 {
+                if bell.wait_for(Duration::from_secs(5)) != AktorWait::Ready(()) {
+                    er_bail!("missed the frame bell");
+                }
+
+                let AktorWait::Ready(frame) = newest.wait_for(Duration::ZERO) else {
+                    er_bail!("missing frame at the deadline");
+                };
+                echo.send(frame);
+            }
+
+            mark_wait(wasm_bindgen::memory(), marker.as_ptr() as u32);
+            let end = newest.wait_for(Duration::MAX);
+            if end != AktorWait::Stopped || !stop.is_stopping() {
+                er_bail!("slot wait returned before stop");
+            }
+
+            Ok(())
+        }),
+        on_result,
+    })
+    .er("start blocking parent")?;
+
+    for frame in 1..=3 {
+        frames.send(frame);
+        wake.wake_by_ref();
+
+        match echoed.next().await {
+            Some(reply) if reply == frame => {}
+            Some(_) => er_bail!("wrong frame on waking a blocking reader"),
+            None => er_bail!("reader ended early", returned.await.er_flat()),
+        }
+    }
+
+    let deadline = clock() + 5000.0;
+    while sleeping.load(Ordering::Acquire) == 0 {
+        if clock() >= deadline {
+            er_bail!("reader never reached Atomics.wait");
+        }
+
+        gloo_timers::future::TimeoutFuture::new(1).await;
+    }
+
+    parent.stop();
+    returned.await.er_flat().er("blocked reader")?;
+    drop(frames);
+
+    Ok(booted.load(Ordering::Acquire))
+}
+
+#[derive(Er)]
+struct CancelErr {
+    msg: &'static str,
+}
+async fn cancel_import() -> ErResult<(), CancelErr> {
+    set_program("data:text/javascript,await new Promise(() => {})");
+    let (on_result, returned) = result_channel();
+    let thread = aktor_browser_thread(AktorBrowserThread {
+        name: "cancelled import".into(),
+        hand_over: (),
+        body: AktorThreadBody::Blocking(|_, _| ()),
+        on_result,
+    });
+    restore_program();
+    let thread = thread.er("start stalled import")?;
+
+    thread.stop();
+    returned.await.er_flat().er("cancelled start")
+}
+
+#[derive(Er)]
+struct PlainErr {
+    msg: &'static str,
+}
+async fn plain_threads(program: String) -> ErResult<(), PlainErr> {
+    busy_bell().await?;
+
+    let mut bell = AktorBell::new();
+    let (camera, mut frames) = aktor_slot_with::<()>(&bell);
+    let (started, running) = oneshot::channel();
+    let (on_result, painted) = result_channel();
+    let painter = aktor_browser_thread(AktorBrowserThread {
+        name: "painter".into(),
+        hand_over: (echo_port(),),
+        body: AktorThreadBody::EventLoop(async move |(port,), stop| -> ErResult<(), PlainErr> {
+            if BINDINGS_URL.with(|url| url.as_string()).as_deref() != Some(program.as_str()) {
+                er_bail!("worker imported a different bindings URL");
+            }
+
+            busy_bell().await?;
+
+            let echo = wasm_bindgen_futures::JsFuture::from(round_trip(&port)).await;
+            if !matches!(&echo, Ok(value) if value.as_f64() == Some(85.0)) {
+                er_bail!(PlainErr::new("port round trip").er_save("reply", format!("{echo:?}")));
+            }
+
+            let (on_result, decoded) = result_channel();
+            let decoder = aktor_browser_thread(AktorBrowserThread {
+                name: "decoder".into(),
+                hand_over: (),
+                body: AktorThreadBody::Blocking(move |_, stop| -> std::io::Result<()> {
+                    let mut bell = AktorBell::new();
+                    let before = clock();
+                    let end = bell.wait_for(Duration::from_millis(10));
+                    if end != AktorWait::TimedOut || clock() - before < 9.0 {
+                        return Err(std::io::Error::other("blocking bell deadline"));
+                    }
+
+                    let _ = started.send(());
+
+                    if bell.wait() || !stop.is_stopping() {
+                        return Err(std::io::Error::other("bell woke before stop"));
+                    }
+
+                    Err(std::io::Error::other("decoder stopped"))
+                }),
+                on_result,
+            })
+            .er("start decoder")?;
+
+            let (rang, frame) =
+                futures_util::future::join(bell.next(), frames.next_for(Duration::MAX)).await;
+            if rang || frame != AktorWait::Stopped || !stop.is_stopping() {
+                er_bail!("painter woke before stop");
+            }
+
+            drop(decoder);
+
+            match decoded.await.er("lost decoder result")? {
+                Err((AktorThreadError::Application(error), report))
+                    if error.kind() == std::io::ErrorKind::Other
+                        && report.contains("decoder stopped") =>
+                {
+                    Ok(())
+                }
+                other => er_bail!("decoder", other),
+            }
+        }),
+        on_result,
+    })
+    .er("start painter")?;
+
+    let ready = running.await;
+    drop(painter);
+    painted.await.er_flat().er("painter")?;
+    drop(camera);
+
+    ready.er("decoder never ran")
+}
+
+async fn busy_bell() -> ErResult<(), PlainErr> {
+    let mut bell = AktorBell::new();
+    let (mut slot, mut frames) = aktor_slot_with(&bell);
+    let port = echo_port();
+    let message = wasm_bindgen_futures::JsFuture::from(round_trip(&port));
+
+    for frame in 0..64 {
+        slot.send(frame);
+
+        // A select! can drop next() here when another branch wins.
+        if frame > 0 && bell.next().now_or_never().is_some() {
+            er_bail!("busy bell skipped a browser turn");
+        }
+
+        if !bell.next().await {
+            er_bail!("busy bell stopped early");
+        }
+
+        frames.take();
+    }
+
+    let reply = message
+        .now_or_never()
+        .er("busy bell blocked port messages")?;
+    if let Err(error) = reply {
+        er_bail!(PlainErr::new("port round trip").er_save("reply", format!("{error:?}")));
+    }
+
+    if frames.next_for(Duration::from_millis(5)).await != AktorWait::TimedOut {
+        er_bail!("async slot deadline");
+    }
+
+    let send = async {
+        if aktor_browser_sleep(Duration::from_millis(5)).await {
+            slot.send(85);
+        }
+    };
+    let (_, rang) = futures_util::future::join(send, bell.next_for(Duration::from_secs(5))).await;
+    if rang != AktorWait::Ready(()) || frames.take() != Some(85) {
+        er_bail!("lost the next frame after a timeout");
+    }
+
+    // Let the timer fire, then send and poll again in the same JS turn.
+    // The Atomics.waitAsync callback can't have run yet.
+    let mut next = pin!(frames.next_for(Duration::from_millis(1)));
+    if next.as_mut().now_or_never().is_some() {
+        er_bail!("empty slot didn't wait");
+    }
+
+    gloo_timers::future::TimeoutFuture::new(10).await;
+    slot.send(86);
+    if next.await != AktorWait::Ready(86) {
+        er_bail!("timer beat a waiting frame");
+    }
+
+    Ok(())
 }
 
 #[derive(Er)]
 pub struct CheckErr {
     pub msg: &'static str,
 }
-async fn shared_check(program: &str) -> ErResult<String, CheckErr> {
+async fn shared_check() -> ErResult<String, CheckErr> {
     let before = CLEANED.load(Ordering::SeqCst);
     let actors = aktor_start(AktorSetup {
-        actors: (
-            setup(program, "first", open, close),
-            setup(program, "second", open, close),
-        ),
+        actors: (setup("first", open, close), setup("second", open, close)),
         on_close: |_| {},
         grace: std::time::Duration::from_secs(5),
     });
@@ -261,7 +786,7 @@ async fn shared_check(program: &str) -> ErResult<String, CheckErr> {
 
     drop(sender);
 
-    // An ordinary read could overtake the update. Stay in the same queue.
+    // An ordinary read could overtake the update. A second latest call queues behind it.
     let (probe, mut results) = set(first, 0).latest();
     drop(probe);
 
@@ -315,17 +840,17 @@ async fn crash(_: &State) {
 }
 
 #[wasm_bindgen]
-pub async fn failures(program: String) -> Result<(), JsValue> {
-    Ok(shared_failures(&program).await.er_report()?)
+pub async fn failures() -> Result<(), JsValue> {
+    Ok(shared_failures().await.er_report()?)
 }
 
 #[derive(Er)]
 pub struct FailuresErr {
     pub msg: &'static str,
 }
-async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
-    let (notify, callback) = tokio::sync::oneshot::channel();
-    let refused = setup(program, "refused", refused, close);
+async fn shared_failures() -> ErResult<(), FailuresErr> {
+    let (notify, callback) = oneshot::channel();
+    let refused = setup("refused", refused, close);
     let attempt = aktor_start(AktorSetup {
         actors: refused,
         on_close: move |_| notify.send(()).unwrap(),
@@ -336,37 +861,84 @@ async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
     assert!(callback.await.is_err());
     match startup {
         Err((error, report))
-            if matches!(&error, aktor::AktorStartError::Initializer { error: e, .. } if e.to_string() == "shared startup refused")
+            if matches!(&error, aktor::AktorStartError::Application(e) if e.to_string() == "shared startup refused")
                 && report.matches("shared startup refused").count() == 1 => {}
         _ => {
             er_bail!("shared startup did not report completed rollback");
         }
     }
 
-    let (notify, callback) = tokio::sync::oneshot::channel();
-    let bad_program = "data:text/javascript,throw new Error('shared worker import refused')";
+    let entry =
+        "data:text/javascript,if (!globalThis.document) throw new Error('ran the app twice')";
+    let bindings = concat!(
+        "data:text/javascript,",
+        "export default function init(){};",
+        "export function __aktor_thread_start(){};",
+        "export function __aktor_thread_cancel(){};",
+    );
+    let broken = format!("{bindings}document.baseURI");
+    let twice = format!("{bindings}if (!globalThis.document) await WebAssembly.instantiate()");
+    let delayed = concat!(
+        "data:text/javascript,let pending;",
+        "export default function init(){",
+        "return pending ||= new Promise(resolve => setTimeout(resolve, 10))",
+        ".then(() => WebAssembly.instantiate(new Uint8Array()));",
+        "}",
+        "if (!globalThis.document) init();",
+        "export function __aktor_thread_start(){};",
+        "export function __aktor_thread_cancel(){};",
+    );
+    for (program, reason) in [
+        (entry, "Missing export"),
+        (&broken, "document is not defined"),
+        (&twice, "tried to start Wasm"),
+        (delayed, "tried to start Wasm"),
+    ] {
+        let (notify, callback) = oneshot::channel();
+        set_program(program);
+        let attempt = aktor_start(AktorSetup {
+            actors: setup("bootstrap error", open, close),
+            on_close: move |_| notify.send(()).unwrap(),
+            grace: std::time::Duration::from_secs(5),
+        });
+        restore_program();
+        let startup = attempt.await;
+
+        assert!(callback.await.is_err());
+        match startup {
+            Err((AktorStartError::Failed, report))
+                if report.contains(reason) && report.contains("globalThis.aktorProgram") => {}
+            Err((_, report)) => {
+                er_bail!(FailuresErr::new("shared worker bootstrap").er_save("error", report));
+            }
+            Ok(_) => er_bail!("started the wrong JS module"),
+        }
+    }
+
+    track_thread();
     let attempt = aktor_start(AktorSetup {
-        actors: setup(bad_program, "bootstrap error", open, close),
-        on_close: move |_| notify.send(()).unwrap(),
+        actors: setup("script error", open, close),
+        on_close: |_| {},
         grace: std::time::Duration::from_secs(5),
     });
-    let startup = attempt.await;
+    restore_worker();
+    fail_thread("");
 
-    assert!(callback.await.is_err());
-    match startup {
-        Err((error, report))
-            if matches!(error, aktor::AktorStartError::Failed)
-                && report.contains("shared worker import refused") => {}
-        _ => {
-            er_bail!("shared worker lost its bootstrap error");
-        }
+    match attempt.await {
+        Err((_, report))
+            if report.contains("worker-src")
+                && !report.contains("aktorProgram")
+                && !report.contains("Cleanup could not be confirmed")
+                && !report.contains("final report was unavailable") => {}
+        Err((_, report)) => er_bail!(FailuresErr::new("script error").er_save("report", report)),
+        Ok(_) => er_bail!("started without a worker script"),
     }
 
     let injected = "early worker error";
     for mode in 0..5 {
         let cleaned = CLEANED.load(Ordering::SeqCst);
         let end = if mode == 0 { bad_cleanup } else { close };
-        let owner = setup(program, "failure", open, end);
+        let owner = setup("failure", open, end);
         let phase = match mode {
             3 => Some("AktorPhase::Call"),
             4 => Some("AktorPhase::Runner"),
@@ -463,7 +1035,7 @@ async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
         drop(abandoned);
     }
 
-    stuck_calls(program).await.er("stuck calls")?;
+    stuck_calls().await.er("stuck calls")?;
     Ok(())
 }
 
@@ -471,7 +1043,7 @@ async fn shared_failures(program: &str) -> ErResult<(), FailuresErr> {
 pub struct StuckCallsErr {
     pub msg: &'static str,
 }
-async fn stuck_calls(program: &str) -> ErResult<(), StuckCallsErr> {
+async fn stuck_calls() -> ErResult<(), StuckCallsErr> {
     for stuck in [AktorStuck::Kill, AktorStuck::Leave] {
         let grace_ms: u32 = match stuck {
             AktorStuck::Kill => 300,
@@ -480,10 +1052,7 @@ async fn stuck_calls(program: &str) -> ErResult<(), StuckCallsErr> {
         let actors = aktor_start(AktorSetup {
             actors: AktorNew {
                 name: "stuck call".into(),
-                kind: AktorKind::BrowserThread {
-                    stuck,
-                    program: program.into(),
-                },
+                kind: AktorKind::BrowserThread(stuck),
                 start: AktorStart::Try(open),
                 end: (),
             },
@@ -552,17 +1121,17 @@ pub async fn bootstrap(program: String) -> Result<(), JsValue> {
 }
 
 #[wasm_bindgen]
-pub async fn controls(program: String) -> Result<(), JsValue> {
-    Ok(shared_controls(&program).await.er_report()?)
+pub async fn controls() -> Result<(), JsValue> {
+    Ok(shared_controls().await.er_report()?)
 }
 
 #[derive(Er)]
 pub struct ControlsErr {
     pub msg: &'static str,
 }
-async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
+async fn shared_controls() -> ErResult<(), ControlsErr> {
     let observer = aktor_start(AktorSetup {
-        actors: setup(program, "observer", open, close),
+        actors: setup("observer", open, close),
         on_close: |_| {},
         grace: std::time::Duration::from_secs(5),
     });
@@ -574,10 +1143,7 @@ async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
         let actors = aktor_start(AktorSetup {
             actors: AktorNew {
                 name: "control".into(),
-                kind: AktorKind::BrowserThread {
-                    stuck: AktorStuck::Kill,
-                    program: program.into(),
-                },
+                kind: AktorKind::BrowserThread(AktorStuck::Kill),
                 start: AktorStart::Try(open),
                 end: async move |state| {
                     if overdue {
@@ -608,7 +1174,7 @@ async fn shared_controls(program: &str) -> ErResult<(), ControlsErr> {
             .send()
             .await
             .unwrap();
-        let (request, received) = tokio::sync::oneshot::channel();
+        let (request, received) = oneshot::channel();
         stop(&actors, request).await.unwrap();
         received.await.unwrap();
         let report = actors.close_now().await;
@@ -637,12 +1203,14 @@ pub struct DroppedStartupErr {
     pub msg: &'static str,
 }
 async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
-    let (done, report) = tokio::sync::oneshot::channel();
+    let (done, report) = oneshot::channel();
+    set_program(program);
     let started = aktor_start(AktorSetup {
-        actors: setup(program, "cancelled bootstrap", open, close),
+        actors: setup("cancelled bootstrap", open, close),
         on_close: move |report| done.send(report).unwrap(),
         grace: std::time::Duration::from_millis(300),
     });
+    restore_program();
     gloo_timers::future::TimeoutFuture::new(10).await;
     drop(started);
 
@@ -657,15 +1225,12 @@ async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
         let before = CLEANED.load(Ordering::SeqCst);
         let entered = Arc::new(AtomicBool::new(false));
         let starting = entered.clone();
-        let (release, wait) = tokio::sync::oneshot::channel::<()>();
-        let (closed, report) = tokio::sync::oneshot::channel();
+        let (release, wait) = oneshot::channel::<()>();
+        let (closed, report) = oneshot::channel();
         let started = aktor_start(AktorSetup {
             actors: AktorNew {
                 name: "dropped startup".into(),
-                kind: AktorKind::BrowserThread {
-                    stuck: AktorStuck::Leave,
-                    program: program.into(),
-                },
+                kind: AktorKind::BrowserThread(AktorStuck::Leave),
                 start: AktorStart::Try(async move || {
                     starting.store(true, Ordering::Release);
                     if pending {
@@ -702,15 +1267,15 @@ async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
 }
 
 #[wasm_bindgen]
-pub async fn teardown_probe(program: String) -> Result<(), JsValue> {
-    Ok(teardown(&program).await.er_report()?)
+pub async fn teardown_probe() -> Result<(), JsValue> {
+    Ok(teardown().await.er_report()?)
 }
 
 #[derive(Er)]
 pub struct TeardownErr {
     pub msg: &'static str,
 }
-async fn teardown(program: &str) -> ErResult<(), TeardownErr> {
+async fn teardown() -> ErResult<(), TeardownErr> {
     use core::sync::atomic::AtomicU32;
 
     let markers = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
@@ -718,10 +1283,7 @@ async fn teardown(program: &str) -> ErResult<(), TeardownErr> {
     let actors = aktor_start(AktorSetup {
         actors: AktorNew {
             name: "teardown probe".into(),
-            kind: AktorKind::BrowserThread {
-                stuck: AktorStuck::Kill,
-                program: program.into(),
-            },
+            kind: AktorKind::BrowserThread(AktorStuck::Kill),
             start: AktorStart::Try(open),
             end: move |state| {
                 drop(state);

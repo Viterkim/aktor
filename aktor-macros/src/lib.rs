@@ -12,9 +12,9 @@ mod worker;
 use proc_macro::TokenStream;
 use syn::parse_macro_input;
 
-/// Turns an `async fn` with `&State` or `&mut State` into an actor call you can `.await` on a handle or run directly on state.
+/// Use `#[aktor]` on an `async fn` with `&State` or `&mut State` so you can `.await` the call on a handle or on the state itself.
 ///
-/// Supports `role = Type`, `latest`, `worker`, `remote`, `name = "..."`, and `crate = path`.
+/// You can use `role = Type`, `latest`, `worker`, `remote`, `name = "..."` and `crate = path`.
 #[proc_macro_attribute]
 pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(options as input::Options);
@@ -26,9 +26,9 @@ pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Derives `AktorData` encoding for types sent across browser workers or `aktor-remote`.
+/// Use `#[derive(AktorData)]` on types you send to or from a browser worker or over `aktor-remote`.
 ///
-/// Supports `#[aktor(skip)]`, `#[aktor(max_len = N)]`, `#[aktor(bound = "...")]`, and `#[aktor(crate = path)]`.
+/// You can use `#[aktor(skip)]` and `#[aktor(max_len = N)]` on fields, `#[aktor(bound = "...")]` and `#[aktor(crate = path)]` on the type.
 #[proc_macro_derive(AktorData, attributes(aktor))]
 pub fn data(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);

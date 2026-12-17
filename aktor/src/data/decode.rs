@@ -25,9 +25,7 @@ pub(crate) fn decode_value<T: AktorData>(bytes: &[u8]) -> Result<T, DataError> {
     let value = match reader.read::<T>() {
         Ok(_) if counting.over() => return Err(super::DataReason::Memory(counting.limit).into()),
         Ok(value) => value,
-        Err(error)
-            if counting.over() && !matches!(error.reason(), super::DataReason::Memory(_)) =>
-        {
+        Err(error) if counting.over() && !error.memory_exceeded() => {
             return Err(super::DataReason::MemoryDuringDecode {
                 limit: counting.limit,
                 error,

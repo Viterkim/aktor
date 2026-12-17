@@ -57,7 +57,7 @@ async fn unix(path: &Path, permissions: u32) -> ErResult<Bound, BindUnixErr> {
 
     lock_path.push(".lock");
 
-    // Keep this file between restarts so concurrent listeners lock the same inode.
+    // If we delete the file on shutdown, two listeners can end up locking different inodes.
     let lock = File::options()
         .read(true)
         .write(true)

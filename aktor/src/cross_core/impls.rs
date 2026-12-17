@@ -175,7 +175,7 @@ impl<S> Inner<S> {
     }
 
     fn notify(&self) {
-        // Move the owner waker inside the catch, since dropping it can panic too.
+        // Dropping the owner waker can panic too, so we take it out of the Cell inside the catch.
         let owner = Cell::new(self.queue.lock(|queue| queue.borrow_mut().owner.take()));
         let owner = || {
             if let Some(owner) = owner.take() {
@@ -239,7 +239,7 @@ impl<S> Inner<S> {
         self.status
             .state
             .lock(|state| state.borrow_mut().returned.extend(delivery));
-        // A panicking waker in close still has to leave the queue dropped and completion published.
+        // Even if a waker panics in close, we still have to drop the queue and publish the result.
         #[cfg(feature = "std")]
         let mut primary =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close())).err();
@@ -536,7 +536,7 @@ impl<S> Control<S> {
     pub(crate) fn finish_failed(&self, failure: ErTree<RunErr>, delivery: crate::Delivery) {
         let failure = failure.into();
 
-        // Teardown panics are already recorded, don't unwind before the page monitor retires.
+        // We've already recorded the panic in teardown. Unwinding here could skip the page monitor's final signal.
         #[cfg(feature = "std")]
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.inner.teardown(Err(failure), Some(delivery))
@@ -1570,7 +1570,7 @@ impl<S> Owner<S> {
                 {
                     remaining -= 1;
 
-                    // Browser thread self wakes poll right back, so sleep(0) periodically to let timers fire.
+                    // On a browser thread, waking ourselves can lead straight to another poll without giving timers a chance to fire.
                     if remaining == 0 {
                         remaining = 32;
                         crate::timeout::browser_sleep(core::time::Duration::ZERO).await;

@@ -7,8 +7,9 @@ pub trait Membership {
 
 pub trait Product: RunnerSend + 'static {
     type Output;
+    type Error;
 
-    fn take(self, token: Token) -> Option<Self::Output>;
+    fn take(self, token: Token) -> Result<Option<Self::Output>, Self::Error>;
 }
 
 pub struct Token;

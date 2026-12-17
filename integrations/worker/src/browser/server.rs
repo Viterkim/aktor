@@ -120,7 +120,8 @@ pub async fn start_worker() -> Result<(), JsValue> {
             end: move |db: Connection| close_database(db, &pool.take().unwrap()).er_split(),
         }
     })
-    .await?;
+    .await
+    .er_report()?;
 
     Ok(())
 }

@@ -6,10 +6,6 @@
 extern crate alloc;
 extern crate self as aktor;
 
-// Not every std build takes a lock, so silence unused warnings.
-#[cfg(feature = "std")]
-use parking_lot as _;
-
 mod impls;
 #[cfg(all(
     target_family = "wasm",
@@ -20,6 +16,7 @@ mod impls;
     )
 ))]
 mod js;
+mod lock;
 #[cfg(all(feature = "std", any(aktor_shared_group, feature = "local")))]
 mod panic;
 mod report;
@@ -48,6 +45,8 @@ pub mod timeout;
     feature = "browser_local"
 ))]
 pub use timeout::{AktorTimeout, AktorTimeoutError};
+#[cfg(aktor_browser)]
+pub use timeout::{aktor_browser_frames, aktor_browser_sleep};
 
 #[cfg(aktor_shared_group)]
 pub mod group;
@@ -99,18 +98,39 @@ pub mod executor;
     target_feature = "atomics"
 ))]
 pub mod threads;
+#[cfg(all(
+    feature = "wasm_threads",
+    target_family = "wasm",
+    target_os = "unknown",
+    target_feature = "atomics"
+))]
+pub use threads::{
+    AktorBrowserThread, AktorBrowserThreadError, AktorHandOver, AktorThreadBody, AktorThreadError,
+    AktorThreadOwner, AktorThreadStop, aktor_browser_thread,
+    audio::{
+        AktorAudioWorkletError, AktorAudioWorkletOwner, AktorBrowserAudioWorklet,
+        aktor_browser_audio_worklet,
+    },
+};
 
 pub mod latest;
+pub mod samples;
+pub mod slot;
+pub use samples::{AktorSampleRead, AktorSampleReader, AktorSampleWriter, aktor_samples};
 #[cfg(aktor_browser)]
 pub use setup::runner::AktorLatestResults;
 #[cfg(aktor_shared_group)]
 pub use setup::runner::{
     AktorApp, AktorRunner, AktorRunnerActors, AktorRunnerAnswer, AktorRunnerEnded,
-    AktorRunnerHandle, AktorRunnerOwner, AktorRunnerRequest, AktorRunnerResult, AktorRunnerSending,
-    AktorRunnerSetup, AktorRunnerStarting, aktor_run,
+    AktorRunnerError, AktorRunnerHandle, AktorRunnerOwner, AktorRunnerRequest, AktorRunnerResult,
+    AktorRunnerSending, AktorRunnerSetup, AktorRunnerStarting, aktor_run,
 };
 #[cfg(any(aktor_dedicated, aktor_browser_local))]
 pub use setup::{AktorWorkNew, AktorWorkWithEnd};
+pub use slot::{
+    AktorAudioSettings, AktorBell, AktorNewest, AktorRinger, AktorSlot, AktorWait,
+    aktor_audio_settings, aktor_slot, aktor_slot_with,
+};
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod owner_tasks;
@@ -179,17 +199,6 @@ pub use setup::AktorDefinition;
 pub use setup::{AktorActors, AktorClosed, AktorRole, AktorStarting, aktor_start};
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 pub use task::{AktorTask, AktorTaskReply, AktorTaskRequest, AktorTaskState};
-#[cfg(any(
-    aktor_shared_group,
-    aktor_main_turn,
-    feature = "local",
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
 mod waker;
 #[cfg(feature = "transport")]
 pub mod worker;
@@ -265,7 +274,7 @@ pub use setup::{AktorGroupMember, AktorWorkerNew};
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use worker::{AktorServe, AktorServeWithHooks, aktor_serve};
+pub use worker::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
 #[cfg(all(
     feature = "wasm_browser_workers",
     target_family = "wasm",

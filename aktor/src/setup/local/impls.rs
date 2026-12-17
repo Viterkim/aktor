@@ -126,6 +126,8 @@ where
                 name: name.clone(),
                 kind: Kind::EXECUTION,
                 stuck: AktorStuck::Kill,
+                #[cfg(aktor_browser_threads)]
+                release_parent: None,
             },
             Box::new(move || {
                 let _ = closing.send(());

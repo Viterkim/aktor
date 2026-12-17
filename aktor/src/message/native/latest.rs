@@ -9,22 +9,24 @@ use core::ops::AsyncFnOnce;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 struct LatestJob<S, I, O, F> {
-    session: Arc<latest::Session<Message<S>, I, O>>,
+    state: PhantomData<fn(S) -> S>,
+    session: Arc<latest::Session<Message, I, O>>,
     function: Arc<Mutex<Option<F>>>,
 }
 
-impl<S: 'static, I: Send + 'static, O: Send + 'static, F> Job<S> for LatestJob<S, I, O, F>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, F> Job for LatestJob<S, I, O, F>
 where
     F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
 {
     fn run<'a>(
         &'a self,
-        state: &'a mut S,
-        hooks: &'a mut crate::operation::hooks::CallHooks<S>,
+        state: &'a mut dyn Any,
+        hooks: &'a mut crate::operation::hooks::CallHooks<dyn Any>,
         operation: AktorOperation,
         _: bool,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| consumed());
             let Some(input) = self.session.begin() else {
                 return;
             };
@@ -70,6 +72,7 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role: 'static> Session<S,
             Some(Box::new(move |session| Message {
                 operation: session.operation,
                 job: Arc::new(LatestJob {
+                    state: PhantomData::<fn(S) -> S>,
                     session,
                     function: function.clone(),
                 }),

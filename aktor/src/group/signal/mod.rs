@@ -4,7 +4,7 @@ pub use impls::channel;
 use crate::{
     cross_core::event::{Event, Listener},
     local::panic::Payload,
-    threads::lock::Mutex,
+    lock::Mutex,
 };
 use parking_lot::MutexGuard;
 use portable_atomic_util::Arc;

@@ -5,19 +5,19 @@ use crate::{
 };
 use core::ops::AsyncFnOnce;
 
-type TaskSession<S, I, O> = latest::Session<Message<S>, I, O>;
+type TaskSession<I, O> = latest::Session<Message, I, O>;
 
 pub type AktorTaskResults<O> = AktorLatestResults<O>;
 
 pub struct AktorTaskLatest<S, I, O, Fut> {
     sender: AktorLatestSender<I>,
-    session: Arc<TaskSession<S, I, O>>,
+    session: Arc<TaskSession<I, O>>,
     factory: fn(AktorTaskState<S>, I) -> Fut,
 }
 
 pin_project! {
     struct LatestJob<S, I, O, Fut> {
-        session: Arc<TaskSession<S, I, O>>,
+        session: Arc<TaskSession<I, O>>,
         factory: fn(AktorTaskState<S>, I) -> Fut,
         finished: bool,
         #[pin]
@@ -40,10 +40,10 @@ where
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
     fn message(
-        session: Arc<TaskSession<S, I, O>>,
+        session: Arc<TaskSession<I, O>>,
         factory: fn(AktorTaskState<S>, I) -> Fut,
-    ) -> Message<S> {
-        Message::new(
+    ) -> Message {
+        super::impls::message(
             session.operation,
             Self {
                 session,
@@ -55,19 +55,21 @@ where
     }
 }
 
-impl<S, I, O, Fut> Job<S> for LatestJob<S, I, O, Fut>
+impl<S, I, O, Fut> Job for LatestJob<S, I, O, Fut>
 where
     S: Send + 'static,
     I: Send + 'static,
     O: Send + 'static,
     Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
 {
-    fn poll(
+    type State = S;
+
+    fn poll_job(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         state: Option<AktorTaskState<S>>,
         owner: &Owner<S>,
-        hooks: &mut CallHooks<S>,
+        hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
     ) -> Poll<AktorTaskState<S>> {
         let mut this = self.project();

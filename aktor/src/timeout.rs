@@ -7,7 +7,7 @@ use core::{
 };
 use er::*;
 
-/// After admission, a timeout stops the caller from waiting. Aktor still owns the operation.
+/// Once the call is queued, a timeout only stops you from waiting for the reply. The call can still run.
 #[derive(Er, Clone, Copy, PartialEq, Eq)]
 pub struct AktorTimeoutError {
     pub duration: Duration,
@@ -211,6 +211,109 @@ mod embassy_tests {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(aktor_browser)]
+#[must_use = "use `while aktor_browser_sleep(duration).await` so the loop ends when the thread stops"]
+pub async fn aktor_browser_sleep(duration: Duration) -> bool {
+    until_stopped(browser_sleep(duration)).await.is_some()
+}
+
+/// Draw inside each `requestAnimationFrame` callback with its timestamp in milliseconds.
+/// You can't tell the screen's refresh rate from the time between callbacks,
+/// because Chrome can tick at another screen's rate.
+///
+/// Start the drawing worker from the page with `EventLoop`. The loop returns when
+/// you stop the worker. On the page it runs until you drop the future.
+/// You get a JS exception in a `Blocking` body or when the browser refuses the
+/// request, as Chromium can in nested workers.
+#[cfg(aktor_browser)]
+pub async fn aktor_browser_frames(draw: impl FnMut(f64) + 'static) {
+    #[cfg(aktor_browser_threads)]
+    if crate::threads::blocking() {
+        drop(draw);
+        wasm_bindgen::throw_str("Blocking can't receive animation frames. Use EventLoop.");
+    }
+
+    if let Some(Err(error)) = until_stopped(frame::run(draw)).await {
+        wasm_bindgen::throw_val(error);
+    }
+}
+
+#[cfg(aktor_browser)]
+async fn until_stopped<F: Future>(wait: F) -> Option<F::Output> {
+    #[cfg(aktor_browser_threads)]
+    if let Some(stop) = crate::threads::current_stop() {
+        return tokio::select! {
+            biased;
+            _ = stop.stopped() => None,
+            value = wait => Some(value),
+        };
+    }
+
+    Some(wait.await)
+}
+
+#[cfg(aktor_browser)]
+mod frame {
+    #[cfg(aktor_browser_threads)]
+    use crate::threads::{AktorThreadStop, current_stop};
+    use core::future::pending;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen(inline_js = r#"
+export function startFrames(draw) {
+    const frames = { id: requestAnimationFrame(frame) };
+
+    function frame(time) {
+        if (draw(time) && frames.id !== null) frames.id = requestAnimationFrame(frame);
+    }
+
+    return frames;
+}
+
+export function cancelFrames(frames) {
+    cancelAnimationFrame(frames.id);
+    frames.id = null;
+}
+"#)]
+    extern "C" {
+        #[wasm_bindgen(catch, js_name = startFrames)]
+        fn start(draw: &Closure<dyn FnMut(f64) -> bool>) -> Result<JsValue, JsValue>;
+
+        #[wasm_bindgen(js_name = cancelFrames)]
+        fn cancel(frames: &JsValue);
+    }
+
+    struct Pending(JsValue);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            cancel(&self.0);
+        }
+    }
+
+    pub async fn run(mut draw: impl FnMut(f64) + 'static) -> Result<(), JsValue> {
+        #[cfg(aktor_browser_threads)]
+        let stop = current_stop();
+
+        let callback = Closure::<dyn FnMut(f64) -> bool>::new(move |time| {
+            #[cfg(aktor_browser_threads)]
+            let stopping = || stop.as_ref().is_some_and(AktorThreadStop::is_stopping);
+            #[cfg(not(aktor_browser_threads))]
+            let stopping = || false;
+
+            // The frame can arrive before the executor polls stop.stopped() again.
+            if stopping() {
+                return false;
+            }
+
+            draw(time);
+            !stopping()
+        });
+
+        let _frames = Pending(start(&callback)?);
+        pending().await
     }
 }
 

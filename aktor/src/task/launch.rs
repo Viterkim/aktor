@@ -11,6 +11,9 @@ use crate::{
 use er::*;
 use hooks::AktorTaskInterval;
 
+type TaskStart = AktorTaskFuture<'static, serve::Init<State>>;
+type TaskEnd = Box<dyn FnOnce(State) -> crate::setup::closures::AktorEndFuture + Send>;
+
 type TaskSyncLaunch<S, E> = Result<(AktorTask<S>, oneshot::Receiver<Started<E>>), StartFailure<E>>;
 
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
@@ -123,7 +126,7 @@ where
             serve::Interval {
                 every: interval.every,
                 message: Box::new(move |due| interval_message(run.clone(), due))
-                    as Box<dyn FnMut(serve::Due) -> Message<S> + Send>,
+                    as Box<dyn FnMut(serve::Due) -> Message + Send>,
             }
         })
         .collect();
@@ -135,46 +138,54 @@ where
         _released: release,
     });
 
-    let actor = serve::serve::<S, Message<S>, SendWork, E, _, _, _, _>(Serve {
+    let actor = Serve::<Message, TaskStart, TaskEnd> {
         report: serve::Report::new(served, job_owner.clone(), mailbox.admission.clone()),
         mailbox,
         handle: Arc::downgrade(&inner),
         force,
         job_owner,
-        start: async move {
-            let state = Box::pin(start()).await?;
+        start: Box::pin(async move {
+            let state = match start().await {
+                Ok(state) => state,
+                Err((error, report)) => return Err((Box::new(error) as serve::InitError, report)),
+            };
 
             let lease = AktorTaskState {
                 value: Some(Box::new(state)),
                 owner: owner.clone(),
             };
-            Ok(Leased {
+            Ok(Box::new(Leased {
                 owner,
                 lease: Some(lease),
+            }) as State)
+        }),
+        end: Box::new(move |state| {
+            Box::pin(async move {
+                let state = state
+                    .downcast::<Leased<S>>()
+                    .unwrap_or_else(|_| crate::message::consumed());
+                end.finish(state.into_inner().await).await
             })
-        },
-        end: move |state: Leased<S>| async move { end.finish(state.into_inner().await).await },
-        hooks: CallHooks {
+        }),
+        hooks: serve::hooks(CallHooks {
             before_each,
             after_each,
-        },
+        }),
         intervals,
         stuck,
         clock,
         yields: shares_threads(clock),
-        ready: move |started| {
-            let _ = tell.send(started);
-        },
-    });
+        ready: Box::new(move |started| {
+            let _ = tell.send(started.typed::<E>());
+        }),
+    };
 
-    let mailbox_owner = inner.clone();
-    let future = Box::pin(async move {
+    let future = run(
+        actor,
+        inner.clone(),
         #[cfg(not(target_family = "wasm"))]
-        let _life = life;
-
-        actor.await;
-        drop(mailbox_owner);
-    });
+        life,
+    );
     let task = spawn(TaskOwner {
         future: Some(future),
         kill: kill.clone(),
@@ -193,8 +204,22 @@ where
     Ok((task, started))
 }
 
-fn interval_message<S: Send + 'static>(run: IntervalRun<S>, due: serve::Due) -> Message<S> {
-    Message::new(
+fn run(
+    actor: Serve<Message, TaskStart, TaskEnd>,
+    mailbox_owner: Arc<HandleInner<Message>>,
+    #[cfg(not(target_family = "wasm"))] life: crate::group::ThreadLife,
+) -> TaskOwnerFuture {
+    Box::pin(async move {
+        #[cfg(not(target_family = "wasm"))]
+        let _life = life;
+
+        serve::serve::<Message, SendWork, _, _, _>(actor).await;
+        drop(mailbox_owner);
+    })
+}
+
+fn interval_message<S: Send + 'static>(run: IntervalRun<S>, due: serve::Due) -> Message {
+    super::impls::message(
         AktorOperation::INTERVAL,
         IntervalJob {
             run,

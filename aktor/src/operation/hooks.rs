@@ -3,11 +3,11 @@ use alloc::boxed::Box;
 
 pub type AktorEach<S> = Box<dyn FnMut(&mut S, AktorOperation) + Send>;
 
-pub struct CallHooks<S> {
+pub struct CallHooks<S: ?Sized> {
     pub before_each: Option<AktorEach<S>>,
     pub after_each: Option<AktorEach<S>>,
 }
-impl<S> CallHooks<S> {
+impl<S: ?Sized> CallHooks<S> {
     pub const NONE: Self = Self {
         before_each: None,
         after_each: None,

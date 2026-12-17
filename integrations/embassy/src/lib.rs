@@ -79,7 +79,9 @@ pub async fn local_search(_: &Sensor, text: impl AsRef<str>) -> alloc::string::S
     text.as_ref().into()
 }
 
-#[embassy_executor::task]
+// Another thread can wake a closed group's driver at the last moment. Embassy
+// keeps that slot busy a bit longer, so the next group needs a second one.
+#[embassy_executor::task(pool_size = 2)]
 pub async fn setup_driver(driver: aktor::message::LocalFuture<'static, ()>) {
     driver.await;
 }

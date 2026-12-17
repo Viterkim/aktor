@@ -27,9 +27,9 @@ pub(crate) fn spawn(work: Work) -> ErResult<(), SharedErr> {
 
     let (sender, mut receiver) = mpsc::unbounded_channel::<Work>();
 
-    std::thread::Builder::new()
-        .name("aktor".into())
-        .spawn(move || {
+    crate::impls::spawn_thread(
+        "aktor",
+        Box::new(move || {
             super::block_on(async move {
                 let mut running = FuturesUnordered::new();
 
@@ -49,8 +49,9 @@ pub(crate) fn spawn(work: Work) -> ErResult<(), SharedErr> {
                 })
                 .await
             })
-        })
-        .er(SharedErr::start)?;
+        }),
+    )
+    .er(SharedErr::start)?;
 
     let sent = sender.send(work);
 

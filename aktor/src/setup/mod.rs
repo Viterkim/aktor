@@ -222,13 +222,9 @@ use core::{future::Future, pin::Pin, time::Duration};
 use er::*;
 use group::{AktorLaunch, AktorSetupGroup, Launch};
 
-/// Returned when `aktor_start` or `aktor_run` fails before the actors are ready.
 #[derive(Er)]
 pub enum AktorStartError<E> {
-    Initializer {
-        #[er(fmt_skip)]
-        error: E,
-    },
+    Application(#[er(fmt_skip)] E),
     Failed,
 }
 
@@ -285,7 +281,7 @@ pub struct AktorStarted<
     group: G,
 }
 
-/// Await this to get the started actors. Dropping it starts shutdown.
+/// If you drop this during startup, the actors shut down.
 pub type AktorStarting<S> = StartReceipt<
     <S as Member>::Handles,
     <S as Member>::Group,

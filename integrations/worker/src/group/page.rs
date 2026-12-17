@@ -778,7 +778,7 @@ async fn group_startup(url: String, mode: u32) -> ErResult<bool, GroupStartupErr
     assert_eq!(other_operation(&audio).await, 17);
 
     let typed_data = mode != 1
-        || matches!(&failed, aktor::AktorStartError::Initializer { error: data, .. } if data.code == 23);
+        || matches!(&failed, aktor::AktorStartError::Application(data) if data.code == 23);
     let stopped = actors.close_now().await;
     callback.await.unwrap();
 
@@ -814,7 +814,7 @@ pub async fn typed_setup_check(url: String) -> Result<bool, JsValue> {
     .unwrap();
     assert!(report.contains("could not open storage"));
     Ok(
-        matches!(error, aktor::AktorStartError::Initializer { error: data, .. } if data.code == 23 && data.option == Some(None)),
+        matches!(error, aktor::AktorStartError::Application(data) if data.code == 23 && data.option == Some(None)),
     )
 }
 
@@ -1307,7 +1307,7 @@ async fn optional_group(url: &str) -> ErResult<bool, OptionalGroupErr> {
     assert!(
         matches!(
             &failure,
-            aktor::AktorStartError::Initializer { error: data, .. } if data.code == 42 && data.option == Some(None)
+            aktor::AktorStartError::Application(data) if data.code == 42 && data.option == Some(None)
         ),
         "{report}"
     );

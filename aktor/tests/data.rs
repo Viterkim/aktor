@@ -549,6 +549,15 @@ fn optional_provenance() -> ErTest {
     Ok(())
 }
 
+#[track_caller]
+fn assert_reason<T>(result: Result<T, (data::DataError, String)>, reason: &str) {
+    let Err((_, report)) = result else {
+        panic!("expected {reason}");
+    };
+
+    assert!(report.contains(reason), "{report}");
+}
+
 #[test]
 fn skipped_enum_memory() {
     #[derive(AktorData)]
@@ -570,16 +579,14 @@ fn skipped_enum_memory() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(encoded.unwrap(), bytes);
     #[cfg(target_pointer_width = "32")]
-    assert!(
-        matches!(encoded, Err((error, _)) if matches!(error.reason(), data::DataReason::Memory(_)))
-    );
+    assert_reason(encoded, "DataReason::Memory");
     drop(rows);
 
     assert_eq!(data::decode::<Vec<Box<Row>>>(&bytes).unwrap().len(), count);
 }
 
 #[test]
-fn bounds() -> ErTest {
+fn bounds() {
     let mut node = Node { next: None };
     for _ in 0..140 {
         node = Node {
@@ -588,9 +595,8 @@ fn bounds() -> ErTest {
     }
 
     let bytes = [[1; 140].as_slice(), &[0]].concat();
-    er_assert_err!(data::encode(&node), reason if matches!(reason.reason(), data::DataReason::Depth(_)));
-
-    er_assert_err!(data::decode::<Node>(&bytes), reason if matches!(reason.reason(), data::DataReason::Depth(_)));
+    assert_reason(data::encode(&node), "DataReason::Depth");
+    assert_reason(data::decode::<Node>(&bytes), "DataReason::Depth");
 
     for count in [0, 1, 100, 500] {
         roundtrip(vec![(); count]);
@@ -615,32 +621,51 @@ fn bounds() -> ErTest {
             })
         })
         .collect::<Vec<_>>();
-    er_assert_err!(data::encode(&(vec![7u8; 1024], rows)), reason if matches!(reason.reason(), data::DataReason::Memory(_)));
+    assert_reason(data::encode(&(vec![7u8; 1024], rows)), "DataReason::Memory");
 
     let bytes = [0xe8, 0x07];
 
     let values = vec![(); 1_000];
-    er_assert_err!(data::decode::<Vec<()>>(&bytes), reason if matches!(reason.reason(), data::DataReason::Values(_)));
-    er_assert_err!(data::encode(&values), reason if matches!(reason.reason(), data::DataReason::Values(_)));
+    assert_reason(data::decode::<Vec<()>>(&bytes), "DataReason::Values");
+    assert_reason(data::encode(&values), "DataReason::Values");
 
     let values = (0..1_000).map(|_| (Unit, ((), Unit))).collect::<Vec<_>>();
-    er_assert_err!(data::decode::<Vec<(Unit, ((), Unit))>>(&bytes), reason if matches!(reason.reason(), data::DataReason::Values(_)));
-    er_assert_err!(data::encode(&values), reason if matches!(reason.reason(), data::DataReason::Values(_)));
-    er_assert_err!(data::encode(&vec![(); usize::MAX]), reason if matches!(reason.reason(), data::DataReason::Values(_)));
+    assert_reason(
+        data::decode::<Vec<(Unit, ((), Unit))>>(&bytes),
+        "DataReason::Values",
+    );
+    assert_reason(data::encode(&values), "DataReason::Values");
+    assert_reason(data::encode(&vec![(); usize::MAX]), "DataReason::Values");
 
     let encoded_count = [0xff, 0xff, 0xff, 0xff, 0x0f];
-    er_assert_err!(data::decode::<Vec<()>>(&encoded_count), reason if matches!(reason.reason(), data::DataReason::Values(_)));
-    er_assert_err!(data::decode::<Vec<String>>(&encoded_count), reason if matches!(reason.reason(), data::DataReason::Truncated));
-    er_assert_err!(data::decode::<bool>(&[7]), reason if matches!(reason.reason(), data::DataReason::Boolean(7)));
-    er_assert_err!(data::decode::<char>(&[255]), reason if matches!(reason.reason(), data::DataReason::Truncated));
-    er_assert_err!(data::decode::<String>(&[1, 255]), reason if matches!(reason.reason(), data::DataReason::Utf8(_)));
-    er_assert_err!(data::decode::<Choice>(&[255]), reason if matches!(reason.reason(), data::DataReason::Truncated));
-    er_assert_err!(data::decode::<Vec<bool>>(&encoded_count), reason if matches!(reason.reason(), data::DataReason::Truncated));
-    er_assert_err!(data::decode::<Vec<bool>>(&[1, 0]), reason if matches!(reason.reason(), data::DataReason::MissingEndBit));
-    er_assert_err!(data::decode::<[bool; 1]>(&[2]), reason if matches!(reason.reason(), data::DataReason::NonzeroPadding));
-    er_assert_err!(data::decode::<Vec<f64>>(&[1, 0]), reason if matches!(reason.reason(), data::DataReason::IncompleteFixed));
-
-    Ok(())
+    assert_reason(
+        data::decode::<Vec<()>>(&encoded_count),
+        "DataReason::Values",
+    );
+    assert_reason(
+        data::decode::<Vec<String>>(&encoded_count),
+        "DataReason::Truncated",
+    );
+    assert_reason(data::decode::<bool>(&[7]), "DataReason::Boolean(7)");
+    assert_reason(data::decode::<char>(&[255]), "DataReason::Truncated");
+    assert_reason(data::decode::<String>(&[1, 255]), "DataReason::Utf8");
+    assert_reason(data::decode::<Choice>(&[255]), "DataReason::Truncated");
+    assert_reason(
+        data::decode::<Vec<bool>>(&encoded_count),
+        "DataReason::Truncated",
+    );
+    assert_reason(
+        data::decode::<Vec<bool>>(&[1, 0]),
+        "DataReason::MissingEndBit",
+    );
+    assert_reason(
+        data::decode::<[bool; 1]>(&[2]),
+        "DataReason::NonzeroPadding",
+    );
+    assert_reason(
+        data::decode::<Vec<f64>>(&[1, 0]),
+        "DataReason::IncompleteFixed",
+    );
 }
 
 #[derive(Debug, PartialEq, Eq, AktorData)]
@@ -681,8 +706,11 @@ fn max_len() -> ErTest {
 
     let long = data::encode(&Loose { bytes: vec![0; 5] }).er_test()?;
 
-    er_assert_err!(data::decode::<Capped>(&long), reason if matches!(reason.reason(), data::DataReason::MaxLen { .. }));
-    er_assert_err!(data::encode(&Capped { bytes: vec![0; 5] }), reason if matches!(reason.reason(), data::DataReason::MaxLen { .. }));
+    assert_reason(data::decode::<Capped>(&long), "DataReason::MaxLen");
+    assert_reason(
+        data::encode(&Capped { bytes: vec![0; 5] }),
+        "DataReason::MaxLen",
+    );
 
     Ok(())
 }
@@ -736,10 +764,10 @@ fn handwritten_codec_report() -> ErTest {
     let decoded = er_assert_err!(data::decode::<Page>(&[]));
 
     for (error, report) in [encoded, decoded] {
-        assert!(
-            matches!(error.reason(), data::DataReason::External { error, .. }
-            if matches!(error.downcast_ref::<SlotError>(), Some(SlotError(4))))
-        );
+        assert!(matches!(
+            er_new!(error).er_find::<SlotError>(),
+            Some(SlotError(4))
+        ));
         assert_eq!(report.matches("device refused the slot").count(), 1);
     }
 

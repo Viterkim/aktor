@@ -8,10 +8,9 @@ use crate::{
 use server::{ServerSetup, WorkerInterval, respond, scope};
 use wasm_bindgen::JsCast;
 
-/// The setup that a worker runs. Pass `aktor_serve` a function that builds it from the app's config.
 pub struct AktorServe<Init, End = ()> {
     pub start: Init,
-    /// Return `()` when cleanup always succeeds. A failed cleanup sends its full report to the page.
+    /// You can return `()` when cleanup always succeeds. On failure you get the full report on the page.
     pub end: End,
 }
 impl<Init, End> AktorServe<Init, End> {
@@ -176,10 +175,13 @@ fn install_panic_hook() {
     });
 }
 
-/// Build an [`AktorServe`] from the page's config and serve until cleanup finishes.
+#[derive(Er)]
+pub struct AktorServeError;
+
+/// Pass a function that builds an [`AktorServe`] from the page's config and await the worker's cleanup.
 pub async fn aktor_serve<C: AktorWorkerContract>(
     logic: impl SetupFn<C::Config, Init: WorkerInit<C, impl Sized>>,
-) -> Result<(), String> {
+) -> Result<(), (AktorServeError, String)> {
     install_panic_hook();
 
     let (config, setup) = match configuration::<C>()
@@ -188,7 +190,8 @@ pub async fn aktor_serve<C: AktorWorkerContract>(
     {
         Ok(config) => config,
         Err(error) => {
-            return Err(init_not_run(WireFailure::from_tree(error), || drop(logic)).report);
+            let failure = init_not_run(WireFailure::from_tree(error), || drop(logic));
+            return Err((AktorServeError, failure.report));
         }
     };
 
@@ -204,7 +207,7 @@ pub async fn aktor_serve<C: AktorWorkerContract>(
 
     match result {
         Ok(()) => Ok(()),
-        Err(failure) => Err(failure.report),
+        Err(failure) => Err((AktorServeError, failure.report)),
     }
 }
 

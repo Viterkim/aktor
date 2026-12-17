@@ -305,7 +305,7 @@ impl Inner {
 
         if self.retirement.borrow().is_none() {
             self.shutdown_sent.set(true);
-            // An elapsed deadline drops the worker's work without starting a missed end.
+            // With a deadline in the past we drop the work and skip `end` if it hasn't started yet.
             let shutdown = Incoming::Shutdown { deadline_ns: 0 };
             if let Err(error) = post(self.worker.as_ref(), &self.buffers, &shutdown) {
                 self.record(&mut PostErr::failure(error));
@@ -374,7 +374,7 @@ impl Inner {
             };
 
             if self.failed.get() {
-                // A user codec may close the worker while it has this service out of the queue.
+                // The worker can close inside a user codec while we have this service out of the queue.
                 if let Some(service) = work.service {
                     let error = self
                         .finished

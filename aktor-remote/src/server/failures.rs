@@ -67,7 +67,6 @@ impl Failures {
         }
     }
 
-    // These can keep happening for as long as the app runs.
     fn record_once(&self, error: ErTree<ServerFailure>) {
         let mut app = self.app.lock();
 

@@ -1,7 +1,7 @@
 use alloc::string::String;
 use core::{marker::PhantomData, panic::Location};
 
-// Autoref prefers the identity impl over Into<(E, String)>, so a bare Ok can infer its error.
+// We use autoref so the identity impl matches before Into<(E, String)> and Rust can infer the error type for a bare Ok.
 #[doc(hidden)]
 pub trait CallResult<I, O>: Sized {
     fn output_hint(self) -> Option<I> {

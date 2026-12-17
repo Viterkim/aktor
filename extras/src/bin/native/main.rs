@@ -12,7 +12,7 @@ use std::{hint::black_box, thread, time::Duration};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::mpsc,
-    task::{JoinHandle, LocalSet, spawn_local},
+    task::{JoinHandle, JoinSet, LocalSet, spawn_local},
 };
 
 const CAPACITY: usize = 100;
@@ -22,23 +22,32 @@ struct Bench {
     local: LocalSet,
     allocations: Counts,
 }
+impl Bench {
+    fn task(&self) -> AktorKind::TokioTask {
+        AktorKind::TokioTask {
+            stuck: AktorStuck::Kill,
+            runtime: self.runtime.handle().clone(),
+        }
+    }
+}
 
 type Counters = (
     AktorLocal<Counter, (), local::clock::Tokio>,
     AktorTask<Counter>,
     Aktor<Counter>,
     Aktor<Counter>,
+    AktorTask<Counter>,
 );
 
 macro_rules! counter {
-    ($name:literal, $kind:expr) => {
+    ($name:literal, $kind:expr, $capacity:expr) => {
         AktorNew {
             name: $name.into(),
             kind: $kind,
             start: AktorStart::Ready(async || Counter(0)),
             end: (),
         }
-        .capacity(CAPACITY)
+        .capacity($capacity)
     };
 }
 
@@ -48,17 +57,16 @@ fn start(bench: &Bench) -> ErResult<AktorStarted<Counters>, StartErr> {
     let local = AktorKind::TokioLocal {
         executor: &bench.local,
     };
-    let task = AktorKind::TokioTask {
-        stuck: AktorStuck::Kill,
-        runtime: bench.runtime.handle().clone(),
-    };
+    let tokio = AktorKind::TokioThread(AktorStuck::Kill);
+    let standard = AktorKind::StdThread(AktorStuck::Kill);
 
     let starting = aktor_start(AktorSetup {
         actors: (
-            counter!("local", local),
-            counter!("task", task),
-            counter!("tokio", AktorKind::TokioThread(AktorStuck::Kill)),
-            counter!("standard", AktorKind::StdThread(AktorStuck::Kill)),
+            counter!("local", local, CAPACITY),
+            counter!("task", bench.task(), CAPACITY),
+            counter!("tokio", tokio, CAPACITY),
+            counter!("standard", standard, CAPACITY),
+            counter!("small", bench.task(), 1),
         ),
         on_close: |_| {},
         grace: AktorGrace {
@@ -123,8 +131,12 @@ async fn calls<H>(
     Ok(())
 }
 
-fn tasks(bench: &Bench, actors: &Counters) -> ErResult<(), TableErr> {
-    let (local, task, _, _) = actors;
+fn tasks(
+    bench: &Bench,
+    actors: &Counters,
+    runner: &AktorRunnerHandle<AktorTask<Counter>>,
+) -> ErResult<(), TableErr> {
+    let (local, task, ..) = actors;
     let (hand_local, receiver) = mpsc::channel(CAPACITY);
     bench.local.spawn_local(serve(receiver));
     let (hand, receiver) = mpsc::channel(CAPACITY);
@@ -147,6 +159,9 @@ fn tasks(bench: &Bench, actors: &Counters) -> ErResult<(), TableErr> {
         caller(bench, "Aktor TokioTask", |n| {
             tokio::spawn(calls(n, task.clone(), async |h| Ok(step(h, 1).await)))
         }),
+        caller(bench, "Aktor TokioTask runner", |n| {
+            tokio::spawn(calls(n, runner.clone(), async |h| step(h, 1).await.er(())))
+        }),
         caller(bench, "Actify", |n| {
             tokio::spawn(calls(n, actify.clone(), async |h| Ok(h.add(1).await)))
         }),
@@ -160,22 +175,46 @@ fn tasks(bench: &Bench, actors: &Counters) -> ErResult<(), TableErr> {
     compare("Native tasks", &cases, &bench.allocations, 1024)
 }
 
-fn cast<'a>(runtime: &'a Runtime, task: &'a AktorTask<Counter>) -> Case<'a> {
-    Case::new("Aktor TokioTask cast", move |calls| {
+fn cast<'a>(name: &'static str, runtime: &'a Runtime, task: &'a AktorTask<Counter>) -> Case<'a> {
+    Case::new(name, move |calls| {
         runtime.block_on(async {
             for _ in 0..calls {
                 increment(task).cast().await;
             }
+
+            black_box(step(task, 0).await);
         });
 
         Ok(())
     })
 }
 
+fn contended<'a>(runtime: &'a Runtime, task: &'a AktorTask<Counter>) -> Case<'a> {
+    Case::new("64 callers, queue of 1", move |calls| {
+        runtime.block_on(async {
+            let mut callers = JoinSet::new();
+            for first in 0..calls.min(64) {
+                let task = task.clone();
+                callers.spawn(async move {
+                    for _ in (first..calls).step_by(64) {
+                        increment(&task).cast().await;
+                    }
+                });
+            }
+
+            while let Some(done) = callers.join_next().await {
+                done.er(())?;
+            }
+            black_box(step(task, 0).await);
+            Ok(())
+        })
+    })
+}
+
 #[derive(Er)]
 struct ThreadsErr;
 fn threads(bench: &Bench, actors: &Counters) -> ErResult<(), ThreadsErr> {
-    let (_, _, tokio, standard) = actors;
+    let (_, _, tokio, standard, _) = actors;
     let driver = Builder::new_current_thread().enable_all().build().er(())?;
 
     thread::scope(|scope| {
@@ -201,10 +240,25 @@ fn threads(bench: &Bench, actors: &Counters) -> ErResult<(), ThreadsErr> {
 #[derive(Er)]
 struct RunErr;
 fn run(bench: &Bench, actors: &Counters) -> ErResult<(), RunErr> {
-    tasks(bench, actors).er(())?;
+    let starting = aktor_run(
+        &actors.1,
+        AktorRunnerSetup {
+            actors: counter!("runner", bench.task(), CAPACITY),
+            on_close: |_| {},
+            grace: Duration::from_secs(5),
+        },
+    );
+    let (runner, _) = bench.runtime.block_on(starting).er(())?;
+    let measured = tasks(bench, actors, &runner);
+    let closed = bench.runtime.block_on(runner.close_now()).into_result();
+    er_all!((), [measured, closed])?;
 
-    let cast = cast(&bench.runtime, &actors.1);
-    compare("Cast, queue of 100", &[cast], &bench.allocations, 16).er(())?;
+    let cases = [
+        cast("1 caller, queue of 100", &bench.runtime, &actors.1),
+        cast("1 caller, queue of 1", &bench.runtime, &actors.4),
+        contended(&bench.runtime, &actors.4),
+    ];
+    compare("Aktor TokioTask cast", &cases, &bench.allocations, 4096).er(())?;
 
     if !cfg!(feature = "count") {
         threads(bench, actors).er(())?;

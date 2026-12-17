@@ -35,25 +35,23 @@ where
     E::Output: 'static,
     F: AsyncFnMut(E::Input) -> E::Output + Send + 'static,
 {
-    fn run(&mut self, input: Value) -> LocalFuture<'_, Result<Value, MissingHandler>> {
+    fn run(&mut self, input: Value) -> LocalFuture<'_, Option<Value>> {
         Box::pin(async move {
-            let Ok(input) = input.downcast::<E::Input>() else {
-                return Err(MissingHandler::new(E::NAME));
-            };
-
+            let input = input.downcast::<E::Input>().ok()?;
             let output = (self.function)(*input).await;
-            Ok(Box::new(output) as Value)
+
+            Some(Box::new(output) as Value)
         })
     }
 }
 
 impl Handlers {
-    pub async fn run(&mut self, name: &'static str, input: Value) -> Result<Value, MissingHandler> {
+    pub async fn run(&mut self, name: &'static str, input: Value) -> Option<Value> {
         let mut handlers = self.entries.iter_mut().filter(|entry| entry.name == name);
 
         match (handlers.next(), handlers.next()) {
             (Some(entry), None) => entry.handler.run(input).await,
-            _ => Err(MissingHandler::new(name)),
+            _ => None,
         }
     }
 
@@ -61,19 +59,12 @@ impl Handlers {
         any(feature = "tokio", feature = "std_thread"),
         not(target_family = "wasm")
     ))]
-    pub(super) async fn run_local(
-        &mut self,
-        body: TypeId,
-        name: &'static str,
-        input: Value,
-    ) -> Result<Value, MissingHandler> {
-        match self
+    pub(super) async fn run_local(&mut self, body: TypeId, input: Value) -> Option<Value> {
+        let entry = self
             .entries
             .iter_mut()
-            .find(|entry| entry.bodies.contains(&body))
-        {
-            Some(entry) => entry.handler.run(input).await,
-            None => Err(MissingHandler::new(name)),
-        }
+            .find(|entry| entry.bodies.contains(&body))?;
+
+        entry.handler.run(input).await
     }
 }

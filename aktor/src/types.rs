@@ -20,18 +20,18 @@ pub use output::{AktorShutdownAsync, AktorShutdownSync};
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use alloc::string::String;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::convert::Infallible;
 use er::*;
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
-pub(crate) use internal::ActorId;
-pub(crate) use internal::AktorGroupError;
+pub(crate) use internal::{ActorId, AktorGroupError};
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 mod internal {
     use super::*;
+    use alloc::boxed::Box;
 
-    #[cfg(any(aktor_shared_group, feature = "local"))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct ActorId(pub(crate) usize);
 
@@ -55,7 +55,6 @@ pub enum AktorSetupError {
     ZeroInterval,
 }
 
-/// Whether a background job has to finish before `end` or can be dropped on stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorJob {
     FinishBeforeEnd,
@@ -98,13 +97,12 @@ pub trait AktorWorkerContract: 'static {
 #[non_exhaustive]
 pub struct AktorShutdownError;
 
-/// What happens to the process when a native app closes.
 #[cfg(all(aktor_shared_group, not(target_family = "wasm")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorProcess {
     /// Return the close report to anyone waiting and keep the process alive.
     KeepRunning,
-    /// The report goes to `on_close`, then the process exits and no code after the close runs.
+    /// After `on_close` the process exits, so you never get past `close_now().await`.
     End,
 }
 
@@ -227,8 +225,7 @@ impl FailureId {
     }
 }
 
-/// Failure from a background job receipt (`handle.spawn(..)`). A job that didn't finish is
-/// `Unfinished`, and panics or cuts show up in the close report.
+/// When you get `Unfinished` from `handle.spawn(..).await`, check the close report for a panic or a job cut short at shutdown.
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorJobError<E = Infallible> {
     Application(#[er(fmt_skip)] E),
@@ -466,7 +463,7 @@ pub(crate) enum OwnerExit {
     EndNotStarted,
 }
 
-/// What shutdown does if an actor runs past its grace (`Kill` cuts it at the deadline, `Leave` waits up to the group deadline).
+/// Use `Kill` to cut stuck work at the actor's grace or `Leave` to wait up to the group's hard deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorStuck {
     Kill,
@@ -514,7 +511,7 @@ mod prepared {
         pub ready: R,
     }
 
-    /// Run code on a timer or around every call. Use `..AktorHooks::NONE` for intervals alone.
+    /// For intervals alone you can use `..AktorHooks::NONE`.
     pub struct AktorHooks<S: 'static, Kind: AktorMode, Before = (), After = ()> {
         pub intervals: Vec<AktorInterval<S, Kind>>,
         pub before_each: Before,
@@ -527,7 +524,6 @@ mod prepared {
     }
 
     // No builders except `.capacity(n)` and `.hooks(..)` since almost nobody sets those.
-    /// Setup for one actor. Every field is required so `end` isn't skipped by accident.
     pub struct AktorNew<S: 'static, Start, Kind: AktorMode, End = (), Signature = ()> {
         pub name: String,
         pub kind: Kind,

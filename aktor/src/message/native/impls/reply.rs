@@ -47,28 +47,39 @@ impl<O> AktorReply<O> {
 impl<O> Future for AktorReply<O> {
     type Output = O;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.status {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this.status {
             ReplyStatus::Waiting => {}
-            ReplyStatus::Lost => return self.lost(cx),
+            ReplyStatus::Lost => return this.lost(cx),
             ReplyStatus::Taken => consumed(),
         }
 
-        let Some(answer) = &self.answer else {
-            return self.lost(cx);
+        let Some(answer) = &this.answer else {
+            return this.lost(cx);
         };
-        let output = match answer.poll(cx) {
-            Poll::Ready(output) => output,
-            Poll::Pending => return self.waiting(cx),
-        };
-        match output {
-            Ok(value) => {
-                self.status = ReplyStatus::Taken;
+
+        match answer.poll(cx) {
+            Poll::Ready(Ok(value)) => {
+                this.status = ReplyStatus::Taken;
                 Poll::Ready(value)
             }
-            Err(_) => {
-                self.status = ReplyStatus::Lost;
-                self.lost(cx)
+            Poll::Ready(Err(_)) => {
+                this.status = ReplyStatus::Lost;
+                this.lost(cx)
+            }
+            Poll::Pending => {
+                if let Some((group, _)) = this.admission.runner()
+                    && this.dead.runner_closed(cx, group)
+                {
+                    // The owner could have answered and closed since we polled the packet.
+                    return match this.try_take() {
+                        Some(value) => Poll::Ready(value),
+                        None => this.lost(cx),
+                    };
+                }
+
+                Poll::Pending
             }
         }
     }

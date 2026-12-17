@@ -145,12 +145,6 @@ pub struct Registry(Vec<Registered>);
     all(target_family = "wasm", feature = "wasm_browser_workers")
 ))]
 impl Registry {
-    #[cfg(any(test, all(feature = "remote", unix, not(target_family = "wasm"))))]
-    fn reported(tree: ErTree<WorkerError>) -> (WorkerError, String) {
-        let report = tree.er_report();
-        (tree.top, report)
-    }
-
     #[cfg(all(
         feature = "testing",
         any(test, all(feature = "remote", unix, not(target_family = "wasm")))
@@ -167,20 +161,14 @@ impl Registry {
                 name
             )))),
         };
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => Err(Self::reported(error)),
-        }
+        result.er_split()
     }
 
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub fn for_remote<S: 'static, Role: 'static>() -> Result<Self, (WorkerError, String)> {
-        match Self::collect(registered::<S, Role>().filter(|operation| operation.remote))
+        Self::collect(registered::<S, Role>().filter(|operation| operation.remote))
             .er(|| WorkerError::new(WorkerCause::Setup))
-        {
-            Ok(registry) => Ok(registry),
-            Err(error) => Err(Self::reported(error)),
-        }
+            .er_split()
     }
 
     #[cfg(any(
@@ -317,10 +305,7 @@ impl Registry {
                 name
             )))),
         };
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => Err(Self::reported(error)),
-        }
+        result.er_split()
     }
 }
 
@@ -404,9 +389,7 @@ where
         let output = handlers
             .run(E::NAME, Box::new(input))
             .await
-            .er_with(|error| {
-                WorkerError::new(WorkerCause::UnknownOperation(error.operation.clone()))
-            })?;
+            .er(|| WorkerError::new(WorkerCause::UnknownOperation(E::NAME.into())))?;
         let output = output
             .downcast::<E::Output>()
             .ok()
@@ -530,7 +513,7 @@ macro_rules! __aktor_register {
 
             #[cfg(target_family = "wasm")]
             #[allow(unsafe_code)]
-            // Pull registrations from dependency archives into the Wasm module.
+            // Without this export the linker can leave registrations from dependency archives out of the Wasm module.
             #[unsafe(export_name = ::core::concat!(
                 "__aktor_register_", ::core::module_path!(), "@", ::core::env!("CARGO_PKG_VERSION"),
                 ":", ::core::file!(), ":", ::core::line!(), ":", ::core::column!(), ":", ::core::stringify!($function)

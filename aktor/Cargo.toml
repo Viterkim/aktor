@@ -20,7 +20,7 @@ doctest = false
 [features]
 default = ["macros", "testing"]
 macros = ["dep:aktor-macros"]
-std = ["dep:parking_lot"]
+std = ["dep:parking_lot", "dep:crossbeam-utils"]
 testing = []
 tokio = [
     "std", "dep:tokio", "dep:futures-util", "dep:rustix",
@@ -35,7 +35,10 @@ browser_local = [
     "dep:getrandom", "std", "local", "dep:tokio", "dep:futures-util", "dep:rustix",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:gloo-timers",
 ]
-wasm_threads = ["browser_local", "dep:js-sys"]
+wasm_threads = [
+    "browser_local", "dep:js-sys", "dep:web-sys",
+    "web-sys/AudioContext", "web-sys/AudioDestinationNode", "web-sys/AudioWorkletNode",
+]
 remote = ["transport"]
 transport = ["std", "dep:tokio", "dep:aktor-macros", "dep:inventory"]
 wasm_browser_workers = [
@@ -49,6 +52,7 @@ aktor-macros = { workspace = true, optional = true }
 er.workspace = true
 pin-project-lite.workspace = true
 parking_lot = { workspace = true, optional = true }
+crossbeam-utils = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 bevy-tasks = { workspace = true, optional = true }
@@ -57,6 +61,7 @@ embassy-time = { workspace = true, optional = true }
 embassy-sync = { workspace = true, optional = true }
 portable-atomic = { workspace = true, features = ["fallback"] }
 portable-atomic-util.workspace = true
+critical-section.workspace = true
 bytemuck.workspace = true
 inventory = { workspace = true, optional = true }
 

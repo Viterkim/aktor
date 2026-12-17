@@ -698,7 +698,6 @@ export async function afterReload() {
 
     assert.deepEqual(dropped, [true, { Ok: null }, { Ok: 'last owner write' }]);
 
-    // Group checks above exercise owner loss without panicking in the frontend.
     await stopClient();
 
     assert.equal(

@@ -470,10 +470,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
 
     if !matches!(
         failed.0,
-        aktor::AktorStartError::Initializer {
-            error: AktorBranch::Second(CounterErr::SetupErr { count: 0 }),
-            ..
-        }
+        aktor::AktorStartError::Application(AktorBranch::Second(CounterErr::SetupErr { count: 0 }))
     ) {
         er_bail!("the second worker's startup error was lost");
     }

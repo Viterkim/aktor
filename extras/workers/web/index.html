@@ -11,7 +11,7 @@
         await Promise.all([init(), initShared()]);
 
         const workers = await Workers.open();
-        const shared = await Shared.open(new URL('./shared/aktor_workers.js', location.href).href);
+        const shared = await Shared.open();
 
         window.round = (name, input, calls) => name === 'Shared Wasm thread'
             ? shared.run(input, calls)

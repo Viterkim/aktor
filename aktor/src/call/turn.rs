@@ -16,11 +16,13 @@ pub enum ReplyStatus {
 #[derive(Default)]
 pub struct DeadCall {
     wake: Option<Arc<Waker>>,
-    #[cfg(aktor_shared_group)]
+    #[cfg(aktor_dedicated)]
+    closing: Option<crate::group::CallWait>,
+    #[cfg(aktor_browser)]
     closing: Closing,
 }
 
-#[cfg(aktor_shared_group)]
+#[cfg(aktor_browser)]
 #[derive(Default)]
 enum Closing {
     #[default]
@@ -94,7 +96,7 @@ impl DeadCall {
         self.pending(cx)
     }
 
-    #[cfg(aktor_shared_group)]
+    #[cfg(aktor_dedicated)]
     pub fn waiting_in_group<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -107,7 +109,12 @@ impl DeadCall {
         Poll::Pending
     }
 
-    #[cfg(aktor_shared_group)]
+    #[cfg(aktor_dedicated)]
+    pub fn runner_closed(&mut self, cx: &mut Context<'_>, group: &crate::AktorKillSwitch) -> bool {
+        group.runner_closed(&mut self.closing, cx.waker())
+    }
+
+    #[cfg(aktor_browser)]
     pub fn runner_closed(&mut self, cx: &mut Context<'_>, group: &crate::AktorKillSwitch) -> bool {
         if let Closing::Unchecked = self.closing {
             self.closing = Closing::Waiting(Box::pin(group.completion()));

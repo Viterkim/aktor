@@ -536,12 +536,7 @@ async fn failed_dependency_never_starts_writer() -> ErTest {
     let (reason, report) =
         er_assert_err!(tokio::time::timeout(Duration::from_secs(2), setup).await?);
     assert!(
-        matches!(
-            reason,
-            AktorStartError::Initializer {
-                error: AktorBranch::First(7)
-            }
-        ),
+        matches!(reason, AktorStartError::Application(AktorBranch::First(7))),
         "{report}"
     );
     assert!(!writer_ran.load(Ordering::Acquire));

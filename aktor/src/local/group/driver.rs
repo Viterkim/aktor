@@ -67,7 +67,7 @@ impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
 }
 
 pub fn finish_without_driver<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
-    // The executor may still hold its queue borrowed. A waiter drives a pending callback.
+    // The executor's queue may still be borrowed. If on_close is pending, whoever waits for the report polls it again.
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     if poll_final_hook(control, &mut cx).is_ready() {
         control.publish();

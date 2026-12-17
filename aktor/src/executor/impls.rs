@@ -16,10 +16,7 @@ use std::{
 };
 
 #[derive(Er)]
-pub enum DriverError {
-    Runtime,
-    Disabled,
-}
+pub struct DriverError;
 
 impl Driver {
     #[cfg(aktor_dedicated)]
@@ -32,7 +29,7 @@ impl Driver {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .er(DriverError::runtime)?;
+                    .er(())?;
                 Ok(Self::Tokio(runtime))
             }
         }
@@ -123,10 +120,11 @@ impl Spawner {
                 let (done, joined) = tokio::sync::oneshot::channel();
 
                 // The owner signals before thread local destructors run, so join can still block.
-                std::thread::Builder::new()
-                    .name("aktor thread reaper".into())
-                    .spawn(move || drop(done.send(thread.join())))
-                    .er(crate::listener::DedicatedJoinError::reaper)?;
+                crate::impls::spawn_thread(
+                    "aktor thread reaper",
+                    Box::new(move || drop(done.send(thread.join()))),
+                )
+                .er(crate::listener::DedicatedJoinError::reaper)?;
 
                 joined
                     .await

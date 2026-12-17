@@ -1,7 +1,35 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Aktor shared memory</title>
+<button id="play">Check audio and canvas</button>
+<output id="result"></output>
 <script>
-    window.threadProgram = new URL('./pkg/aktor_thread_proof.js', location.href).href;
+    window.threadProgram = new URL('./pkg/aktor_thread_proof.js?build=123', location.href).href;
     window.waitForPageReady = async () => true;
+
+    window.checkAudio = async () => {
+        const context = new AudioContext({ sampleRate: 48000 });
+        try {
+            await context.resume();
+            const app = await import(threadProgram);
+            await app.default();
+            return await app.audio(context);
+        } finally {
+            if (context.state !== 'closed') await context.close();
+        }
+    };
+
+    const play = document.getElementById('play');
+    const result = document.getElementById('result');
+    play.onclick = async () => {
+        play.disabled = true;
+        result.value = 'Playing a tone while the page blocks for a second…';
+        try {
+            result.value = await checkAudio();
+        } catch (error) {
+            result.value = String(error);
+        } finally {
+            play.disabled = false;
+        }
+    };
 </script>

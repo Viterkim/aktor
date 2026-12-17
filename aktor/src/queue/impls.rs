@@ -1,5 +1,5 @@
-use super::lock::{Mutex, lock};
 use super::*;
+use crate::lock::lock;
 use crate::message::{AktorStateError, AktorStateResult};
 use crate::owner_tasks::External;
 use crate::panic::Failure;
@@ -309,13 +309,13 @@ impl Admission {
         if let Some(callbacks) = callbacks {
             let admission = self.clone();
             let running = callbacks.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name("aktor stop callbacks".into())
-                .spawn(move || {
+            if let Err(error) = crate::impls::spawn_thread(
+                "aktor stop callbacks",
+                Box::new(move || {
                     admission.run_callbacks();
                     drop(running);
-                })
-            {
+                }),
+            ) {
                 drop(callbacks.try_send(error));
             }
         }
@@ -433,7 +433,7 @@ mod tests {
         .await;
         drop(receiver);
 
-        let mut state = 0;
+        let mut state: Box<dyn core::any::Any> = Box::new(0_usize);
         let mut hooks = CallHooks::NONE;
 
         for _ in 0..2 {
@@ -445,7 +445,7 @@ mod tests {
                 .await;
         }
 
-        assert_eq!(state, 2);
+        assert_eq!(state.downcast_ref::<usize>(), Some(&2));
 
         Ok(())
     }

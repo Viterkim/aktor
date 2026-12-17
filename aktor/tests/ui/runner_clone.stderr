@@ -1,0 +1,2 @@
+error[E0277]
+: Clone` is not satisfied

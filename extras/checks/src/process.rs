@@ -48,7 +48,7 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // Kill descendants even if their parent already returned successfully.
+        // The parent can exit successfully and still leave children running.
         if let Err(error) = self.child.start_kill()
             && error.kind() != io::ErrorKind::NotFound
         {

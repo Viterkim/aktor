@@ -24,7 +24,7 @@ fn wake_with<M>(caller: Option<Waker>, message: M) -> M {
 
 impl<M> Queue<M> {
     // Taking the last message leaves a waker for the next receive. If a sender
-    // clears prepared first, the owner must check the queue. Otherwise wake it.
+    // clears prepared first, the owner must check the queue. Otherwise the sender has to wake it.
     fn take_prepared(&self) -> bool {
         self.prepared.load(Ordering::Acquire) && self.prepared.swap(false, Ordering::AcqRel)
     }
@@ -114,20 +114,33 @@ impl<M> Waiting<M> {
         self.sender.admission.is_closed()
     }
 
-    pub fn poll(&mut self, cx: &Context<'_>) -> Poll<bool> {
-        let wake = cx.waker().clone();
+    pub fn poll(&mut self, cx: &Context<'_>, first: bool) -> Poll<bool> {
+        let mut wake = first.then(|| cx.waker().clone());
         let queue = &self.sender.sender.0;
-        let mut entries = lock(&queue.entries);
-        if !entries.receiving || queue.admission.is_closed() {
-            return Poll::Ready(false);
-        }
+        let mut entries = loop {
+            let mut entries = lock(&queue.entries);
+            if !entries.receiving || queue.admission.is_closed() {
+                return Poll::Ready(false);
+            }
 
-        if let Some(waiting) = entries.callers.get_mut(&self.ticket) {
-            let previous = waiting.replace(wake);
+            let Some(waiting) = entries.callers.get_mut(&self.ticket) else {
+                break entries;
+            };
+            if let Some(wake) = wake {
+                let previous = waiting.replace(wake);
+                drop(entries);
+                drop(previous);
+                return Poll::Pending;
+            }
+            if let Some(old) = waiting
+                && waker::same(old, cx.waker())
+            {
+                return Poll::Pending;
+            }
             drop(entries);
-            drop(previous);
-            return Poll::Pending;
-        }
+
+            wake = Some(cx.waker().clone());
+        };
 
         let message = self.message.take().unwrap_or_else(|| consumed());
         entries.messages.push_back((message, Slot::Call));
@@ -175,7 +188,7 @@ impl<M> Drop for Waiting<M> {
 }
 
 impl<M> Sender<M> {
-    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<bool, Box<Waiting<M>>> {
+    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<bool, Waiting<M>> {
         let queue = &sender.sender.0;
         let mut entries = lock(&queue.entries);
         if !entries.receiving || queue.admission.is_closed() {
@@ -191,11 +204,11 @@ impl<M> Sender<M> {
             entries.callers.insert(ticket, None);
             drop(entries);
 
-            return Err(Box::new(Waiting {
+            return Err(Waiting {
                 sender,
                 ticket,
                 message: Some(message),
-            }));
+            });
         }
 
         entries.places -= 1;
@@ -301,9 +314,9 @@ impl<M> Receiver<M> {
         .await
     }
 
-    pub async fn next<S>(&mut self) -> Received<M>
+    pub async fn next(&mut self) -> Received<M>
     where
-        M: crate::serve::Mail<S>,
+        M: crate::serve::Mail,
     {
         #[cfg(feature = "tokio")]
         tokio::task::coop::consume_budget().await;

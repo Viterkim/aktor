@@ -18,7 +18,7 @@ impl<T, I, R, L> AktorCall<T, I, R, L> {
         }
     }
 
-    // Naming Sender and Results as generics makes unmarked functions show Factory's error message.
+    // With Sender and Results as generics you get Factory's error message if you forgot #[aktor(latest)].
     pub fn latest<Sender, Results>(self) -> (Sender, Results)
     where
         L: Factory<T, I, Sender = Sender, Results = Results>,

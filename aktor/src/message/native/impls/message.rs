@@ -7,8 +7,8 @@ use super::super::*;
     ),
     feature = "bevy"
 ))]
-impl<S> crate::serve::Mail<S> for Message<S> {
-    type State = S;
+impl crate::serve::Mail for Message {
+    type State = Box<dyn Any>;
 
     fn operation(&self) -> crate::operation::AktorOperation {
         self.operation
@@ -16,21 +16,23 @@ impl<S> crate::serve::Mail<S> for Message<S> {
 
     async fn run<'a>(
         &'a mut self,
-        state: &'a mut S,
-        hooks: &'a mut crate::operation::hooks::CallHooks<S>,
+        state: &'a mut Self::State,
+        hooks: &'a mut crate::operation::hooks::CallHooks<dyn Any>,
     ) {
-        self.job.run(state, hooks, self.operation, self.reply).await;
+        self.job
+            .run(&mut **state, hooks, self.operation, self.reply)
+            .await;
         self.finished = true;
     }
 }
 
-impl<S> Drop for Message<S> {
+impl Drop for Message {
     fn drop(&mut self) {
         if self.finished {
             return;
         }
 
-        // Waking the caller while already unwinding would double panic and abort.
+        // If the caller's waker panics while we're already unwinding, the process aborts.
         if !std::thread::panicking() {
             self.job.close(self.reply);
         } else if let Err(secondary) =

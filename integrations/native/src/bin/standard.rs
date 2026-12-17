@@ -42,7 +42,7 @@ fn check() -> Result<(), Report> {
         let failed = attempt.await;
 
         match failed {
-            Err((AktorStartError::Initializer { error: () }, text)) => {
+            Err((AktorStartError::Application(()), text)) => {
                 assert!(text.contains("storage refused"));
             }
             _ => return Err("typed startup lost its data".into()),

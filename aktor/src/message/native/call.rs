@@ -12,7 +12,7 @@ where
     I: Send + 'static,
     O: Send + 'static,
 {
-    let packet = Packet::new(function, input);
+    let packet = Packet::<S, F, I, O>::new(function, input);
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     let packet = {
         let mut packet = packet;
@@ -39,13 +39,13 @@ where
 pub(crate) fn detached<S: 'static, F>(
     operation: crate::operation::AktorOperation,
     function: F,
-) -> Message<S>
+) -> Message
 where
     F: for<'s> core::ops::AsyncFnOnce(&'s mut S, ()) + Send + 'static,
 {
     Message {
         operation,
-        job: Arc::new(Packet::new(function, ())),
+        job: Arc::new(Packet::<S, F, (), ()>::new(function, ())),
         finished: false,
         reply: false,
     }

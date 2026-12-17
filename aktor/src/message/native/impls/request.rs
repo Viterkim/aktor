@@ -23,7 +23,7 @@ impl<S: 'static, O> AktorRequest<S, O> {
     /// Panics if you've already polled the request.
     pub fn push(mut self) -> AktorReply<O> {
         if let Err(mut refused) = self.prepare(true).push() {
-            // Nothing ran. Don't let dropping the message report a discarded call.
+            // Dropping the message with reply set would report a discarded call even though we never queued it.
             refused.reply = false;
             self.reply.answer = None;
         }
@@ -31,7 +31,7 @@ impl<S: 'static, O> AktorRequest<S, O> {
         self.reply
     }
 
-    fn prepare(&mut self, reply: bool) -> Submission<Message<S>> {
+    fn prepare(&mut self, reply: bool) -> Submission<Message> {
         let RequestState::Fresh {
             sender,
             operation,

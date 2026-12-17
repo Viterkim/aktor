@@ -1,23 +1,16 @@
 use super::*;
-use crate::AktorFailureInput;
 use crate::setup::arguments::LocalStart;
 use crate::{
-    AktorGroup, AktorGroupError, AktorStuck, OwnerExit, OwnerOutcome, cross_core,
+    AktorFailureInput, AktorGroup, AktorGroupError, AktorStuck, AktorThreadBody, OwnerExit,
+    OwnerOutcome, cross_core,
     local::hooks::CallHooks,
-    threads::{self, Thread},
+    threads::{self, BrowserThreadErr},
 };
 use alloc::rc::Rc;
 use core::cell::RefCell;
 use kind::BrowserThread;
 use tokio::sync::oneshot;
-use wasm_bindgen::{JsValue, closure::Closure};
 
-#[derive(Er)]
-enum BrowserThreadErr {
-    Open(crate::js::JsData),
-    Exited(crate::js::JsData),
-    Destroy(crate::js::JsData),
-}
 impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Member
     for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, SM), Before, After>
 where
@@ -63,7 +56,7 @@ where
         let setup = pair_start!(self, inputs, context, local_call, EM, SM);
 
         let name = setup.name;
-        let stuck = setup.kind.stuck;
+        let BrowserThread(stuck) = setup.kind;
         let kind = AktorExecution::BrowserThread;
         let owner_kill = context.group.killswitch();
         let (handle, open_owner) =
@@ -82,108 +75,104 @@ where
         let owner_completion = handle.completion();
 
         let mailbox = handle.clone();
-        let job = threads::insert(Box::new(move || {
-            Box::pin(async move {
-                if accepted.await.is_err() {
-                    return Ok(());
-                }
+        let body = AktorThreadBody::EventLoop(async move |_, _| {
+            if accepted.await.is_err() {
+                return Ok(());
+            }
 
-                let _mailbox = mailbox;
-                let mut owner = open_owner();
-                owner.manage_thread(label.clone(), owner_kill.clone());
-                owner.hooks = CallHooks {
-                    before_each: before_each.map(|hook| {
-                        hook as Box<dyn FnMut(&mut S, crate::operation::AktorOperation)>
-                    }),
-                    after_each: after_each.map(|hook| {
-                        hook as Box<dyn FnMut(&mut S, crate::operation::AktorOperation)>
-                    }),
-                    intervals: Vec::new(),
-                };
-                for interval in intervals {
-                    owner.add_interval(
-                        interval.every,
-                        interval.run as Box<dyn AktorIntervalLogic<S>>,
-                    );
-                }
+            let _mailbox = mailbox;
+            let mut owner = open_owner();
+            owner.manage_thread(label.clone(), owner_kill.clone());
+            owner.hooks = CallHooks {
+                before_each: before_each
+                    .map(|hook| hook as Box<dyn FnMut(&mut S, crate::operation::AktorOperation)>),
+                after_each: after_each
+                    .map(|hook| hook as Box<dyn FnMut(&mut S, crate::operation::AktorOperation)>),
+                intervals: Vec::new(),
+            };
+            for interval in intervals {
+                owner.add_interval(
+                    interval.every,
+                    interval.run as Box<dyn AktorIntervalLogic<S>>,
+                );
+            }
 
-                let mut setup_failed = false;
-                let result = owner
-                    .run_prepared(
-                        || async {
-                            let error = match start().await {
-                                Ok(state) => {
-                                    if owner_kill.is_startup_aborted() {
-                                        let failure = er_new!(
-                                            LaunchError::new(AktorStartReason::Stopping),
-                                            AktorGroupError::Stopping
-                                        );
-                                        let _ = failed_start.send(failure);
-                                    }
-                                    return Ok(state);
+            let mut setup_failed = false;
+            let result = owner
+                .run_prepared(
+                    || async {
+                        let error = match start().await {
+                            Ok(state) => {
+                                if owner_kill.is_startup_aborted() {
+                                    let failure = er_new!(
+                                        LaunchError::new(AktorStartReason::Stopping),
+                                        AktorGroupError::Stopping
+                                    );
+                                    let _ = failed_start.send(failure);
                                 }
-                                Err(error) => error,
-                            };
+                                return Ok(state);
+                            }
+                            Err(error) => error,
+                        };
 
-                            let mut failure = LaunchError::init(error);
-                            let message = failure.er_snapshot();
-                            let mut unsent = None;
-                            setup_failed = true;
+                        let mut failure = LaunchError::init(error);
+                        let message = failure.er_snapshot();
+                        let mut unsent = None;
+                        setup_failed = true;
 
-                            let primary = owner_kill.startup_error_with(
-                                label.clone(),
-                                kind,
-                                message.clone(),
-                                |id| {
-                                    failure.top.failure_id = Some(id);
-                                    unsent = failed_start.send(failure).err();
-                                },
-                            );
+                        let primary = owner_kill.startup_error_with(
+                            label.clone(),
+                            kind,
+                            message.clone(),
+                            |id| {
+                                failure.top.failure_id = Some(id);
+                                unsent = failed_start.send(failure).err();
+                            },
+                        );
 
-                            drop(unsent);
-                            Err(cross_core::RunErr::new(primary).er_save("startup", message))
-                        },
-                        |state| async {
-                            let until = owner_kill.local_cleanup_turn().await?;
-                            let result = crate::group::shutdown::end_within(until, stuck, async {
-                                end.run(state).await
-                            })
-                            .await?;
-                            Some(match result {
-                                Ok(()) => Ok(()),
-                                Err(failure) => {
-                                    let error = crate::AktorCleanupError
-                                        .er_save("cleanup", failure.report)
-                                        .er_share();
-                                    let primary =
-                                        owner_kill.fail(AktorFailureInput::from_tree(er_new!(
-                                            crate::AktorFailureSource::Actor {
-                                                name: label.clone(),
-                                                id: (),
-                                                kind,
-                                                phase: crate::AktorPhase::End,
-                                            },
-                                            error.clone()
-                                        )));
-                                    Err(er_new!(cross_core::RunErr::new(primary), error))
-                                }
-                            })
-                        },
-                    )
-                    .await;
+                        drop(unsent);
+                        Err(cross_core::RunErr::new(primary).er_save("startup", message))
+                    },
+                    |state| async {
+                        let until = owner_kill.local_cleanup_turn().await?;
+                        let result = crate::group::shutdown::end_within(until, stuck, async {
+                            end.run(state).await
+                        })
+                        .await?;
+                        Some(match result {
+                            Ok(()) => Ok(()),
+                            Err(failure) => {
+                                let error = crate::AktorCleanupError
+                                    .er_save("cleanup", failure.report)
+                                    .er_share();
+                                let primary =
+                                    owner_kill.fail(AktorFailureInput::from_tree(er_new!(
+                                        crate::AktorFailureSource::Actor {
+                                            name: label.clone(),
+                                            id: (),
+                                            kind,
+                                            phase: crate::AktorPhase::End,
+                                        },
+                                        error.clone()
+                                    )));
+                                Err(er_new!(cross_core::RunErr::new(primary), error))
+                            }
+                        })
+                    },
+                )
+                .await;
 
-                if setup_failed || owner_completion.cleanup_failed() || owner_completion.ran_out() {
-                    Ok(())
-                } else {
-                    match result {
-                        Ok(()) => Ok(()),
-                        Err((_, error)) => Err(er_new!(cross_core::OwnerError::Completion, error)),
-                    }
+            if setup_failed || owner_completion.cleanup_failed() || owner_completion.ran_out() {
+                Ok(())
+            } else {
+                match result {
+                    Ok(()) => Ok(()),
+                    Err((_, error)) => Err(er_new!(cross_core::OwnerError::Completion, error)),
                 }
-            })
-        }));
+            }
+        });
 
-        watch_thread(context.group, name, setup.kind, handle, job, begin, init)
+        watch_thread(context.group, name, stuck, handle, body, begin, init)
     }
 }
 
@@ -193,9 +182,9 @@ type ThreadLaunch<S, E> =
 fn watch_thread<S: 'static, E: 'static>(
     mut group: AktorGroup,
     name: String,
-    BrowserThread { program, stuck }: BrowserThread,
+    stuck: AktorStuck,
     handle: cross_core::AktorCrossCore<S>,
-    job: u32,
+    body: AktorThreadBody<cross_core::OwnerError>,
     begin: oneshot::Sender<()>,
     mut init: oneshot::Receiver<StartFailure<E>>,
 ) -> ThreadLaunch<S, E> {
@@ -232,24 +221,27 @@ fn watch_thread<S: 'static, E: 'static>(
         );
     });
 
-    let seen = record.clone();
-    let phase = control.clone();
-    let on_error = Closure::<dyn FnMut(JsValue)>::new(move |error| {
-        let error = BrowserThreadErr::exited(crate::js::JsData::from(error)).er_share();
-        seen(error, phase.completion().interrupted_phase());
-    });
-
-    let thread = match Thread::start(&program, job, &on_error) {
-        Ok(thread) => Rc::new(thread),
+    let (thread, monitor) = match threads::launch(&name, (), body) {
+        Ok((thread, monitor)) => (Rc::new(thread), monitor),
         Err(error) => {
-            threads::remove(job);
-            let error = er_new!(
-                AktorStartReason::WorkerHandshake,
-                BrowserThreadErr::open(crate::js::JsData::from(error))
-            );
+            let error = er_new!(AktorStartReason::WorkerHandshake, error);
             return Err(validation_error(&group, &name, kind, error));
         }
     };
+
+    let seen = record.clone();
+    let phase = control.clone();
+    let on_error = thread.on_error(move |error, destruction| {
+        if destruction {
+            seen(
+                BrowserThreadErr::destroy(error).er_share(),
+                crate::AktorPhase::Drop,
+            );
+        } else {
+            let error = BrowserThreadErr::exited(error).er_share();
+            seen(error, phase.completion().interrupted_phase());
+        }
+    });
 
     let shutdown = control.clone();
     let killing = match stuck {
@@ -259,22 +251,34 @@ fn watch_thread<S: 'static, E: 'static>(
     let cancelling_calls = control.clone();
     let ended = control;
     let (finished, result) = oneshot::channel::<(bool, bool)>();
-    let monitor = thread.clone();
+    let owner = thread.clone();
 
     let cancel = thread.clone();
     let bootstrap = thread.clone();
+    let parent = thread.clone();
+    let cleanup = handle.completion();
 
     let registered = group.register_owner(
         crate::group::shutdown::OwnerRegistration {
             name: name.clone(),
             kind,
             stuck,
+            release_parent: Some(Box::new(move || {
+                if !cleanup.cleanup_completed() {
+                    return Vec::new();
+                }
+
+                let children = parent.children();
+                if !children.is_empty() {
+                    // The worker stays open for its children, but the actor's end is complete.
+                    cleanup.succeed();
+                }
+
+                children
+            })),
         },
         Box::new(move || {
-            if threads::cancel(job) {
-                bootstrap.cancel();
-            }
-
+            bootstrap.cancel_start();
             shutdown.shutdown();
         }),
         Box::new(move |last_cut| {
@@ -284,8 +288,7 @@ fn watch_thread<S: 'static, E: 'static>(
         }),
         killing.then(|| {
             Box::new(move || {
-                threads::cancel(job);
-                cancel.cancel();
+                cancel.abort();
                 false
             }) as Box<dyn FnOnce() -> bool>
         }),
@@ -293,32 +296,30 @@ fn watch_thread<S: 'static, E: 'static>(
     );
 
     wasm_bindgen_futures::spawn_local(async move {
-        let outcome = monitor.wait().await;
-        drop(on_error);
-        let never_entered = threads::remove(job);
-
-        let exited = outcome.err();
-        let destroyed = monitor.destruction_error();
-        let clean = exited.is_none() && destroyed.is_none();
-
-        if let Some(error) = exited {
-            let error = BrowserThreadErr::exited(crate::js::JsData::from(error)).er_share();
-            record(error, ended.completion().interrupted_phase());
-        }
-        if let Some(error) = destroyed {
-            let error = BrowserThreadErr::destroy(crate::js::JsData::from(error)).er_share();
-            record(error, crate::AktorPhase::Drop);
-        }
-        if clean {
+        let outcome = monitor.outcome().await;
+        if outcome.failure.is_none() && outcome.exited.is_ok() && outcome.destroyed.is_ok() {
             ended.completion().succeed();
         }
 
-        let _ = finished.send((monitor.retirement_received(), never_entered));
+        let phase = ended.completion().interrupted_phase();
+        if let Some((error, report)) = outcome.failure {
+            let error = BrowserThreadErr::returned(error).er_save("thread", report);
+            record(error.er_share(), phase.clone());
+        }
+        if let Err(error) = outcome.exited {
+            record(error.er_share(), phase);
+        }
+        if let Err(error) = outcome.destroyed {
+            record(error.er_share(), crate::AktorPhase::Drop);
+        }
+
+        monitor.retire().await;
+        drop(on_error);
+        let _ = finished.send((owner.retirement_received(), outcome.never_entered));
     });
 
     if let Err(error) = registered {
-        threads::cancel(job);
-        thread.cancel();
+        thread.abort();
         return Err(er_new!(LaunchError::new(error.top.start_reason()), error));
     }
     if begin.send(()).is_err() {
@@ -334,9 +335,10 @@ fn watch_thread<S: 'static, E: 'static>(
     let watch_kill = kill.clone();
     wasm_bindgen_futures::spawn_local(async move {
         let stopping = core::pin::pin!(watch_kill.wait_stopping());
-        let ended = core::pin::pin!(thread.wait());
+        let ended = core::pin::pin!(thread.wait_until_closed());
 
         tokio::select! {
+            () = thread.stopped() => watch_kill.stop_with(crate::StopCause::Requested),
             () = stopping => {},
             _ = ended => {},
         }
@@ -390,12 +392,7 @@ async fn retired(
     result: oneshot::Receiver<(bool, bool)>,
 ) -> OwnerOutcome {
     let (received, never_entered) = match result.await {
-        Ok(outcome) => {
-            if !outcome.0 {
-                observer.retirement_publisher_lost();
-            }
-            outcome
-        }
+        Ok(outcome) => outcome,
         Err(error) => {
             observer.fail(AktorFailureInput::from_tree(er_new!(
                 crate::AktorFailureSource::GroupDriver,
@@ -404,13 +401,20 @@ async fn retired(
             (false, false)
         }
     };
-    let cleaned = completion.cleanup_completed();
+
+    let retirement = if never_entered {
+        OwnerExit::Released
+    } else if !received {
+        observer.retirement_publisher_lost();
+        OwnerExit::StillRunning
+    } else if completion.cleanup_completed() {
+        OwnerExit::Released
+    } else {
+        OwnerExit::Terminated
+    };
+
     OwnerOutcome {
-        retirement: match (received, cleaned || never_entered) {
-            (true, true) => OwnerExit::Released,
-            (true, false) => OwnerExit::Terminated,
-            (false, _) => OwnerExit::StillRunning,
-        },
+        retirement,
         init: if never_entered {
             crate::InitState::NeverEntered
         } else {

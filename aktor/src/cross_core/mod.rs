@@ -20,12 +20,8 @@ pub(crate) use impls::closed_channel;
 pub use latest::{AktorCrossCoreLatestResults, AktorCrossCoreLatestSender};
 pub use request::{RequestCast, RequestSend};
 
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
-use crate::threads::lock::Mutex;
+#[cfg(aktor_browser_threads)]
+use crate::lock::Mutex;
 use crate::{
     local::{Calls, hooks::CallHooks},
     message::LocalFuture,
@@ -33,28 +29,16 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, string::String, vec::Vec};
 use core::{cell::RefCell, marker::PhantomData, task::Waker};
-#[cfg(not(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-)))]
+#[cfg(not(aktor_browser_threads))]
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use er::*;
 use event::{Event, Listener};
 use portable_atomic::{AtomicBool, Ordering};
 use portable_atomic_util::{Arc, Weak};
 
-#[cfg(not(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-)))]
-type Lock<T> = Mutex<CriticalSectionRawMutex, RefCell<T>>;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
+#[cfg(not(aktor_browser_threads))]
+pub(crate) type Lock<T> = Mutex<CriticalSectionRawMutex, RefCell<T>>;
+#[cfg(aktor_browser_threads)]
 type Lock<T> = Mutex<RefCell<T>>;
 
 pub struct AktorCrossCore<S, Role = (), Member = crate::ActorId> {

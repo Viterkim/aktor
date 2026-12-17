@@ -102,7 +102,7 @@ pub fn implementation(
         let marker = crate::names::binding(&mut names.reserved, "__aktor_result_type");
         let result = crate::names::binding(&mut names.reserved, "__aktor_result");
 
-        // Give the async block a return type before Rust sees the user's returns.
+        // The first return never runs. It's there so Rust can infer the return type inside the async block.
         quote!({
             use #aktor::operation::CallResult as _;
             let #marker = ::core::marker::PhantomData::<fn(_) -> #hint>;
@@ -121,7 +121,7 @@ pub fn implementation(
     let implementation = quote! {
         impl #operation::#name {
             #(#attributes)*
-            // Older clippy doesn't know the last one.
+            // The last lint doesn't exist in older versions of Clippy.
             #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
             #[doc(hidden)]
             pub #implementation #body

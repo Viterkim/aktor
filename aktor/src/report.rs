@@ -1,10 +1,7 @@
-use crate::AktorGroupError;
 #[cfg(any(aktor_shared_group, feature = "local"))]
-use crate::{AktorFailureSource, types::Recorded};
+use crate::{AktorFailureSource, AktorSetupError, types::Recorded};
 use alloc::string::String;
-
-#[cfg(any(aktor_shared_group, feature = "local"))]
-use crate::AktorSetupError;
+#[cfg(any(aktor_shared_group, feature = "local", feature = "transport"))]
 use er::*;
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -67,7 +64,7 @@ mod pushes {
         no_progress_for_at_least: Duration,
     }
 
-    // A small capacity only says who waits in line, it shouldn't make a slow actor count as stuck.
+    // A smaller capacity means callers wait sooner. It shouldn't make a slow actor count as stuck.
     pub fn piled_up(waiting: usize, capacity: usize) -> bool {
         waiting > capacity.max(64)
     }
@@ -185,16 +182,14 @@ pub fn failure_report(failure: &crate::AktorFailure) -> String {
     not(target_family = "wasm")
 ))]
 mod late {
-    use crate::AktorFailure;
+    use crate::{AktorFailure, lock::Mutex};
     use er::*;
-    use parking_lot::Mutex;
     use std::{
         io::{self, Write},
         sync::{
             atomic::{AtomicUsize, Ordering},
             mpsc::{self, Receiver, SyncSender, TrySendError},
         },
-        thread,
         time::Duration,
     };
 
@@ -206,9 +201,7 @@ mod late {
     pub fn report(failure: &AktorFailure) {
         send(&WRITER, &DROPPED, &UNSTARTED, &QUEUED, failure, || {
             let (sender, queue) = mpsc::sync_channel(64);
-            thread::Builder::new()
-                .name("aktor late reports".into())
-                .spawn(move || print(queue))?;
+            crate::impls::spawn_thread("aktor late reports", Box::new(move || print(queue)))?;
             Ok(sender)
         });
     }
@@ -250,7 +243,7 @@ mod late {
         }
 
         if let Some(sender) = writer.as_ref() {
-            // Counted before it's sent, the writer may print it before try_send returns.
+            // The writer can print this and decrement the count before try_send even returns.
             queued.fetch_add(1, Ordering::AcqRel);
             match sender.try_send(failure.clone()) {
                 Ok(()) => return,
@@ -413,6 +406,7 @@ pub fn report_after_callback(failure: &crate::AktorFailure) {
 }
 
 #[cfg(feature = "transport")]
+#[track_caller]
 pub fn codec_error(error: crate::data::DataError) -> ErTree<crate::data::DataError> {
     let (error, report) = error.into_parts();
     error.er_save("codec", (!report.is_empty()).then_some(report))
@@ -475,11 +469,12 @@ pub(crate) struct JobRefused {
     pub spawned_at: &'static core::panic::Location<'static>,
 }
 
-impl From<AktorGroupError> for (AktorGroupError, String) {
-    #[track_caller]
-    fn from(error: AktorGroupError) -> Self {
-        er_new!(error).er_split()
-    }
+#[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
+pub fn refused<E: 'static>(
+    error: crate::AktorJobError<E>,
+    spawned_at: &'static core::panic::Location<'static>,
+) -> (crate::AktorJobError<E>, String) {
+    er_new!(error, JobRefused { spawned_at }).er_split()
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -565,13 +560,4 @@ struct ActorNotReleased {
 struct ActorPastGrace {
     actor: String,
     kind: crate::AktorExecution,
-}
-
-impl<E: 'static> From<crate::AktorJobError<E>> for (crate::AktorJobError<E>, String) {
-    #[track_caller]
-    fn from(error: crate::AktorJobError<E>) -> Self {
-        let tree = er_new!(error);
-        let report = tree.er_report();
-        (tree.top, report)
-    }
 }

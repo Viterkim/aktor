@@ -43,8 +43,8 @@ pub struct ServerOptions<OnClientError: Fn(String)> {
     /// Time limit for handshakes, frames already started, reply writes and delivery confirmations.
     /// Quiet connections stay open.
     pub io_timeout: Duration,
-    /// Gets the report when something goes wrong with one client, like garbage, a wrong version or a
-    /// cast that couldn't run. The app's own report only has what goes wrong with the socket.
+    /// You'll see client errors here, like garbage, a wrong version or a cast that couldn't run.
+    /// Socket errors go in the app's report.
     pub on_client_error: OnClientError,
 }
 

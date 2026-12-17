@@ -25,6 +25,26 @@ release_dir=$(mktemp -d "${TMPDIR:-/tmp}/aktor-release.XXXXXX")
 git archive HEAD | tar -xf - -C "$release_dir"
 release_url="https://github.com/Viterkim/aktor/blob/$(git rev-parse HEAD)"
 
+# A moved or renamed file would otherwise ship as a dead link on crates.io.
+repo_url="https://github.com/Viterkim/aktor/blob/main/"
+missing=0
+while IFS= read -r doc; do
+    while IFS= read -r target; do
+        case "$target" in
+            "$repo_url"*) path="$release_dir/${target#"$repo_url"}" ;;
+            \#* | *:*) continue ;;
+            *) path="$(dirname -- "$release_dir/$doc")/$target" ;;
+        esac
+
+        path=${path%%[?#]*}
+        if [[ ! -e "$path" ]]; then
+            printf '%s: missing link %s\n' "$doc" "$target" >&2
+            missing=1
+        fi
+    done < <(grep -oE '\]\([^)]+\)' "$release_dir/$doc" | sed -E 's/^\]\((.*)\)$/\1/')
+done < <(cd -- "$release_dir" && find . -name '*.md' -not -path '*/target/*' -not -path '*/node_modules/*')
+[[ $missing == 0 ]]
+
 # The sibling Er checkout is only there while developing the two together.
 sed -i -E '/^er(-macros)? = \{ path = /d' \
     "$release_dir/Cargo.toml" "$release_dir/integrations/Cargo.toml"

@@ -3,9 +3,10 @@ use super::super::*;
 use crate::delivery::RemoteOutcome;
 use crate::waker;
 
-impl<F, I, O> Packet<F, I, O> {
+impl<S, F, I, O> Packet<S, F, I, O> {
     pub fn new(function: F, input: I) -> Self {
         Self {
+            state: PhantomData,
             #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
             admission: None,
             data: Mutex::new(Data {
@@ -73,7 +74,7 @@ impl<F, I, O> Packet<F, I, O> {
         }
     }
 }
-impl<F, I, O> Drop for Packet<F, I, O> {
+impl<S, F, I, O> Drop for Packet<S, F, I, O> {
     fn drop(&mut self) {
         let data = self.data.get_mut();
         if std::thread::panicking()
@@ -92,7 +93,7 @@ impl<F, I, O> Drop for Packet<F, I, O> {
         }
     }
 }
-impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
+impl<S, F: Send, I: Send, O: Send> Answer<O> for Packet<S, F, I, O> {
     fn try_take(&self) -> Option<Result<O, CallLoss>> {
         let mut data = self.data.lock();
 
@@ -125,7 +126,7 @@ impl<F: Send, I: Send, O: Send> Answer<O> for Packet<F, I, O> {
     }
 }
 
-impl<S, F, I, O> Job<S> for Packet<F, I, O>
+impl<S: 'static, F, I, O> Job for Packet<S, F, I, O>
 where
     F: for<'s> core::ops::AsyncFnOnce(&'s mut S, I) -> O + Send,
     I: Send,
@@ -133,12 +134,13 @@ where
 {
     fn run<'a>(
         &'a self,
-        state: &'a mut S,
-        hooks: &'a mut crate::operation::hooks::CallHooks<S>,
+        state: &'a mut dyn Any,
+        hooks: &'a mut crate::operation::hooks::CallHooks<dyn Any>,
         operation: crate::operation::AktorOperation,
         reply: bool,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
+            let state = state.downcast_mut::<S>().unwrap_or_else(|| consumed());
             let function = self.data.lock().function.take();
             if let Some((function, input)) = function {
                 let (function, (input, ())) = crate::panic::keep_during(function, || {

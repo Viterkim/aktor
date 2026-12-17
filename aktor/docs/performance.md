@@ -9,7 +9,7 @@ The native timings use one caller on a Core Ultra 9 285H running Linux (caller a
 When you already have the state, `step(&mut state, work).await` runs the call on it without allocating.
 
 ```text
-Handwritten function        0.4 ns     0 allocations
+Handwritten function        0.3 ns     0 allocations
 step                        2.6 ns     0 allocations
 ```
 
@@ -18,27 +18,28 @@ step                        2.6 ns     0 allocations
 Each measurement covers one call and reply on an empty counter.
 
 ```text
-Handwritten task            177 ns     1 allocation
-Handwritten local task      178 ns     1 allocation
-Aktor TokioLocal            203 ns     3 allocations
-Aktor TokioTask             223 ns     2 allocations
-Actify                      228 ns     4 allocations
-Kameo                       377 ns     5 allocations
+Handwritten local task      177 ns     1 allocation
+Handwritten task            179 ns     1 allocation
+Aktor TokioLocal            197 ns     3 allocations
+Aktor TokioTask             229 ns     2 allocations
+Actify                      230 ns     4 allocations
+Aktor TokioTask runner      280 ns     2 allocations
+Kameo                       385 ns     5 allocations
 ```
 
-Casting counter increments to a `TokioTask` took 111 ns each, with a queue of 100 that keeps filling up. A cast that finds room needs one allocation.
+Casting counter increments to a `TokioTask` took 113 ns each, with a queue of 100 that keeps filling up. One allocation per cast when there's room.
 
 ## Dedicated threads
 
 ```text
-Handwritten thread         1.64 µs
-Aktor TokioThread          1.79 µs
-Aktor StdThread            1.81 µs
+Handwritten thread         1.70 µs
+Aktor TokioThread          1.87 µs
+Aktor StdThread            1.90 µs
 ```
 
 ## Browser workers
 
-In Chromium 153, one caller sends owned Rust data to a worker and gets it back. The shared Wasm thread can hand back the very same `Vec` allocation. The other workers have their own heaps, so their times include moving the data between them.
+One round trip in Chromium 153. With shared Wasm memory you get the very same `Vec` allocation back. The other workers have their own heaps, so their times include moving the data between them.
 
 ### 1 MiB bytes
 
@@ -51,7 +52,7 @@ Leptos                    3.471 ms
 Yew                       3.484 ms
 ```
 
-Leptos transferable hands the buffer over without a copy, but the Rust bytes still get copied in and out of it on both sides.
+With Leptos transferable the buffer moves without a copy. You still copy the Rust bytes in and out of it on both sides.
 
 ### 10,485 records
 
@@ -67,11 +68,11 @@ Leptos                   23.747 ms
 
 ### 8 bytes
 
-7 µs on the shared Wasm thread, and somewhere from 13 to 28 µs for all the others. Which of them is fastest changes from run to run.
+7 µs on the shared Wasm thread, 13 to 28 µs for the others in varying order.
 
 ## AktorData
 
-Encode and decode are CPU time per value, sorted by the two together.
+Encode and decode are CPU time per value.
 
 ```text
 1,000 users          Bytes       Encode       Decode
@@ -111,7 +112,7 @@ Postcard            32,770      2.59 µs     3.64 µs
 Müsli               36,858     15.17 µs    24.97 µs
 ```
 
-Müsli also writes down which field is which, so old data still reads after you add an optional field.
+Müsli includes field numbers, so you can still read old data after adding a field with `#[musli(default)]`.
 
 ## aktor-remote
 

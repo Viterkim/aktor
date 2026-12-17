@@ -1,7 +1,7 @@
 use super::super::*;
 
 impl<S, Role> Handle<S, Role> {
-    pub(crate) fn new(inner: Arc<HandleInner<Message<S>>>) -> Self {
+    pub(crate) fn new(inner: Arc<HandleInner<Message>>) -> Self {
         Self {
             inner,
             role: PhantomData,

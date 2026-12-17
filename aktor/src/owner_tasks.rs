@@ -3,10 +3,9 @@ mod stopping;
 pub use stopping::{NativeStopGuard, NativeStopping};
 
 use crate::AktorFailureInput;
-use crate::queue::{
-    Admission, JobAdmission, JobFrom, JobPermit,
-    lock::{Mutex, lock},
-};
+use crate::lock::{Mutex, lock};
+use crate::queue::{Admission, JobAdmission, JobFrom, JobPermit};
+use crate::report::refused;
 use crate::turn::{Turn, poll_turn};
 use crate::types::output::JobFailed;
 use crate::waker;
@@ -41,7 +40,7 @@ pub type SendWork = Pin<Box<dyn Future<Output = ()>>>;
 
 std::thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
-    // ACTIVE stays set for the whole actor thread, so POLLING tells its polls apart from other Tokio tasks.
+    // We need POLLING because ACTIVE stays set on the whole actor thread, even during unrelated Tokio tasks.
     static POLLING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -663,7 +662,8 @@ impl Shared {
                     );
 
                     match (handover, running) {
-                        // Drop what save returned outside the report lock, and only keep the error if it made the report.
+                        // For `WithReport` we only save errors that made it into the report.
+                        // The return value of `save` has to drop outside the report lock.
                         #[cfg(aktor_dedicated)]
                         (Handover::WithReport, true) => {
                             drop(job.fail(&owner, failure, || save(Err(error))));
@@ -737,7 +737,8 @@ impl<T, E: 'static> Future for AktorOwnerTask<T, E> {
             }
             JobResult::Running | JobResult::Returned if self.is_finished() => {}
             JobResult::Running | JobResult::Returned | JobResult::Cutting if abandoned => {
-                return Poll::Ready(Err(AktorJobError::Unfinished.into()));
+                drop(result);
+                return Poll::Ready(Err(refused(AktorJobError::Unfinished, self.shared.caller)));
             }
             JobResult::Running
             | JobResult::Returned
@@ -748,12 +749,8 @@ impl<T, E: 'static> Future for AktorOwnerTask<T, E> {
         }
         drop(result);
 
-        Poll::Ready(
-            lock(&self.output)
-                .value
-                .take()
-                .ok_or_else(|| AktorJobError::Unfinished.into()),
-        )
+        let value = lock(&self.output).value.take();
+        Poll::Ready(value.ok_or_else(|| refused(AktorJobError::Unfinished, self.shared.caller)))
     }
 }
 

@@ -2,14 +2,15 @@ use super::closures::AktorEndCall;
 use super::*;
 use crate::setup::arguments::LocalStart;
 use crate::{
-    Aktor, message,
+    Aktor,
+    lock::Mutex,
+    message,
     operation::AktorOperation,
     operation::hooks::CallHooks,
     owner::{self, Launched, ThreadStarted},
     owner_tasks::JobOwner,
     serve::{self, Started},
 };
-use parking_lot::Mutex;
 use std::{ops::AsyncFnOnce, sync::Arc};
 use tokio::sync::oneshot;
 
@@ -139,7 +140,7 @@ where
 
 type ThreadLaunch<S, E> = Result<group::Launched<crate::AktorGroup, Aktor<S>, E>, StartFailure<E>>;
 
-fn launch_thread<S, Start, Kind, End, CM, E>(
+fn launch_thread<S, Start, Kind, End, CM: 'static, E>(
     stuck: crate::AktorStuck,
     setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<crate::AktorGroup>,
@@ -206,7 +207,7 @@ where
 fn thread_interval<S: 'static>(
     every: Duration,
     run: Box<dyn AktorIntervalLogic<S> + Send>,
-) -> serve::Interval<message::Message<S>> {
+) -> serve::Interval<message::Message> {
     let run = Arc::new(Mutex::new(Some(run)));
 
     serve::Interval {

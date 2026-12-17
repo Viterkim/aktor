@@ -476,14 +476,14 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                 }
             }
 
-            /// Sends the newest input to a `latest()` session.
+            /// You can clone this sender to share a `latest()` session.
             #factory_visibility struct Sender #declaration #sender_where {
                 inner: #latest_inner,
                 marker: ::core::marker::PhantomData<fn(#(#markers),*)>,
             }
-            // The bound sits on the method, its arguments give `&'a [T]` the implied `T: 'a`.
+            // On `send`, an argument like `&'a [T]` implies `T: 'a`. We'd lose that bound on the impl.
             impl #sender_impl self::Sender #sender_type #sender_where {
-                /// Store this session in the operation's named sender type.
+                /// You can store the returned sender in a struct using this function's `Sender` type.
                 pub fn stored(self) -> self::Sender<#(#arguments,)* <#latest_inner as #aktor::latest::InstallSender<#input_type>>::Stored>
                 where
                     #latest_inner: #aktor::latest::InstallSender<#input_type>,
@@ -491,7 +491,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     self::Sender { inner: #aktor::latest::InstallSender::install(self.inner), marker: ::core::marker::PhantomData }
                 }
 
-                /// Replace the input that's still waiting with this one.
+                /// Sending again replaces any pending input and drops any unread result.
                 pub fn send(&self, #(#bindings: #input_types),*)
                 where
                     #latest_inner: #aktor::latest::SendLatest<#input_type>,
@@ -510,7 +510,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                 }
             }
 
-            /// Keep only the newest input and read the results as they finish.
+            /// Open a session without sending an input. You only get results for the latest input.
             #[track_caller]
             pub #latest_signature {
                 let (#inner_name, #results_name) = #aktor::latest::TypedSession::session(

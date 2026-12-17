@@ -22,7 +22,7 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
     let mut remaining = (0..owners.borrow().len()).rev();
     let mut current: Option<(usize, LocalFuture<'static, ()>, bool)> = None;
 
-    // Stop dependants before closing admission on the actors they use.
+    // We close actors in reverse order because a later actor can still call the earlier ones from `end`.
     poll_fn(|cx| {
         changed.register(cx);
         poll_owners(&owners, cx, &kill.control);
@@ -62,7 +62,6 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
                         continue;
                     }
 
-                    // Release what the expired cleanup holds before the next actor runs its end.
                     let entry = owners.borrow_mut().remove(index);
                     drop_owner(&kill, entry);
                 }

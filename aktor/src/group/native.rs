@@ -6,7 +6,7 @@ use crate::OwnerExit;
 use er::*;
 
 struct Watchdog {
-    watched: parking_lot::Mutex<Watched>,
+    watched: Mutex<Watched>,
     wake: parking_lot::Condvar,
 }
 
@@ -24,7 +24,7 @@ struct Watch {
 }
 
 static WATCHDOG: Watchdog = Watchdog {
-    watched: parking_lot::Mutex::new(Watched {
+    watched: Mutex::new(Watched {
         groups: Vec::new(),
         poked: false,
         started: false,
@@ -32,7 +32,7 @@ static WATCHDOG: Watchdog = Watchdog {
     wake: parking_lot::Condvar::new(),
 };
 
-fn watched() -> parking_lot::MutexGuard<'static, Watched> {
+fn watched() -> crate::lock::MutexGuard<'static, Watched> {
     WATCHDOG.watched.lock()
 }
 
@@ -56,11 +56,7 @@ pub fn poke(kill: &AktorKillSwitch) {
 #[derive(Er)]
 struct StartWatchdogErr;
 fn start_watchdog() -> ErResult<(), StartWatchdogErr> {
-    std::thread::Builder::new()
-        .name("aktor watchdog".into())
-        .spawn(watch)
-        .map(drop)
-        .er(())
+    crate::impls::spawn_thread("aktor watchdog", Box::new(watch)).er(())
 }
 
 pub fn watchdog(kill: &AktorKillSwitch) {
@@ -110,12 +106,12 @@ pub fn watchdog(kill: &AktorKillSwitch) {
 
     let printing = print_report(move || report);
     // If the printer can't start, writing to stderr here could block the kill.
-    if let Ok(printed) = printing {
+    if let Ok(mut printed) = printing {
         let remaining = deadline.map_or(Duration::ZERO, |at| {
             at.saturating_duration_since(Instant::now())
         });
 
-        let _ = printed.recv_timeout(remaining.min(crate::report::reserve(kill.control.grace)));
+        let _ = printed.wait_for(remaining.min(crate::report::reserve(kill.control.grace)));
     }
     terminate();
 }
@@ -124,7 +120,7 @@ fn watch() {
     let mut watched = watched();
 
     loop {
-        // Drop watched before locking any group, since groups can poke the watchdog under their own lock.
+        // We can poke the watchdog with the group locked, so we'd risk deadlock if we held `watched` while locking a group.
         watched.poked = false;
         let mut groups = watched.groups.clone();
         drop(watched);
@@ -218,7 +214,6 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
 
     drop(state);
 
-    // Ignore spawn errors, writing to stderr here could block the kill.
     let _ = print_report(move || {
         let mut error: ErTree<_> = ShutdownDeadlineReached.into();
         if callback_running {
@@ -236,21 +231,22 @@ fn report(kill: &AktorKillSwitch) -> Option<Instant> {
 struct PrintReportErr;
 fn print_report<T: core::fmt::Display>(
     render: impl FnOnce() -> T + Send + 'static,
-) -> ErResult<std::sync::mpsc::Receiver<()>, PrintReportErr> {
-    let (done, printed) = std::sync::mpsc::channel();
+) -> ErResult<crate::AktorNewest<()>, PrintReportErr> {
+    let (mut done, printed) = crate::aktor_slot();
 
-    // Someone else can hold stderr. Printing here would keep the watchdog from the kill.
-    std::thread::Builder::new()
-        .name("aktor shutdown report".into())
-        .spawn(move || {
+    // If another thread is stuck holding stderr, printing here would block the watchdog too.
+    crate::impls::spawn_thread(
+        "aktor shutdown report",
+        Box::new(move || {
             use std::io::Write;
             let report = render();
             if writeln!(std::io::stderr(), "{report}").is_err() {
                 return;
             }
             let _ = done.send(());
-        })
-        .er(())?;
+        }),
+    )
+    .er(())?;
 
     Ok(printed)
 }
@@ -376,11 +372,7 @@ struct StartReaperErr;
 fn start_reaper(join: impl FnOnce() + Send + 'static) -> ErResult<(), StartReaperErr> {
     #[cfg(test)]
     crate::executor::check_spawn("aktor thread reaper").er(())?;
-    std::thread::Builder::new()
-        .name("aktor thread reaper".into())
-        .spawn(join)
-        .map(drop)
-        .er(())
+    crate::impls::spawn_thread("aktor thread reaper", Box::new(join)).er(())
 }
 
 impl Drop for ThreadLife {

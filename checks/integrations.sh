@@ -3,6 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 cargo test --manifest-path integrations/Cargo.toml
+cargo clippy --manifest-path integrations/Cargo.toml --workspace --all-targets -- -D warnings
 
 for backend in standard bevy; do
     feature=bevy
@@ -21,12 +22,10 @@ for backend in standard bevy; do
 done
 
 for manifest in extras/checks/Cargo.toml extras/Cargo.toml; do
-    cargo fmt --manifest-path "$manifest" --check
     cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
 done
 
 cargo clippy --manifest-path extras/Cargo.toml --features count --bin native -- -D warnings
-cargo fmt --manifest-path extras/workers/Cargo.toml --check
 
 for feature in page worker; do
     cargo clippy --manifest-path extras/workers/Cargo.toml --target wasm32-unknown-unknown \

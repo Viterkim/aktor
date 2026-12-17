@@ -12,7 +12,7 @@ cargo clippy -p aktor --no-default-features --features macros,browser_local --ta
 cargo clippy -p aktor --no-default-features --features macros,browser_local,std_thread,bevy --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p aktor --no-default-features --features macros,wasm_browser_workers --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p aktor --no-default-features --features macros,wasm_browser_worker_server --target wasm32-unknown-unknown -- -D warnings
-cargo build --manifest-path integrations/Cargo.toml -p renamed --target wasm32-unknown-unknown --features worker
+cargo clippy --manifest-path integrations/Cargo.toml -p renamed --target wasm32-unknown-unknown --features worker -- -D warnings
 
 for feature in page worker; do
     cargo clippy --manifest-path integrations/Cargo.toml -p aktor-worker-proof \
@@ -72,6 +72,12 @@ if cargo check --manifest-path integrations/Cargo.toml -p aktor-worker-proof \
     exit 1
 fi
 rg -q 'Session.*Database|Database.*Session' "$role_output"
+
+# The threads proof is empty natively, so it only meets clippy with the flags build.sh uses.
+RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals' \
+    cargo clippy -Zbuild-std=std,panic_abort --manifest-path integrations/Cargo.toml \
+    -p aktor-thread-proof --target wasm32-unknown-unknown \
+    --target-dir "${CARGO_TARGET_DIR:-integrations/target}/shared" -- -D warnings
 
 for profile in debug release; do
     bash integrations/threads/build.sh "$profile"

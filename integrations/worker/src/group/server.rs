@@ -77,7 +77,8 @@ pub async fn start_unready_worker() -> Result<(), JsValue> {
             end: (),
         }
     })
-    .await?;
+    .await
+    .er_report()?;
 
     Ok(())
 }
@@ -145,13 +146,7 @@ async fn group_worker(
         .await
     };
 
-    if let Err(report) = served {
-        er_bail!(
-            GroupWorkerErr::new(fail_cleanup, wrong_data, fail_data).er_save("report", report)
-        );
-    }
-
-    Ok(())
+    served.er((fail_cleanup, wrong_data, fail_data))
 }
 
 #[wasm_bindgen]
@@ -160,7 +155,8 @@ pub async fn start_role_worker() -> Result<(), JsValue> {
         start: aktor::AktorStart::Ready(async || 17u32),
         end: (),
     })
-    .await?;
+    .await
+    .er_report()?;
 
     Ok(())
 }
@@ -200,7 +196,9 @@ pub async fn start_registration_worker(signature: bool) -> Result<(), JsValue> {
             end: (),
         })
         .await
+        .er_report()
     }
+
     let result = if signature {
         serve::<Signature, _>().await
     } else {
@@ -225,7 +223,8 @@ pub async fn typed_setup_failed() -> Result<(), JsValue> {
         }),
         end: (),
     })
-    .await?;
+    .await
+    .er_report()?;
 
     Ok(())
 }
@@ -261,7 +260,8 @@ pub async fn start_group_setup_worker(mode: String) -> Result<(), JsValue> {
         }
         .hooks(hooks)
     })
-    .await?;
+    .await
+    .er_report()?;
 
     Ok(())
 }

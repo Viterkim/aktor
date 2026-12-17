@@ -1,16 +1,14 @@
 use super::*;
 #[cfg(feature = "std")]
 use crate::local::panic::{Payload, wake_each};
-use crate::waker;
+use crate::waker::Waiter;
 use alloc::collections::BTreeMap;
-use core::task::{Context, Waker};
-
-type Waiter = Weak<Lock<Option<Waker>>>;
+use core::task::Context;
 
 #[derive(Default)]
 struct Waiters {
-    first: Option<Waiter>,
-    rest: BTreeMap<usize, Waiter>,
+    first: Option<Weak<Waiter>>,
+    rest: BTreeMap<usize, Weak<Waiter>>,
 }
 
 pub struct Event {
@@ -27,7 +25,7 @@ impl Event {
     pub fn listen(event: &Arc<Self>) -> Listener {
         Listener {
             event: event.clone(),
-            waker: Arc::new(Mutex::new(RefCell::new(None))),
+            waker: Arc::new(Waiter::default()),
         }
     }
 
@@ -52,30 +50,22 @@ impl Event {
             .first
             .into_iter()
             .chain(waiters.rest.into_values())
-            .filter_map(|waiter| waiter.upgrade()?.lock(|waker| waker.borrow_mut().take()))
+            .filter_map(|waiter| waiter.upgrade()?.take())
     }
 }
 
 pub struct Listener {
     event: Arc<Event>,
-    waker: Arc<Lock<Option<Waker>>>,
+    waker: Arc<Waiter>,
 }
 impl Listener {
     pub fn register(&self, cx: &Context<'_>) {
-        if self.waker.lock(|waker| {
-            waker
-                .borrow()
-                .as_ref()
-                .is_some_and(|wake| waker::same(wake, cx.waker()))
-        }) {
+        let Some(replacement) = self.waker.replacement(cx) else {
             return;
-        }
+        };
 
-        let replacement = cx.waker().clone();
         let previous = self.event.waiters.lock(|waiters| {
-            let previous = self
-                .waker
-                .lock(|waker| waker.borrow_mut().replace(replacement));
+            let previous = self.waker.replace(replacement);
             if previous.is_none() {
                 let mut waiters = waiters.borrow_mut();
                 let waiter = Arc::downgrade(&self.waker);

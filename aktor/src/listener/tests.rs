@@ -71,7 +71,7 @@ async fn latest_wake() -> ErTest {
     sender.send(1);
     drop(receiver);
 
-    let mut state = 0;
+    let mut state: Box<dyn core::any::Any> = Box::new(0_usize);
     let mut hooks = CallHooks::NONE;
 
     mailbox

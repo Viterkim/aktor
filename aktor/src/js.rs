@@ -1,7 +1,9 @@
+use core::fmt::{self, Formatter};
 use er::*;
 use wasm_bindgen::JsValue;
 
 #[derive(ErFormat)]
+#[er(fmt = Self::text)]
 pub(crate) struct JsData {
     message: String,
     stack: Option<String>,
@@ -15,6 +17,34 @@ pub(crate) struct JsData {
 struct PropertyError {
     property: &'static str,
     thrown: String,
+}
+
+impl JsData {
+    fn text(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.stack {
+            // Chrome starts its stack with the message, Firefox doesn't.
+            Some(stack) if stack.contains(&self.message) => f.write_str(stack)?,
+            Some(stack) => write!(f, "{}\n{stack}", self.message)?,
+            None => {
+                f.write_str(&self.message)?;
+                if let Some(file) = &self.file {
+                    write!(f, "\nat {file}")?;
+                    if let Some(line) = self.line {
+                        write!(f, ":{line}")?;
+                    }
+                    if let Some(column) = self.column {
+                        write!(f, ":{column}")?;
+                    }
+                }
+            }
+        }
+
+        for error in &self.property_errors {
+            write!(f, "\nreading {} threw {}", error.property, error.thrown)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl From<JsValue> for JsData {

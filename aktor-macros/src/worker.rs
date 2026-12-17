@@ -382,7 +382,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                         }
                     }
 
-                    /// Keep only the newest input and read the results as they finish.
+                    /// Open a session without sending an input. You only get results for the latest input.
                     #[track_caller]
                     pub fn latest<#future_lifetime, #mode, #target>(#parameter: #target) -> (
                         Sender<#target::Sender<
@@ -425,7 +425,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                             }
                         }
 
-                        /// Keep only the newest input and read the results as they finish.
+                        /// Open a session without sending an input. You only get results for the latest input.
                         #[track_caller]
                         pub fn latest<#target>(#parameter: #target) -> (Sender<#target::Sender>, #target::Results)
                         where
@@ -456,13 +456,13 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             pub fn latest<#target: #aktor::latest::Marked>(_: #target) {}
         },
         true => quote! {
-            /// Sends the newest input to a `latest()` session.
+            /// You can clone this sender to share a `latest()` session.
             #[derive(::core::clone::Clone)]
             #factory_visibility struct Sender<#latest_inner = #aktor::latest::DefaultSender<#input_type>> {
                 inner: #latest_inner,
             }
             impl<#latest_inner: #aktor::latest::SendLatest<#input_type>> Sender<#latest_inner> {
-                /// Store this session in the operation's named sender type.
+                /// You can store the returned sender in a struct using this function's `Sender` type.
                 pub fn stored(self) -> Sender<<#latest_inner as #aktor::latest::InstallSender<#input_type>>::Stored>
                 where
                     #latest_inner: #aktor::latest::InstallSender<#input_type>,
@@ -470,7 +470,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     Sender { inner: #aktor::latest::InstallSender::install(self.inner) }
                 }
 
-                /// Replace the input that's still waiting with this one.
+                /// Sending again replaces any pending input and drops any unread result.
                 pub fn send(&self, #(#bindings: #input_types),*) {
                     #aktor::latest::SendLatest::send(&self.inner, #unpack);
                 }

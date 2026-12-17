@@ -64,6 +64,7 @@ impl<O> WorkerResults<O> {
             return lost(dead, cx);
         }
 
+        let runner_closed = inner.runner && dead.runner_closed(cx, &inner.group);
         match output.poll(cx) {
             Poll::Ready(SessionOutput::Value(value)) => Poll::Ready(Some(value)),
             Poll::Ready(SessionOutput::Closed) => Poll::Ready(None),
@@ -71,7 +72,7 @@ impl<O> WorkerResults<O> {
                 *stopped = true;
                 lost(dead, cx)
             }
-            Poll::Pending if inner.runner && dead.runner_closed(cx, &inner.group) => {
+            Poll::Pending if runner_closed => {
                 *stopped = true;
                 lost(dead, cx)
             }

@@ -94,10 +94,7 @@ async fn rollback() -> ErTest {
     let (error, error_report) = er_assert_err!(actors.await);
     assert!(matches!(
         &error,
-        AktorStartError::Initializer {
-            error: AktorBranch::Second(OpenErr { value: 17 }),
-            ..
-        }
+        AktorStartError::Application(AktorBranch::Second(OpenErr { value: 17 }))
     ));
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(error_report.matches("open sentinel").count(), 1);
@@ -246,7 +243,7 @@ async fn local() -> ErTest {
                 },
             });
             let (failed, failed_report) = er_assert_err!(attempt.await);
-            assert!(matches!(failed, AktorStartError::Initializer { .. }));
+            assert!(matches!(failed, AktorStartError::Application(_)));
             assert_eq!(failed_report.matches("local error 47").count(), 1);
             ErTest::Ok(())
         })

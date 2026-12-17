@@ -53,7 +53,7 @@ pub(crate) fn keep_during<T, R>(value: T, action: impl FnOnce() -> R) -> (T, R) 
 
 #[cfg(aktor_shared_group)]
 pub(crate) fn each(payload: Payload, mut caught: impl FnMut(Payload, bool)) {
-    fn visit(payload: Payload, secondary: bool, caught: &mut impl FnMut(Payload, bool)) {
+    fn visit(payload: Payload, secondary: bool, caught: &mut dyn FnMut(Payload, bool)) {
         match payload.downcast::<Failure>() {
             Ok(failure) => {
                 visit(failure.payload, secondary, caught);

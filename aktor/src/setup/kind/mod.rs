@@ -102,7 +102,5 @@ pub trait AktorMode {
     target_os = "unknown",
     target_feature = "atomics"
 ))]
-pub struct BrowserThread {
-    pub stuck: crate::AktorStuck,
-    pub program: alloc::string::String,
-}
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserThread(pub crate::AktorStuck);

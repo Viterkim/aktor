@@ -403,8 +403,17 @@ impl<O, Clock> Future for AktorLocalReply<O, Clock> {
             Poll::Ready(Some(value)) => Poll::Ready(value),
             Poll::Ready(None) => this.answer.completion.lost(&mut this.dead, context),
             #[cfg(aktor_shared_group)]
-            Poll::Pending => this.answer.completion.waiting(&mut this.dead, context),
-            #[cfg(not(aktor_shared_group))]
+            Poll::Pending
+                if this
+                    .answer
+                    .completion
+                    .runner_closed(&mut this.dead, context) =>
+            {
+                match this.try_take() {
+                    Some(value) => Poll::Ready(value),
+                    None => this.answer.completion.lost(&mut this.dead, context),
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }
