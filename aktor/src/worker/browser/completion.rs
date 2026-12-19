@@ -59,7 +59,7 @@ impl ReadyFailure {
                 Err(codec) => {
                     let error = WorkerError::<()>::new(WorkerCause::Codec)
                         .er_save("received worker failure", self.error.report)
-                        .er_add(crate::report::codec_error(codec));
+                        .er_add(codec.into_tree());
                     return er_new!(start, error);
                 }
             }

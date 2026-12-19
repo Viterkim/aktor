@@ -1,6 +1,5 @@
-use crate::{Cause, Rejection};
+use crate::{Cause, Rejection, lock::Mutex};
 use er::*;
-use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
@@ -116,16 +115,16 @@ impl Sessions {
 
         let (cancel, cancelled) = watch::channel(false);
 
-        {
+        let previous = {
             let mut generation = record.generation.lock();
             if number <= generation.number {
                 er_bail!(ClaimSessionErr::generation(generation.number, number));
             }
 
             generation.number = number;
-            generation.cancel.send_replace(true);
-            generation.cancel = cancel;
-        }
+            std::mem::replace(&mut generation.cancel, cancel)
+        };
+        previous.send_replace(true);
 
         let life = loop {
             let mut running = {

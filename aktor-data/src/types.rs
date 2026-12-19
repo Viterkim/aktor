@@ -1,16 +1,14 @@
-use super::WireShape;
+use super::{Layout, Pack, Survey, Unpack, WireShape};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use er::*;
 
 pub type AktorMsg = alloc::borrow::Cow<'static, str>;
 
-/// Use `#[derive(AktorData)]` for the arguments and results of worker and remote calls.
+/// Use `#[derive(AktorData)]` on the types you send.
 ///
 /// When writing an impl by hand, go through [`Writer::write`] and [`Reader::read`] for nested fields so the depth and memory limits still apply.
 /// To reject a value in `decode_data`, return `Err(DataError::new("invalid tag"))`.
-#[diagnostic::on_unimplemented(
-    note = "Derive AktorData for the arguments and result of a worker call."
-)]
+#[diagnostic::on_unimplemented(note = "Derive AktorData for the types you send.")]
 pub trait AktorData: Sized {
     /// Inline size counted when a collection or enum holds this type, assuming 8 byte pointers.
     const INLINE: usize = super::opaque_size::<Self>();
@@ -18,12 +16,51 @@ pub trait AktorData: Sized {
     /// Extra memory charged per value beyond its wire bytes. You can set this to 0 if those bytes already cover it.
     const MEMORY: usize = Self::INLINE;
 
-    /// When you change a handwritten format or a type you encode in it, bump this so the old format is rejected.
+    /// When you change a handwritten format or a type you encode in it, bump this so Aktor rejects the old format in the handshake.
     const VERSION: usize = 0;
 
     #[doc(hidden)]
     fn wire_shape(shape: &mut WireShape) {
         shape.name("opaque");
+    }
+
+    #[doc(hidden)]
+    fn initial_capacity(&self) -> usize {
+        Self::INLINE.min(64)
+    }
+
+    #[doc(hidden)]
+    fn slice_capacity(count: usize) -> usize {
+        if super::columns::fits::<Self>(count) {
+            0
+        } else {
+            24
+        }
+    }
+
+    #[doc(hidden)]
+    const ROW: Layout = Layout::PLAIN;
+
+    #[doc(hidden)]
+    fn survey_row(&self, survey: &mut Survey<'_>) {
+        survey.hint += size_of::<Self>().min(64);
+    }
+
+    #[doc(hidden)]
+    fn encode_row<const COLUMNS: bool>(
+        &self,
+        writer: &mut Writer,
+        _columns: &mut Pack<'_>,
+    ) -> Result<(), DataError> {
+        self.encode_data(writer)
+    }
+
+    #[doc(hidden)]
+    fn decode_row<const COLUMNS: bool>(
+        reader: &mut Reader<'_>,
+        _columns: &mut Unpack<'_>,
+    ) -> Result<Self, DataError> {
+        Self::decode_data(reader)
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError>;
@@ -43,7 +80,7 @@ pub trait AktorData: Sized {
         values: &[Self; N],
         writer: &mut Writer,
     ) -> Result<(), DataError> {
-        values.iter().try_for_each(|value| writer.write(value))
+        writer.write_elements(values, |writer, value| value.encode_data(writer))
     }
 
     fn decode_array<const N: usize>(reader: &mut Reader<'_>) -> Result<[Self; N], DataError> {
@@ -57,13 +94,15 @@ pub struct Values {
 }
 
 pub struct Writer {
+    pub(super) plain: bool,
+    pub(super) memory: usize,
     pub(super) bytes: Vec<u8>,
     pub(super) depth: usize,
     pub(super) values: Values,
 }
 
 pub struct Reader<'a> {
-    pub(crate) memory_limit: usize,
+    pub(super) memory_limit: usize,
     pub(super) rest: &'a [u8],
     pub(super) total: usize,
     pub(super) depth: usize,
@@ -87,18 +126,18 @@ pub(crate) enum DataReason {
     Depth(usize),
     Values(usize),
     Memory(usize),
-    #[cfg(feature = "transport")]
+    #[cfg(feature = "std")]
     MemoryDuringDecode {
         limit: usize,
         #[er(source)]
         error: DataError,
     },
-    #[cfg(feature = "transport")]
+    #[cfg(feature = "std")]
     Trailing(usize),
     IncompleteFixed,
     MissingEndBit,
     CountOverflow,
-    BooleanAllocation {
+    Allocation {
         count: usize,
         #[er(source)]
         error: alloc::collections::TryReserveError,
@@ -111,6 +150,7 @@ pub(crate) enum DataReason {
     OptionTag(u8),
     ResultTag(u8),
     Varint,
+    Column,
     Truncated,
     External {
         #[er(source)]
@@ -131,7 +171,6 @@ pub(crate) enum DataReason {
         ty: &'static str,
         tag: usize,
     },
-    ZeroFailureId,
     Integer(#[er(source)] core::num::TryFromIntError),
     Utf8(#[er(source)] core::str::Utf8Error),
 }

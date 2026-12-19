@@ -29,7 +29,6 @@ struct Execution {
     answer: Answer,
     admitted: oneshot::Receiver<()>,
     detach: Arc<tokio::sync::Notify>,
-    receipt: crate::receipt::Receipt,
 }
 
 /// You can await the call directly or use `.send().await` for a [`Reply`].
@@ -47,6 +46,5 @@ pub struct Request<I, O, C> {
 /// Future for the result of a remote call after the server admits it.
 #[must_use = "await the reply to receive the operation's result"]
 pub struct Reply<O> {
-    receipt: crate::receipt::Receipt,
-    answer: Option<tokio::task::JoinHandle<ErResult<O, RequestErr>>>,
+    answer: tokio::task::JoinHandle<ErResult<O, RequestErr>>,
 }

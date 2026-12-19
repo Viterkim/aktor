@@ -5,7 +5,6 @@ use web_sys::{ErrorEvent, WorkerOptions, WorkerType};
 impl<W: AktorWorkerContract> AktorWorker<W> {
     pub(crate) fn closed(name: &str, group: crate::AktorKillSwitch) -> Self {
         let inner = Self::new_inner(
-            None,
             AktorWorkerOptions {
                 max_outstanding_calls: 1,
                 max_outstanding_bytes: 1,
@@ -32,7 +31,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
     }
 
     fn new_inner(
-        worker: Option<web_sys::Worker>,
         options: AktorWorkerOptions,
         stuck: crate::AktorStuck,
         owner: (&str, crate::AktorKillSwitch),
@@ -41,7 +39,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
         let (finished, _) = watch::channel(None);
         let (retirement, _) = watch::channel(None);
         Rc::new(Inner {
-            worker,
+            transport: RefCell::new(None),
             outstanding: RefCell::new(HashMap::new()),
             queue: RefCell::new(VecDeque::new()),
             active: Cell::new(None),
@@ -74,8 +72,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             retirement,
             end: watch::channel(End::Waiting).0,
             retained: RefCell::new(None),
-            message: RefCell::new(None),
-            error: RefCell::new(None),
         })
     }
 }
@@ -119,7 +115,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
 
         let worker = open_worker(url, &js_options).er(OpenErr::create)?;
 
-        let inner = Self::new_inner(Some(worker), options, stuck, owner);
+        let inner = Self::new_inner(options, stuck, owner);
         *inner.initialize.borrow_mut() = Some(config);
 
         let opened = Rc::new(Cell::new(None));
@@ -129,9 +125,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if inner.retirement.borrow().is_some() {
-                return;
-            }
 
             let (output, bytes, buffer) = match read_frame(event, Outgoing::payload) {
                 Ok(frame) => frame,
@@ -167,14 +160,10 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                     } else if inner.ready.borrow().is_some() {
                         inner.fail(WorkerCause::Protocol);
                     } else if let Some(config) = inner.initialize.borrow_mut().take() {
-                        if let Err(error) = impls::inner::post(
-                            inner.worker.as_ref(),
-                            &inner.buffers,
-                            &Incoming::Initialize {
-                                options: inner.options.clone(),
-                                config,
-                            },
-                        ) {
+                        if let Err(error) = inner.post(&Incoming::Initialize {
+                            options: inner.options.clone(),
+                            config,
+                        }) {
                             inner.fail_start(ReadyFailure::not_run(
                                 impls::inner::PostErr::failure(error),
                             ));
@@ -211,7 +200,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                             }
                             Err(error) => inner.fail_error(WireFailure::from_tree(er_new!(
                                 WorkerError::new(WorkerCause::Codec),
-                                crate::report::codec_error(error)
+                                error.into_tree()
                             ))),
                         }
                     }
@@ -334,11 +323,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             }
         });
 
-        if let Some(worker) = &inner.worker {
-            worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
-        }
-        *inner.message.borrow_mut() = Some(message);
-
         let weak = Rc::downgrade(&inner);
         let url = url.to_owned();
         let error = Closure::new(move |event: Event| {
@@ -351,10 +335,13 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             }
         });
 
-        if let Some(worker) = &inner.worker {
-            worker.set_onerror(Some(error.as_ref().unchecked_ref()));
-        }
-        *inner.error.borrow_mut() = Some(error);
+        worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
+        worker.set_onerror(Some(error.as_ref().unchecked_ref()));
+        *inner.transport.borrow_mut() = Some(WorkerTransport {
+            worker,
+            _message: message,
+            _error: error,
+        });
 
         *inner.retained.borrow_mut() = Some(inner.clone());
 

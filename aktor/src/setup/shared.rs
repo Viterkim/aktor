@@ -221,14 +221,15 @@ fn watch_thread<S: 'static, E: 'static>(
         );
     });
 
-    let (thread, monitor) = match threads::launch(&name, (), body) {
-        Ok((thread, monitor)) => (Rc::new(thread), monitor),
+    let monitor = match threads::launch(&name, (), body) {
+        Ok(monitor) => monitor,
         Err(error) => {
             let error = er_new!(AktorStartReason::WorkerHandshake, error);
             return Err(validation_error(&group, &name, kind, error));
         }
     };
 
+    let thread = Rc::new(monitor.owner());
     let seen = record.clone();
     let phase = control.clone();
     let on_error = thread.on_error(move |error, destruction| {
@@ -268,13 +269,13 @@ fn watch_thread<S: 'static, E: 'static>(
                     return Vec::new();
                 }
 
-                let children = parent.children();
-                if !children.is_empty() {
-                    // The worker stays open for its children, but the actor's end is complete.
+                let draining = parent.draining();
+                if !draining.is_empty() {
+                    // The actor's end is complete. Its worker is waiting for other threads.
                     cleanup.succeed();
                 }
 
-                children
+                draining
             })),
         },
         Box::new(move || {

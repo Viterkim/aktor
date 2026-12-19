@@ -93,22 +93,24 @@ impl<S> Drop for ReturnSlot<S> {
 
         catch_panics(
             || drop(slot),
-            |payload| {
-                let owner = &self.job_owner;
-                let admission = owner.admission.upgrade();
-                let failure = er_new!(
-                    owner.source(crate::AktorPhase::Drop),
-                    crate::panic::panic_tree(payload)
-                );
-                owner.kill.record_loss(
-                    AktorFailureInput::from_tree(failure),
-                    false,
-                    admission.as_ref().map(|mailbox| &mailbox.lost),
-                    |_| {},
-                );
-            },
+            |payload| drop_failed(&self.job_owner, payload),
         );
     }
+}
+
+#[cold]
+fn drop_failed(owner: &JobOwner, payload: &Box<dyn Any + Send>) {
+    let admission = owner.admission.upgrade();
+    let failure = er_new!(
+        owner.source(crate::AktorPhase::Drop),
+        crate::panic::panic_tree(payload)
+    );
+    owner.kill.record_loss(
+        AktorFailureInput::from_tree(failure),
+        false,
+        admission.as_ref().map(|mailbox| &mailbox.lost),
+        |_| {},
+    );
 }
 
 impl<S> Slot<S> {

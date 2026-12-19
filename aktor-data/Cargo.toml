@@ -1,0 +1,39 @@
+[package]
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+name = "aktor-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Aktor's binary format for typed messages"
+keywords = ["serialization", "binary", "codec"]
+categories = ["encoding"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["std", "macros"]
+std = []
+macros = ["dep:aktor-macros"]
+arrayvec = ["dep:arrayvec"]
+uuid = ["dep:uuid"]
+
+[dependencies]
+aktor-macros = { workspace = true, optional = true }
+er.workspace = true
+bytemuck.workspace = true
+arrayvec = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
+portable-atomic.workspace = true
+portable-atomic-util.workspace = true
+
+[lints]
+workspace = true

@@ -1,7 +1,10 @@
 use super::types::{DataReason, Values};
 use super::{
-    AktorData, AktorMaxLen, DataError, Reader, Writer, bits, charge, fixed, sealed::Sealed,
+    AktorData, AktorMaxLen, DataError, Layout, Pack, Reader, Survey, Unpack, Writer, bits, columns,
+    fixed, sealed::Sealed,
 };
+#[cfg(target_has_atomic = "ptr")]
+use alloc::sync::Arc;
 use alloc::{
     borrow::Cow,
     boxed::Box,
@@ -9,11 +12,20 @@ use alloc::{
     string::String,
     vec::Vec,
 };
+#[cfg(feature = "arrayvec")]
+use arrayvec::{ArrayString, ArrayVec};
 use core::any::type_name;
 #[cfg(feature = "std")]
 use core::hash::{BuildHasher, Hash};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "std")]
+use er::*;
+#[cfg(not(target_has_atomic = "ptr"))]
+use portable_atomic_util::Arc;
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "uuid")]
+use uuid::Uuid;
 
 impl Default for Values {
     fn default() -> Self {
@@ -49,16 +61,23 @@ impl Values {
     }
 }
 
+// Bump this when a value gets different bytes than in the last release. A handwritten
+// impl hides the lists inside it, so its hash stays the same when their layout changes.
+const FORMAT: usize = 1;
+
 pub struct WireShape {
     pub hash: u64,
     active: Vec<&'static str>,
 }
 impl Default for WireShape {
     fn default() -> Self {
-        Self {
+        let mut shape = Self {
             hash: 0xcbf29ce484222325,
             active: Vec::new(),
-        }
+        };
+
+        shape.usize(FORMAT);
+        shape
     }
 }
 impl WireShape {
@@ -89,6 +108,10 @@ impl WireShape {
     pub fn ty<T: AktorData>(&mut self) {
         if let Some(depth) = self.enter(type_name::<T>()) {
             self.usize(T::VERSION);
+            // With repr(packed) on one side only, everything else in the hash is the same.
+            if T::ROW.packed {
+                self.name("columns");
+            }
             T::wire_shape(self);
             self.active.truncate(depth);
             self.byte(2);
@@ -154,13 +177,13 @@ impl DataError {
         .into()
     }
 
-    #[cfg(feature = "transport")]
-    pub(super) fn memory_exceeded(&self) -> bool {
+    #[cfg(feature = "std")]
+    pub(super) fn over_budget(&self) -> bool {
         let mut reason = self.reason.as_ref();
         while let DataReason::Field { error, .. } = reason {
             reason = &error.reason;
         }
-        matches!(reason, DataReason::Memory(_))
+        matches!(reason, DataReason::Memory(_) | DataReason::Values(_))
     }
 
     #[doc(hidden)]
@@ -169,7 +192,7 @@ impl DataError {
         let report = loop {
             match reason {
                 DataReason::Field { error, .. } => reason = &mut error.reason,
-                #[cfg(feature = "transport")]
+                #[cfg(feature = "std")]
                 DataReason::MemoryDuringDecode { error, .. } => reason = &mut error.reason,
                 DataReason::External { report, .. } => break report.take().unwrap_or_default(),
                 _ => break String::new(),
@@ -178,10 +201,18 @@ impl DataError {
         (self, report)
     }
 
-    #[cfg(feature = "transport")]
+    #[cfg(feature = "std")]
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn into_tree(self) -> ErTree<Self> {
+        let (error, report) = self.into_parts();
+        error.er_save("codec", (!report.is_empty()).then_some(report))
+    }
+
+    #[cfg(feature = "std")]
     #[track_caller]
     pub(super) fn reported(self) -> (Self, String) {
-        crate::report::codec_error(self).er_split()
+        self.into_tree().er_split()
     }
 }
 
@@ -249,65 +280,42 @@ impl AktorData for core::convert::Infallible {
 }
 
 pub fn encode_slice<T: AktorData>(values: &[T], writer: &mut Writer) -> Result<(), DataError> {
+    if columns::fits::<T>(values.len()) {
+        return columns::encode(values, writer);
+    }
+
     writer.length(values.len());
-    values.iter().try_for_each(|value| writer.write(value))
+    writer.write_elements(values, |writer, value| value.encode_data(writer))
 }
 
-// Don't preallocate from `count`, growing as elements arrive keeps the memory budget honest.
 pub fn decode_vec<T: AktorData>(reader: &mut Reader<'_>, max: usize) -> Result<Vec<T>, DataError> {
     let count = reader.length()?;
     super::within(count, max, "values")?;
 
-    read_elements(reader, count)
-}
-
-fn read_elements<T: AktorData>(reader: &mut Reader<'_>, count: usize) -> Result<Vec<T>, DataError> {
-    let mut values = Vec::new();
-
-    for _ in 0..count {
-        values.push(reader.read()?);
+    if columns::fits::<T>(count) {
+        return columns::decode(reader, count);
     }
 
-    Ok(values)
+    reader.read_elements(count, T::decode_data)
 }
 
-// Only for builtins with no memory charge or nested reads. A nested decoder
-// could spend the same remaining budget while the reservation is still live.
+// Each of these types needs at least one byte, even an empty string.
+#[inline]
 fn decode_leaves<T: AktorData>(reader: &mut Reader<'_>, max: usize) -> Result<Vec<T>, DataError> {
-    const { assert!(T::MEMORY == 0 && T::INLINE != 0 && size_of::<T>() != 0) }
-
     let count = reader.length()?;
     super::within(count, max, "values")?;
 
-    let available = reader.rest.len();
-    #[cfg(feature = "transport")]
-    let available = available.min(super::LEFT.get());
-
-    if count > available / size_of::<T>()
-        || reader.depth >= super::MAX_DEPTH
-        || count > reader.values.limit.saturating_sub(reader.values.count)
-    {
-        return read_elements(reader, count);
+    if count > reader.rest.len() {
+        return Err(DataReason::Truncated.into());
     }
 
-    let mut values = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        reader.values.count += 1;
-        values.push(T::decode_data(reader)?);
-    }
-
-    Ok(values)
+    reader.read_elements(count, T::decode_data)
 }
 
 pub fn decode_array<T: AktorData, const N: usize>(
     reader: &mut Reader<'_>,
 ) -> Result<[T; N], DataError> {
-    let mut values = Vec::with_capacity(N);
-
-    for _ in 0..N {
-        values.push(reader.read()?);
-    }
+    let values = reader.read_elements(N, T::decode_data)?;
 
     match values.try_into() {
         Ok(array) => Ok(array),
@@ -344,11 +352,56 @@ impl AktorData for () {
     }
 }
 
+macro_rules! integer_column {
+    ($wide:ty, $size:expr) => {
+        const ROW: Layout = Layout::NUMBER;
+
+        #[inline]
+        fn survey_row(&self, survey: &mut Survey<'_>) {
+            let value = *self as u64;
+            let bytes = if $size == 1 {
+                1
+            } else if <$wide>::MIN == 0 {
+                columns::length(value)
+            } else {
+                columns::length(columns::difference(value, 0))
+            };
+
+            survey.number(value, bytes);
+        }
+
+        #[inline(always)]
+        fn encode_row<const COLUMNS: bool>(
+            &self,
+            writer: &mut Writer,
+            pack: &mut Pack<'_>,
+        ) -> Result<(), DataError> {
+            if !pack.number(writer, *self as u64) {
+                self.encode_data(writer)?;
+            }
+
+            Ok(())
+        }
+
+        #[inline(always)]
+        fn decode_row<const COLUMNS: bool>(
+            reader: &mut Reader<'_>,
+            unpack: &mut Unpack<'_>,
+        ) -> Result<Self, DataError> {
+            match unpack.number()? {
+                Some(value) => Ok(Self::try_from(value as $wide)?),
+                None => Self::decode_data(reader),
+            }
+        }
+    };
+}
+
 macro_rules! unsigned {
     ($($ty:ty => $size:expr),* $(,)?) => { $(
         impl AktorData for $ty {
             const INLINE: usize = $size;
             const MEMORY: usize = 0;
+            integer_column!(u64, $size);
 
             #[inline]
             fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
@@ -359,10 +412,6 @@ macro_rules! unsigned {
             #[inline]
             fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
                 Ok(Self::try_from(reader.unsigned()?)?)
-            }
-
-            fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
-                decode_leaves(reader, max)
             }
 
             fn decode_array<const N: usize>(reader: &mut Reader<'_>) -> Result<[Self; N], DataError> {
@@ -378,6 +427,7 @@ macro_rules! signed {
         impl AktorData for $ty {
             const INLINE: usize = $size;
             const MEMORY: usize = 0;
+            integer_column!(i64, $size);
 
             #[inline]
             fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
@@ -388,10 +438,6 @@ macro_rules! signed {
             #[inline]
             fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
                 Ok(Self::try_from(reader.signed()?)?)
-            }
-
-            fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
-                decode_leaves(reader, max)
             }
 
             fn decode_array<const N: usize>(reader: &mut Reader<'_>) -> Result<[Self; N], DataError> {
@@ -461,6 +507,37 @@ impl AktorData for char {
 }
 
 impl AktorData for bool {
+    #[inline]
+    fn slice_capacity(count: usize) -> usize {
+        let size = if count == 0 { 0 } else { count / 8 + 1 };
+        size + columns::length(size as u64)
+    }
+
+    const ROW: Layout = Layout::BITS;
+
+    #[inline]
+    fn survey_row(&self, survey: &mut Survey<'_>) {
+        survey.bits(1);
+    }
+
+    #[inline]
+    fn encode_row<const COLUMNS: bool>(
+        &self,
+        writer: &mut Writer,
+        pack: &mut Pack<'_>,
+    ) -> Result<(), DataError> {
+        pack.bits(writer, u64::from(*self), 1);
+        Ok(())
+    }
+
+    #[inline]
+    fn decode_row<const COLUMNS: bool>(
+        _: &mut Reader<'_>,
+        unpack: &mut Unpack<'_>,
+    ) -> Result<Self, DataError> {
+        Ok(unpack.bits(1)? != 0)
+    }
+
     const INLINE: usize = core::mem::size_of::<Self>();
     const MEMORY: usize = 0;
 
@@ -475,7 +552,7 @@ impl AktorData for bool {
         match reader.byte()? {
             0 => Ok(false),
             1 => Ok(true),
-            value => Err(DataError::from(super::DataReason::Boolean(value))),
+            byte => Err(DataReason::Boolean(byte).into()),
         }
     }
 
@@ -502,6 +579,12 @@ impl AktorData for bool {
 }
 
 impl AktorData for u8 {
+    #[inline]
+    fn slice_capacity(count: usize) -> usize {
+        count + columns::length(count as u64)
+    }
+
+    integer_column!(u64, 1);
     const INLINE: usize = core::mem::size_of::<Self>();
     const MEMORY: usize = 0;
 
@@ -542,6 +625,12 @@ impl AktorData for u8 {
 }
 
 impl AktorData for i8 {
+    #[inline]
+    fn slice_capacity(count: usize) -> usize {
+        count + columns::length(count as u64)
+    }
+
+    integer_column!(i64, 1);
     const INLINE: usize = core::mem::size_of::<Self>();
     const MEMORY: usize = 0;
 
@@ -582,8 +671,19 @@ impl AktorData for i8 {
 macro_rules! float {
     ($($ty:ty),* $(,)?) => { $(
         impl AktorData for $ty {
+            #[inline]
+            fn slice_capacity(count: usize) -> usize {
+                let size = count * size_of::<Self>();
+                size + columns::length(size as u64)
+            }
+
             const INLINE: usize = core::mem::size_of::<Self>();
             const MEMORY: usize = 0;
+
+            #[inline]
+            fn survey_row(&self, survey: &mut Survey<'_>) {
+                survey.bytes(size_of::<Self>());
+            }
 
             #[inline]
             fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
@@ -617,7 +717,100 @@ macro_rules! float {
 }
 float!(f32, f64);
 
+macro_rules! ip_address {
+    ($ty:ty, $len:literal) => {
+        impl AktorData for $ty {
+            const INLINE: usize = $len;
+            const MEMORY: usize = 0;
+
+            fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+                writer.bytes.extend_from_slice(&self.octets());
+                Ok(())
+            }
+
+            fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+                Ok(Self::from(reader.array::<$len>()?))
+            }
+        }
+    };
+}
+ip_address!(Ipv4Addr, 4);
+ip_address!(Ipv6Addr, 16);
+
+impl AktorData for IpAddr {
+    const INLINE: usize = size_of::<Self>();
+    const MEMORY: usize = 0;
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        match self {
+            Self::V4(ip) => {
+                writer.bytes.push(0);
+                ip.encode_data(writer)
+            }
+            Self::V6(ip) => {
+                writer.bytes.push(1);
+                ip.encode_data(writer)
+            }
+        }
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        match reader.byte()? {
+            0 => Ipv4Addr::decode_data(reader).map(Self::V4),
+            1 => Ipv6Addr::decode_data(reader).map(Self::V6),
+            tag => Err(DataError::variant::<Self>(tag.into())),
+        }
+    }
+}
+
+#[cfg(feature = "uuid")]
+impl AktorData for Uuid {
+    const INLINE: usize = 16;
+    const MEMORY: usize = 0;
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.bytes.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        Ok(Self::from_bytes(reader.array()?))
+    }
+}
+
 impl AktorData for String {
+    #[inline]
+    fn initial_capacity(&self) -> usize {
+        self.len() + columns::length(self.len() as u64)
+    }
+
+    const ROW: Layout = Layout::NUMBER;
+
+    #[inline]
+    fn survey_row(&self, survey: &mut Survey<'_>) {
+        survey.bytes(self.len());
+        self.len().survey_row(survey);
+    }
+
+    #[inline]
+    fn encode_row<const COLUMNS: bool>(
+        &self,
+        writer: &mut Writer,
+        pack: &mut Pack<'_>,
+    ) -> Result<(), DataError> {
+        self.len().encode_row::<true>(writer, pack)?;
+        writer.bytes.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn decode_row<const COLUMNS: bool>(
+        reader: &mut Reader<'_>,
+        unpack: &mut Unpack<'_>,
+    ) -> Result<Self, DataError> {
+        Self::decode_max_row(reader, unpack, usize::MAX)
+    }
+
     const INLINE: usize = 24;
     const MEMORY: usize = 0;
 
@@ -630,10 +823,6 @@ impl AktorData for String {
     #[inline]
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         decode_str(reader).map(String::from)
-    }
-
-    fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<Self>, DataError> {
-        decode_leaves(reader, max)
     }
 }
 
@@ -658,6 +847,18 @@ impl<T> Sealed for Box<[T]> {}
 impl<T: Clone> Sealed for Cow<'_, [T]> {}
 
 impl AktorMaxLen for String {
+    #[inline]
+    fn decode_max_row(
+        reader: &mut Reader<'_>,
+        unpack: &mut Unpack<'_>,
+        max: usize,
+    ) -> Result<Self, DataError> {
+        let length = usize::decode_row::<true>(reader, unpack)?;
+        super::within(length, max, "bytes")?;
+
+        Ok(String::from(core::str::from_utf8(reader.take(length)?)?))
+    }
+
     fn decode_max(reader: &mut Reader<'_>, max: usize) -> Result<Self, DataError> {
         decode_str_max(reader, max).map(String::from)
     }
@@ -777,6 +978,16 @@ impl<T: AktorData + Clone> AktorData for Cow<'_, [T]> {
 }
 
 impl<T: AktorData> AktorData for Vec<T> {
+    #[inline]
+    fn survey_row(&self, survey: &mut Survey<'_>) {
+        survey.bytes(columns::length(self.len() as u64));
+    }
+
+    #[inline]
+    fn initial_capacity(&self) -> usize {
+        T::slice_capacity(self.len())
+    }
+
     const INLINE: usize = 24;
     const MEMORY: usize = 0;
 
@@ -812,7 +1023,197 @@ impl<T: AktorData> AktorData for Box<[T]> {
     }
 }
 
+// Each decoded Arc gets its own counts. Allow for padding before the data
+// and up to seven more bytes at the end for pointer alignment.
+const fn arc_overhead<T>() -> usize {
+    super::align_size(2 * 8, align_of::<T>()) + 7
+}
+
+impl<T: AktorData> AktorData for Arc<T> {
+    const INLINE: usize = 8;
+    const MEMORY: usize = Self::INLINE + arc_overhead::<T>();
+
+    fn wire_shape(shape: &mut WireShape) {
+        shape.ty::<T>();
+    }
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.charge(T::INLINE.max(T::MEMORY));
+        self.as_ref().encode_data(writer)
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        reader.charge_elements::<T>(1)?;
+        T::decode_data(reader).map(Arc::new)
+    }
+}
+
+impl AktorData for Arc<str> {
+    const INLINE: usize = 16;
+    const MEMORY: usize = Self::INLINE + arc_overhead::<u8>();
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.slice(self.as_bytes());
+        Ok(())
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        Self::decode_max(reader, usize::MAX)
+    }
+}
+impl Sealed for Arc<str> {}
+impl AktorMaxLen for Arc<str> {
+    const UNIT: &'static str = "bytes";
+
+    fn decode_max(reader: &mut Reader<'_>, max: usize) -> Result<Self, DataError> {
+        decode_str_max(reader, max).map(Arc::from)
+    }
+
+    fn max_len_count(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: AktorData> AktorData for Arc<[T]> {
+    const INLINE: usize = 16;
+    const MEMORY: usize = Self::INLINE + arc_overhead::<T>();
+
+    fn wire_shape(shape: &mut WireShape) {
+        shape.ty::<T>();
+    }
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.charge(T::INLINE.saturating_mul(self.len()));
+        T::encode_slice(self, writer)
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        Self::decode_max(reader, usize::MAX)
+    }
+}
+impl<T> Sealed for Arc<[T]> {}
+impl<T: AktorData> AktorMaxLen for Arc<[T]> {
+    fn decode_max(reader: &mut Reader<'_>, max: usize) -> Result<Self, DataError> {
+        let values = T::decode_vec(reader, max)?;
+
+        // The Vec stays alive while Arc copies the elements into its own allocation.
+        reader.charge(size_of_val(values.as_slice()))?;
+        Ok(Arc::from(values))
+    }
+
+    fn max_len_count(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(feature = "arrayvec")]
+impl<T: AktorData, const N: usize> AktorData for ArrayVec<T, N> {
+    const INLINE: usize = super::aggregate_size::<Self>(&[&[4, T::INLINE.saturating_mul(N)]]);
+
+    fn wire_shape(shape: &mut WireShape) {
+        shape.ty::<T>();
+    }
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        T::encode_slice(self, writer)
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        Self::decode_max(reader, N)
+    }
+}
+#[cfg(feature = "arrayvec")]
+impl<T, const N: usize> Sealed for ArrayVec<T, N> {}
+#[cfg(feature = "arrayvec")]
+impl<T: AktorData, const N: usize> AktorMaxLen for ArrayVec<T, N> {
+    fn decode_max(reader: &mut Reader<'_>, max: usize) -> Result<Self, DataError> {
+        let max = N.min(max);
+        let values = T::decode_vec(reader, max)?;
+
+        // A handwritten decode_vec can ignore max, and ArrayVec panics on overflow.
+        super::within(values.len(), max, "values")?;
+        Ok(values.into_iter().collect())
+    }
+
+    fn max_len_count(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(feature = "arrayvec")]
+impl<const N: usize> AktorData for ArrayString<N> {
+    const INLINE: usize = size_of::<Self>();
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.slice(self.as_bytes());
+        Ok(())
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+        Self::decode_max(reader, N)
+    }
+}
+#[cfg(feature = "arrayvec")]
+impl<const N: usize> Sealed for ArrayString<N> {}
+#[cfg(feature = "arrayvec")]
+impl<const N: usize> AktorMaxLen for ArrayString<N> {
+    const UNIT: &'static str = "bytes";
+
+    fn decode_max(reader: &mut Reader<'_>, max: usize) -> Result<Self, DataError> {
+        let text = decode_str_max(reader, max.min(N))?;
+
+        match Self::from(text) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(DataReason::ArrayLength.into()),
+        }
+    }
+
+    fn max_len_count(&self) -> usize {
+        self.len()
+    }
+}
+
 impl<T: AktorData> AktorData for Option<T> {
+    const ROW: Layout = Layout::fields(&[Layout::BITS, T::ROW]);
+
+    #[inline]
+    fn survey_row(&self, survey: &mut Survey<'_>) {
+        survey.bits(1);
+        match self {
+            Some(value) => value.survey_row(survey),
+            None => survey.index += T::ROW.numbers,
+        }
+    }
+
+    #[inline]
+    fn encode_row<const COLUMNS: bool>(
+        &self,
+        writer: &mut Writer,
+        pack: &mut Pack<'_>,
+    ) -> Result<(), DataError> {
+        pack.bits(writer, u64::from(self.is_some()), 1);
+        match self {
+            Some(value) => writer.write_field::<_, true>(value, pack),
+            None => {
+                pack.index += T::ROW.numbers;
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn decode_row<const COLUMNS: bool>(
+        reader: &mut Reader<'_>,
+        unpack: &mut Unpack<'_>,
+    ) -> Result<Self, DataError> {
+        if unpack.bits(1)? != 0 {
+            return reader.read_field::<_, true>(unpack).map(Some);
+        }
+
+        unpack.index += T::ROW.numbers;
+        Ok(None)
+    }
+
     const INLINE: usize = super::aggregate_size::<Self>(&[&[], &[T::INLINE]]);
 
     fn wire_shape(shape: &mut WireShape) {
@@ -881,12 +1282,12 @@ impl<T: AktorData> AktorData for Box<T> {
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
-        charge(T::MEMORY);
+        writer.charge(T::INLINE.max(T::MEMORY));
         self.as_ref().encode_data(writer)
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
-        reader.charge_value::<T>()?;
+        reader.charge_elements::<T>(1)?;
         T::decode_data(reader).map(Box::new)
     }
 }
@@ -952,12 +1353,47 @@ impl<T: AktorData> AktorData for VecDeque<T> {
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
         writer.length(self.len());
-        self.iter().try_for_each(|value| writer.write(value))
+        let (first, second) = self.as_slices();
+
+        writer.write_elements(first, |writer, value| value.encode_data(writer))?;
+        writer.write_elements(second, |writer, value| value.encode_data(writer))
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
-        decode_vec(reader, usize::MAX).map(VecDeque::from)
+        let count = reader.length()?;
+
+        // Two slices can't share columns, so a VecDeque always stays in rows.
+        reader
+            .read_elements(count, T::decode_data)
+            .map(VecDeque::from)
     }
+}
+
+// A node has eleven slots and can be just under half full.
+fn tree_slots(count: usize) -> usize {
+    match count {
+        0 => 0,
+        _ => count.saturating_mul(3).max(11),
+    }
+}
+
+// std keeps an eighth of the table free and rounds up to a power of two, with at least four.
+#[cfg(feature = "std")]
+fn hash_slots(count: usize) -> usize {
+    match count {
+        0 => 0,
+        _ => count
+            .saturating_mul(8)
+            .div_ceil(7)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .max(4),
+    }
+}
+
+// The 16 pays for the edges in a BTree and the control bytes in a HashMap.
+fn table_memory<T>(slots: usize, slot: usize) -> usize {
+    slots.saturating_mul(slot.max(align_of::<T>()).saturating_add(16))
 }
 
 impl<T: AktorData + Ord> AktorData for BTreeSet<T> {
@@ -969,16 +1405,18 @@ impl<T: AktorData + Ord> AktorData for BTreeSet<T> {
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.charge(table_memory::<T>(tree_slots(self.len()), T::INLINE));
         writer.length(self.len());
-        self.iter().try_for_each(|value| writer.write(value))
+        self.iter().try_for_each(|value| writer.write_slot(value))
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         let count = reader.length()?;
+        reader.charge(table_memory::<T>(tree_slots(count), size_of::<T>()))?;
         let mut values = BTreeSet::new();
 
         for _ in 0..count {
-            values.insert(reader.read()?);
+            values.insert(reader.read_slot()?);
         }
 
         Ok(values)
@@ -995,11 +1433,15 @@ impl<K: AktorData + Ord, V: AktorData> AktorData for BTreeMap<K, V> {
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.charge(table_memory::<(K, V)>(
+            tree_slots(self.len()),
+            <(K, V)>::INLINE,
+        ));
         writer.length(self.len());
 
         for (key, value) in self {
-            writer.write(key)?;
-            writer.write(value)?;
+            writer.write_slot(key)?;
+            writer.write_slot(value)?;
         }
 
         Ok(())
@@ -1007,10 +1449,14 @@ impl<K: AktorData + Ord, V: AktorData> AktorData for BTreeMap<K, V> {
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         let count = reader.length()?;
+        reader.charge(table_memory::<(K, V)>(
+            tree_slots(count),
+            size_of::<(K, V)>(),
+        ))?;
         let mut values = BTreeMap::new();
 
         for _ in 0..count {
-            values.insert(reader.read()?, reader.read()?);
+            values.insert(reader.read_slot()?, reader.read_slot()?);
         }
 
         Ok(values)
@@ -1033,11 +1479,15 @@ where
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.charge(table_memory::<(K, V)>(
+            hash_slots(self.len()),
+            <(K, V)>::INLINE,
+        ));
         writer.length(self.len());
 
         for (key, value) in self {
-            writer.write(key)?;
-            writer.write(value)?;
+            writer.write_slot(key)?;
+            writer.write_slot(value)?;
         }
 
         Ok(())
@@ -1045,10 +1495,17 @@ where
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         let count = reader.length()?;
+        reader.charge(table_memory::<(K, V)>(
+            hash_slots(count),
+            size_of::<(K, V)>(),
+        ))?;
         let mut values = HashMap::with_hasher(H::default());
+        if let Err(error) = values.try_reserve(count) {
+            return Err(DataReason::Allocation { count, error }.into());
+        }
 
         for _ in 0..count {
-            values.insert(reader.read()?, reader.read()?);
+            values.insert(reader.read_slot()?, reader.read_slot()?);
         }
 
         Ok(values)
@@ -1069,16 +1526,21 @@ where
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+        writer.charge(table_memory::<T>(hash_slots(self.len()), T::INLINE));
         writer.length(self.len());
-        self.iter().try_for_each(|value| writer.write(value))
+        self.iter().try_for_each(|value| writer.write_slot(value))
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         let count = reader.length()?;
+        reader.charge(table_memory::<T>(hash_slots(count), size_of::<T>()))?;
         let mut values = HashSet::with_hasher(H::default());
+        if let Err(error) = values.try_reserve(count) {
+            return Err(DataReason::Allocation { count, error }.into());
+        }
 
         for _ in 0..count {
-            values.insert(reader.read()?);
+            values.insert(reader.read_slot()?);
         }
 
         Ok(values)

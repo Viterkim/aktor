@@ -1,7 +1,6 @@
-use crate::{AktorDeliveryOutcome, Cause};
+use crate::{AktorDeliveryOutcome, Cause, lock::Mutex};
 use aktor::FailureId;
 use er::*;
-use parking_lot::Mutex;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,

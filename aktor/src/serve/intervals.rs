@@ -1,16 +1,13 @@
 use super::*;
-use core::{future::poll_fn, task::Poll};
+use core::{future::poll_fn, sync::atomic::Ordering, task::Poll};
 
 pub async fn tick<M>(handle: Weak<HandleInner<M>>, mut interval: Interval<M>, clock: Clock) {
-    loop {
-        if let Some(deadline) = clock.deadline(interval.every) {
-            deadline.wait().await;
-        } else {
-            core::future::pending::<()>().await;
-        }
+    let state = Arc::new(DueState::default());
 
-        let (due, state) = Due::new();
-        let message = (interval.message)(due);
+    loop {
+        clock.wait(interval.every).await;
+
+        let message = (interval.message)(Due(state.clone()));
         let Some(handle) = handle.upgrade() else {
             return;
         };
@@ -23,12 +20,17 @@ pub async fn tick<M>(handle: Weak<HandleInner<M>>, mut interval: Interval<M>, cl
         drop(handle);
 
         poll_fn(|cx| {
-            state.waker.register(cx.waker());
+            if !state.done.load(Ordering::Acquire) {
+                state.waker.register(cx.waker());
+                if !state.done.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
 
-            match state.done() {
-                true => Poll::Ready(()),
-                false => Poll::Pending,
+                drop(state.waker.take());
             }
+
+            state.done.store(false, Ordering::Relaxed);
+            Poll::Ready(())
         })
         .await;
     }

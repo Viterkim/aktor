@@ -1,18 +1,17 @@
-use crate::{Cause, WireFailure, packet};
+use crate::{Cause, WireFailure, lock::Mutex, packet};
 use aktor::{
     AktorData,
     data::frame::{Payload, PayloadRange},
     worker::Operations,
 };
 use er::*;
-use parking_lot::Mutex;
 use std::{borrow::Cow, io, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
-pub const VERSION: u32 = 0;
+pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MIN_FRAME: usize = 128;
 pub const MAX_HANDSHAKE: usize = 1024 * 1024;
@@ -69,7 +68,6 @@ pub enum Envelope<'a, P> {
         input: P,
     },
     LatestClosed,
-    DeliveryReceived(aktor::FailureId),
     Detach {
         id: u64,
     },
@@ -148,7 +146,6 @@ impl<'a, P> Envelope<'a, P> {
                 output: output.map(payload),
             },
             Self::LatestClosed => Envelope::LatestClosed,
-            Self::DeliveryReceived(id) => Envelope::DeliveryReceived(id),
             Self::Detach { id } => Envelope::Detach { id },
         }
     }
@@ -475,7 +472,7 @@ impl FrameReader {
                 let remaining = length - large.len();
 
                 if large.len() == large.capacity() {
-                    let additional = large.len().max(4096).min(remaining);
+                    let additional = (large.len() + 64).max(4096).min(remaining);
 
                     large
                         .try_reserve_exact(additional)

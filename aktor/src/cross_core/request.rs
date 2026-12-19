@@ -155,10 +155,12 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role>
     }
 
     fn refused(&self) -> (crate::delivery::AktorDeliveryError, String) {
-        self.inner
+        let refused = self
+            .inner
             .status
             .state
-            .lock(|state| crate::Delivery::reported(state.borrow().refused.as_ref()))
+            .lock(|state| state.borrow().refused.clone());
+        crate::Delivery::reported(refused.as_ref())
     }
 
     fn poll_admit(&mut self, cx: &mut Context<'_>) -> Poll<bool> {

@@ -146,8 +146,6 @@ struct State {
     init: crate::InitState,
     cleanup_completed: bool,
     group_stopped: bool,
-    closing: bool,
-    finishing: bool,
     ready: Option<Result<(), OwnerFailure>>,
     completed: Option<Result<(), OwnerFailure>>,
     diagnostics: Vec<OwnerFailure>,

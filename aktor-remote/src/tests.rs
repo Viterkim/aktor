@@ -62,7 +62,7 @@ struct Server {
     pending: Arc<Notify>,
     cancelled: Arc<Notify>,
     stop: watch::Sender<bool>,
-    clients: Arc<parking_lot::Mutex<Vec<ErTree<ServerFailure>>>>,
+    clients: Arc<crate::lock::Mutex<Vec<ErTree<ServerFailure>>>>,
     running: JoinHandle<Vec<ErTree<ServerFailure>>>,
 }
 impl Server {
@@ -84,7 +84,7 @@ impl Server {
         let address = listening.address.clone();
         let (pending, cancelled) = listening.signals();
         let (stop, mut stopping) = watch::channel(false);
-        let clients = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let clients = Arc::new(crate::lock::Mutex::new(Vec::new()));
         let failed = clients.clone();
         let failures = Failures::new(move |error| failed.lock().push(error));
 
@@ -528,10 +528,14 @@ async fn owner_failure() -> ErTest {
             assert!(report.failed());
             assert!(report.to_string().contains("remote owner failure"));
 
+            let failures = tokio::time::timeout(Duration::from_secs(2), server.running).await??;
+            for failure in failures {
+                assert_eq!(failure.top, ServerFailure::ActorClosed);
+            }
+
             let error =
                 er_assert_err!(tokio::time::timeout(Duration::from_secs(1), answer).await??);
             assert!(error.1.contains("remote owner failure"));
-            let _ = server.shutdown().await;
         }
     }
 

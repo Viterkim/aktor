@@ -12,6 +12,11 @@ pub trait SendRequest {
     fn send(self) -> Self::Send;
 }
 
+#[diagnostic::on_unimplemented(
+    message = "`cast` only works on functions that return `()`",
+    label = "this function returns something",
+    note = "to ignore what it returns, use `.send().await` and drop the reply"
+)]
 pub trait CastRequest {
     type Output;
     type Cast: Future<Output = Self::Output>;

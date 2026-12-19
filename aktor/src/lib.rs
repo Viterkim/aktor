@@ -37,6 +37,10 @@ pub mod prelude {
     feature = "browser_local"
 ))]
 pub mod timeout;
+#[cfg(aktor_browser)]
+pub use timeout::{
+    AktorThreadState, aktor_browser_frames, aktor_browser_sleep, aktor_browser_yield,
+};
 #[cfg(any(
     feature = "tokio",
     all(feature = "std_thread", not(target_family = "wasm")),
@@ -45,8 +49,6 @@ pub mod timeout;
     feature = "browser_local"
 ))]
 pub use timeout::{AktorTimeout, AktorTimeoutError};
-#[cfg(aktor_browser)]
-pub use timeout::{aktor_browser_frames, aktor_browser_sleep};
 
 #[cfg(aktor_shared_group)]
 pub mod group;
@@ -105,8 +107,9 @@ pub mod threads;
     target_feature = "atomics"
 ))]
 pub use threads::{
-    AktorBrowserThread, AktorBrowserThreadError, AktorHandOver, AktorThreadBody, AktorThreadError,
-    AktorThreadOwner, AktorThreadStop, aktor_browser_thread,
+    AktorBrowserThread, AktorBrowserThreadError, AktorHandOver, AktorThreadBody, AktorThreadClosed,
+    AktorThreadError, AktorThreadOwner, AktorThreadStop, aktor_browser_thread,
+    aktor_browser_thread_tied,
     audio::{
         AktorAudioWorkletError, AktorAudioWorkletOwner, AktorBrowserAudioWorklet,
         aktor_browser_audio_worklet,
@@ -250,9 +253,6 @@ macro_rules! __aktor_body {
     ($($body:tt)*) => {};
 }
 
-#[cfg(feature = "macros")]
-#[doc(inline)]
-pub use aktor_macros::AktorData;
 #[cfg(feature = "macros")]
 #[doc(inline)]
 pub use aktor_macros::aktor;

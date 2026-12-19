@@ -75,6 +75,7 @@ pub struct Interval<M> {
 
 pub struct Due(Arc<DueState>);
 
+#[derive(Default)]
 struct DueState {
     done: AtomicBool,
     waker: AtomicWaker,

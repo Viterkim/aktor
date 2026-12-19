@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+// Each thread's 2 MiB stack counts toward the 1 GiB cap on shared memory. Allocating past it aborts the page.
 const THREAD_FLAGS: &str = "-C target-feature=+atomics,+bulk-memory,+mutable-globals \
     -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 \
     -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size \

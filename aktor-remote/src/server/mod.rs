@@ -40,7 +40,7 @@ use tokio::{
 pub struct ServerOptions<OnClientError: Fn(String)> {
     pub max_frame: usize,
     pub max_connections: core::num::NonZeroUsize,
-    /// Time limit for handshakes, frames already started, reply writes and delivery confirmations.
+    /// Time limit for handshakes, frames already started, reply writes and cast conversions.
     /// Quiet connections stay open.
     pub io_timeout: Duration,
     /// You'll see client errors here, like garbage, a wrong version or a cast that couldn't run.

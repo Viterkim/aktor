@@ -187,12 +187,15 @@ impl<M> Drop for Waiting<M> {
     }
 }
 
+type Refused<M> = (Arc<HandleInner<M>>, M);
+
 impl<M> Sender<M> {
-    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<bool, Waiting<M>> {
+    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<Option<Waiting<M>>, Refused<M>> {
         let queue = &sender.sender.0;
         let mut entries = lock(&queue.entries);
         if !entries.receiving || queue.admission.is_closed() {
-            return Ok(false);
+            drop(entries);
+            return Err((sender, message));
         }
 
         if entries.places == 0 {
@@ -204,11 +207,11 @@ impl<M> Sender<M> {
             entries.callers.insert(ticket, None);
             drop(entries);
 
-            return Err(Waiting {
+            return Ok(Some(Waiting {
                 sender,
                 ticket,
                 message: Some(message),
-            });
+            }));
         }
 
         entries.places -= 1;
@@ -216,7 +219,7 @@ impl<M> Sender<M> {
         let ready = queue.take_waiting(&mut entries);
         drop(entries);
         ready.wake();
-        Ok(true)
+        Ok(None)
     }
 
     pub fn commit_pushed(
@@ -540,7 +543,7 @@ mod tests {
 
         EMPTY.with(|empty| {
             *empty.borrow_mut() = Some(Box::new(move || {
-                assert!(matches!(super::Sender::send(sender, 85), Ok(true)));
+                assert!(matches!(super::Sender::send(sender, 85), Ok(None)));
             }));
         });
 

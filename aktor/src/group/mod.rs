@@ -68,6 +68,7 @@ struct Control {
     state: Mutex<State>,
     changed: watch::Sender<Option<Instant>>,
     completed: watch::Sender<Option<Arc<AktorShutdownReport>>>,
+    late_calls: crate::report::LateCalls,
     #[cfg(aktor_dedicated)]
     callers: calls::Callers,
     grace: Duration,

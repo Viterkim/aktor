@@ -60,6 +60,8 @@ let (db, opened) = aktor_start(AktorSetup {
 save(&db, "volume".into(), "0.7".into()).await.er(())?;
 ```
 
+`/worker.js` is [a few lines of your own](web/worker.js) that load the worker's Wasm and start it, the file from `wasm-bindgen` doesn't do that by itself.
+
 You get the typed `SaveErr` and its report back on the page. With `.er(())?` you keep both. Use `AktorMsg` instead of `&'static str` for text in those errors since you need to own it on the page.
 
 ## In the worker

@@ -21,6 +21,10 @@ pub async fn insert_user(db: &Connection, name: String) -> rusqlite::Result<i64>
     Ok(db.last_insert_rowid())
 }
 
+fn end_db(db: Connection) -> rusqlite::Result<()> {
+    db.execute_batch("PRAGMA optimize")
+}
+
 let (app, _) = aktor_start(AktorSetup {
     actors: AktorNew {
         name: "users".into(),
@@ -43,6 +47,17 @@ app.close_with(result).await;
 The first await opens the connection, then calls return the SQLite result directly. Use `start: AktorStart::Ready(async || state)` when startup can't fail.
 
 By default 64 calls can queue before you have to wait. You can use `.capacity(n)` on `AktorNew` to change that, and `.hooks(..)` to run code on a timer or around each call.
+
+```rust
+async fn optimize(db: &mut Connection) {
+    // ...
+}
+
+.hooks(AktorHooks {
+    intervals: vec![AktorInterval::new(Duration::from_secs(3600), optimize)],
+    ..AktorHooks::NONE
+})
+```
 
 ## Closing the app
 
@@ -376,7 +391,7 @@ In `paint_loop` we draw inside the animation callback. If you `.await` the frame
 
 ```rust
 let (frames, mut newest) = aktor_slot::<Frame>();
-let _decoder = start_decoder(port, frames)?;
+aktor_browser_thread_tied(decoder(port, frames)).er(())?;
 
 aktor_browser_frames(move |time| {
     if let Some(frame) = newest.take() {
@@ -386,13 +401,15 @@ aktor_browser_frames(move |time| {
 .await;
 ```
 
-When you stop the thread, `aktor_browser_frames` returns and `aktor_browser_sleep(interval).await` returns `false`. You can also await `stop.stopped()`.
+When you stop the thread, `aktor_browser_frames` returns and `aktor_browser_sleep(interval).await` gives you `AktorThreadState::Stopping`. You can also await `stop.stopped()`. Between chunks of work, `aktor_browser_yield().await` gives the browser a turn and tells you the same.
 
-You can start another thread from the page or an `EventLoop` worker. Your `on_result` runs where you started the thread, even after dropping the owner.
+You can start another thread from the page or an `EventLoop` worker. Your `on_result` runs where you started the thread, even after dropping the owner. Inside an aktor `EventLoop` worker, `aktor_browser_thread_tied` gives you `Ok(())` instead of an owner, so the decoder runs as long as the painter. On the page or in `Blocking` it fails before handing anything over.
 
 Returning from `paint_loop` requests a stop for the decoder too. You get `Ok(())` back on the page once both have stopped. You get errors right away (`AktorThreadError::Application(error)` for your own error or `Failed` for a crash).
 
-To wait for both, call `view.painter.stop()` and then `view.painter.wait_until_closed().await`.
+Nothing stops a tied decoder before `paint_loop` returns, so use `aktor_browser_thread` and keep the owner when the painter has to stop it earlier. A stop request won't interrupt an `.await` either. A decoder stuck in one keeps both workers open forever, so race a wait like that against `stop.stopped()`.
+
+To wait for both, use `view.painter.close_now().await`. From JS you can await `js_sys::Promise::from(view.painter.close_now())`. It resolves once both have closed, even after a failure, because the error went to `on_result`.
 
 In `AktorThreadBody::Blocking(|handed, stop| ...)` use `while bell.wait()` or check `stop.is_stopping()`. With your own `Atomics.wait` you still need something to wake you up.
 
@@ -433,7 +450,7 @@ let player: AktorAudioWorkletOwner = aktor_browser_audio_worklet(AktorBrowserAud
 player.node.connect_with_audio_node(&context.destination())?;
 ```
 
-Keep both owners while you play. Dropping `player` or calling `player.stop()` stops just that player. You can wait for it to disconnect with `player.wait_until_closed().await`. Closing the context stops all the players on it.
+Keep both owners while you play. Dropping `player` or calling `player.close_now()` stops just that player. You can wait for it to disconnect with `player.wait_until_closed().await`. Closing the context stops all the players on it.
 
 A crashed decoder leaves you with silence, so check its own `on_result` too.
 

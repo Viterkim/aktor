@@ -57,7 +57,7 @@ let (app, _) = aktor_start(AktorSetup {
         duration: Duration::from_secs(5),
         process: AktorProcess::End,
     },
-}).await?;
+}).await.er(())?;
 
 app.close_with(tokio::signal::ctrl_c().await).await;
 ```
@@ -76,9 +76,9 @@ let power = Client::<PowerManager>::new(socket, ClientOptions {
     timeout: Duration::from_secs(5),
     retry_delay: Duration::from_millis(100),
     max_frame: 4 * 1024 * 1024,
-})?;
+}).er(())?;
 
-let target = set_target(&power, 10).await?;
+let target = set_target(&power, 10).await.er(())?;
 ```
 
 You connect on the first call. You get your function's result inside `Result<_, (AktorDeliveryError, String)>`. Check `error.outcome` to see whether the call was refused, dropped, or might have run.
@@ -97,7 +97,8 @@ let target = set_target(&power, 10)
         attempts,
         timeout: Duration::from_secs(5),
     })
-    .await?;
+    .await
+    .er(())?;
 ```
 
 Use `NonZeroUsize` for both `attempts` and `max_connections`. `attempts` includes the first try and the timeout is per attempt. Your function's own `Err` doesn't trigger a retry.

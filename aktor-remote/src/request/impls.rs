@@ -1,6 +1,5 @@
 use super::*;
 use aktor::call::{CastRequest, RetryRequest, SendRequest};
-use std::future::poll_fn;
 use tokio::task::JoinError;
 
 #[derive(Er)]
@@ -135,13 +134,11 @@ impl<I: Send, O: 'static, C: Codec<I> + Codec<O>> Request<I, O, C> {
         let operation = self.operation;
         let options = self.options.subscribe();
 
-        let receipt = crate::receipt::Receipt::default();
-        let pending = receipt.pending.clone();
         let answer: Answer = Box::pin(async move {
             let input = input.er_with(|error| RequestErr::input(operation.name, error.cause()))?;
 
             inner
-                .send(operation.name, input, options, call, &pending)
+                .send(operation.name, input, options, call)
                 .await
                 .er_with(|err| {
                     if cast {
@@ -156,7 +153,6 @@ impl<I: Send, O: 'static, C: Codec<I> + Codec<O>> Request<I, O, C> {
             answer,
             admitted: received,
             detach,
-            receipt,
         }
     }
 
@@ -182,7 +178,6 @@ async fn finish_send<O: Send + 'static>(
     Execution {
         mut answer,
         admitted: mut received,
-        mut receipt,
         ..
     }: Execution,
     decode: fn(Payload<'static>) -> ErResult<O, RequestErr>,
@@ -191,22 +186,21 @@ async fn finish_send<O: Send + 'static>(
         biased;
         admission = &mut received => {
             if admission.is_ok() {
-                return Ok(Reply::start(async move { answer.await.and_then(decode) }, receipt));
+                return Ok(Reply::start(async move { answer.await.and_then(decode) }));
             }
             answer.await
         }
         result = &mut answer => {
             // One read can deliver both admission and a failed reply.
             if received.try_recv().is_ok() {
-                return Ok(Reply::start(async move { result.and_then(decode) }, receipt));
+                return Ok(Reply::start(async move { result.and_then(decode) }));
             }
             result
         }
     };
 
-    let mut result = Some(public(result.and_then(decode)));
-    let output = poll_fn(|cx| receipt.poll(cx, |_| Poll::Ready(result.take().unwrap()))).await?;
-    Ok(Reply::start(async move { Ok(output) }, receipt))
+    let output = public(result.and_then(decode))?;
+    Ok(Reply::start(async move { Ok(output) }))
 }
 
 impl<I: Send, O: 'static, C: Codec<I> + Codec<O>> Future for Request<I, O, C> {
@@ -222,23 +216,17 @@ impl<I: Send, O: 'static, C: Codec<I> + Codec<O>> Future for Request<I, O, C> {
             }
         };
 
-        running.receipt.poll(cx, |cx| {
-            running
-                .answer
-                .as_mut()
-                .poll(cx)
-                .map(|result| public(result.and_then(decode::<O, C>)))
-        })
+        running
+            .answer
+            .as_mut()
+            .poll(cx)
+            .map(|result| public(result.and_then(decode::<O, C>)))
     }
 }
 impl<O: Send + 'static> Reply<O> {
-    fn start(
-        answer: impl Future<Output = ErResult<O, RequestErr>> + Send + 'static,
-        receipt: crate::receipt::Receipt,
-    ) -> Self {
+    fn start(answer: impl Future<Output = ErResult<O, RequestErr>> + Send + 'static) -> Self {
         Self {
-            receipt,
-            answer: Some(tokio::spawn(answer)),
+            answer: tokio::spawn(answer),
         }
     }
 }
@@ -246,12 +234,7 @@ impl<O> Future for Reply<O> {
     type Output = Result<O, (crate::AktorDeliveryError, String)>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
-        this.receipt.poll(cx, |cx| {
-            Pin::new(this.answer.as_mut().expect("reply already received"))
-                .poll(cx)
-                .map(finish)
-        })
+        Pin::new(&mut self.answer).poll(cx).map(finish)
     }
 }
 
@@ -262,9 +245,7 @@ fn finish<O>(
 }
 impl<O> Drop for Reply<O> {
     fn drop(&mut self) {
-        if let Some(answer) = &self.answer {
-            answer.abort();
-        }
+        self.answer.abort();
     }
 }
 
@@ -291,19 +272,10 @@ impl<I: Send + 'static, C: Codec<I> + Codec<()> + 'static> CastRequest for Reque
 
     fn cast(mut self) -> Self::Cast {
         Box::pin(async move {
-            let mut running = self.start(true);
+            let running = self.start(true);
             running.detach.notify_one();
 
-            poll_fn(|cx| {
-                running.receipt.poll(cx, |cx| {
-                    running
-                        .answer
-                        .as_mut()
-                        .poll(cx)
-                        .map(|result| public(result.map(|_| ())))
-                })
-            })
-            .await
+            public(running.answer.await.map(|_| ()))
         })
     }
 }

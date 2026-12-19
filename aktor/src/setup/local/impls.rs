@@ -219,43 +219,32 @@ where
             ran_past_grace: false,
         };
 
+        let source =
+            |phase| crate::AktorFailureSource::actor((), &completion.name, Kind::EXECUTION, phase);
+        let dropped = || source(crate::AktorPhase::Drop);
+
         let mut closed = closed.fuse();
         let mut forced = forced.fuse();
         let result = loop {
             tokio::select! {
                 biased;
-                result = &mut driver => {
-                    break Some(result);
-                },
-                Ok(()) = &mut closed => control.shutdown(),
                 Ok(()) = &mut forced => {
                     control.cancel_calls();
                     break (&mut driver).now_or_never();
                 },
+                Ok(()) = &mut closed => control.shutdown(),
+                result = &mut driver => break Some(result),
             }
         };
+
         if let Some(Err(payload)) = result {
             if !payload.is::<local::panic::Reported>() {
                 completion.kill.fail(AktorFailureInput::from_tree(er_new!(
-                    crate::AktorFailureSource::Actor {
-                        id: (),
-                        name: completion.name.clone(),
-                        kind: Kind::EXECUTION,
-                        phase: crate::AktorPhase::Runner,
-                    },
+                    source(crate::AktorPhase::Runner),
                     panic_tree(&payload)
                 )));
             }
-            drop_panic(
-                payload,
-                &completion.kill,
-                crate::AktorFailureSource::Actor {
-                    id: (),
-                    name: completion.name.clone(),
-                    kind: Kind::EXECUTION,
-                    phase: crate::AktorPhase::Drop,
-                },
-            );
+            drop_panic(payload, &completion.kill, dropped());
         }
 
         report.ran_past_grace = retained.ran_past_grace();
@@ -265,16 +254,7 @@ where
             crate::OwnerExit::Terminated
         };
         report.init = retained.init();
-        contain_drop(
-            driver,
-            &completion.kill,
-            crate::AktorFailureSource::Actor {
-                id: (),
-                name: completion.name.clone(),
-                kind: Kind::EXECUTION,
-                phase: crate::AktorPhase::Drop,
-            },
-        );
+        contain_drop(driver, &completion.kill, dropped());
         drop(control);
 
         let sender = receipt.borrow_mut().take();

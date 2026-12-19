@@ -14,7 +14,7 @@ use syn::{Data, DeriveInput, Ident, parse_quote, spanned::Spanned};
 
 pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let options = options(&input.attrs)?;
-    let aktor = path::aktor(options.krate)?;
+    let aktor = path::data(options.krate)?;
     let data = quote!(#aktor::data);
     let name = &input.ident;
     let mut generics = input.generics.clone();
@@ -33,6 +33,11 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let writer = names::binding(&mut reserved, &format!("__aktor_writer{suffix}"));
     let reader = names::binding(&mut reserved, &format!("__aktor_reader{suffix}"));
     let tag = names::binding(&mut reserved, &format!("__aktor_tag{suffix}"));
+    let columns = names::binding(&mut reserved, &format!("__aktor_columns{suffix}"));
+    let in_columns = names::binding(
+        &mut reserved,
+        &format!("__AKTOR_COLUMNS{}", suffix.to_uppercase()),
+    );
     let wire = &writer;
 
     let bounded = options.bound.is_some();
@@ -98,18 +103,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             None => quote!(#data::Reader::read(#reader)),
         };
         checked(result, &field.name)
-    };
-    let restore = |shape: &Shape, prefix: TokenStream| {
-        let values = shape
-            .members
-            .iter()
-            .map(|field| match field.skip {
-                true => quote!(::core::default::Default::default()),
-                false => read(field),
-            })
-            .collect();
-
-        shape.construct(prefix, values)
     };
 
     let fields = |shape: &Shape| {
@@ -179,6 +172,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     });
     let inline = quote!(#data::aggregate_size::<Self>(&[#(#sizes),*]));
 
+    let mut extra = TokenStream::new();
     let (encode, decode) = match variants {
         None => {
             let shape = &shapes[0];
@@ -202,27 +196,89 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 ));
             }
 
-            let writes = active.iter().map(|field| {
-                let member = &field.name;
+            if !packed && !active.is_empty() {
+                let layouts = active.iter().map(|field| {
+                    let ty = &field.ty;
+                    quote!(<#ty as #aktor::AktorData>::ROW)
+                });
+                let surveys = active.iter().map(|field| {
+                    let Member { name, ty, .. } = field;
+                    quote!(<#ty as #aktor::AktorData>::survey_row(&self.#name, #columns);)
+                });
 
-                match packed {
-                    true => {
-                        let result = quote_spanned!(field.ty.span()=> #data::write_packed(#writer, self.#member));
-                        let call = checked(result, member);
+                let writes = active.iter().map(|field| {
+                    let Member { name: member, ty, .. } = field;
+                    let limit = field.max_len.as_ref().map(|max| {
+                        let check = quote_spanned!(field.ty.span()=> #data::check_max::<#ty>(&self.#member, const { #max }));
+                        let call = checked(check, member);
                         quote!(#call;)
-                    }
-                    false => write(field, quote!(&self.#member)),
-                }
-            });
-            let restored = restore(shape, quote!(Self));
+                    });
+                    let call = checked(
+                        quote!(#writer.write_field::<#ty, #in_columns>(&self.#member, #columns)),
+                        member,
+                    );
+                    quote!(#limit #call;)
+                });
+                let restored = shape.restore(quote!(Self), |_, field| {
+                    let ty = &field.ty;
+                    let result = match &field.max_len {
+                        Some(max) => {
+                            quote_spanned!(field.ty.span()=> #data::read_max_field::<#ty, #in_columns>(#reader, #columns, const { #max }))
+                        }
+                        None => quote!(#reader.read_field::<#ty, #in_columns>(#columns)),
+                    };
+                    checked(result, &field.name)
+                });
 
-            (
-                quote! {
-                    #(#writes)*
-                    ::core::result::Result::Ok(())
-                },
-                quote!(::core::result::Result::Ok(#restored)),
-            )
+                extra = quote! {
+                    const ROW: #data::Layout = #data::Layout::fields(&[#(#layouts),*]);
+
+                    #[inline]
+                    fn survey_row(&self, #columns: &mut #data::Survey<'_>) {
+                        #(#surveys)*
+                    }
+
+                    #[inline]
+                    fn encode_row<const #in_columns: ::core::primitive::bool>(
+                        &self,
+                        #writer: &mut #data::Writer,
+                        #columns: &mut #data::Pack<'_>,
+                    ) -> ::core::result::Result<(), #data::DataError> {
+                        #(#writes)*
+                        ::core::result::Result::Ok(())
+                    }
+
+                    #[inline]
+                    fn decode_row<const #in_columns: ::core::primitive::bool>(
+                        #reader: &mut #data::Reader<'_>,
+                        #columns: &mut #data::Unpack<'_>,
+                    ) -> ::core::result::Result<Self, #data::DataError> {
+                        ::core::result::Result::Ok(#restored)
+                    }
+                };
+
+                (
+                    quote!(#aktor::AktorData::encode_row::<false>(self, #writer, &mut ::core::default::Default::default())),
+                    quote!(<Self as #aktor::AktorData>::decode_row::<false>(#reader, &mut ::core::default::Default::default())),
+                )
+            } else {
+                let writes = active.iter().map(|field| {
+                    let member = &field.name;
+
+                    let result = quote_spanned!(field.ty.span()=> #data::write_packed(#writer, self.#member));
+                    let call = checked(result, member);
+                    quote!(#call;)
+                });
+                let restored = shape.restore(quote!(Self), |_, field| read(field));
+
+                (
+                    quote! {
+                        #(#writes)*
+                        ::core::result::Result::Ok(())
+                    },
+                    quote!(::core::result::Result::Ok(#restored)),
+                )
+            }
         }
         Some(variants) if variants.is_empty() => (
             quote!(match *self {}),
@@ -270,11 +326,43 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     });
                 }
 
-                let restored = restore(shape, quote!(Self::#variant));
-                reads.push(quote!(#index => #restored));
+                let restored = shape.restore(quote!(Self::#variant), |_, field| read(field));
+                reads.push(quote!(#index => ::core::result::Result::Ok(#restored)));
             }
 
             let write_tag = if fieldless {
+                if variants.len() > 1 {
+                    let width = (variants.len() - 1).ilog2() + 1;
+                    extra = quote! {
+                        const ROW: #data::Layout = #data::Layout::BITS;
+
+                        #[inline]
+                        fn survey_row(&self, #columns: &mut #data::Survey<'_>) {
+                            #columns.bits(#width);
+                        }
+
+                        #[inline]
+                        fn encode_row<const #in_columns: ::core::primitive::bool>(
+                            &self,
+                            #writer: &mut #data::Writer,
+                            #columns: &mut #data::Pack<'_>,
+                        ) -> ::core::result::Result<(), #data::DataError> {
+                            #columns.bits(#writer, match self { #(#writes)* }, #width);
+                            ::core::result::Result::Ok(())
+                        }
+
+                        #[inline]
+                        fn decode_row<const #in_columns: ::core::primitive::bool>(
+                            _: &mut #data::Reader<'_>,
+                            #columns: &mut #data::Unpack<'_>,
+                        ) -> ::core::result::Result<Self, #data::DataError> {
+                            match #columns.bits(#width)? as ::core::primitive::usize {
+                                #(#reads,)*
+                                #tag => ::core::result::Result::Err(#data::DataError::variant::<Self>(#tag)),
+                            }
+                        }
+                    };
+                }
                 quote!(#data::Writer::length(#writer, match self { #(#writes)* });)
             } else {
                 quote! {
@@ -291,16 +379,12 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     ::core::result::Result::Ok(())
                 },
                 quote! {
-                    ::core::result::Result::Ok(match #data::field(
+                    match #data::field(
                         #data::Reader::length(#reader), ::core::any::type_name::<Self>(), "tag"
                     )? {
                         #(#reads,)*
-                        #tag => {
-                            return ::core::result::Result::Err(
-                                #data::DataError::variant::<Self>(#tag),
-                            );
-                        }
-                    })
+                        #tag => ::core::result::Result::Err(#data::DataError::variant::<Self>(#tag)),
+                    }
                 },
             )
         }
@@ -313,7 +397,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let parameter_imports = (!opaque_bounds).then(|| {
         quote! {
             #[allow(unused_imports)]
-            use ::core::mem::{drop as #writer, drop as #reader, drop as #tag};
+            use ::core::mem::{drop as #writer, drop as #reader, drop as #tag, drop as #columns};
         }
     });
 
@@ -324,6 +408,9 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             impl #implementation #aktor::AktorData for #name #arguments #bounds {
                 const INLINE: ::core::primitive::usize = #inline;
 
+                #extra
+
+                #[inline]
                 fn wire_shape(#wire: &mut #data::WireShape) {
                     #wire_shape
                 }

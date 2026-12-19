@@ -3,6 +3,7 @@ mod impls;
 use crate::{
     AktorDeliveryOutcome, AktorRetryOptions, Cause, Rejection, Request,
     connection::{Address, BufferedStream, Stream, idle},
+    lock::Mutex,
     request::RetryOptionsErr,
     wire::{self, Message},
 };
@@ -15,7 +16,6 @@ use aktor::{
 use er::*;
 use impls::AttemptErr;
 pub use impls::ClientOptionsError;
-use parking_lot::Mutex;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 use tokio::{
     sync::{oneshot, watch},

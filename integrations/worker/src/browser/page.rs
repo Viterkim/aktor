@@ -15,21 +15,20 @@ use std::{
 
 #[derive(Er)]
 pub struct JsonErr;
-fn json(value: &impl serde::Serialize) -> ErResult<String, JsonErr> {
-    serde_json::to_string(value).er(())
+fn json(value: &impl deser::Serialize) -> ErResult<String, JsonErr> {
+    deser_json::to_string(value).er(())
 }
 
-pub fn startup<E: 'static>(
+pub fn startup_json<E: deser::Serialize>(
     result: Result<(), (AktorStartError<E>, String)>,
-    initializer: impl FnOnce(E) -> serde_json::Value,
-) -> Result<(), (serde_json::Value, String)> {
-    result.map_err(|(error, report)| {
-        let reason = match error {
-            AktorStartError::Application(error) => initializer(error),
-            AktorStartError::Failed => serde_json::Value::Null,
-        };
-        (reason, report)
-    })
+) -> ErResult<String, JsonErr> {
+    let setup = match result {
+        Ok(()) => Ok(()),
+        Err((AktorStartError::Application(error), report)) => Err((Some(error), report)),
+        Err((AktorStartError::Failed, report)) => Err((None, report)),
+    };
+
+    json(&setup)
 }
 
 struct CountInput {
@@ -144,11 +143,7 @@ impl Client {
                 volume_at_open: opened.volume,
                 worker: started,
             }),
-            Err(error) => {
-                let setup = startup(Err(error), |error| serde_json::json!(error));
-
-                Err(json(&setup).er_report()?.into())
-            }
+            Err(error) => Err(startup_json(Err(error)).er_report()?.into()),
         }
     }
 

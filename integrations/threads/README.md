@@ -28,6 +28,28 @@ RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=
     RUSTC_BOOTSTRAP=1 cargo build -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown --release
 ```
 
+Here `--max-memory` caps shared memory at 1 GiB, including a 2 MiB stack per thread. The page aborts if an allocation needs more.
+
+All your threads share one allocator lock too. While the page clears or moves a big `Vec`, any thread that allocates is stuck until it's done. Put this in your app.
+
+```rust
+struct Heap;
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+```
+
+It looks like it does nothing. But now Rust uses the `alloc_zeroed` and `realloc` that come with `GlobalAlloc`, and they clear and move your data after the lock is free again. The price is that a growing `Vec` gets copied every time.
+
 Match `wasm-bindgen-cli` to `integrations/Cargo.lock` and serve the page with these headers.
 
 ```text
@@ -36,3 +58,5 @@ Cross-Origin-Embedder-Policy: require-corp
 ```
 
 If you bundle the bindings into the page, serve the whole `pkg` folder from `wasm-bindgen --target web` (including `snippets/`) and set `globalThis.aktorProgram = "/pkg/app.js"` before startup.
+
+Every browser thread loads every `wasm-bindgen` snippet. Touching `window` or `document` at the top level breaks workers even if only the page calls your code.

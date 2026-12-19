@@ -196,6 +196,9 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
                 .as_ref()
                 .is_some_and(|(group, _)| self.dead.runner_closed(cx, group))
         {
+            if self.input.is_some() {
+                sender.group.late_call(&sender.name, self.operation);
+            }
             return Poll::Ready(Err(WireFailure::new(WorkerCause::Closed)));
         }
 
@@ -249,7 +252,9 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
             .sender
             .as_ref()
             .unwrap_or_else(|| crate::message::consumed());
-        if !inner.closed.get() {
+        if inner.closed.get() {
+            inner.group.late_call(&inner.name, self.operation);
+        } else {
             let result = self
                 .encode(inner.options.max_outstanding_bytes)
                 .and_then(|_| self.submit(None, true).er_with(AdmitErr::worker_error));

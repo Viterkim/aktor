@@ -377,7 +377,9 @@ async fn drive<S: 'static, Role: 'static>(
                 .await;
         }
 
-        socket.close().await;
+        if let Err(error) = socket.close(budget.saturating_sub(stopped.elapsed())).await {
+            errors.record(er_new!(ServerFailure::listener(Cause::Timeout), error));
+        }
     }
 }
 
@@ -423,7 +425,7 @@ fn session_lost(error: tokio::task::JoinError, errors: &Failures) {
 #[derive(Clone)]
 struct Casts {
     readers: crate::receipt::Readers,
-    observers: Arc<parking_lot::Mutex<JoinSet<()>>>,
+    observers: Arc<crate::lock::Mutex<JoinSet<()>>>,
     deadline: watch::Receiver<bool>,
 }
 
@@ -619,7 +621,7 @@ async fn session<S: 'static, Role: 'static>(
                     .er_with(|err| (err.cause, "reject latest session"));
                 }
             };
-            let mut claim = match claim {
+            let claim = match claim {
                 Claimed::Running(claim) => claim,
                 Claimed::Replaced => return Ok(()),
                 Claimed::Expired => {
@@ -638,16 +640,17 @@ async fn session<S: 'static, Role: 'static>(
             #[cfg(test)]
             let cancelled = registry.cancelled.clone();
 
+            let mut replaced = claim.cancel.clone();
             let latest = super::latest::Latest {
                 readers: casts.readers.clone(),
                 operation,
-                session: claim.session,
+                claim,
                 frames,
                 errors,
             };
             let result = tokio::select! {
                 biased;
-                _ = claim.cancel.changed() => Ok(()),
+                _ = replaced.changed() => Ok(()),
                 result = super::latest::serve(stream, handle, registry, latest, options, output_limit, stopping) => result.er_with(|err| (err.cause, "serve latest session")),
             };
 
@@ -822,7 +825,6 @@ async fn session<S: 'static, Role: 'static>(
             .await
             .er_with(|err| (err.cause, "send answer"))?;
 
-        let receipt = failure.as_ref().and_then(WireFailure::receipt);
         let close = failure
             .as_ref()
             .is_some_and(|failure| matches!(failure.cause, Cause::Closed | Cause::Protocol));
@@ -831,13 +833,12 @@ async fn session<S: 'static, Role: 'static>(
             operation: name,
             failure,
         };
-        if receipt.is_some() || close {
+        if close {
             casts.readers.spawn(options.io_timeout, async move {
-                if let Err(error) =
-                    crate::receipt::listen(stream, receipt, id, options.max_frame, || {
-                        answer.detached(&errors)
-                    })
-                    .await
+                if let Err(error) = crate::receipt::listen(stream, id, options.max_frame, || {
+                    answer.detached(&errors)
+                })
+                .await
                 {
                     errors.record(er_new!(ServerFailure::session(error.top.cause), error));
                 }

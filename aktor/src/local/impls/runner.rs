@@ -22,6 +22,10 @@ pub struct AktorInbox<'a, S> {
 }
 impl<S> AktorInbox<'_, S> {
     pub async fn next(&mut self) -> Option<AktorCustomCall<'_, S>> {
+        if self.discarded.get() {
+            return None;
+        }
+
         let _waiting = Waiting::new(self.waiting);
         let message = next(&self.inner, &mut self.wake).await?;
 
@@ -149,9 +153,9 @@ pub async fn serve<S>(mut inbox: AktorInbox<'_, S>) {
 
         #[cfg(aktor_browser_local)]
         if inbox.page {
-            // Even an empty mailbox gets refilled from a microtask, so yield via a timer to give the page a turn.
+            // Even an empty mailbox can refill from a microtask before the browser gets a turn.
             let _waiting = Waiting::new(waiting);
-            crate::timeout::browser_sleep(core::time::Duration::ZERO).await;
+            crate::slot::yield_now().await;
             continue;
         }
 
@@ -724,20 +728,29 @@ impl<S> Owner<S> {
 
             #[cfg(feature = "std")]
             let mut turn = Turn::default();
+            let mut started = false;
 
             let output = poll_fn(|cx| {
                 self.inner.enter(|| {
                     changed.register(cx);
-                    if self.inner.cancelled.get() {
+                    let cancelled = self.inner.cancelled.get();
+                    if cancelled && !started {
                         return Poll::Ready(Some(None));
                     }
 
+                    started = true;
                     #[cfg(feature = "std")]
-                    return poll_turn(cx, ending.as_mut(), &mut turn, || {
+                    let output = poll_turn(cx, ending.as_mut(), &mut turn, || {
                         !self.inner.jobs.is_open()
                     });
                     #[cfg(not(feature = "std"))]
-                    ending.as_mut().poll(cx).map(Some)
+                    let output = ending.as_mut().poll(cx).map(Some);
+
+                    if cancelled && output.is_pending() {
+                        Poll::Ready(Some(None))
+                    } else {
+                        output
+                    }
                 })
             })
             .await;

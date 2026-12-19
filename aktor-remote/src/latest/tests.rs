@@ -11,7 +11,7 @@ impl Drop for PendingInput {
 #[test]
 fn discard_input() {
     for fail in [true, false] {
-        let shared = Arc::new(Shared::new(&Default::default(), Duration::from_secs(1)));
+        let shared = Arc::new(Shared::new(Duration::from_secs(1)));
         let inputs = Inputs {
             shared: shared.clone(),
         };
@@ -44,11 +44,10 @@ impl Drop for DecoderErr {
 #[tokio::test]
 async fn take_failure() {
     for terminal in [false, true] {
-        let receipt = Default::default();
-        let shared = Arc::new(Shared::new(&receipt, Duration::from_secs(1)));
+        let shared = Arc::new(Shared::new(Duration::from_secs(1)));
         let mut results = LatestResults {
+            operation: "latest",
             shared: shared.clone(),
-            receipt,
             driver: None,
         };
         let cause = DataError::new(DecoderErr(shared.clone()));

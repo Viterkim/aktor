@@ -1,6 +1,6 @@
 # aktor-macros
 
-Macros for [Aktor](https://docs.rs/aktor/latest/aktor/), you use this through the `aktor` crate.
+Macros for [Aktor](https://docs.rs/aktor/latest/aktor/), you use this through the `aktor` or `aktor-data` crate.
 
 ```rust
 #[aktor]

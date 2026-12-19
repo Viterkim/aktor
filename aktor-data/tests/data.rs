@@ -1,5 +1,7 @@
-#![cfg(all(feature = "macros", feature = "transport"))]
-use aktor::{AktorData, data};
+#![cfg(all(feature = "macros", feature = "std"))]
+use aktor_data::{self as data, AktorData};
+#[cfg(feature = "arrayvec")]
+use arrayvec::{ArrayString, ArrayVec};
 use er::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -175,7 +177,7 @@ fn recursive_field_bounds() -> ErTest {
 #[test]
 fn same_named_wire_type() -> ErTest {
     mod wire {
-        #[derive(aktor::AktorData)]
+        #[derive(aktor_data::AktorData)]
         pub struct Packet<T>(pub T);
     }
 
@@ -441,6 +443,59 @@ fn values() -> ErTest {
 }
 
 #[test]
+fn columns() {
+    #[derive(AktorData, Debug, PartialEq)]
+    struct Id(u32);
+
+    #[derive(AktorData, Debug, PartialEq)]
+    struct Member {
+        id: Id,
+        #[aktor(max_len = 8)]
+        name: String,
+        online: bool,
+        delta: i64,
+        #[aktor(skip)]
+        cache: u8,
+        jump: u64,
+    }
+
+    for count in [15, 16, 17, 1000] {
+        let member = |id| Member {
+            id: Id(id),
+            name: id.to_string(),
+            online: id % 3 == 0,
+            delta: -i64::from(id),
+            cache: 0,
+            jump: if id == 7 { u64::MAX } else { 0 },
+        };
+
+        roundtrip((0..count).map(member).collect::<Vec<_>>());
+        roundtrip((0..count).map(member).collect::<VecDeque<_>>());
+    }
+}
+
+#[test]
+fn large_rows_in_several_lists() {
+    #[derive(AktorData, Debug, PartialEq)]
+    struct Row {
+        on: bool,
+        #[aktor(skip)]
+        cache: [u64; 16],
+    }
+
+    let list = || {
+        (0..60_000)
+            .map(|_| Row {
+                on: true,
+                cache: [0; 16],
+            })
+            .collect::<Vec<_>>()
+    };
+
+    roundtrip([list(), list(), list(), list()]);
+}
+
+#[test]
 fn float_arrays() -> ErTest {
     let values = [f64::from_bits(0x7ff8_0000_0000_00ab), -0.0];
     let bytes = data::encode(&values).er_test()?;
@@ -693,6 +748,36 @@ fn cow_and_boxed_str() -> ErTest {
 }
 
 #[test]
+fn peer() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+
+    let v4 = Ipv4Addr::LOCALHOST;
+    let v6 = Ipv6Addr::LOCALHOST;
+
+    roundtrip((
+        Arc::new((v4, v6)),
+        Arc::<str>::from("peer"),
+        Arc::<[IpAddr]>::from([IpAddr::V4(v4), IpAddr::V6(v6)]),
+        #[cfg(feature = "arrayvec")]
+        ArrayVec::from([80u16, 443]),
+        #[cfg(feature = "arrayvec")]
+        ArrayString::<8>::from("ø").unwrap(),
+        #[cfg(feature = "uuid")]
+        uuid::Uuid::from_u128(123),
+    ));
+}
+
+#[cfg(feature = "arrayvec")]
+#[test]
+fn arrayvec_capacity() {
+    let bytes = data::encode(&ArrayVec::from([1u8, 2])).unwrap();
+    let decoded = data::decode::<ArrayVec<u8, 1>>(&bytes);
+
+    assert_reason(decoded, "DataReason::MaxLen");
+}
+
+#[test]
 fn max_len() -> ErTest {
     #[derive(AktorData)]
     struct Loose {
@@ -798,7 +883,7 @@ fn shadowed_stringify_macro() -> ErTest {
     }
 
     mod shadowed {
-        use aktor::AktorData;
+        use aktor_data::AktorData;
 
         #[allow(unused_macros)]
         macro_rules! stringify {

@@ -87,10 +87,28 @@ impl<'a, S: 'static, O: 'static, Role, Clock> AktorLocalRequest<'a, S, O, Role, 
                 self.inner.wake_owner();
             }
         } else {
+            #[cfg(all(feature = "std", not(aktor_host_producer)))]
+            self.late_call();
             reply.answer.settle(AnswerState::Lost);
         }
 
         reply
+    }
+
+    #[cfg(all(feature = "std", not(aktor_host_producer)))]
+    fn late_call(&self) {
+        let Some((name, _, group)) = self.inner.jobs.completion.group.borrow().clone() else {
+            return;
+        };
+
+        match group {
+            StopSignal::Local(kill) => kill.late_call(&name, self.operation),
+            #[cfg(any(
+                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
+                aktor_browser_local
+            ))]
+            StopSignal::Native(kill) => kill.late_call(&name, self.operation),
+        }
     }
 
     fn prepare_reply(&mut self) {
@@ -139,6 +157,11 @@ impl<'a, S: 'static, O: 'static, Role, Clock> AktorLocalRequest<'a, S, O, Role, 
 
     fn try_admit(&mut self, interval: bool) -> Poll<bool> {
         if !self.inner.jobs.is_open() {
+            #[cfg(all(feature = "std", not(aktor_host_producer)))]
+            if !interval && self.space.is_none() && self.call.is_some() {
+                self.late_call();
+            }
+
             self.space = None;
             self.call.take();
             return Poll::Ready(false);

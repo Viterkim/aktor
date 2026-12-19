@@ -29,6 +29,25 @@ impl Shape {
         Ok(Self { style, members })
     }
 
+    pub fn restore(
+        &self,
+        prefix: TokenStream,
+        read: impl Fn(usize, &Member) -> TokenStream,
+    ) -> TokenStream {
+        let mut index = 0;
+        let values = self.members.iter().map(|field| {
+            if field.skip {
+                return quote!(::core::default::Default::default());
+            }
+
+            let value = read(index, field);
+            index += 1;
+            value
+        });
+
+        self.construct(prefix, values.collect())
+    }
+
     pub fn construct(&self, prefix: TokenStream, values: Vec<TokenStream>) -> TokenStream {
         match self.style {
             Style::Named => {

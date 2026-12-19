@@ -18,6 +18,7 @@ pub use output::AktorJobOutput;
 pub use output::AktorShutdownOutput;
 pub use output::{AktorShutdownAsync, AktorShutdownSync};
 
+use crate::data::{DataError, Reader, Writer};
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -142,22 +143,23 @@ pub use failure_id::FailureId;
 #[cfg(not(feature = "remote"))]
 pub(crate) use failure_id::FailureId;
 
-impl crate::data::AktorData for FailureId {
+impl AktorData for FailureId {
     const MEMORY: usize = 0;
 
-    fn encode_data(&self, writer: &mut crate::data::Writer) -> Result<(), crate::data::DataError> {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
         writer.write(&self.producer)?;
         writer.write(&self.counter.get())
     }
 
-    fn decode_data(reader: &mut crate::data::Reader<'_>) -> Result<Self, crate::data::DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         let producer = reader.read()?;
         if producer == [0; 16] {
-            return Err(crate::data::DataReason::ZeroFailureId.into());
+            return Err(DataError::new("zero failure id"));
         }
+
         core::num::NonZeroU64::new(reader.read()?)
             .map(|counter| Self { producer, counter })
-            .ok_or_else(|| crate::data::DataReason::ZeroFailureId.into())
+            .ok_or_else(|| DataError::new("zero failure id"))
     }
 }
 
@@ -225,10 +227,10 @@ impl FailureId {
     }
 }
 
-/// When you get `Unfinished` from `handle.spawn(..).await`, check the close report for a panic or a job cut short at shutdown.
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorJobError<E = Infallible> {
     Application(#[er(fmt_skip)] E),
+    /// It panicked or got cut short, the report beside it says which.
     Unfinished,
 }
 
@@ -364,7 +366,7 @@ impl Delivery {
             Some(receipt) => (crate::delivery::AktorDeliveryError, receipt.report()),
             None => (
                 crate::delivery::AktorDeliveryError,
-                er_new!(crate::delivery::AktorDeliveryError).er_report(),
+                er_new!(crate::delivery::AktorDeliveryError, "The actor is closed").er_report(),
             ),
         }
     }

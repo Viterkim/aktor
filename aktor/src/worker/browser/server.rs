@@ -120,6 +120,10 @@ pub(super) fn send_start_failure(
 }
 
 pub fn setup_retired(scope: &DedicatedWorkerGlobalScope) -> ErResult<(), RespondErr> {
+    if let Ok(stop) = WORKER.try_get() {
+        stop.stop_worker();
+    }
+
     respond(scope, Outgoing::SetupRetired)?;
     close_after_bootstrap(scope.clone());
     Ok(())
@@ -128,7 +132,7 @@ pub fn setup_retired(scope: &DedicatedWorkerGlobalScope) -> ErResult<(), Respond
 fn close_after_bootstrap(scope: DedicatedWorkerGlobalScope) {
     // Let the bootstrap receive the serve result before closing the worker's event loop.
     wasm_bindgen_futures::spawn_local(async move {
-        gloo_timers::future::TimeoutFuture::new(0).await;
+        crate::slot::yield_now().await;
         scope.close();
     });
 }
@@ -620,7 +624,7 @@ pub fn start_error<E: AktorData>(mut error: WireFailure, data: &E) -> WireFailur
             error.error.cause = WorkerCause::Codec;
             error.report = WorkerError::<()>::new(WorkerCause::Codec)
                 .er_save("worker failure before encoding", error.report)
-                .er_add(crate::report::codec_error(codec))
+                .er_add(codec.into_tree())
                 .er_report();
         }
     }

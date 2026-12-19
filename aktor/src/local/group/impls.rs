@@ -22,6 +22,8 @@ impl<Clock: AktorGroupClock> Control<Clock> {
     pub(super) fn publish(&self) -> &AktorShutdownReport {
         let report = self.freeze();
 
+        #[cfg(all(feature = "std", not(aktor_host_producer)))]
+        self.late_calls.finish();
         self.published.set(true);
         self.wake();
         report
@@ -132,6 +134,8 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
                 owners_count: Cell::new(0),
                 frozen: Default::default(),
                 published: Cell::new(false),
+                #[cfg(all(feature = "std", not(aktor_host_producer)))]
+                late_calls: Default::default(),
                 changed: Event::default(),
                 report: RefCell::new(report),
             }),
@@ -488,6 +492,11 @@ impl<Clock: AktorGroupClock> crate::start_context::StartScope for AktorGroup<Clo
 }
 
 impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
+    #[cfg(all(feature = "std", not(aktor_host_producer)))]
+    pub fn late_call(&self, name: &str, operation: AktorOperation) {
+        self.control.late_calls.warn(name, operation);
+    }
+
     pub fn grace(&self) -> Duration {
         self.control.grace
     }

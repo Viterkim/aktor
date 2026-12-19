@@ -1,6 +1,6 @@
 use super::*;
 use er::*;
-use tokio::net::UdpSocket;
+use tokio::{io::AsyncBufReadExt, net::UdpSocket};
 
 #[tokio::test]
 async fn packets() -> ErTest {
@@ -29,6 +29,7 @@ async fn packets() -> ErTest {
         let mut peer = None;
         let mut held = None::<Vec<u8>>;
         let mut dropped = false;
+        let mut dropped_fin = false;
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         loop {
             tokio::select! {
@@ -55,6 +56,11 @@ async fn packets() -> ErTest {
                 }
                 packet = backend.recv(&mut outgoing) => {
                     let length = packet.unwrap();
+                    if !dropped_fin && outgoing[0] >> 4 == 1 {
+                        dropped_fin = true;
+                        continue;
+                    }
+
                     if let Some(peer) = peer {
                         front.send_to(&outgoing[..length], peer).await.unwrap();
                     }
@@ -77,9 +83,20 @@ async fn packets() -> ErTest {
     assert_eq!(result, bytes);
     assert_eq!(read(&actor).await.0, 1);
 
-    relay.abort();
-    let _ = relay.await;
+    let mut idle = client.inner.take_idle().er_test()?.er_test()?;
     server.shutdown().await.er_test()?;
+    let rest = tokio::time::timeout(Duration::from_secs(1), idle.stream.fill_buf())
+        .await
+        .er_test()?
+        .er_test()?;
+    assert!(rest.is_empty());
+
+    relay.abort();
+    match relay.await {
+        Err(error) if error.is_cancelled() => {}
+        result => result.er_test()?,
+    }
+
     actors.close_now().await;
 
     Ok(())

@@ -121,7 +121,7 @@ where
         let this = {
             let mut slot = self.state.borrow_mut();
 
-            if slot.scheduled || slot.running || slot.failed || slot.pending.is_none() {
+            if slot.scheduled || slot.failed || slot.pending.is_none() {
                 return;
             }
 
@@ -294,13 +294,7 @@ where
 
             slot.running = false;
 
-            if slot.pending.is_some() {
-                drop(slot);
-                self.shared.schedule();
-                return;
-            }
-
-            if slot.discard_output {
+            if slot.pending.is_some() || slot.discard_output {
                 return;
             }
 

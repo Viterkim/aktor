@@ -252,9 +252,13 @@ impl Join {
             }
         }
 
-        if outcome.retirement == OwnerExit::StillRunning {
-            self.released.closed().await;
-            outcome.retirement = OwnerExit::Terminated;
+        match outcome.retirement {
+            OwnerExit::StillRunning => {
+                self.released.closed().await;
+                outcome.retirement = OwnerExit::Terminated;
+            }
+            OwnerExit::EndNotStarted => self.released.closed().await,
+            OwnerExit::Released | OwnerExit::LeftRunning | OwnerExit::Terminated => {}
         }
 
         outcome

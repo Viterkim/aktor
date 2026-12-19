@@ -10,7 +10,7 @@ use er::*;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
-#[derive(Er, AktorData, serde::Serialize)]
+#[derive(Er, AktorData, deser::Serialize)]
 pub enum DatabaseError {
     Busy,
     Open,

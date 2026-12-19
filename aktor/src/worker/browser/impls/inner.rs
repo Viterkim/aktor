@@ -107,12 +107,6 @@ impl Inner {
         exit: ScriptExit,
         detail: impl FnOnce(WorkerError) -> ErTree<WorkerError>,
     ) {
-        if self.retirement.borrow().is_some() {
-            let error = WorkerError::new(WorkerCause::Crashed);
-            self.record(&mut WireFailure::from_tree(detail(error)));
-            return;
-        }
-
         match exit {
             ScriptExit::Running => {}
             ScriptExit::Aborted => self.retire_worker(OwnerExit::Terminated),
@@ -307,7 +301,7 @@ impl Inner {
             self.shutdown_sent.set(true);
             // With a deadline in the past we drop the work and skip `end` if it hasn't started yet.
             let shutdown = Incoming::Shutdown { deadline_ns: 0 };
-            if let Err(error) = post(self.worker.as_ref(), &self.buffers, &shutdown) {
+            if let Err(error) = self.post(&shutdown) {
                 self.record(&mut PostErr::failure(error));
             }
         }
@@ -329,7 +323,7 @@ impl Inner {
                 if self.closed.get()
                     && let Some(shutdown) = self.shutdown_message()
                     && !self.shutdown_sent.replace(true)
-                    && let Err(error) = post(self.worker.as_ref(), &self.buffers, &shutdown)
+                    && let Err(error) = self.post(&shutdown)
                 {
                     self.fail_error(PostErr::failure(error));
                 }
@@ -355,7 +349,6 @@ impl Inner {
                         input,
                     }),
                     Err(error) => {
-                        self.active.set(None);
                         let record = |mut error: WireFailure| {
                             error.failure_id = Some(self.record_at(work.operation.phase(), &error));
                             error
@@ -366,6 +359,7 @@ impl Inner {
                             self.remember_failure(error);
                         }
 
+                        self.active.set(None);
                         continue;
                     }
                 }
@@ -390,7 +384,7 @@ impl Inner {
             if let Some(input) = input {
                 self.outstanding.borrow_mut().insert(id, work);
 
-                if let Err(error) = post(self.worker.as_ref(), &self.buffers, &input) {
+                if let Err(error) = self.post(&input) {
                     self.active.set(None);
                     self.fail_error(PostErr::failure(error));
                 }
@@ -407,7 +401,7 @@ impl Inner {
         let inner = self.clone();
 
         wasm_bindgen_futures::spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(0).await;
+            crate::slot::yield_now().await;
             inner.pump_scheduled.set(false);
             inner.pump();
         });
@@ -437,7 +431,7 @@ impl Inner {
         if self.ready.borrow().is_none() {
             if let Some(shutdown) = self.shutdown_message()
                 && !self.shutdown_sent.replace(true)
-                && let Err(error) = post(self.worker.as_ref(), &self.buffers, &shutdown)
+                && let Err(error) = self.post(&shutdown)
             {
                 self.fail_error(PostErr::failure(error));
             }
@@ -445,7 +439,7 @@ impl Inner {
         }
 
         if (self.active.get().is_some() || !self.queue.borrow().is_empty())
-            && let Err(error) = post(self.worker.as_ref(), &self.buffers, &Incoming::Closing)
+            && let Err(error) = self.post(&Incoming::Closing)
         {
             self.fail_error(PostErr::failure(error));
             return;
@@ -455,14 +449,20 @@ impl Inner {
     }
 
     fn retire_worker(&self, status: OwnerExit) {
-        if self.retirement.borrow().is_none() {
-            if (status == OwnerExit::Terminated || !self.accepted.get())
-                && let Some(worker) = &self.worker
-            {
-                worker.terminate();
-            }
-            self.retirement.send_replace(Some(status));
+        if self.retirement.borrow().is_some() {
+            return;
         }
+
+        if let Some(transport) = self.transport.take() {
+            transport.worker.set_onmessage(None);
+            transport.worker.set_onerror(None);
+
+            if status == OwnerExit::Terminated || !self.accepted.get() {
+                transport.worker.terminate();
+            }
+        }
+
+        self.retirement.send_replace(Some(status));
     }
 
     pub fn continue_shutdown(self: &Rc<Self>, force: bool) {
@@ -485,7 +485,7 @@ impl Inner {
                 && let Some(shutdown) = self.shutdown_message()
             {
                 self.shutdown_sent.set(true);
-                if let Err(error) = post(self.worker.as_ref(), &self.buffers, &shutdown) {
+                if let Err(error) = self.post(&shutdown) {
                     self.record(&mut PostErr::failure(error));
                 }
             }
@@ -504,10 +504,6 @@ impl Inner {
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(worker) = &self.worker {
-            worker.set_onmessage(None);
-            worker.set_onerror(None);
-        }
         self.retire_worker(OwnerExit::Terminated);
     }
 }
@@ -523,25 +519,30 @@ impl PostErr {
         WireFailure::from_tree(tree.er_with(|err| WorkerError::new(err.cause.clone())))
     }
 }
-pub fn post(
-    worker: Option<&web_sys::Worker>,
-    buffers: &Buffers,
-    input: &Incoming,
-) -> ErResult<(), PostErr> {
-    let worker = worker.er(|| PostErr::new(WorkerCause::Closed, None))?;
 
-    let buffer = buffer::incoming(input, buffers).er_with(|err| PostErr::new(err.cause(), None))?;
-    let sent = if !buffer::transfer(&buffer) {
-        worker.post_message(&buffer)
-    } else {
-        let transfers = js_sys::Array::new();
+impl Inner {
+    pub fn post(&self, input: &Incoming) -> ErResult<(), PostErr> {
+        let worker = self
+            .transport
+            .borrow()
+            .as_ref()
+            .map(|transport| transport.worker.clone())
+            .er(|| PostErr::new(WorkerCause::Closed, None))?;
 
-        transfers.push(&buffer);
-        worker.post_message_with_transfer(&buffer, &transfers)
-    };
+        let buffer = buffer::incoming(input, &self.buffers)
+            .er_with(|err| PostErr::new(err.cause(), None))?;
+        let sent = if !buffer::transfer(&buffer) {
+            worker.post_message(&buffer)
+        } else {
+            let transfers = js_sys::Array::new();
 
-    sent.er_val(|exception| PostErr {
-        cause: WorkerCause::Transport,
-        exception: Some(exception.into()),
-    })
+            transfers.push(&buffer);
+            worker.post_message_with_transfer(&buffer, &transfers)
+        };
+
+        sent.er_val(|exception| PostErr {
+            cause: WorkerCause::Transport,
+            exception: Some(exception.into()),
+        })
+    }
 }

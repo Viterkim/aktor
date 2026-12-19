@@ -383,6 +383,7 @@ where
             Ok(bytes) => Ok(bytes),
             Err(error) => Err(WireFailure::from_tree(error)),
         };
+        drop(ready);
 
         server::serve_logic(
             state,

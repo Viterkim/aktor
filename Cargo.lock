@@ -6,10 +6,10 @@ version = 4
 name = "aktor"
 version = "0.0.18"
 dependencies = [
+ "aktor-data",
  "aktor-macros",
  "bevy_platform",
  "bevy_tasks",
- "bytemuck",
  "critical-section",
  "crossbeam-utils",
  "embassy-sync",
@@ -32,6 +32,19 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "aktor-data"
+version = "0.0.18"
+dependencies = [
+ "aktor-macros",
+ "arrayvec",
+ "bytemuck",
+ "er",
+ "portable-atomic",
+ "portable-atomic-util",
+ "uuid",
 ]
 
 [[package]]
@@ -61,6 +74,12 @@ dependencies = [
  "tokio",
  "tokio-util",
 ]
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "async-channel"
@@ -1369,6 +1388,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 
 [[package]]
 name = "vcpkg"

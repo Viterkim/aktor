@@ -45,12 +45,12 @@ async fn custom() -> ErTest {
                                     core::future::pending::<()>().await;
                                 }
 
+                                if mode == 1 {
+                                    drop(runner.next().await);
+                                }
+
                                 while let Some(call) = runner.next().await {
-                                    if mode == 1 {
-                                        drop(call);
-                                    } else {
-                                        call.run().await;
-                                    }
+                                    call.run().await;
                                 }
                             },
                         ),
@@ -106,7 +106,9 @@ async fn custom() -> ErTest {
                             .contains("runner stopped before draining its calls")
                     );
                 } else if mode == 1 {
-                    drop(add(&actors, 3).send().await);
+                    drop(add(&actors, 3).push());
+                    drop(add(&actors, 4).push());
+
                     let report =
                         tokio::time::timeout(Duration::from_secs(5), actors.wait_until_closed())
                             .await

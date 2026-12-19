@@ -1,4 +1,4 @@
-use super::{DataError, Reader, Writer};
+use super::{DataError, Reader, Writer, decode::reserve};
 use alloc::vec::Vec;
 
 // 8 bools per byte, with a sentinel bit after the last one so we don't need a separate count.
@@ -15,10 +15,7 @@ pub fn encode_slice(values: &[bool], writer: &mut Writer) {
 
     let (chunks, tail) = values.as_chunks::<8>();
 
-    for chunk in chunks {
-        writer.bytes.push(pack(chunk));
-    }
-
+    writer.bytes.extend(chunks.iter().map(|chunk| pack(chunk)));
     writer.bytes.push(pack(tail) | 1 << tail.len());
 }
 
@@ -33,9 +30,8 @@ pub fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<bool>, Data
 
     let remaining = 7 - last.leading_zeros() as usize;
 
-    if bytes.is_empty() {
-        super::within(remaining, max, "values")?;
-        return Ok((0..remaining).map(|bit| last & (1 << bit) != 0).collect());
+    if bytes.is_empty() && remaining == 0 {
+        return Err(DataError::new("an empty bool list has no end bit"));
     }
 
     let count = bytes
@@ -45,16 +41,13 @@ pub fn decode_vec(reader: &mut Reader<'_>, max: usize) -> Result<Vec<bool>, Data
         .ok_or_else(|| DataError::from(super::DataReason::CountOverflow))?;
     super::within(count, max, "values")?;
 
-    let mut values = Vec::new();
-    if let Err(error) = values.try_reserve_exact(count) {
-        return Err(super::DataReason::BooleanAllocation { count, error }.into());
+    let mut values = reserve(count)?;
+    values.resize(count - remaining, false);
+    for (chunk, &byte) in values.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
+        *chunk = UNPACK[usize::from(byte)];
     }
 
-    for byte in bytes {
-        values.extend_from_slice(&unpack(*byte));
-    }
-
-    values.extend((0..remaining).map(|bit| last & (1 << bit) != 0));
+    values.extend_from_slice(&UNPACK[usize::from(last)][..remaining]);
     Ok(values)
 }
 
@@ -94,9 +87,18 @@ fn pack(values: &[bool]) -> u8 {
         .fold(0_u8, |byte, (bit, value)| byte | (u8::from(*value) << bit))
 }
 
-fn unpack(byte: u8) -> [bool; 8] {
-    let halves = u64::from(byte & 0x0f) | (u64::from(byte >> 4) << 32);
-    // Copy each nibble at bit offsets 0, 7, 14 and 21. The mask keeps one bit from each copy.
-    let bits = (halves * 0x0020_4081) & 0x0101_0101_0101_0101;
-    bits.to_le_bytes().map(|bit| bit != 0)
-}
+static UNPACK: [[bool; 8]; 256] = {
+    let mut table = [[false; 8]; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        let mut bit = 0;
+        while bit < 8 {
+            table[byte][bit] = byte & (1 << bit) != 0;
+            bit += 1;
+        }
+
+        byte += 1;
+    }
+
+    table
+};

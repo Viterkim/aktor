@@ -97,7 +97,7 @@ async fn start_refresh(db: &mut Database) {
 actors: (database, connection),
 
 // Good, you can reconnect while the database stays up
-let (app, _) = aktor_start(database_setup).await?;
+let (app, _) = aktor_start(database_setup).await.er(())?;
 
 match aktor_run(&app, connection_setup).await {
     Ok((connection, _)) => serve_connection(connection).await,

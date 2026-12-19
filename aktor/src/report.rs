@@ -1,7 +1,7 @@
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use crate::{AktorFailureSource, AktorSetupError, types::Recorded};
 use alloc::string::String;
-#[cfg(any(aktor_shared_group, feature = "local", feature = "transport"))]
+#[cfg(any(aktor_shared_group, feature = "local"))]
 use er::*;
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -173,6 +173,73 @@ pub fn failure_report(failure: &crate::AktorFailure) -> String {
         Recorded::Group(_) => failure.report(),
         #[cfg(any(feature = "local", not(aktor_shared_group)))]
         _ => cause.below(failure.source.clone()).er_report(),
+    }
+}
+
+#[cfg(all(aktor_stopping, not(aktor_host_producer)))]
+pub use calls::LateCalls;
+
+#[cfg(all(aktor_stopping, not(aktor_host_producer)))]
+mod calls {
+    #[cfg(aktor_browser)]
+    use crate::group::Instant;
+    use crate::{
+        AktorOperation,
+        lock::{Mutex, lock},
+    };
+    use core::panic::Location;
+    use std::collections::BTreeSet;
+    #[cfg(not(aktor_browser))]
+    use std::{io::Write, time::Instant};
+
+    #[derive(Default)]
+    struct State {
+        closed: Option<Instant>,
+        warned: BTreeSet<&'static Location<'static>>,
+    }
+
+    #[derive(Default)]
+    pub struct LateCalls(Mutex<State>);
+    impl LateCalls {
+        pub fn finish(&self) {
+            let now = Instant::now();
+            lock(&self.0).closed.get_or_insert(now);
+        }
+
+        pub fn warn(&self, name: &str, operation: AktorOperation) {
+            let mut state = lock(&self.0);
+            let Some(closed) = state.closed else {
+                return;
+            };
+            let caller = operation.caller;
+            if !state.warned.insert(caller) {
+                return;
+            }
+            drop(state);
+
+            let seconds = Instant::now().saturating_duration_since(closed).as_secs();
+            let function = operation
+                .name
+                .rsplit_once("::")
+                .map_or(operation.name, |(_, name)| name);
+            let message = format!(
+                "{name} is closed. {function} was called {seconds} s after that and will wait forever ({}:{})",
+                caller.file(),
+                caller.line()
+            );
+
+            #[cfg(not(aktor_browser))]
+            drop(writeln!(std::io::stderr(), "{message}"));
+            #[cfg(aktor_browser)]
+            console_warn(&message);
+        }
+    }
+
+    #[cfg(aktor_browser)]
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console, js_name = warn)]
+        fn console_warn(message: &str);
     }
 }
 
@@ -403,13 +470,6 @@ pub fn report_after_callback(failure: &crate::AktorFailure) {
 
         console_error(&failure_report(failure));
     }
-}
-
-#[cfg(feature = "transport")]
-#[track_caller]
-pub fn codec_error(error: crate::data::DataError) -> ErTree<crate::data::DataError> {
-    let (error, report) = error.into_parts();
-    error.er_save("codec", (!report.is_empty()).then_some(report))
 }
 
 #[cfg(all(any(aktor_shared_group, feature = "local"), target_has_atomic = "ptr"))]

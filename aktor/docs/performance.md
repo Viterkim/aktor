@@ -76,40 +76,40 @@ Encode and decode are CPU time per value.
 
 ```text
 1,000 users          Bytes       Encode       Decode
-bitcode             35,481      9.07 µs    59.07 µs
-wincode             81,401     10.02 µs    65.26 µs
-rkyv                80,024     20.51 µs    60.50 µs
-AktorData           42,018     17.73 µs    72.39 µs
-Postcard            42,018     17.39 µs    74.40 µs
-bincode             42,646     18.88 µs    83.80 µs
-Müsli               51,018     16.13 µs   106.03 µs
+bitcode             35,481      9.67 µs    72.30 µs
+wincode             81,401     11.35 µs    79.73 µs
+rkyv                80,024     21.80 µs    75.35 µs
+AktorData           39,661     17.03 µs    91.30 µs
+Postcard            42,018     18.50 µs    91.06 µs
+bincode             42,646     20.68 µs    99.28 µs
+Müsli               51,018     16.14 µs   125.25 µs
 
 4,096 booleans       Bytes       Encode       Decode
-bitcode                516      0.16 µs     0.22 µs
-wincode              4,104      0.04 µs     0.42 µs
-AktorData              515      0.22 µs     0.29 µs
-rkyv                 4,104      0.05 µs     0.59 µs
-bincode              4,099      1.54 µs     2.31 µs
-Postcard             4,098      1.65 µs     2.30 µs
-Müsli                4,098      1.65 µs     5.54 µs
+bitcode                516      0.18 µs     0.23 µs
+wincode              4,104      0.05 µs     0.43 µs
+AktorData              515      0.23 µs     0.31 µs
+rkyv                 4,104      0.06 µs     0.61 µs
+bincode              4,099      1.61 µs     2.44 µs
+Postcard             4,098      1.70 µs     2.43 µs
+Müsli                4,098      1.69 µs     5.76 µs
 
 4,096 signed bytes   Bytes       Encode       Decode
-wincode              4,104      0.05 µs     0.04 µs
-AktorData            4,098      0.07 µs     0.05 µs
-rkyv                 4,104      0.09 µs     0.04 µs
-bitcode              4,101      0.24 µs     0.05 µs
-Müsli                4,098      1.68 µs     1.55 µs
-bincode              4,099      1.54 µs     2.31 µs
-Postcard             4,098      1.67 µs     2.30 µs
+wincode              4,104      0.04 µs     0.05 µs
+AktorData            4,098      0.06 µs     0.05 µs
+rkyv                 4,104      0.10 µs     0.05 µs
+bitcode              4,101      0.25 µs     0.06 µs
+Müsli                4,098      1.75 µs     1.64 µs
+bincode              4,099      1.63 µs     2.47 µs
+Postcard             4,098      1.76 µs     2.45 µs
 
 4,096 f64s           Bytes       Encode       Decode
-wincode             32,776      0.44 µs     0.46 µs
-AktorData           32,771      0.47 µs     0.45 µs
-rkyv                32,776      0.46 µs     0.48 µs
-bitcode             32,773      0.97 µs     0.49 µs
-bincode             32,771      2.23 µs     3.03 µs
-Postcard            32,770      2.59 µs     3.64 µs
-Müsli               36,858     15.17 µs    24.97 µs
+wincode             32,776      0.45 µs     0.46 µs
+AktorData           32,771      0.47 µs     0.46 µs
+rkyv                32,776      0.47 µs     0.48 µs
+bitcode             32,773      0.93 µs     0.50 µs
+Postcard            32,770      2.55 µs     3.85 µs
+bincode             32,771      2.36 µs     4.10 µs
+Müsli               36,858     15.89 µs    30.04 µs
 ```
 
 Müsli includes field numbers, so you can still read old data after adding a field with `#[musli(default)]`.

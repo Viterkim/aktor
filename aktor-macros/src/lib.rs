@@ -26,7 +26,7 @@ pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Use `#[derive(AktorData)]` on types you send to or from a browser worker or over `aktor-remote`.
+/// Use `#[derive(AktorData)]` on types you send with `aktor-data`, browser workers or `aktor-remote`.
 ///
 /// You can use `#[aktor(skip)]` and `#[aktor(max_len = N)]` on fields, `#[aktor(bound = "...")]` and `#[aktor(crate = path)]` on the type.
 #[proc_macro_derive(AktorData, attributes(aktor))]

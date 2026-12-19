@@ -37,8 +37,8 @@ dependencies = [
 name = "aktor"
 version = "0.0.18"
 dependencies = [
+ "aktor-data",
  "aktor-macros",
- "bytemuck",
  "critical-section",
  "crossbeam-utils",
  "er",
@@ -59,13 +59,25 @@ dependencies = [
 name = "aktor-checks"
 version = "0.0.0"
 dependencies = [
+ "deser-json",
+ "deser-value",
  "getrandom",
  "libc",
  "process-wrap",
- "serde_json",
  "tempfile",
  "tungstenite",
  "wasmi",
+]
+
+[[package]]
+name = "aktor-data"
+version = "0.0.18"
+dependencies = [
+ "aktor-macros",
+ "bytemuck",
+ "er",
+ "portable-atomic",
+ "portable-atomic-util",
 ]
 
 [[package]]
@@ -335,6 +347,33 @@ name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
+name = "deser-core"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02f55809b557fd7b0edb219ea51b4368ed8bc03794d4850ffc20c7152139e7b0"
+
+[[package]]
+name = "deser-json"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b2e6b0b2ca4daf985f1de5554bf586290e2eab7f954858cf6a98466e942ba27"
+dependencies = [
+ "deser-core",
+ "itoa",
+ "zmij",
+]
+
+[[package]]
+name = "deser-value"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dce5a64c8cb0da3fcc7881bf0e0ef6b41d77c7f2d1588f6d31248716e41ef99"
+dependencies = [
+ "deser-core",
+ "indexmap",
+]
 
 [[package]]
 name = "digest"
@@ -1098,19 +1137,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "serde_json"
-version = "1.0.157"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
-dependencies = [
- "itoa",
- "memchr",
- "serde",
- "serde_core",
- "zmij",
 ]
 
 [[package]]

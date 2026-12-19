@@ -16,6 +16,12 @@ pub fn notify_observer(
 
 async fn notify(kill: AktorKillSwitch, observer: Option<ShutdownObserver>) {
     if let Some(observer) = observer {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut state = kill.control.lock();
+            state.finished = false;
+            state.callback_running = true;
+        }
         let now = Instant::now();
         let budget = crate::report::callback_budget(kill.control.grace);
         let deadline = kill.deadline();
@@ -83,7 +89,10 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
         );
 
         #[cfg(not(target_family = "wasm"))]
-        let _ = done.send(Instant::now());
+        {
+            recording.control.lock().callback_running = false;
+            let _ = done.send(Instant::now());
+        }
     };
 
     #[cfg(not(target_family = "wasm"))]

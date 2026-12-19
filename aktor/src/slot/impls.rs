@@ -1,5 +1,5 @@
 #[cfg(aktor_browser)]
-mod browser;
+pub mod browser;
 #[cfg(any(aktor_dedicated, aktor_browser, feature = "embassy"))]
 mod timed;
 #[cfg(all(

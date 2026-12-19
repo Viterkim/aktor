@@ -233,25 +233,9 @@ impl Drop for Report {
     }
 }
 
-impl Due {
-    pub(super) fn new() -> (Self, Arc<DueState>) {
-        let state = Arc::new(DueState {
-            done: AtomicBool::new(false),
-            waker: AtomicWaker::new(),
-        });
-
-        (Self(state.clone()), state)
-    }
-}
 impl Drop for Due {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
         self.0.waker.wake();
-    }
-}
-
-impl DueState {
-    pub fn done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
     }
 }

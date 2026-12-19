@@ -1,8 +1,8 @@
 use super::*;
-use crate::browser::page::startup;
+use crate::browser::page::startup_json;
 use aktor::{AktorWorker, AktorWorkerOptions, dispatch::DataCodec};
+use deser::Serialize;
 use futures_util::FutureExt;
-use serde::Serialize;
 use std::{cell::RefCell, future::Future, rc::Rc};
 
 thread_local! { static CLOSING: RefCell<Option<aktor::AktorStarted<AktorWorker<GroupWorker>, aktor::AktorGroup>>> = const { RefCell::new(None) }; }
@@ -424,7 +424,7 @@ async fn registration(url: &str, other: bool) -> ErResult<String, RegistrationEr
         let output = other_operation(&actor).await;
 
         group.close_now().await.into_result().er("close other")?;
-        return serde_json::to_string(&output).er("encode output");
+        return deser_json::to_string(&output).er("encode output");
     }
 
     let opened = match aktor::aktor_start(aktor::AktorSetup {
@@ -440,8 +440,8 @@ async fn registration(url: &str, other: bool) -> ErResult<String, RegistrationEr
         }
         Err(error) => Err(error),
     };
-    let result = startup(opened, |error| serde_json::json!(error));
-    serde_json::to_string(&result).er("encode startup")
+
+    startup_json(opened).er("encode startup")
 }
 
 #[derive(Serialize)]
@@ -449,7 +449,7 @@ struct Check {
     failed: bool,
     report: String,
     hook_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[deser(skip_serializing_if = Option::is_none)]
     ordinary_error: Option<bool>,
 }
 
@@ -499,7 +499,7 @@ where
     let (group, _) = match started {
         Ok(started) => started,
         Err((_, report)) if mode == 6 => {
-            return serde_json::to_string(&Check {
+            return deser_json::to_string(&Check {
                 failed: true,
                 report,
                 hook_count: usize::from(callback.await.is_ok()),
@@ -601,7 +601,7 @@ where
         assert!(deferred.unwrap().try_take().is_none());
     }
 
-    serde_json::to_string(&Check {
+    deser_json::to_string(&Check {
         failed: report.failed(),
         report: report.to_string(),
         hook_count: {

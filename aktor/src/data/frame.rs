@@ -71,7 +71,7 @@ impl PayloadRange {
         let end = start
             .checked_add(self.len)
             .filter(|end| *end <= frame.len())
-            .ok_or(super::DataReason::Truncated)?;
+            .ok_or_else(|| DataError::new("truncated payload"))?;
         frame.truncate(end);
 
         Ok(Payload {
@@ -86,13 +86,13 @@ impl AktorData for PayloadRange {
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
         writer.length(self.len);
-        self.start.set(writer.bytes.len());
+        self.start.set(writer.position());
         Ok(())
     }
 
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
         let len = reader.slice()?.len();
-        let start = reader.total - reader.rest.len() - len;
+        let start = reader.position() - len;
         Ok(Self {
             start: Cell::new(start),
             len,

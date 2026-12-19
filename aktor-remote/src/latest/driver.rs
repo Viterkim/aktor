@@ -35,7 +35,6 @@ pub struct SessionErr {
 pub struct Rejected {
     outcome: AktorDeliveryOutcome,
     id: Option<aktor::FailureId>,
-    owner_report: bool,
     reason: crate::Rejection,
 }
 
@@ -72,7 +71,6 @@ async fn run<I: Send, O: Send>(
                             error.rejection.map(|reason| Rejected {
                                 outcome: AktorDeliveryOutcome::NotAdmitted,
                                 id: None,
-                                owner_report: false,
                                 reason,
                             }),
                         )
@@ -224,7 +222,6 @@ async fn negotiate(
                         Rejected {
                             outcome: rejected.outcome,
                             id: rejected.failure_id,
-                            owner_report: rejected.owner_report.is_some(),
                             reason: rejected.reason
                         }
                     ),
@@ -382,7 +379,6 @@ async fn connected<I: Send, O: Send>(
                                 Rejected {
                                     outcome: rejected.outcome,
                                     id: rejected.failure_id,
-                                    owner_report: rejected.owner_report.is_some(),
                                     reason: rejected.reason
                                 }
                             ),
@@ -440,7 +436,7 @@ async fn connected<I: Send, O: Send>(
                             er_new!((update.outcome, Cause::Codec, "encode latest input"), error);
 
                         shared.publish(update.revision, Err(error));
-                        return ErOk::<_, WriteUpdateErr>(());
+                        continue;
                     }
                 };
 
@@ -458,7 +454,7 @@ async fn connected<I: Send, O: Send>(
                         );
 
                         shared.publish(update.revision, Err(error));
-                        return ErOk::<_, WriteUpdateErr>(());
+                        continue;
                     }
                 };
                 let bytes = bytes.compress(compress);
@@ -488,21 +484,6 @@ async fn connected<I: Send, O: Send>(
     };
     if abandoned {
         crate::connection::finish(reader.unsplit(writer), inner.options.timeout);
-    } else if let Err(error) = &result
-        && let Some(Rejected {
-            id: Some(id),
-            owner_report: true,
-            ..
-        }) = error.top.rejected
-        && let Some(receipt) = shared.receipt.upgrade()
-    {
-        let stream = reader.unsplit(writer);
-        *receipt.lock() = Some(crate::receipt::confirm(
-            stream,
-            id,
-            limit,
-            inner.options.timeout,
-        ));
     }
     result
 }

@@ -8,6 +8,7 @@ pub use driver::LatestErr;
 use crate::{
     AktorDeliveryOutcome, AktorRetryOptions, Cause,
     client::{Active, Client, Inner},
+    lock::{Mutex, MutexGuard},
     wire::{self, Message},
 };
 use aktor::{
@@ -17,7 +18,6 @@ use aktor::{
     worker::Codec,
 };
 use er::*;
-use parking_lot::{Mutex, MutexGuard};
 use std::{
     future::{Future, poll_fn},
     ops::AsyncFnOnce,
@@ -38,7 +38,7 @@ pub struct LatestSender<I> {
 }
 
 pub struct LatestResults<I, O> {
-    receipt: crate::receipt::Receipt,
+    operation: &'static str,
     shared: Arc<Shared<I, O>>,
     driver: Option<tokio::task::JoinHandle<()>>,
 }
@@ -55,7 +55,6 @@ struct Inputs<I, O> {
 }
 
 struct Shared<I, O> {
-    receipt: std::sync::Weak<crate::receipt::Pending>,
     slot: Mutex<Slot<I, O>>,
     changed: Notify,
     seen: watch::Sender<u64>,

@@ -20,7 +20,7 @@ pub(super) fn codec<T, E: core::error::Error + 'static>(
 ) -> ErResult<T, E> {
     match result {
         Ok(value) => Ok(value),
-        Err(error) => Err(context().er_add(crate::report::codec_error(error))),
+        Err(error) => Err(context().er_add(error.into_tree())),
     }
 }
 

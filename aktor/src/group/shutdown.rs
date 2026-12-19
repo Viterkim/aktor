@@ -63,8 +63,8 @@ fn unfinished_runners(kill: &AktorKillSwitch, report: AktorShutdownReport) {
 impl crate::OwnerExit {
     fn settled(self) -> bool {
         match self {
-            Self::Released | Self::Terminated => true,
-            Self::StillRunning | Self::LeftRunning | Self::EndNotStarted => false,
+            Self::Released | Self::Terminated | Self::EndNotStarted => true,
+            Self::StillRunning | Self::LeftRunning => false,
         }
     }
 }
@@ -153,7 +153,7 @@ impl AktorGroup {
                     Some(result) => Some(result),
                     None => {
                         #[cfg(aktor_browser_threads)]
-                        if entry.leave_children(&kill) {
+                        if entry.leave_threads(&kill) {
                             continue;
                         }
 
@@ -235,15 +235,19 @@ impl AktorGroup {
         }
 
         for entry in entries.into_iter().rev() {
-            left_running |= match bounded(deadline, entry.outcome).await {
-                Some(Some(outcome)) => match outcome.retirement {
-                    crate::OwnerExit::Released
-                    | crate::OwnerExit::Terminated
-                    | crate::OwnerExit::EndNotStarted => false,
-                    crate::OwnerExit::StillRunning | crate::OwnerExit::LeftRunning => true,
-                },
-                Some(None) | None => true,
-            };
+            if let Some(Some(outcome)) = bounded(deadline, entry.outcome).await
+                && outcome.retirement.settled()
+            {
+                continue;
+            }
+
+            if !left_running {
+                kill.control
+                    .lock()
+                    .report
+                    .set_exit(entry.id, crate::OwnerExit::LeftRunning);
+                left_running = true;
+            }
         }
 
         if left_running {
@@ -276,7 +280,7 @@ async fn settled(
 
 impl Entry {
     #[cfg(aktor_browser_threads)]
-    fn leave_children(&mut self, kill: &AktorKillSwitch) -> bool {
+    fn leave_threads(&mut self, kill: &AktorKillSwitch) -> bool {
         let Some(release) = self.release_parent.take() else {
             return false;
         };
@@ -289,13 +293,13 @@ impl Entry {
         let mut state = kill.control.lock();
         state.report.set_exit(self.id, crate::OwnerExit::Released);
         for name in names {
-            let child = state.report.attempt(
+            let thread = state.report.attempt(
                 crate::ActorId::next(),
                 &name,
                 crate::AktorExecution::BrowserThread,
                 crate::InitState::Unknown,
             );
-            child.owner = Some(crate::AktorOwnerOutcome {
+            thread.owner = Some(crate::AktorOwnerOutcome {
                 retirement: crate::OwnerExit::LeftRunning,
                 ran_past_grace: true,
             });
@@ -341,14 +345,21 @@ impl AktorKillSwitch {
             if state.observer == Observer::Shutdown {
                 return;
             }
-            state.observer = Observer::RolledBack;
+            // A stuck End owner still needs the watchdog.
+            #[cfg(not(target_family = "wasm"))]
+            let aborting = state.aborting;
+            #[cfg(target_family = "wasm")]
+            let aborting = false;
+            if !aborting {
+                state.observer = Observer::RolledBack;
+            }
         }
         self.control.application_changed.send_replace(());
         #[cfg(not(target_family = "wasm"))]
         super::native::poke(self);
 
         let mut changed = self.control.application_changed.subscribe();
-        while self.control.lock().observer == Observer::RolledBack {
+        while self.control.lock().observer != Observer::Shutdown {
             if changed.changed().await.is_err() {
                 self.control.lock().report.publication_lost();
                 break;
@@ -639,7 +650,7 @@ impl AktorKillSwitch {
             {
                 let state = self.control.lock();
                 if let Some(deadline) = state.owner_deadlines.get(&self.actor_id()) {
-                    return *deadline;
+                    return deadline.filter(|until| !forced && Instant::now() < *until);
                 }
                 if state.finished || forced {
                     return None;

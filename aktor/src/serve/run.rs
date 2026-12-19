@@ -194,13 +194,12 @@ where
             }
             None => {
                 report.outcome.retirement = OwnerExit::Released;
-                parts.inbox.admission.cut_jobs(&parts.owner, false);
                 tell(&mut ready, Started::Cut);
             }
         }
 
         let Some(state) = parts.state.as_mut() else {
-            discard(&mut report, &mut parts.inbox);
+            drain(&mut parts.inbox, &mut parts.spawned, &mut report).await;
             let_go(&mut report, parts);
             gone(&mut report, finished);
             report.finish();
@@ -245,17 +244,14 @@ where
             report.panicked(AktorPhase::Drop, payload);
         }
 
-        discard(&mut report, &mut parts.inbox);
-        let force = &mut parts.inbox.force;
-        if let Some(spawned) = parts.spawned.as_mut() {
-            drain(spawned, force, &mut report).await;
-        }
+        drain(&mut parts.inbox, &mut parts.spawned, &mut report).await;
         report.dispose(parts.spawned.take());
 
         let (Some(state), Some(end)) = (parts.state.take(), parts.end.take()) else {
             crate::message::consumed();
         };
         let mut ending = Box::pin(AssertUnwindSafe(async move { end(state).await }).catch_unwind());
+        let force = &mut parts.inbox.force;
         let until = kill.cleanup_turn(force).await;
         let ended = match until {
             Some(until) => {
@@ -275,8 +271,8 @@ where
             None => Ending::NotStarted,
         };
 
-        report.dispose(ending);
         record_end(&mut report, ended);
+        report.dispose(ending);
 
         let_go(&mut report, parts);
 
@@ -427,17 +423,22 @@ async fn receive<M: Mail, W: Work>(
     }
 }
 
-async fn drain<W: Work>(
-    spawned: &mut Spawned<W>,
-    force: &mut watch::Receiver<bool>,
+async fn drain<M, W: Work>(
+    inbox: &mut Inbox<M>,
+    spawned: &mut Option<Spawned<W>>,
     report: &mut Report,
 ) {
+    discard(report, inbox);
+
+    let Some(spawned) = spawned else {
+        return;
+    };
     spawned.stop();
 
     loop {
         tokio::select! {
             biased;
-            _ = force.wait_for(cut) => break,
+            _ = inbox.force.wait_for(cut) => break,
             drained = spawned.drain() => match drained {
                 Some(payload) => { report.panicked(AktorPhase::Background, payload); }
                 None => break,

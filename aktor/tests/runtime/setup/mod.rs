@@ -215,6 +215,30 @@ async fn add(counter: &mut Counter, by: u32) -> Result<u32, &'static str> {
 }
 
 #[tokio::test]
+async fn late_calls() {
+    if std::env::var_os("AKTOR_TEST_CASE").is_none() {
+        let output = super::support::run_test("setup::late_calls", "closed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+
+        let warnings = stderr
+            .lines()
+            .filter(|line| line.contains("user_count was called"));
+        assert_eq!(warnings.count(), 2, "{stderr}");
+        return;
+    }
+
+    let (actor, app) = super::thread_actor(0u32, 1).await;
+    app.close_now().await;
+
+    for _ in 0..2 {
+        assert!(user_count(&actor).into_future().now_or_never().is_none());
+    }
+
+    assert!(user_count(&actor).into_future().now_or_never().is_none());
+}
+
+#[tokio::test]
 async fn counter() -> ErTest {
     let log = Arc::new(Mutex::new(Vec::new()));
     let before = log.clone();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::connection::configure;
 use aktor::dispatch::{OwnedState, ReadState, RemoteCodec, WriteState};
 use er::*;
 use std::pin::pin;
@@ -179,7 +180,7 @@ impl Inner {
             Address::Tcp(address) => {
                 let stream = tokio::net::TcpStream::connect(address).await.er(e)?;
 
-                stream.set_nodelay(true).er(e)?;
+                configure(&stream).er(e)?;
                 Ok(Stream::Tcp(stream))
             }
             #[cfg(feature = "udp")]
@@ -218,7 +219,6 @@ impl Inner {
         input: Vec<u8>,
         mut options: watch::Receiver<AktorRetryOptions>,
         mut call: Option<Call>,
-        receipt: &crate::receipt::Pending,
     ) -> ErResult<Payload<'static>, SendErr> {
         let mut outcome = AktorDeliveryOutcome::NotAdmitted;
         let mut earlier = Vec::new();
@@ -229,14 +229,8 @@ impl Inner {
         loop {
             let started = Instant::now();
             let tried = {
-                let answer = self.attempt(
-                    operation,
-                    &input,
-                    &mut outcome,
-                    &mut call,
-                    &mut detached,
-                    receipt,
-                );
+                let answer =
+                    self.attempt(operation, &input, &mut outcome, &mut call, &mut detached);
 
                 tokio::pin!(answer);
 
@@ -356,7 +350,6 @@ impl Inner {
         outcome: &mut AktorDeliveryOutcome,
         call: &mut Option<Call>,
         detached: &mut bool,
-        receipt: &crate::receipt::Pending,
     ) -> ErResult<Payload<'static>, AttemptErr> {
         let id = {
             let mut connection = self.connection.lock();
@@ -498,20 +491,9 @@ impl Inner {
                         Err(failure) => failure,
                     };
 
-                    if let Some(id) = failure.receipt() {
-                        if let Some(active) = exchange.active.take() {
-                            *receipt.lock() = Some(crate::receipt::confirm(
-                                active.stream,
-                                id,
-                                active.max_frame,
-                                self.options.timeout,
-                            ));
-                        }
-                    } else {
-                        match failure.cause {
-                            Cause::Closed | Cause::Protocol => {}
-                            Cause::Connection | Cause::Timeout | Cause::Codec => exchange.keep(),
-                        }
+                    match failure.cause {
+                        Cause::Closed | Cause::Protocol => {}
+                        Cause::Connection | Cause::Timeout | Cause::Codec => exchange.keep(),
                     }
 
                     let cause = failure.cause;

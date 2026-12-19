@@ -101,8 +101,6 @@ fn build<S, Member>(
                 init: crate::InitState::NeverEntered,
                 cleanup_completed: false,
                 group_stopped: false,
-                closing: false,
-                finishing: false,
                 ready: None,
                 completed: None,
                 diagnostics: Vec::new(),
@@ -204,23 +202,16 @@ impl<S> Inner<S> {
             self.status.state.lock(|state| {
                 let mut state = state.borrow_mut();
                 state.refused = state.lost.clone();
-                state.closing = true;
             });
         }
     }
 
     fn discard_queued(&self) {
-        self.close();
-        let discarded = self.queue.lock(|queue| {
+        let (ordinary, services) = self.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
-
-            self.status
-                .state
-                .lock(|state| state.borrow_mut().finishing = true);
             (queue.ordinary.take(), core::mem::take(&mut queue.services))
         });
 
-        let (ordinary, services) = discarded;
         #[cfg(feature = "std")]
         let primary = panic::discard(ordinary.chain(services), |payload| {
             self.status.secondary(payload)
@@ -236,9 +227,10 @@ impl<S> Inner<S> {
     }
 
     pub fn teardown(&self, result: Result<(), OwnerFailure>, delivery: Option<crate::Delivery>) {
-        self.status
-            .state
-            .lock(|state| state.borrow_mut().returned.extend(delivery));
+        if let Some(delivery) = delivery {
+            self.status.record_loss(delivery);
+        }
+
         // Even if a waker panics in close, we still have to drop the queue and publish the result.
         #[cfg(feature = "std")]
         let mut primary =
@@ -352,26 +344,8 @@ impl<S> Inner<S> {
             );
             let failure = AktorFailureInput::from_tree(er_new!(source, stuck));
             let delivery = kill.record_failure(failure, false, |_| {});
-            self.status.state.lock(|state| {
-                let mut state = state.borrow_mut();
-                state.lost = Some(delivery.clone());
-                state.returned.push(delivery);
-            });
+            self.status.record_loss(delivery);
         }
-    }
-
-    pub fn commit_service(&self, message: Message<S>) -> Result<Option<Waker>, Message<S>> {
-        self.queue.lock(|queue| {
-            let mut queue = queue.borrow_mut();
-
-            // A latest session can still run its last input while the mailbox closes.
-            if self.status.state.lock(|state| state.borrow().finishing) {
-                return Err(message);
-            }
-
-            queue.services.push_back(message);
-            Ok(queue.owner.take())
-        })
     }
 }
 
@@ -393,6 +367,14 @@ impl Supervisor {
 }
 
 impl Status {
+    fn record_loss(&self, delivery: crate::Delivery) {
+        self.state.lock(|state| {
+            let mut state = state.borrow_mut();
+            state.lost.get_or_insert_with(|| delivery.clone());
+            state.returned.push(delivery);
+        });
+    }
+
     pub fn wake(&self, event: &Event) {
         #[cfg(feature = "std")]
         event.notify(|payload| self.secondary(payload));
@@ -1489,20 +1471,17 @@ impl<S> Owner<S> {
             interval.arm();
         }
 
-        self.inner
-            .status
-            .state
-            .lock(|status| status.borrow_mut().ready = Some(Ok(())));
+        self.inner.status.state.lock(|status| {
+            let mut status = status.borrow_mut();
+            status.init = crate::InitState::Ready;
+            status.ready = Some(Ok(()));
+        });
         self.inner.status.wake(&self.inner.status.changed);
 
         if let Some(supervisor) = &self.supervisor {
             supervisor.kill.init_evidence(crate::InitState::Ready);
         }
         let cancel_changed = Event::listen(&inner.status.changed);
-        inner
-            .status
-            .state
-            .lock(|s| s.borrow_mut().init = crate::InitState::Ready);
         #[cfg(feature = "std")]
         let supervisor = self.supervisor.clone();
         let mut running = Running {
@@ -1573,7 +1552,7 @@ impl<S> Owner<S> {
                     // On a browser thread, waking ourselves can lead straight to another poll without giving timers a chance to fire.
                     if remaining == 0 {
                         remaining = 32;
-                        crate::timeout::browser_sleep(core::time::Duration::ZERO).await;
+                        crate::slot::yield_now().await;
                         continue;
                     }
                 }
@@ -1636,11 +1615,7 @@ impl<S> Owner<S> {
                 let id =
                     supervisor.fail(at, er_new!(RunErr::new(None), panic_tree(payload)).into());
                 if !secondary && let Some(delivery) = supervisor.kill.delivery(id) {
-                    inner.status.state.lock(|state| {
-                        let mut state = state.borrow_mut();
-                        state.lost.get_or_insert_with(|| delivery.clone());
-                        state.returned.push(delivery);
-                    });
+                    inner.status.record_loss(delivery);
                 }
             } else if !secondary {
                 let delivery = crate::Delivery::new(
@@ -1650,11 +1625,7 @@ impl<S> Owner<S> {
                     ),
                     crate::types::Recorded::owner(er_new!(at, panic_tree(payload))),
                 );
-                inner.status.state.lock(|state| {
-                    let mut state = state.borrow_mut();
-                    state.lost.get_or_insert_with(|| delivery.clone());
-                    state.returned.push(delivery);
-                });
+                inner.status.record_loss(delivery);
             }
         })
         .await
@@ -1685,20 +1656,18 @@ impl<S> Owner<S> {
             }
         }
 
-        drop(running);
-        self.inner.close();
+        let discarding = async {
+            inner.close();
+            drop(running);
+            inner.discard_queued();
+        };
         #[cfg(feature = "std")]
-        if let Err(payload) = panic::catch(
-            async {
-                self.inner.discard_queued();
-            },
-            |_, payload| {
-                self.diagnostic(
-                    AktorPhase::Drop,
-                    er_new!(RunErr::new(None), panic_tree(payload)).into(),
-                );
-            },
-        )
+        if let Err(payload) = panic::catch(discarding, |_, payload| {
+            self.diagnostic(
+                AktorPhase::Drop,
+                er_new!(RunErr::new(None), panic_tree(payload)).into(),
+            );
+        })
         .await
         {
             if primary.is_none() {
@@ -1708,7 +1677,7 @@ impl<S> Owner<S> {
             }
         }
         #[cfg(not(feature = "std"))]
-        self.inner.discard_queued();
+        discarding.await;
 
         #[cfg(feature = "std")]
         phase(Activity::Phase(AktorPhase::End));
@@ -1764,11 +1733,7 @@ fn record_cancelled<S>(inner: &Inner<S>, supervisor: Option<&Supervisor>, report
         )),
     };
     if let Some(receipt) = receipt {
-        inner.status.state.lock(|state| {
-            let mut state = state.borrow_mut();
-            state.lost = Some(receipt.clone());
-            state.returned.push(receipt);
-        });
+        inner.status.record_loss(receipt);
     }
 }
 

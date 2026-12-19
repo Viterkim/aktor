@@ -317,7 +317,7 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
     )
     .await;
 
-    player.stop();
+    player.close_now();
     let closed = close(context).await;
     let (result, (), (), (), ()) = er_all!(
         "audio and cleanup",
@@ -460,7 +460,7 @@ async fn check(
     send_canvas(&channel.port1()).er_val(|error| ("send canvas", format!("{error:?}")))?;
     let advanced = drawing.next_for(Duration::from_secs(2)).await;
 
-    painter.stop();
+    painter.close_now();
     painted.await.er_flat().er("painter")?;
     if advanced != AktorWait::Ready(()) {
         er_bail!("expected two animation frames with increasing timestamps");

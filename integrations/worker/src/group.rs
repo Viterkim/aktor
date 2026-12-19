@@ -148,7 +148,7 @@ async fn roundtrip(_: &u32, value: Portable) -> Portable {
     value
 }
 
-#[derive(serde::Serialize, Debug, PartialEq, aktor::AktorData)]
+#[derive(deser::Serialize, Debug, PartialEq, aktor::AktorData)]
 pub(super) struct CleanupData {
     code: u32,
     option: Option<Option<u8>>,

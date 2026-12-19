@@ -5,8 +5,8 @@ pub mod write;
 pub use rusqlite::Connection;
 
 use aktor::AktorData;
+use deser::{Deserialize, Serialize};
 use er::*;
-use serde::{Deserialize, Serialize};
 
 // We need the state type on the page to route calls, even though we only open SQLite in the worker.
 #[cfg(all(target_family = "wasm", not(feature = "worker")))]

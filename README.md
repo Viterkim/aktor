@@ -72,6 +72,8 @@ If something starts later and can finish or go down while the app keeps running 
 
 [Shared memory browser threads](integrations/threads/README.md)
 
+[AktorData without actors](aktor-data/README.md)
+
 [Remote services](aktor-remote/README.md)
 
 [Embassy](integrations/embassy/README.md)
@@ -83,6 +85,8 @@ If something starts later and can finish or go down while the app keeps running 
 [Crates.io for the lib](https://crates.io/crates/aktor)
 
 [Crates.io for the macros](https://crates.io/crates/aktor-macros/)
+
+[Crates.io for aktor-data](https://crates.io/crates/aktor-data)
 
 [Crates.io for aktor-remote](https://crates.io/crates/aktor-remote)
 

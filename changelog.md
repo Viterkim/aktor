@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.0.19
+
+`stop()` on `AktorThreadOwner` and `AktorAudioWorkletOwner` is now `close_now()`. You can ignore what it returns, `.await` it or return `js_sys::Promise::from(owner.close_now())` to JS.
+
+Added `aktor_browser_thread_tied` for a thread that lives as long as the aktor `EventLoop` worker that started it, and `aktor_browser_yield` to give the browser a turn between chunks of work.
+
+`aktor_browser_sleep` now returns `AktorThreadState` (`Running` or `Stopping`) instead of a `bool`.
+
+Browser threads now start in WebKitGTK.
+
+Added the `aktor-data` crate for projects that just want `AktorData` without the actors. `AktorData` also supports `Arc`, IP addresses, `ArrayVec` and `ArrayString` (feature `arrayvec`) and `Uuid` (feature `uuid`).
+
+Long lists of structs take fewer bytes in `AktorData`, rebuild both sides.
+
+In `aktor-remote`, updates to a `latest` function now run in the order you sent them when the client reconnects. Rebuild both sides.
+
+With `KeepRunning` or in the browser, aktor now warns once per call site when a call made after the app closed will wait forever.
+
+Plus a pile of shutdown and browser fixes.
+
 ## 0.0.18
 
 Added `aktor_browser_thread` for Web Workers without an actor, `aktor_browser_frames` for drawing and `aktor_browser_audio_worklet` for sound. You can use `aktor_slot` for the newest value, `AktorBell` to wait on several slots and `aktor_samples` for audio.

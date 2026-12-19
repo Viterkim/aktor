@@ -1,8 +1,9 @@
-use super::{AktorData, DataError, MAX_DEPTH, Reader, charge};
-#[cfg(feature = "transport")]
-use super::{Counting, memory_budget};
+use super::{AktorData, DataError, MAX_DEPTH, Reader, Unpack, charge, value_budget};
+#[cfg(feature = "std")]
+use super::{Counting, memory_budget, wire_memory};
+use alloc::vec::Vec;
 
-#[cfg(feature = "transport")]
+#[cfg(feature = "std")]
 #[track_caller]
 pub fn decode<T: AktorData>(bytes: &[u8]) -> Result<T, (DataError, String)> {
     match decode_value(bytes) {
@@ -11,9 +12,9 @@ pub fn decode<T: AktorData>(bytes: &[u8]) -> Result<T, (DataError, String)> {
     }
 }
 
-#[cfg(feature = "transport")]
-pub(crate) fn decode_value<T: AktorData>(bytes: &[u8]) -> Result<T, DataError> {
-    let counting = Counting::start(memory_budget(bytes.len()), true);
+#[cfg(feature = "std")]
+pub fn decode_value<T: AktorData>(bytes: &[u8]) -> Result<T, DataError> {
+    let counting = Counting::start(memory_budget(bytes.len()));
     let mut reader = Reader {
         memory_limit: counting.limit,
         rest: bytes,
@@ -22,27 +23,29 @@ pub(crate) fn decode_value<T: AktorData>(bytes: &[u8]) -> Result<T, DataError> {
         values: Default::default(),
     };
 
-    let value = match reader.read::<T>() {
-        Ok(_) if counting.over() => return Err(super::DataReason::Memory(counting.limit).into()),
-        Ok(value) => value,
-        Err(error) if counting.over() && !error.memory_exceeded() => {
-            return Err(super::DataReason::MemoryDuringDecode {
+    reader.charge(wire_memory(bytes.len()))?;
+    match reader.read::<T>() {
+        Ok(_) if counting.over() => Err(super::DataReason::Memory(counting.limit).into()),
+        Ok(_) if !reader.rest.is_empty() => {
+            Err(super::DataReason::Trailing(reader.rest.len()).into())
+        }
+        Err(error) if counting.over() && !error.over_budget() => {
+            Err(super::DataReason::MemoryDuringDecode {
                 limit: counting.limit,
                 error,
             }
-            .into());
+            .into())
         }
-        Err(error) => return Err(error),
-    };
-
-    if !reader.rest.is_empty() {
-        return Err(super::DataReason::Trailing(reader.rest.len()).into());
+        result => result,
     }
-
-    Ok(value)
 }
 
 impl<'a> Reader<'a> {
+    #[doc(hidden)]
+    pub fn position(&self) -> usize {
+        self.total - self.rest.len()
+    }
+
     #[inline]
     pub fn read<T: AktorData>(&mut self) -> Result<T, DataError> {
         self.read_with(T::decode_data)
@@ -53,37 +56,98 @@ impl<'a> Reader<'a> {
         &mut self,
         decode: impl FnOnce(&mut Self) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
+        self.read_paying(memory::<T>(), decode)
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn read_field<T: AktorData, const COLUMNS: bool>(
+        &mut self,
+        unpack: &mut Unpack<'_>,
+    ) -> Result<T, DataError> {
+        if COLUMNS && T::ROW.packed {
+            return T::decode_row::<true>(self, unpack);
+        }
+
+        self.read()
+    }
+
+    // The map already paid for the slot, so only charge what comes on top, like the counts in an Arc.
+    pub(super) fn read_slot<T: AktorData>(&mut self) -> Result<T, DataError> {
+        self.read_paying(memory::<T>().saturating_sub(size_of::<T>()), T::decode_data)
+    }
+
+    #[inline]
+    fn read_paying<T: AktorData>(
+        &mut self,
+        bytes: usize,
+        decode: impl FnOnce(&mut Self) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
         self.enter()?;
 
-        let value = self.charge_value::<T>().and_then(|()| decode(self));
+        let value = self.charge(bytes).and_then(|()| decode(self));
 
         self.depth -= 1;
         value
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(super) fn charge_value<T: AktorData>(&self) -> Result<(), DataError> {
-        let memory = if T::MEMORY == T::INLINE {
-            core::mem::size_of::<T>()
-        } else {
-            T::MEMORY
-        };
+    pub fn read_elements<T: AktorData>(
+        &mut self,
+        count: usize,
+        mut decode: impl FnMut(&mut Self) -> Result<T, DataError>,
+    ) -> Result<Vec<T>, DataError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if self.depth >= MAX_DEPTH {
+            return Err(super::DataReason::Depth(MAX_DEPTH).into());
+        }
 
-        if charge(memory) {
+        let limit = value_budget(self.total);
+        if count > limit.saturating_sub(self.values.count) {
+            return Err(super::DataReason::Values(limit).into());
+        }
+
+        // Growing a Vec can keep both buffers alive. Pay for every slot before
+        // allocating once so nested reads can't spend the same memory.
+        self.charge_elements::<T>(count)?;
+        let mut values = reserve(count)?;
+
+        self.depth += 1;
+        let result = (0..count).try_for_each(|_| {
+            self.values.enter(self.position())?;
+            values.push(decode(self)?);
+            Ok(())
+        });
+
+        self.depth -= 1;
+        result.map(|()| values)
+    }
+
+    #[inline]
+    pub(super) fn charge_elements<T: AktorData>(&self, count: usize) -> Result<(), DataError> {
+        self.charge(memory::<T>().max(size_of::<T>()).saturating_mul(count))
+    }
+
+    #[inline]
+    pub(super) fn charge(&self, bytes: usize) -> Result<(), DataError> {
+        if charge(bytes) {
             Ok(())
         } else {
             Err(super::DataReason::Memory(self.memory_limit).into())
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(target_family = "wasm"), inline)]
     fn enter(&mut self) -> Result<(), DataError> {
         if self.depth >= MAX_DEPTH {
             return Err(super::DataReason::Depth(MAX_DEPTH).into());
         }
 
         // Only count bytes already read so trailing garbage can't buy extra work.
-        self.values.enter(self.total - self.rest.len())?;
+        self.values.enter(self.position())?;
         self.depth += 1;
         Ok(())
     }
@@ -144,6 +208,9 @@ impl<'a> Reader<'a> {
             value |= u64::from(byte & 0x7f) << shift;
 
             if byte < 0x80 {
+                if byte == 0 {
+                    break;
+                }
                 return Ok(value);
             }
         }
@@ -171,6 +238,9 @@ impl<'a> Reader<'a> {
             value |= u128::from(byte & 0x7f) << shift;
 
             if byte < 0x80 {
+                if byte == 0 && shift != 0 {
+                    break;
+                }
                 return Ok(value);
             }
         }
@@ -190,6 +260,23 @@ impl<'a> Reader<'a> {
 
         self.take(length)
     }
+}
+
+fn memory<T: AktorData>() -> usize {
+    if T::MEMORY == T::INLINE {
+        size_of::<T>()
+    } else {
+        T::MEMORY
+    }
+}
+
+pub fn reserve<T>(count: usize) -> Result<Vec<T>, DataError> {
+    let mut values = Vec::new();
+    if let Err(error) = values.try_reserve_exact(count) {
+        return Err(super::DataReason::Allocation { count, error }.into());
+    }
+
+    Ok(values)
 }
 
 #[cold]

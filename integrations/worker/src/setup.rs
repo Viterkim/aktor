@@ -355,6 +355,11 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
             let before = move |_: &mut Cell<u32>, _: AktorOperation| {
                 counted.fetch_add(1, Ordering::Relaxed);
 
+                // Without some work, all the calls can finish before any timer is due.
+                for step in 0..10_000 {
+                    std::hint::black_box(step);
+                }
+
                 if let Some(started) = started.take() {
                     started.send(()).unwrap();
                 }

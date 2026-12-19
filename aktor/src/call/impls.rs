@@ -51,9 +51,9 @@ impl<T, I, R, L> AktorCall<T, I, R, L> {
         self.into_request().send()
     }
 
-    pub fn cast(self) -> R::Cast
+    pub fn cast<Cast>(self) -> Cast
     where
-        R: CastRequest,
+        R: CastRequest<Cast = Cast>,
     {
         self.into_request().cast()
     }

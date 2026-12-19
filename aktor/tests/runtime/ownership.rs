@@ -161,6 +161,7 @@ mod native {
 async fn local_app(
     executor: &tokio::task::LocalSet,
     state: std::rc::Rc<std::cell::Cell<u32>>,
+    grace: Duration,
 ) -> AktorStarted<AktorLocal<std::rc::Rc<std::cell::Cell<u32>>, (), local::clock::Tokio>> {
     aktor_start(AktorSetup {
         actors: AktorNew {
@@ -172,13 +173,30 @@ async fn local_app(
         .capacity(1),
         on_close: |_| {},
         grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
+            duration: grace,
             process: aktor::AktorProcess::KeepRunning,
         },
     })
     .await
     .unwrap()
     .0
+}
+
+#[cfg(all(feature = "local", feature = "macros"))]
+#[tokio::test]
+async fn local_cut() {
+    use std::{cell::Cell, rc::Rc};
+
+    let executor = tokio::task::LocalSet::new();
+    let state = Rc::new(Cell::new(0));
+    let opening = local_app(&executor, state.clone(), Duration::from_millis(50));
+    let app = executor.run_until(opening).await;
+
+    local_values::count(&*app).cast().await;
+    app.close_now().await;
+    executor.await;
+
+    assert_eq!(state.get(), 0);
 }
 
 #[cfg(all(feature = "local", feature = "macros"))]
@@ -191,7 +209,7 @@ async fn local_waiting() {
     executor
         .run_until(async {
             let state = Rc::new(Cell::new(0));
-            let app = local_app(&executor, state.clone()).await;
+            let app = local_app(&executor, state.clone(), Duration::from_secs(1)).await;
             let drops = Rc::new(Cell::new(0));
             let input = |value| Input {
                 drops: drops.clone(),
@@ -234,7 +252,7 @@ async fn local_consumed() {
         .run_until(async {
             for extract in 0..2 {
                 let state = Rc::new(Cell::new(0));
-                let app = local_app(&executor, state.clone()).await;
+                let app = local_app(&executor, state.clone(), Duration::from_secs(1)).await;
                 let mut request = count(&*app).into_future();
                 assert!(poll(&mut request).is_pending());
                 (&mut request).await;

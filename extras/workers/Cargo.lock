@@ -6,8 +6,8 @@ version = 4
 name = "aktor"
 version = "0.0.18"
 dependencies = [
+ "aktor-data",
  "aktor-macros",
- "bytemuck",
  "critical-section",
  "crossbeam-utils",
  "er",
@@ -26,6 +26,17 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "aktor-data"
+version = "0.0.18"
+dependencies = [
+ "aktor-macros",
+ "bytemuck",
+ "er",
+ "portable-atomic",
+ "portable-atomic-util",
 ]
 
 [[package]]

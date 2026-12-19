@@ -27,7 +27,9 @@ let previousWorker;
 let trackedWorker;
 
 export function bootWhileBlocked() {
-    const flag = new Int32Array(new SharedArrayBuffer(4));
+    // WebKitGTK has no SharedArrayBuffer global, but its shared memory works.
+    const { buffer } = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const flag = new Int32Array(buffer, 0, 1);
     const code = `
         self.onmessage = ({ data }) => {
             Atomics.store(data, 0, 1);
@@ -259,8 +261,9 @@ pub async fn check(program: String) -> Result<String, JsValue> {
     plain_threads(program).await.er_report()?;
     returning_parent().await.er_report()?;
     failed_parent().await.er_report()?;
-    child_grace().await.er_report()?;
-    nested_group().await.er_report()?;
+    decoder_grace().await.er_report()?;
+    nested_group(false).await.er_report()?;
+    nested_group(true).await.er_report()?;
     let booted = blocking_parent().await.er_report()?;
     cancel_import().await.er_report()?;
 
@@ -290,19 +293,22 @@ struct ParentErr {
 }
 async fn returning_parent() -> ErResult<(), ParentErr> {
     let (started, running) = oneshot::channel();
-    let (cleaned, mut child_result) = result_channel();
+    let (cleaned, mut cleanup) = result_channel();
     let (on_result, returned) = result_channel();
     let _parent = aktor_browser_thread(AktorBrowserThread {
         name: "returning parent".into(),
         hand_over: (),
         body: AktorThreadBody::EventLoop(async move |_, _| -> ErResult<(), ParentErr> {
-            let child = aktor_browser_thread(AktorBrowserThread {
+            aktor_browser_thread_tied(AktorBrowserThread {
                 name: "slow cleanup".into(),
                 hand_over: (),
                 body: AktorThreadBody::EventLoop(async move |_, stop| -> ErResult<(), ParentErr> {
                     let _ = started.send(());
-                    if aktor_browser_sleep(Duration::from_secs(60)).await || !stop.is_stopping() {
-                        er_bail!("child woke before stop");
+                    if aktor_browser_sleep(Duration::from_secs(60)).await
+                        == AktorThreadState::Running
+                        || !stop.is_stopping()
+                    {
+                        er_bail!("cleanup worker woke before stop");
                     }
 
                     gloo_timers::future::TimeoutFuture::new(20).await;
@@ -310,28 +316,24 @@ async fn returning_parent() -> ErResult<(), ParentErr> {
                 }),
                 on_result: cleaned,
             })
-            .er("start child")?;
+            .er("start cleanup worker")?;
 
-            running.await.er("child never ran")?;
-            wasm_bindgen_futures::spawn_local(async move {
-                child.wait_until_closed().await;
-            });
-            Ok(())
+            running.await.er("cleanup worker never ran")
         }),
         on_result,
     })
     .er("start parent")?;
 
     returned.await.er_flat().er("returning parent")?;
-    child_result
+    cleanup
         .try_recv()
         .er_flat()
-        .er("parent ended before child cleanup")
+        .er("parent ended before cleanup")
 }
 
 async fn decoder(wait: oneshot::Receiver<()>) -> ErResult<AktorThreadOwner, ParentErr> {
     let (started, running) = oneshot::channel();
-    let child = aktor_browser_thread(AktorBrowserThread {
+    let owner = aktor_browser_thread(AktorBrowserThread {
         name: "decoder".into(),
         hand_over: (),
         body: AktorThreadBody::EventLoop(async move |_, _| {
@@ -343,7 +345,7 @@ async fn decoder(wait: oneshot::Receiver<()>) -> ErResult<AktorThreadOwner, Pare
     .er("start decoder")?;
 
     running.await.er("decoder never ran")?;
-    Ok(child)
+    Ok(owner)
 }
 
 async fn failed_parent() -> ErResult<(), ParentErr> {
@@ -353,6 +355,7 @@ async fn failed_parent() -> ErResult<(), ParentErr> {
         Panic,
         Wait,
         DuringClose,
+        GroupClose,
     }
 
     for failure in [
@@ -360,14 +363,20 @@ async fn failed_parent() -> ErResult<(), ParentErr> {
         Failure::Panic,
         Failure::Wait,
         Failure::DuringClose,
+        Failure::GroupClose,
     ] {
         let (release, wait) = oneshot::channel();
         let (on_result, returned) = result_channel();
-        let _parent = aktor_browser_thread(AktorBrowserThread {
+        let parent = aktor_browser_thread(AktorBrowserThread {
             name: "failing parent".into(),
             hand_over: (),
             body: AktorThreadBody::EventLoop(async move |_, _| -> ErResult<(), ParentErr> {
-                let _child = decoder(wait).await?;
+                let _decoder = match failure {
+                    Failure::GroupClose => None,
+                    Failure::Returned | Failure::Panic | Failure::Wait | Failure::DuringClose => {
+                        Some(decoder(wait).await?)
+                    }
+                };
 
                 match failure {
                     Failure::Returned => er_bail!("parent refused"),
@@ -376,10 +385,26 @@ async fn failed_parent() -> ErResult<(), ParentErr> {
                         let (_sender, mut frames) = aktor_slot::<()>();
                         let _ = frames.wait();
                     }
-                    Failure::DuringClose => wasm_bindgen_futures::spawn_local(async {
-                        gloo_timers::future::TimeoutFuture::new(10).await;
-                        panic!("parent panicked during close");
-                    }),
+                    Failure::DuringClose => aktor_browser_thread_tied(AktorBrowserThread {
+                        name: "closing worker".into(),
+                        hand_over: (),
+                        body: AktorThreadBody::EventLoop(async |_, stop| stop.stopped().await),
+                        on_result: |_| panic!("parent panicked during close"),
+                    })
+                    .er("start closing worker")?,
+                    Failure::GroupClose => {
+                        fn on_close(_: AktorShutdownReport) {
+                            panic!("nested on_close panicked");
+                        }
+
+                        let _group = aktor_start(AktorSetup {
+                            actors: setup("nested", open, close),
+                            on_close,
+                            grace: Duration::from_secs(2),
+                        })
+                        .await
+                        .er("start nested group")?;
+                    }
                 }
 
                 Ok(())
@@ -389,7 +414,11 @@ async fn failed_parent() -> ErResult<(), ParentErr> {
         .er("start failing parent")?;
 
         let end = returned.await.er("lost parent result")?;
+        let closed = js_sys::Promise::from(parent.close_now());
         let _ = release.send(());
+        if closed.await.is_err() {
+            er_bail!("worker failure rejected the close promise");
+        }
 
         match (failure, &end) {
             (Failure::Returned, Err((AktorThreadError::Application(_), report)))
@@ -401,6 +430,8 @@ async fn failed_parent() -> ErResult<(), ParentErr> {
                     && report.contains("parent panicked before close") => {}
             (Failure::DuringClose, Err((AktorThreadError::Failed, report)))
                 if report.contains("parent panicked during close") => {}
+            (Failure::GroupClose, Err((AktorThreadError::Failed, report)))
+                if report.contains("nested on_close panicked") => {}
             _ => er_bail!("lost parent failure", end),
         }
     }
@@ -408,7 +439,7 @@ async fn failed_parent() -> ErResult<(), ParentErr> {
     Ok(())
 }
 
-async fn child_grace() -> ErResult<(), ParentErr> {
+async fn decoder_grace() -> ErResult<(), ParentErr> {
     let before = CLEANED.load(Ordering::SeqCst);
     let (release, wait) = oneshot::channel();
     let painter = AktorNew {
@@ -438,11 +469,11 @@ async fn child_grace() -> ErResult<(), ParentErr> {
     Ok(())
 }
 
-async fn nested_group() -> ErResult<(), ParentErr> {
+async fn nested_group(panics: bool) -> ErResult<(), ParentErr> {
     let closed = Arc::new(AtomicBool::new(false));
     let observed = closed.clone();
     let (on_result, returned) = result_channel();
-    let _parent = aktor_browser_thread(AktorBrowserThread {
+    let parent = aktor_browser_thread(AktorBrowserThread {
         name: "group owner".into(),
         hand_over: (),
         body: AktorThreadBody::EventLoop(async move |_, _| -> ErResult<(), ParentErr> {
@@ -458,13 +489,20 @@ async fn nested_group() -> ErResult<(), ParentErr> {
             .await
             .er("start nested group")?;
 
+            if panics {
+                panic!("group owner panicked");
+            }
             Ok(())
         }),
         on_result,
     })
     .er("start group owner")?;
 
-    returned.await.er_flat().er("group owner")?;
+    parent.wait_until_closed().await;
+    let end = returned.await.er("lost group owner")?;
+    if end.is_err() != panics {
+        er_bail!("group owner", end);
+    }
     if !closed.load(Ordering::Acquire) {
         er_bail!("lost nested on_close");
     }
@@ -492,14 +530,14 @@ async fn blocking_parent() -> ErResult<bool, BlockingErr> {
         hand_over: (),
         body: AktorThreadBody::Blocking(move |_, stop| -> ErResult<(), BlockingErr> {
             probe.store(boot_while_blocked(), Ordering::Release);
-            let child = aktor_browser_thread(AktorBrowserThread {
-                name: "child of blocking parent".into(),
+            let nested = aktor_browser_thread(AktorBrowserThread {
+                name: "nested worker".into(),
                 hand_over: (),
                 body: AktorThreadBody::Blocking(|_, _| ()),
                 on_result: |_| panic!("callback after a failed start"),
             });
-            if !matches!(child, Err((_, report)) if report.contains("EventLoop")) {
-                er_bail!("Blocking allowed a child it cannot monitor");
+            if !matches!(nested, Err((_, report)) if report.contains("EventLoop")) {
+                er_bail!("Blocking allowed a worker it cannot monitor");
             }
 
             for _ in 0..3 {
@@ -545,7 +583,7 @@ async fn blocking_parent() -> ErResult<bool, BlockingErr> {
         gloo_timers::future::TimeoutFuture::new(1).await;
     }
 
-    parent.stop();
+    parent.close_now().await;
     returned.await.er_flat().er("blocked reader")?;
     drop(frames);
 
@@ -568,7 +606,7 @@ async fn cancel_import() -> ErResult<(), CancelErr> {
     restore_program();
     let thread = thread.er("start stalled import")?;
 
-    thread.stop();
+    thread.close_now();
     returned.await.er_flat().er("cancelled start")
 }
 
@@ -685,7 +723,7 @@ async fn busy_bell() -> ErResult<(), PlainErr> {
     }
 
     let send = async {
-        if aktor_browser_sleep(Duration::from_millis(5)).await {
+        if aktor_browser_sleep(Duration::from_millis(5)).await == AktorThreadState::Running {
             slot.send(85);
         }
     };
@@ -888,11 +926,11 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
         "export function __aktor_thread_start(){};",
         "export function __aktor_thread_cancel(){};",
     );
-    for (program, reason) in [
-        (entry, "Missing export"),
-        (&broken, "document is not defined"),
-        (&twice, "tried to start Wasm"),
-        (delayed, "tried to start Wasm"),
+    for (program, reason, hint) in [
+        (entry, "Missing export", "globalThis.aktorProgram"),
+        (&broken, "document is not defined", "wasm-bindgen snippet"),
+        (&twice, "tried to start Wasm", "in the worker"),
+        (delayed, "tried to start Wasm", "in the worker"),
     ] {
         let (notify, callback) = oneshot::channel();
         set_program(program);
@@ -907,7 +945,7 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
         assert!(callback.await.is_err());
         match startup {
             Err((AktorStartError::Failed, report))
-                if report.contains(reason) && report.contains("globalThis.aktorProgram") => {}
+                if report.contains(reason) && report.contains(hint) => {}
             Err((_, report)) => {
                 er_bail!(FailuresErr::new("shared worker bootstrap").er_save("error", report));
             }

@@ -214,10 +214,32 @@ mod embassy_tests {
     }
 }
 
+/// On the page it's always `Running`.
 #[cfg(aktor_browser)]
-#[must_use = "use `while aktor_browser_sleep(duration).await` so the loop ends when the thread stops"]
-pub async fn aktor_browser_sleep(duration: Duration) -> bool {
-    until_stopped(browser_sleep(duration)).await.is_some()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "return when the thread is stopping"]
+pub enum AktorThreadState {
+    Running,
+    Stopping,
+}
+
+#[cfg(aktor_browser)]
+pub async fn aktor_browser_sleep(duration: Duration) -> AktorThreadState {
+    thread_state(browser_sleep(duration)).await
+}
+
+/// Give the browser a turn between chunks of work.
+#[cfg(aktor_browser)]
+pub async fn aktor_browser_yield() -> AktorThreadState {
+    thread_state(crate::slot::yield_now()).await
+}
+
+#[cfg(aktor_browser)]
+async fn thread_state(wait: impl Future<Output = ()>) -> AktorThreadState {
+    match until_stopped(wait).await {
+        Some(()) => AktorThreadState::Running,
+        None => AktorThreadState::Stopping,
+    }
 }
 
 /// Draw inside each `requestAnimationFrame` callback with its timestamp in milliseconds.

@@ -97,7 +97,11 @@ pub struct AktorWorkerReply<O> {
     dead: crate::turn::DeadCall,
 }
 
-type Callback<Event> = RefCell<Option<Closure<dyn FnMut(Event)>>>;
+struct WorkerTransport {
+    worker: web_sys::Worker,
+    _message: Closure<dyn FnMut(MessageEvent)>,
+    _error: Closure<dyn FnMut(Event)>,
+}
 
 struct Work {
     operation: AktorOperation,
@@ -113,7 +117,7 @@ enum End {
 }
 
 struct Inner {
-    worker: Option<web_sys::Worker>,
+    transport: RefCell<Option<WorkerTransport>>,
     outstanding: RefCell<HashMap<u64, Work>>,
     queue: RefCell<VecDeque<u64>>,
     active: Cell<Option<u64>>,
@@ -146,8 +150,6 @@ struct Inner {
     retirement: watch::Sender<Option<OwnerExit>>,
     end: watch::Sender<End>,
     retained: RefCell<Option<Rc<Inner>>>,
-    message: Callback<MessageEvent>,
-    error: Callback<Event>,
 }
 
 use crate::js::JsData;

@@ -496,6 +496,12 @@ macro_rules! __aktor_register {
         $crate::__aktor_register_worker!($export, $function, $name, $codec, $serve);
     };
     ($export:ty, $function:ident, $name:expr, $codec:ty, $serve:meta) => {
+        impl ::core::default::Default for $export {
+            fn default() -> Self {
+                Self
+            }
+        }
+
         const _: () = {
             fn registration() -> ::core::option::Option<$crate::worker::Registered> {
                 use $crate::worker::Register as _;

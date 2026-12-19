@@ -1,5 +1,5 @@
 use super::{HandleInner, mailbox};
-use crate::message::consumed;
+use crate::{message::consumed, serve::Mail};
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
@@ -14,13 +14,23 @@ pub enum Submission<M> {
     Consumed,
 }
 
-impl<M: Send + 'static> Submission<M> {
+#[cold]
+fn refused<M: Mail>(sender: &HandleInner<M>, message: &M) {
+    if let Some(owner) = sender.admission.owner.get() {
+        owner.kill.late_call(&owner.name, message.operation());
+    }
+}
+
+impl<M: Mail + Send + 'static> Submission<M> {
     pub fn push(self) -> Result<(), M> {
         let Self::Unsent { sender, message } = self else {
             consumed()
         };
 
-        sender.admission.push(&sender.sender, message)
+        sender
+            .admission
+            .push(&sender.sender, message)
+            .inspect_err(|message| refused(&sender, message))
     }
 
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
@@ -37,9 +47,10 @@ impl<M: Send + 'static> Submission<M> {
         let budget = match tokio::task::coop::poll_proceed(cx) {
             Poll::Ready(budget) => budget,
             Poll::Pending => {
-                if let Submission::Unsent { sender, .. } = self
+                if let Submission::Unsent { sender, message } = self
                     && sender.admission.is_closed()
                 {
+                    refused(sender, message);
                     return self.submitted(false);
                 }
 
@@ -58,8 +69,12 @@ impl<M: Send + 'static> Submission<M> {
             budget.made_progress();
 
             match mailbox::Sender::send(sender, message) {
-                Ok(sent) => return self.submitted(sent),
-                Err(waiting) => *self = Submission::Waiting(waiting),
+                Ok(None) => return self.submitted(true),
+                Ok(Some(waiting)) => *self = Submission::Waiting(waiting),
+                Err((sender, message)) => {
+                    refused(&sender, &message);
+                    return self.submitted(false);
+                }
             }
         }
 

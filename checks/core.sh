@@ -12,12 +12,15 @@ done
 bash checks/macros.sh
 
 cargo test --workspace --all-features --all-targets
+cargo test -p aktor-data
 cargo test -p aktor --no-default-features
 cargo test -p aktor --no-default-features --features local,std --lib
 cargo test -p aktor --no-default-features --features std,embassy_cross_core --lib
 cargo test -p aktor --no-default-features --features tokio --all-targets
 
 cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo clippy -p aktor-data --lib -- -D warnings
+cargo clippy -p aktor-data --lib --target wasm32-unknown-unknown -- -D warnings
 cargo clippy -p aktor --lib --no-default-features -- -D warnings
 cargo clippy -p aktor --lib --no-default-features --features local -- -D warnings
 cargo clippy -p aktor --lib --no-default-features --features local,std -- -D warnings

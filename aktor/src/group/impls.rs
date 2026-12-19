@@ -360,6 +360,7 @@ impl AktorGroup {
             state: Mutex::new(state),
             changed: watch::channel(None, signal_recorder(control, root)).0,
             completed: watch::channel(None, signal_recorder(control, root)).0,
+            late_calls: Default::default(),
             grace,
             application_changed: watch::channel((), signal_recorder(control, root)).0,
         });
@@ -373,6 +374,7 @@ impl AktorGroup {
             state: Mutex::new(state),
             changed: watch::channel(None).0,
             completed: watch::channel(None).0,
+            late_calls: Default::default(),
             #[cfg(aktor_dedicated)]
             callers: Default::default(),
             grace,
@@ -698,9 +700,22 @@ impl crate::start_context::StartScope for AktorGroup {
         let kill = self.killswitch();
         {
             let mut state = self.control.lock();
+            #[cfg(not(target_family = "wasm"))]
+            if state.rolled_back() {
+                if state.shutdown_hook.is_some() {
+                    let deadline = shutdown_deadline(Instant::now(), self.control.grace);
+                    state.deadline = Some(deadline);
+                    state.hard_deadline = Some(deadline);
+                } else {
+                    state.finished = true;
+                    state.callback_running = false;
+                }
+            }
             state.observer = Observer::Shutdown;
         }
         self.control.application_changed.send_replace(());
+        #[cfg(not(target_family = "wasm"))]
+        super::native::poke(&kill);
         #[cfg(not(target_family = "wasm"))]
         kill.notify_unstarted();
     }
@@ -726,6 +741,12 @@ impl AktorKillSwitch {
 
     pub fn is_runner(&self) -> bool {
         self.control.lock().parent.is_some()
+    }
+
+    pub fn late_call(&self, name: &str, operation: crate::AktorOperation) {
+        if self.control.completed.borrow().is_some() {
+            self.control.late_calls.warn(name, operation);
+        }
     }
 
     pub fn completion(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
@@ -1287,12 +1308,19 @@ impl Control {
             .lock()
             .parent
             .as_ref()
-            .and_then(|parent| Some((parent.group.upgrade()?, parent.registration)));
-        if let Some((group, registration)) = parent {
+            .map(|parent| (parent.group.upgrade(), parent.registration));
+        if let Some((Some(group), registration)) = parent {
             let mut state = group.lock();
             if state.deadline.is_none() {
                 state.runners.0.remove(&registration);
             }
+        } else if parent.is_none() {
+            #[cfg(not(target_family = "wasm"))]
+            if self.process == AktorProcess::KeepRunning {
+                self.late_calls.finish();
+            }
+            #[cfg(aktor_browser)]
+            self.late_calls.finish();
         }
 
         #[cfg(aktor_dedicated)]
