@@ -20,22 +20,27 @@ where
         packet
     };
 
+    let packet = Arc::new(packet);
     AktorRequest {
-        state: RequestState::Fresh {
+        state: PhantomData,
+        submission: Submission::Unsent {
             sender: handle.inner.clone(),
-            operation,
-            packet: Arc::new(packet),
+            message: Message {
+                operation,
+                job: packet.clone(),
+                finished: false,
+                reply: true,
+            },
         },
         reply: AktorReply {
             admission: handle.inner.admission.clone(),
-            answer: None,
+            answer: Some(packet),
             status: crate::turn::ReplyStatus::Waiting,
-            dead: Default::default(),
+            dead: crate::turn::DeadCall::new(operation),
         },
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub(crate) fn detached<S: 'static, F>(
     operation: crate::operation::AktorOperation,
     function: F,

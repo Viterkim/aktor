@@ -4,6 +4,7 @@ use crate::{
     operation::AktorOperation,
     setup::{AktorIntervalLogic, closures::AktorEndCall},
     stopping::{LocalStop, StopFlag, WORKER},
+    turn::{Turn, end_timeout},
 };
 use core::time::Duration;
 use tokio::sync::mpsc;
@@ -120,6 +121,10 @@ pub(super) fn send_start_failure(
 }
 
 pub fn setup_retired(scope: &DedicatedWorkerGlobalScope) -> ErResult<(), RespondErr> {
+    if let Ok(stop) = WORKER.try_get() {
+        stop.stop_worker();
+    }
+
     respond(scope, Outgoing::SetupRetired)?;
     close_after_bootstrap(scope.clone());
     Ok(())
@@ -128,7 +133,7 @@ pub fn setup_retired(scope: &DedicatedWorkerGlobalScope) -> ErResult<(), Respond
 fn close_after_bootstrap(scope: DedicatedWorkerGlobalScope) {
     // Let the bootstrap receive the serve result before closing the worker's event loop.
     wasm_bindgen_futures::spawn_local(async move {
-        gloo_timers::future::TimeoutFuture::new(0).await;
+        crate::slot::yield_now().await;
         scope.close();
     });
 }
@@ -165,7 +170,6 @@ pub struct WorkerInterval<S> {
 pub struct ServerSetup {
     pub(super) scope: DedicatedWorkerGlobalScope,
     pub(super) options: AktorWorkerOptions,
-    pub(super) build: String,
     pub(super) registry: registry::Registry,
 }
 
@@ -198,7 +202,7 @@ async fn turn<F: Future>(
     let mut call = core::pin::pin!(call);
     let mut changed = core::pin::pin!(drain.stopped());
     let mut closing = false;
-    let mut lost = crate::turn::Turn::default();
+    let mut lost = Turn::default();
 
     let run = core::future::poll_fn(|cx| {
         if !closing {
@@ -257,21 +261,13 @@ where
         scope,
         options,
         registry,
-        build,
     } = setup;
     let mut handler = Handler::listen(scope, options);
     let failure = handler
-        .serve(
-            &mut state,
-            &mut hooks,
-            &mut intervals,
-            &registry,
-            build,
-            payload,
-        )
+        .serve(&mut state, &mut hooks, &mut intervals, &registry, payload)
         .await;
 
-    let cleanup_expired = |message| EndFailure {
+    let cleanup_expired = |message: String| EndFailure {
         error: WireFailure::from_tree(er_new!(WorkerError::new(WorkerCause::Cleanup), message)),
         sent: false,
     };
@@ -279,15 +275,36 @@ where
         drop((cleanup, state));
         (
             Err(cleanup_expired(
-                "Shutdown deadline passed before worker cleanup started",
+                "Shutdown deadline passed before worker cleanup started".into(),
             )),
             true,
         )
     } else {
+        let mut turn = Turn::default();
+        let mut cleanup = core::pin::pin!(cleanup.run_typed(state));
+        let mut reported = None;
+        let run = core::future::poll_fn(|cx| {
+            let output = turn.poll_end(cx, cleanup.as_mut());
+            let waiting = turn.waiting().filter(|_| output.is_pending());
+            let key = waiting.map(|call| (call.name, call.caller));
+
+            if key != reported
+                && report_to_page(Outgoing::EndWaiting(waiting.map(end_timeout))).is_ok()
+            {
+                reported = key;
+            }
+
+            output
+        });
+
         tokio::select! {
             biased;
-            _ = wait_for_cut(handler.stopped.clone()) => (Err(cleanup_expired("Worker cleanup exceeded its deadline")), true),
-            output = cleanup.run_typed(state) => match output {
+            _ = wait_for_cut(handler.stopped.clone()) => {
+                let message = turn.waiting().map(end_timeout)
+                    .unwrap_or_else(|| "Worker cleanup exceeded its deadline".into());
+                (Err(cleanup_expired(message)), true)
+            },
+            output = run => match output {
                 Ok(()) => (Ok(()), false),
                 Err((data, report)) => {
                     let failure = EndFailure::post(WireFailure::cleanup(report));
@@ -377,7 +394,6 @@ impl Handler {
         hooks: &mut CallHooks<S>,
         intervals: &mut [WorkerInterval<S>],
         registry: &registry::Registry,
-        build: String,
         payload: Result<Vec<u8>, WireFailure>,
     ) -> Option<WireFailure> {
         let Handler {
@@ -390,14 +406,7 @@ impl Handler {
         } = self;
 
         let (announcement, mut failure) = match payload {
-            Ok(payload) => (
-                Outgoing::Ready {
-                    payload,
-                    version: VERSION,
-                    build,
-                },
-                None,
-            ),
+            Ok(payload) => (Outgoing::Ready { payload }, None),
             Err(error) => (Outgoing::ReadyFailed(error.clone()), Some(error)),
         };
         let await_shutdown = match respond(replies, announcement) {
@@ -613,14 +622,14 @@ impl Handler {
     }
 }
 
-pub fn start_error<E: AktorData>(mut error: WireFailure, data: &E) -> WireFailure {
-    match crate::data::encode_value(data) {
+pub fn start_error<E: Pak>(mut error: WireFailure, data: &E) -> WireFailure {
+    match pakke::encode_value(data) {
         Ok(bytes) => error.error.data = Some(bytes),
         Err(codec) => {
             error.error.cause = WorkerCause::Codec;
             error.report = WorkerError::<()>::new(WorkerCause::Codec)
                 .er_save("worker failure before encoding", error.report)
-                .er_add(crate::report::codec_error(codec))
+                .er_add(crate::worker::wire::codec_tree(codec))
                 .er_report();
         }
     }

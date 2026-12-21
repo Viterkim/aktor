@@ -3,36 +3,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{ErrorEvent, WorkerOptions, WorkerType};
 
 impl<W: AktorWorkerContract> AktorWorker<W> {
-    pub(crate) fn closed(name: &str, group: crate::AktorKillSwitch) -> Self {
-        let inner = Self::new_inner(
-            None,
-            AktorWorkerOptions {
-                max_outstanding_calls: 1,
-                max_outstanding_bytes: 1,
-            },
-            crate::AktorStuck::Kill,
-            (name, group),
-        );
-
-        let error = WireFailure {
-            error: WorkerError::new(WorkerCause::Closed),
-            failure_id: inner.group.startup_id(),
-            report: String::new(),
-        };
-        inner
-            .ready
-            .send_replace(Some(Err(ReadyFailure::not_run(error.clone()))));
-        inner.close_with_error(error, false);
-
-        Self {
-            state: PhantomData,
-            opened: Rc::new(Cell::new(None)),
-            inner,
-        }
-    }
-
     fn new_inner(
-        worker: Option<web_sys::Worker>,
         options: AktorWorkerOptions,
         stuck: crate::AktorStuck,
         owner: (&str, crate::AktorKillSwitch),
@@ -41,7 +12,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
         let (finished, _) = watch::channel(None);
         let (retirement, _) = watch::channel(None);
         Rc::new(Inner {
-            worker,
+            transport: RefCell::new(None),
             outstanding: RefCell::new(HashMap::new()),
             queue: RefCell::new(VecDeque::new()),
             active: Cell::new(None),
@@ -63,7 +34,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             bytes: Arc::new(Semaphore::new(options.max_outstanding_bytes)),
             buffers: Buffers::new(options.max_outstanding_bytes),
             options,
-            initialize: RefCell::new(None),
             name: owner.0.into(),
             runner: owner.1.is_runner(),
             group: owner.1,
@@ -72,10 +42,8 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             ready,
             finished,
             retirement,
-            end: watch::channel(End::Waiting).0,
+            end: watch::channel(End::Waiting(None)).0,
             retained: RefCell::new(None),
-            message: RefCell::new(None),
-            error: RefCell::new(None),
         })
     }
 }
@@ -119,8 +87,8 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
 
         let worker = open_worker(url, &js_options).er(OpenErr::create)?;
 
-        let inner = Self::new_inner(Some(worker), options, stuck, owner);
-        *inner.initialize.borrow_mut() = Some(config);
+        let inner = Self::new_inner(options, stuck, owner);
+        let mut initialize = Some((expected, config));
 
         let opened = Rc::new(Cell::new(None));
         let stored = opened.clone();
@@ -129,9 +97,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            if inner.retirement.borrow().is_some() {
-                return;
-            }
 
             let (output, bytes, buffer) = match read_frame(event, Outgoing::payload) {
                 Ok(frame) => frame,
@@ -153,65 +118,43 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                         return;
                     }
 
-                    let handshake = compatible(&expected, version, &build);
-
-                    if let Err(cause) = handshake {
-                        if version == VERSION
-                            && inner.initialize.borrow().is_some()
-                            && inner.ready.borrow().is_none()
-                        {
-                            inner.fail_start(ReadyFailure::not_run(WireFailure::new(cause)));
-                        } else {
-                            inner.fail_error(WireFailure::new(cause));
-                        }
-                    } else if inner.ready.borrow().is_some() {
+                    let Some((expected, config)) = initialize.take() else {
                         inner.fail(WorkerCause::Protocol);
-                    } else if let Some(config) = inner.initialize.borrow_mut().take() {
-                        if let Err(error) = impls::inner::post(
-                            inner.worker.as_ref(),
-                            &inner.buffers,
-                            &Incoming::Initialize {
-                                options: inner.options.clone(),
-                                config,
-                            },
-                        ) {
-                            inner.fail_start(ReadyFailure::not_run(
-                                impls::inner::PostErr::failure(error),
-                            ));
-                        } else {
-                            inner.accepted.set(true);
-                        }
+                        return;
+                    };
+
+                    if version != VERSION {
+                        inner.fail(WorkerCause::version(VERSION, version));
+                    } else if let Err(cause) = build.supports(&expected) {
+                        inner.fail_start(ReadyFailure::not_run(WireFailure::new(cause)));
+                    } else if let Err(error) = inner.post(&Incoming::Initialize {
+                        options: inner.options.clone(),
+                        config,
+                    }) {
+                        let failure = impls::inner::PostErr::failure(error);
+                        inner.fail_start(ReadyFailure::not_run(failure));
                     } else {
-                        inner.fail_error(WireFailure::setup("worker requires configuration"));
+                        inner.accepted.set(true);
                     }
                 }
-                Outgoing::Ready {
-                    payload: _,
-                    version,
-                    build,
-                } => {
-                    inner.accepted.set(true);
-
+                Outgoing::Ready { payload: _ } => {
                     if inner.failed.get() {
                         inner.continue_shutdown(false);
-                    } else if inner.ready.borrow().is_some() || inner.initialize.borrow().is_some()
-                    {
+                    } else if inner.ready.borrow().is_some() || !inner.accepted.get() {
                         inner.fail(WorkerCause::Protocol);
-                    } else if let Err(cause) = compatible(&expected, version, &build) {
-                        inner.fail_error(WireFailure::new(cause));
                     } else {
                         inner.init_entered.set(true);
-                        inner.init_evidence(crate::InitState::Entered);
+                        inner.group.init_evidence(crate::InitState::Entered);
                         match decode_value(&bytes) {
                             Ok(value) => {
-                                inner.init_evidence(crate::InitState::Ready);
+                                inner.group.init_evidence(crate::InitState::Ready);
                                 stored.set(Some(value));
                                 inner.ready.send_replace(Some(Ok(())));
                                 inner.pump();
                             }
                             Err(error) => inner.fail_error(WireFailure::from_tree(er_new!(
                                 WorkerError::new(WorkerCause::Codec),
-                                crate::report::codec_error(error)
+                                crate::worker::wire::codec_tree(error)
                             ))),
                         }
                     }
@@ -231,7 +174,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                 }
                 Outgoing::OperationFailed(error) => inner.fail_error(error),
                 Outgoing::ReadyFailed(failure) => {
-                    inner.init_evidence(crate::InitState::Entered);
+                    inner.group.init_evidence(crate::InitState::Entered);
                     inner.init_entered.set(true);
                     inner.fail_error(failure);
                 }
@@ -304,13 +247,17 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                     inner.pump();
                 }
 
+                Outgoing::EndWaiting(wait) if inner.shutdown_sent.get() => {
+                    inner.end.send_replace(End::Waiting(wait));
+                }
+                Outgoing::EndWaiting(_) => inner.fail(WorkerCause::Protocol),
                 Outgoing::EndReturned(error) if inner.shutdown_sent.get() => {
                     drop(inner.end_returned(Err(error)));
                 }
                 Outgoing::Retired => {
                     let result = match &*inner.end.borrow() {
                         End::Returned(result) => Some(result.clone()),
-                        _ => None,
+                        End::Waiting(_) => None,
                     };
                     if let Some(result) = result {
                         inner.finish(result);
@@ -334,11 +281,6 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             }
         });
 
-        if let Some(worker) = &inner.worker {
-            worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
-        }
-        *inner.message.borrow_mut() = Some(message);
-
         let weak = Rc::downgrade(&inner);
         let url = url.to_owned();
         let error = Closure::new(move |event: Event| {
@@ -351,10 +293,13 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             }
         });
 
-        if let Some(worker) = &inner.worker {
-            worker.set_onerror(Some(error.as_ref().unchecked_ref()));
-        }
-        *inner.error.borrow_mut() = Some(error);
+        worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
+        worker.set_onerror(Some(error.as_ref().unchecked_ref()));
+        *inner.transport.borrow_mut() = Some(WorkerTransport {
+            worker,
+            _message: message,
+            _error: error,
+        });
 
         *inner.retained.borrow_mut() = Some(inner.clone());
 
@@ -406,17 +351,6 @@ fn worker_error(event: &Event, url: &str) -> ScriptError {
     ScriptError::new(source, line, column, message)
 }
 
-fn compatible(expected_build: &str, version: u32, build: &str) -> Result<(), WorkerCause> {
-    if version != VERSION {
-        return Err(WorkerCause::version(VERSION, version));
-    }
-
-    if build != expected_build {
-        return Err(WorkerCause::build(expected_build, build));
-    }
-
-    Ok(())
-}
 #[cfg(feature = "wasm_browser_worker_server")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {

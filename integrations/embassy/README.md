@@ -1,32 +1,34 @@
 # Embassy + alloc
 
-With `embassy` and an allocator you can use `EmbassyLocal` on your board's executor (`no_std` + `alloc`). The state can hold `Rc`.
+With the `embassy` feature and an allocator (`no_std` + `alloc`), `EmbassyLocal` keeps the actor on your executor so its state can hold `Rc`.
 
-Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorSetup.producer` so failure IDs stay unique across reboots.
+Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorLocalMainSetup.producer` so failure IDs stay unique across reboots. Leave `producer` out when you try it on your PC, the field only exists on a board.
 
 ```rust
 use core::time::Duration;
 
+async fn boot(app: &embassy::AktorMainStarting) -> AktorEmbassy<Sensor> {
+    app.start(sensor_setup(), ()).await
+}
+
 #[derive(Er)]
 struct SpawnDriverErr;
 
-let (sensor, _) = aktor_start(AktorSetup {
+let app = aktor_main(AktorLocalMainSetup {
     producer: boot_id,
-    actors: sensor_setup(),
-    on_close: |report| close_application(report),
-    grace: AktorLocalGrace {
-        duration: Duration::from_secs(5),
-        spawn: move |driver| {
-            spawner.spawn(setup_driver(driver).er(())?);
-
-            Ok::<(), (SpawnDriverErr, String)>(())
-        },
+    clock: local::clock::Embassy,
+    spawn: move |driver| -> ErResult<(), SpawnDriverErr> {
+        spawner.spawn(setup_driver(driver).er(())?);
+        Ok(())
     },
+    start: boot,
+    on_close: |report| close_application(report),
+    grace: Duration::from_secs(5),
 }).await.er(())?;
 
-let count = record_many(&sensor, [4, 5]).await.er(())?;
+let count = record_many(&app, [4, 5]).await.er(())?;
 ```
 
-Keep polling the driver through shutdown. To call the actor from another core, enable `embassy_cross_core` with a cross core critical section (see `shared_sensor_setup` in the [example](src/lib.rs)).
+`setup_driver` is an Embassy task of your own that takes the `LocalFuture` and awaits it. Keep polling the driver through shutdown. To call the actor from another core, enable `embassy_cross_core` with a cross core critical section (see `shared_sensor_setup` in the [example](src/lib.rs)).
 
 Run the checks from the repo root with `bash scripts/check.sh embassy`.

@@ -1,14 +1,15 @@
-#![cfg(all(feature = "tokio", not(target_family = "wasm")))]
+#![cfg(not(target_family = "wasm"))]
 
 #[path = "../support/call.rs"]
 mod closure;
 mod ownership;
 mod startup;
 mod watchdog;
-use aktor::{AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
+use aktor::{AktorKind, AktorMainSetup, AktorNew, AktorStuck, aktor_main};
 use closure::call;
 use er::*;
 use std::{
+    convert::Infallible,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,55 +21,19 @@ use tokio::sync::Notify;
 #[path = "../support/mod.rs"]
 pub mod support;
 
-#[cfg(feature = "testing")]
-#[tokio::test]
-async fn call_timeout() -> ErTest {
-    let started = aktor_start(AktorSetup {
-        actors: support::thread_actor(0usize, 1),
+async fn start<S>(
+    actor: impl aktor::AktorDefinition<aktor::Aktor<S>>,
+) -> aktor::AktorMain<aktor::Aktor<S>> {
+    aktor_main(AktorMainSetup {
+        start: async |app| app.start(actor, ()).await,
         on_close: |_| {},
         grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
+            duration: Duration::from_secs(5),
             process: aktor::AktorProcess::KeepRunning,
         },
-    });
-    let (started, _) = started.await.er_test()?;
-    let actor = &started;
-
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let inside = entered.clone();
-    let finish = release.clone();
-    let mut running = call(actor, async move |state| {
-        inside.notify_one();
-        finish.notified().await;
-        *state += 1;
-        *state
     })
-    .send()
-    .await;
-
-    entered.notified().await;
-
-    let timeout = er_assert_err!(running.timeout(Duration::from_millis(5)).await);
-
-    assert_eq!(timeout.duration, Duration::from_millis(5));
-
-    call(actor, async |_| ()).cast().await;
-    let timeout = er_assert_err!(
-        call(actor, async |state| *state += 100)
-            .timeout(Duration::from_millis(5))
-            .await
-    );
-
-    assert_eq!(timeout.duration, Duration::from_millis(5));
-
-    release.notify_one();
-    assert_eq!(running.await, 1);
-    assert_eq!(call(actor, async |state| *state).await, 1);
-
-    started.close_now().await.into_result().er_test()?;
-
-    Ok(())
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -93,20 +58,26 @@ async fn failure_report() -> ErTest {
     let (hook_count, hooks) = tokio::sync::oneshot::channel();
     let after = Arc::new(AtomicBool::new(false));
     let continued = after.clone();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "settings".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || 0usize),
-            end: |_| -> Result<(), (FlushErr, String)> {
-                er_bail!(
-                    (),
-                    io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "backup folder is read only"
-                    )
-                )
-            },
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "settings".into(),
+                    kind: AktorKind::TokioThread(AktorStuck::Kill),
+                    start: aktor::AktorStart::Ready(async || 0usize),
+                    end: |_| -> Result<(), (FlushErr, String)> {
+                        er_bail!(
+                            (),
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "backup folder is read only"
+                            )
+                        )
+                    },
+                },
+                (),
+            )
+            .await
         },
         on_close: move |_| {
             hook_count.send(()).unwrap();
@@ -115,8 +86,9 @@ async fn failure_report() -> ErTest {
             duration: Duration::from_secs(1),
             process: aktor::AktorProcess::KeepRunning,
         },
-    });
-    let (started, _) = started.await.er_test()?;
+    })
+    .await
+    .er_test()?;
     let db = &started;
     let value: Result<(), io::Error> =
         call(db, async |_| Err(io::Error::other("ordinary query error"))).await;
@@ -147,20 +119,13 @@ async fn failure_report() -> ErTest {
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn stop_failure() -> ErTest {
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "late failure".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || 0usize),
-            end: |_| (),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "late failure".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || 0usize),
+        end: |_| (),
+    })
+    .await;
     let kill = started.clone();
     let entered = Arc::new(Notify::new());
     let proceed = Arc::new(Notify::new());
@@ -173,13 +138,14 @@ async fn stop_failure() -> ErTest {
         proceed.notify_one();
     });
 
-    call(&started, async move |_| {
-        task_entered.notify_one();
-        task_proceed.notified().await;
-        panic!("crashed after the killswitch");
-    })
-    .cast()
-    .await;
+    drop(
+        call(&started, async move |_| {
+            task_entered.notify_one();
+            task_proceed.notified().await;
+            panic!("crashed after the killswitch");
+        })
+        .push(),
+    );
     let result = started.wait_until_closed().await;
 
     trigger.await.er_test()?;
@@ -244,12 +210,18 @@ async fn deadline() -> ErTest {
 
     macro_rules! start {
         ($kind:expr) => {
-            aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: "stalled actor".into(),
-                    kind: $kind(AktorStuck::Kill),
-                    start,
-                    end,
+            aktor_main(AktorMainSetup {
+                start: async |app| {
+                    app.start(
+                        AktorNew {
+                            name: "stalled actor".into(),
+                            kind: $kind(AktorStuck::Kill),
+                            start,
+                            end,
+                        },
+                        (),
+                    )
+                    .await
                 },
                 grace: aktor::AktorGrace {
                     duration: Duration::from_millis(300),
@@ -263,6 +235,8 @@ async fn deadline() -> ErTest {
                     }
                 },
             })
+            .await
+            .er_test()?
         };
     }
     #[cfg(feature = "std_thread")]
@@ -273,23 +247,21 @@ async fn deadline() -> ErTest {
     };
     #[cfg(not(feature = "std_thread"))]
     let actors = start!(AktorKind::TokioThread);
-    let (actors, _) = actors.await.er_test()?;
     if operation {
         let entered = Arc::new(Notify::new());
         let inside = entered.clone();
-        call(&actors, async move |_| {
-            inside.notify_one();
-            core::future::pending::<()>().await;
-        })
-        .cast()
-        .await;
+        drop(
+            call(&actors, async move |_| {
+                inside.notify_one();
+                core::future::pending::<()>().await;
+            })
+            .push(),
+        );
 
         entered.notified().await;
         actors.close_now();
     } else if case == "failure" {
-        call(&actors, async |_| panic!("failed before cleanup"))
-            .cast()
-            .await;
+        drop(call(&actors, async |_| panic!("failed before cleanup")).push());
     } else {
         actors.close_now();
     }
@@ -337,20 +309,13 @@ async fn latest_failure() -> ErTest {
         task::{Context, Waker},
     };
 
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "latest search".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || 0u32),
-            end: |_| (),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "latest search".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || 0u32),
+        end: |_| (),
+    })
+    .await;
     let wake = Arc::new(HoldWake {
         entered: Notify::new(),
         released: std::sync::Mutex::new(false),
@@ -398,20 +363,13 @@ async fn latest_failure() -> ErTest {
 
     assert!(result.to_string().contains("search handler exploded"));
 
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "latest output".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async move || 0usize),
-            end: (),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "latest output".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async move || 0usize),
+        end: (),
+    })
+    .await;
     let closing = started.wait_until_closed();
     let owner = &started;
     let (sender, mut results) = owner.session(
@@ -434,21 +392,19 @@ async fn latest_failure() -> ErTest {
 #[tokio::test]
 async fn cleanup_failure() -> ErTest {
     let (completed, hook) = tokio::sync::oneshot::channel();
-    let started = aktor_start(AktorSetup {
-        actors: (
-            AktorNew {
-                name: "storage".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || ()),
-                end: |_| Err::<(), _>(((), String::from("could not flush"))),
-            },
-            AktorNew {
-                name: "audio".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async move || 17usize),
-                end: (),
-            },
-        ),
+    let storage = AktorNew {
+        name: "storage".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || ()),
+        end: |_| Err::<(), _>(((), String::from("could not flush"))),
+    };
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| -> Result<(), (Infallible, String)> {
+            app.start(storage, ()).await;
+            app.start(support::thread_actor(17usize, 1), ()).await;
+
+            Ok(())
+        },
         on_close: move |_| {
             completed.send(()).unwrap();
         },
@@ -456,8 +412,9 @@ async fn cleanup_failure() -> ErTest {
             duration: Duration::from_secs(1),
             process: aktor::AktorProcess::KeepRunning,
         },
-    });
-    let (started, _) = started.await.er_test()?;
+    })
+    .await
+    .er_test()?;
     let report = tokio::time::timeout(Duration::from_secs(1), started.close_now()).await?;
 
     tokio::time::timeout(Duration::from_secs(1), hook)

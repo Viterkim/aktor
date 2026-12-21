@@ -49,16 +49,15 @@ pub fn thread_actor<S: Send + 'static>(
 }
 
 #[cfg(feature = "tokio")]
-pub async fn runner_app() -> aktor::AktorStarted<()> {
-    aktor::aktor_start(aktor::AktorSetup {
-        actors: (),
+pub async fn runner_app() -> aktor::AktorMain<()> {
+    aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |_| {},
+        on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(1),
             process: aktor::AktorProcess::KeepRunning,
         },
-        on_close: |_| {},
     })
     .await
     .unwrap()
-    .0
 }

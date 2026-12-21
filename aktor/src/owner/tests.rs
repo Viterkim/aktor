@@ -1,4 +1,9 @@
-use crate::{AktorJob, AktorKind, AktorNew, AktorStuck, executor::FAIL_SPAWN};
+use crate::{
+    Aktor, AktorDefinition, AktorGrace, AktorJob, AktorKind, AktorMainSetup, AktorNew,
+    AktorProcess, AktorRunnerSetup, AktorStart, AktorStuck, aktor_main, aktor_runner,
+    executor::FAIL_SPAWN,
+};
+use core::time::Duration;
 use er::*;
 
 struct Reset;
@@ -8,24 +13,31 @@ impl Drop for Reset {
     }
 }
 
+const GRACE: AktorGrace = AktorGrace {
+    duration: Duration::from_secs(1),
+    process: AktorProcess::KeepRunning,
+};
+
+fn empty(name: &str) -> impl AktorDefinition<Aktor<()>> + use<> {
+    AktorNew {
+        name: name.into(),
+        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        start: AktorStart::Ready(async || ()),
+        end: (),
+    }
+}
+
 #[tokio::test]
 async fn observer_failure() -> ErTest {
     let _reset = Reset;
 
-    FAIL_SPAWN.with(|setting| setting.set(Some("aktor observer")));
-
-    let started = crate::aktor_start(crate::AktorSetup {
-        actors: AktorNew {
-            name: "cannot observe".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: crate::AktorStart::Ready(async || ()),
-            end: (),
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| {
+            FAIL_SPAWN.with(|setting| setting.set(Some("aktor observer")));
+            app.start(empty("cannot observe"), ()).await
         },
         on_close: |_| {},
-        grace: crate::AktorGrace {
-            duration: core::time::Duration::from_secs(1),
-            process: crate::AktorProcess::KeepRunning,
-        },
+        grace: GRACE,
     });
     let (_, report) = er_assert_err!(started.await);
 
@@ -36,49 +48,36 @@ async fn observer_failure() -> ErTest {
 
 #[tokio::test]
 async fn thread_failure() -> ErTest {
-    let parent = crate::aktor_start(crate::AktorSetup {
-        actors: (),
-        grace: crate::AktorGrace {
-            duration: std::time::Duration::from_secs(1),
-            process: crate::AktorProcess::KeepRunning,
-        },
+    let app = aktor_main(AktorMainSetup {
+        start: async |_| {},
         on_close: |_| {},
+        grace: GRACE,
     })
     .await
-    .unwrap()
-    .0;
+    .er_test()?;
 
-    let (sibling, _) = crate::aktor_run(
-        &parent,
-        crate::AktorRunnerSetup {
-            actors: crate::AktorNew {
-                name: "already started".into(),
-                kind: AktorKind::TokioThread(crate::AktorStuck::Leave),
-                start: crate::AktorStart::Ready(async || ()),
-                end: (),
-            },
-            grace: core::time::Duration::from_secs(1),
+    let sibling = aktor_runner(
+        &app,
+        AktorRunnerSetup {
+            start: async |runner| runner.start(empty("already started"), ()).await,
             on_close: |_| {},
+            grace: Duration::from_secs(1),
         },
     )
     .await
-    .unwrap();
+    .er_test()?;
 
     let _reset = Reset;
 
-    FAIL_SPAWN.with(|setting| setting.set(Some("aktor owner")));
-
-    let attempt = crate::aktor_run(
-        &parent,
-        crate::AktorRunnerSetup {
-            actors: crate::AktorNew {
-                name: "cannot create thread".into(),
-                kind: AktorKind::TokioThread(crate::AktorStuck::Leave),
-                start: crate::AktorStart::Ready(async || ()),
-                end: (),
+    let attempt = aktor_runner(
+        &app,
+        AktorRunnerSetup {
+            start: async |runner| {
+                FAIL_SPAWN.with(|setting| setting.set(Some("aktor owner")));
+                runner.start(empty("cannot create thread"), ()).await
             },
-            grace: core::time::Duration::from_secs(1),
             on_close: |_| {},
+            grace: Duration::from_secs(1),
         },
     );
     let (_, report) = er_assert_err!(attempt.await);
@@ -89,7 +88,7 @@ async fn thread_failure() -> ErTest {
         .await
         .er_test()?;
 
-    parent.close_now().await;
+    app.close_now().await;
 
     Ok(())
 }

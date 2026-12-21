@@ -3,7 +3,7 @@ use crate::{
     AktorFailureInput, LaunchError, OwnerExit,
     message::consumed,
     operation::hooks::AktorEach,
-    panic::{Failure, dispose_with, panic_tree},
+    panic::{Failure, dispose_with, panic_texts},
     queue::Admission,
     report::SHUTDOWN_CUT,
 };
@@ -138,9 +138,7 @@ impl Report {
         phase: crate::AktorPhase,
         payload: Box<dyn Any + Send>,
     ) -> crate::Delivery {
-        let panic = panic_tree(&payload).er_share();
-
-        let delivery = self.failed(self.source(phase).er_add(panic));
+        let delivery = self.failed(self.source(phase).er_add(panic_texts(&payload)));
         self.first_failure.get_or_insert(delivery.clone());
 
         match self.panic {
@@ -154,7 +152,7 @@ impl Report {
         dispose_with(payload, |nested| {
             self.failed(er_new!(
                 self.source(crate::AktorPhase::Drop),
-                panic_tree(nested)
+                panic_texts(nested)
             ));
         });
     }
@@ -233,25 +231,9 @@ impl Drop for Report {
     }
 }
 
-impl Due {
-    pub(super) fn new() -> (Self, Arc<DueState>) {
-        let state = Arc::new(DueState {
-            done: AtomicBool::new(false),
-            waker: AtomicWaker::new(),
-        });
-
-        (Self(state.clone()), state)
-    }
-}
 impl Drop for Due {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
         self.0.waker.wake();
-    }
-}
-
-impl DueState {
-    pub fn done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
     }
 }

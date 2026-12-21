@@ -9,9 +9,7 @@ pub use crate::queue::latest::{AktorLatestResults, AktorLatestSender};
 pub use call::call_async;
 #[cfg(not(all(feature = "remote", unix, not(target_family = "wasm"))))]
 pub(crate) use call::call_async;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use call::detached;
-pub use impls::request::{RequestCast, RequestSend};
 
 use super::*;
 use crate::{lock::Mutex, queue::submit::Submission};
@@ -24,23 +22,12 @@ use core::{
 };
 use std::sync::Arc;
 
-#[must_use = "await the request, push it, send it or cast it"]
+#[must_use = "await the request or push it"]
 pub struct AktorRequest<S, O> {
-    state: RequestState<S, O>,
+    state: PhantomData<fn(S) -> S>,
+    submission: Submission<Message>,
     reply: AktorReply<O>,
 }
-
-enum RequestState<S, O> {
-    Fresh {
-        sender: Arc<crate::queue::HandleInner<Message>>,
-        operation: crate::operation::AktorOperation,
-        packet: Arc<dyn Prepared<S, O>>,
-    },
-    Active(Submission<Message>),
-}
-
-trait Prepared<S, O>: Job + Answer<O> {}
-impl<S: 'static, F, I, O> Prepared<S, O> for Packet<S, F, I, O> where Self: Job + Answer<O> {}
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct AktorReply<O> {

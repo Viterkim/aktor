@@ -6,8 +6,9 @@ mod udp;
 use super::*;
 use crate::server::{Endpoint, Failures, Limits, ServerError, ServerFailure, open};
 use aktor::{
-    Aktor, AktorData, AktorDefinition, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor,
-    aktor_start,
+    Aktor, AktorDefinition, AktorGrace, AktorKind, AktorMain, AktorMainSetup, AktorMainStarting,
+    AktorNew, AktorProcess, AktorShutdownReport, AktorStuck, AktorTryDefinition, Pak, aktor,
+    aktor_main,
 };
 use er::*;
 use std::{
@@ -62,7 +63,7 @@ struct Server {
     pending: Arc<Notify>,
     cancelled: Arc<Notify>,
     stop: watch::Sender<bool>,
-    clients: Arc<parking_lot::Mutex<Vec<ErTree<ServerFailure>>>>,
+    clients: Arc<crate::lock::Mutex<Vec<ErSharedTree<ServerFailure>>>>,
     running: JoinHandle<Vec<ErTree<ServerFailure>>>,
 }
 impl Server {
@@ -80,11 +81,11 @@ impl Server {
         options: Limits,
         budget: Duration,
     ) -> Result<Self, (ListenError, String)> {
-        let listening = open(address, actor, options).await?;
+        let listening = open(address, actor, options, std::panic::Location::caller()).await?;
         let address = listening.address.clone();
         let (pending, cancelled) = listening.signals();
         let (stop, mut stopping) = watch::channel(false);
-        let clients = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let clients = Arc::new(crate::lock::Mutex::new(Vec::new()));
         let failed = clients.clone();
         let failures = Failures::new(move |error| failed.lock().push(error));
 
@@ -108,13 +109,12 @@ impl Server {
         self.stop.send_replace(true);
         let app = self.running.await.unwrap();
         let mut errors = core::mem::take(&mut *self.clients.lock());
-        errors.extend(app);
+        errors.extend(app.into_iter().map(ErTree::er_share));
         let failures = errors.iter().map(|error| error.top.clone()).collect();
 
         er_all!(ServerError, errors)
             .map(drop)
-            .er_split()
-            .map_err(|(_, report)| (Failed(failures), report))
+            .er_split_with(|(_, report)| (Failed(failures), report))
     }
 }
 
@@ -133,7 +133,7 @@ impl Drop for Release {
     }
 }
 
-#[derive(AktorData, Er, PartialEq)]
+#[derive(Pak, Er, PartialEq)]
 struct Rejected(u32);
 
 #[aktor(remote, latest)]
@@ -173,11 +173,6 @@ async fn slow(state: &mut State) -> u32 {
     state.entered.notify_one();
     state.release.notified().await;
     999
-}
-
-#[aktor(remote)]
-async fn slow_unit(state: &mut State) {
-    slow(state).await;
 }
 
 #[aktor(remote, latest)]
@@ -227,59 +222,44 @@ fn power() -> impl AktorDefinition<Aktor<State>> {
     .capacity(1)
 }
 
+fn main_app<F, S>(start: F) -> AktorMainSetup<F, fn(AktorShutdownReport), S>
+where
+    F: AsyncFnOnce(&AktorMainStarting) -> S,
+{
+    AktorMainSetup {
+        start,
+        on_close: |_| {},
+        grace: AktorGrace {
+            duration: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
+        },
+    }
+}
+
 #[derive(Er)]
 struct StartActorErr;
-async fn actor() -> ErResult<(aktor::AktorStarted<Aktor<State>>, Aktor<State>), StartActorErr> {
-    let actors = aktor_start(AktorSetup {
-        actors: power(),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.er(())?;
+async fn actor() -> ErResult<(AktorMain<Aktor<State>>, Aktor<State>), StartActorErr> {
+    let app = main_app(async |app| app.start(power(), ()).await);
+    let app = aktor_main(app).await.er(())?;
 
-    let actor = Aktor::clone(&actors);
-    Ok((actors, actor))
+    let actor = Aktor::clone(&app);
+    Ok((app, actor))
 }
 
 #[tokio::test]
 async fn network() -> ErTest {
-    for udp in [false, true] {
-        #[cfg(not(feature = "udp"))]
-        if udp {
-            continue;
-        }
+    let address = "127.0.0.1:0".parse().er_test()?;
 
+    for address in [
+        Address::Tcp(address),
+        #[cfg(feature = "udp")]
+        Address::Udp(address),
+    ] {
         let (actors, actor) = actor().await?;
-        let address = "127.0.0.1:0".parse().er_test()?;
-        let address = if udp {
-            #[cfg(feature = "udp")]
-            {
-                Address::Udp(address)
-            }
-            #[cfg(not(feature = "udp"))]
-            {
-                continue;
-            }
-        } else {
-            Address::Tcp(address)
-        };
-        let server = Server::listen(listen_address(address), &actor, limits())
-            .await
-            .er_test()?;
+        let server = Server::listen(address, &actor, limits()).await.er_test()?;
         let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-        assert_eq!(
-            increment(&client, 7)
-                .send()
-                .await
-                .er_test()?
-                .await
-                .er_test()?
-                .er_test()?,
-            7
-        );
+        assert_eq!(increment(&client, 7).await.er_test()?.er_test()?, 7);
+
         let (updates, mut results) = target(&client, 8).latest();
         drop(updates);
         assert_eq!(results.next().await.er_test()?.er_test()?.er_test()?, 8);
@@ -332,27 +312,22 @@ async fn restarted_lock_permissions() -> ErTest {
 async fn preset() -> ErTest {
     use aktor::testing::Preset;
 
-    let successful = || Preset::new([increment::handler(async |amount| Ok(amount))]);
-    let actors = aktor_start(AktorSetup {
-        actors: (
-            successful(),
-            Preset::new([increment::handler(async |_| Err(Rejected(88)))]),
-        ),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+    let app = main_app(async |app| {
+        let accepts = Preset::new([increment::handler(async |amount| Ok(amount))]);
+        let rejects = Preset::new([increment::handler(async |_| Err(Rejected(88)))]);
+
+        (app.start(accepts, ()).await, app.start(rejects, ()).await)
     });
-    let (actors, _) = actors.await.er_test()?;
+    let app = aktor_main(app).await.er_test()?;
+    let (accepts, rejects) = &*app;
 
     let directory = tempfile::tempdir().er_test()?;
     let a = directory.path().join("a.sock");
     let b = directory.path().join("b.sock");
-    let first = Server::listen(listen_address(Address::from(&a)), &actors.0, limits())
+    let first = Server::listen(listen_address(Address::from(&a)), accepts, limits())
         .await
         .er_test()?;
-    let second = Server::listen(listen_address(Address::from(&b)), &actors.1, limits())
+    let second = Server::listen(listen_address(Address::from(&b)), rejects, limits())
         .await
         .er_test()?;
     let a = Client::<State>::new(Address::Unix(a), client_options()).er_test()?;
@@ -362,7 +337,7 @@ async fn preset() -> ErTest {
     assert_eq!(increment(&b, 7).await.er_test()?, Err(Rejected(88)));
     first.shutdown().await.er_test()?;
     second.shutdown().await.er_test()?;
-    actors.close_now().await;
+    app.close_now().await;
 
     Ok(())
 }
@@ -387,40 +362,7 @@ async fn unavailable() -> ErTest {
 }
 
 #[tokio::test]
-async fn admission() -> ErTest {
-    let (actors, actor) = actor().await?;
-    let (entered, release) = gates(&actor).await;
-    let mut running = Box::pin(slow(&actor).into_future());
-    tokio::select! {
-        _ = entered.notified() => {},
-        _ = &mut running => panic!("owner did not block"),
-    }
-    let directory = tempfile::tempdir().er_test()?;
-    let socket = directory.path().join("power.sock");
-    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
-        .await
-        .er_test()?;
-    let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
-    let sent = tokio::time::timeout(Duration::from_secs(2), increment(&client, 10).send()).await;
-    release.notify_one();
-    running.await;
-    let sent = sent.er_test()?.er_test()?;
-    tokio::time::timeout(Duration::from_millis(500), read(&client))
-        .await
-        .expect("unread reply blocked the next call")
-        .er_test()?;
-    assert_eq!(sent.await.er_test()?.er_test()?, 11);
-
-    server.shutdown().await.er_test()?;
-    actors.close_now().await;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn conversion() -> ErTest {
-    use aktor::call::CastRequest;
-
+async fn retry_while_running() -> ErTest {
     let (actors, actor) = actor().await?;
     let (entered, release) = gates(&actor).await;
     let directory = tempfile::tempdir().er_test()?;
@@ -432,41 +374,6 @@ async fn conversion() -> ErTest {
     .await
     .er_test()?;
     let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-
-    let unblock = Release(release.clone());
-    let running = slow(&actor).send().await;
-    entered.notified().await;
-    let queued = increment(&actor, 10).send().await;
-    let mut call = increment(&client, 100).into_future();
-    assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut call).poll(cx).is_pending())).await);
-    let mut admission = Box::pin(call.send());
-    let waiting = tokio::time::timeout(Duration::from_millis(30), &mut admission).await;
-    drop(unblock);
-    running.await;
-    queued.await.er_test()?;
-    assert!(waiting.is_err());
-    let reply = admission.await.er_test()?;
-    assert_eq!(reply.await.er_test()?, Ok(111));
-
-    let unblock = Release(release.clone());
-    let mut call = slow(&client).into_future();
-    tokio::select! {
-        _ = entered.notified() => {},
-        result = &mut call => panic!("slow call finished early: {result:?}"),
-    }
-    let reply = call.send().await.er_test()?;
-    drop(unblock);
-    assert_eq!(reply.await.er_test()?, 999);
-
-    let unblock = Release(release.clone());
-    let mut call = slow_unit(&client).into_future();
-    tokio::select! {
-        _ = entered.notified() => {},
-        result = &mut call => panic!("slow cast finished early: {result:?}"),
-    }
-    call.cast().await.er_test()?;
-    drop(unblock);
-    assert_eq!(read(&actor).await.0, 113);
 
     let unblock = Release(release);
     let mut call = slow(&client).into_future();
@@ -510,286 +417,33 @@ async fn owner_failure() -> ErTest {
                 .er_test()?;
             let client =
                 Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-            let answer: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> = if latest {
-                let (updates, mut results) = crash(&client).latest();
-                Box::pin(async move {
-                    let output = results.next().await.er_test()?;
+            let answer = tokio::spawn(async move {
+                if latest {
+                    let (updates, mut results) = crash(&client).latest();
+                    let output = results.next().await.unwrap();
                     assert!(results.next().await.is_none());
                     drop(updates);
-                    Ok::<_, ErTestFailure>(output)
-                })
-            } else {
-                let reply = crash(&client).send().await.er_test()?;
-                Box::pin(async move { Ok::<_, ErTestFailure>(reply.await) })
-            };
+                    output
+                } else {
+                    crash(&client).await
+                }
+            });
             let report = tokio::time::timeout(Duration::from_secs(2), actors.wait_until_closed())
                 .await
                 .er_test()?;
             assert!(report.failed());
             assert!(report.to_string().contains("remote owner failure"));
 
+            let failures = tokio::time::timeout(Duration::from_secs(2), server.running).await??;
+            for failure in failures {
+                assert_eq!(failure.top, ServerFailure::ActorClosed);
+            }
+
             let error =
                 er_assert_err!(tokio::time::timeout(Duration::from_secs(1), answer).await??);
             assert!(error.1.contains("remote owner failure"));
-            let _ = server.shutdown().await;
         }
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn cast_outcome() -> ErTest {
-    let (actors, actor) = actor().await?;
-    let directory = tempfile::tempdir().er_test()?;
-    let server = Server::listen(
-        listen_address(Address::Unix(directory.path().join("power.sock"))),
-        &actor,
-        limits(),
-    )
-    .await
-    .er_test()?;
-    let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-
-    crash(&client).cast().await.er_test()?;
-    let (error, _) = er_assert_err!(server.shutdown().await);
-    let failed_casts: Vec<_> = error
-        .0
-        .into_iter()
-        .filter(|failure| matches!(failure, ServerFailure::Cast { .. }))
-        .collect();
-    assert!(matches!(
-        failed_casts.as_slice(),
-        [ServerFailure::Cast {
-            outcome: AktorDeliveryOutcome::OutcomeUnknown,
-            cause: Cause::Closed,
-            ..
-        }]
-    ));
-    actors.close_now().await;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn cast_after_failed_answer() -> ErTest {
-    use aktor::call::CastRequest;
-
-    for (corrupt_input, limit) in [
-        (false, wire::MAX_FRAME),
-        (false, wire::MIN_FRAME),
-        (true, wire::MAX_FRAME),
-    ] {
-        let (actors, actor) = actor().await?;
-        let directory = tempfile::tempdir().er_test()?;
-        let socket = directory.path().join("power.sock");
-        let proxy = directory.path().join("proxy.sock");
-        let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
-            .await
-            .er_test()?;
-        let listener = UnixListener::bind(&proxy).er_test()?;
-        let client = Client::<State>::new(
-            Address::from(&proxy),
-            ClientOptions {
-                max_frame: limit,
-                ..client_options()
-            },
-        )
-        .er_test()?;
-
-        let failed_answer = async {
-            let (mut front, mut back) = proxy_pair(&listener, &socket).await.er(())?;
-            let mut request = wire::read(&mut front, wire::MAX_FRAME).await.er(())?;
-            if corrupt_input && let wire::Message::Call { input, .. } = &mut request {
-                *input = vec![1].into();
-            }
-            wire::write(&mut back, request, wire::MAX_FRAME)
-                .await
-                .er(())?;
-
-            let admitted = wire::read(&mut back, wire::MAX_FRAME).await.er(())?;
-            wire::write(&mut front, admitted, wire::MAX_FRAME)
-                .await
-                .er(())?;
-            let answer = wire::read(&mut back, wire::MAX_FRAME).await.er(())?;
-            ErOk::<_, ForwardErr>((front, back, answer))
-        };
-        let mut call = crash(&client).into_future();
-        let (mut front, mut back, answer) = tokio::select! {
-            result = &mut call => panic!("call finished before its answer was forwarded: {result:?}"),
-            result = failed_answer => result?,
-        };
-        let wire::Message::Answer {
-            output: Err(failure),
-            ..
-        } = &answer
-        else {
-            panic!("expected failed answer");
-        };
-        let expected = ServerFailure::cast(
-            crash::NAME,
-            AktorDeliveryOutcome::OutcomeUnknown,
-            if corrupt_input {
-                Cause::Codec
-            } else {
-                Cause::Closed
-            },
-            failure.failure_id,
-        );
-        wire::write(&mut front, answer, wire::MAX_FRAME).await?;
-
-        let mut cast = call.cast();
-        let detach = tokio::select! {
-            biased;
-            result = &mut cast => panic!("cast finished before the server received the conversion: {result:?}"),
-            result = wire::read(&mut front, wire::MAX_FRAME) => result?,
-        };
-        wire::write(&mut back, detach, wire::MAX_FRAME).await?;
-        let forward =
-            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut front, &mut back).await });
-
-        cast.await.er_test()?;
-        let (error, report) = er_assert_err!(server.shutdown().await);
-        assert!(error.0.contains(&expected), "{report}");
-        if !corrupt_input {
-            assert!(report.contains("remote owner failure"), "{report}");
-        }
-
-        forward.await??;
-        actors.close_now().await;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn cast_conversion_lost_without_ack() -> ErTest {
-    use aktor::call::CastRequest;
-
-    let (actors, actor) = actor().await?;
-    let (entered, release) = gates(&actor).await;
-    let directory = tempfile::tempdir().er_test()?;
-    let socket = directory.path().join("power.sock");
-    let proxy = directory.path().join("proxy.sock");
-    let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
-        .await
-        .er_test()?;
-    let listener = UnixListener::bind(&proxy).er_test()?;
-    let client = Client::<State>::new(Address::from(&proxy), client_options()).er_test()?;
-
-    let admitted = async {
-        let (mut front, mut back) = proxy_pair(&listener, &socket).await.er(())?;
-        let request = wire::read(&mut front, wire::MAX_FRAME).await.er(())?;
-        wire::write(&mut back, request, wire::MAX_FRAME)
-            .await
-            .er(())?;
-        let ack = wire::read(&mut back, wire::MAX_FRAME).await.er(())?;
-        wire::write(&mut front, ack, wire::MAX_FRAME).await.er(())?;
-        ErOk::<_, ForwardErr>((front, back))
-    };
-    let mut call = slow_unit(&client).into_future();
-    let (mut front, back) = tokio::select! {
-        result = &mut call => panic!("call finished before detach: {result:?}"),
-        result = admitted => result?,
-    };
-    entered.notified().await;
-
-    let mut cast = call.cast();
-    let detach = tokio::select! {
-        biased;
-        result = &mut cast => panic!("cast finished before detach frame: {result:?}"),
-        result = wire::read(&mut front, wire::MAX_FRAME) => result?,
-    };
-    assert!(matches!(detach, wire::Message::Detach { .. }));
-    drop(front);
-    drop(back);
-
-    let (error, _) = er_assert_err!(cast.await);
-    assert_eq!(error.outcome, AktorDeliveryOutcome::OutcomeUnknown);
-
-    release.notify_one();
-    server.shutdown().await.er_test()?;
-    actors.close_now().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn unfinished_cast_at_shutdown() -> ErTest {
-    use aktor::call::CastRequest;
-
-    let (actors, actor) = actor().await?;
-    let (entered, release) = gates(&actor).await;
-    let server = Server::within(
-        Address::Tcp("127.0.0.1:0".parse().er_test()?),
-        &actor,
-        limits(),
-        Duration::from_millis(20),
-    )
-    .await
-    .er_test()?;
-    let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-
-    let mut call = slow_unit(&client).into_future();
-    tokio::select! {
-        _ = entered.notified() => {},
-        result = &mut call => panic!("cast returned before release: {result:?}"),
-    }
-    call.cast().await.er_test()?;
-    let (error, _) = er_assert_err!(server.shutdown().await);
-    release.notify_one();
-    assert_eq!(
-        error.0,
-        [ServerFailure::cast(
-            slow_unit::NAME,
-            AktorDeliveryOutcome::OutcomeUnknown,
-            Cause::Timeout,
-            None
-        ),]
-    );
-    actors.close_now().await;
-
-    Ok(())
-}
-
-#[cfg(feature = "testing")]
-#[tokio::test]
-async fn retains_every_failed_cast() -> ErTest {
-    let actors = aktor_start(AktorSetup {
-        actors: aktor::testing::Preset::new([read::handler(async || (0, 0))]),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.er_test()?;
-
-    let directory = tempfile::tempdir().er_test()?;
-    let server = Server::listen(
-        listen_address(directory.path().join("mock.sock").into()),
-        &actors,
-        limits(),
-    )
-    .await
-    .er_test()?;
-    let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-    for _ in 0..65 {
-        clear(&client).cast().await.er_test()?;
-    }
-
-    let (error, _) = er_assert_err!(server.shutdown().await);
-    assert_eq!(
-        error.0,
-        vec![
-            ServerFailure::cast(
-                clear::NAME,
-                AktorDeliveryOutcome::Discarded,
-                Cause::Protocol,
-                None
-            );
-            65
-        ]
-    );
-    actors.close_now().await;
 
     Ok(())
 }
@@ -811,7 +465,7 @@ async fn roundtrip() -> ErTest {
 
     let client = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
     assert_eq!(read(&client).await.er_test()?.0, 6);
-    clear(&client).cast().await.er_test()?;
+    clear(&client).await.er_test()?;
     assert_eq!(read(&client).await.er_test()?.0, 0);
 
     server.shutdown().await.er_test()?;
@@ -874,15 +528,7 @@ async fn lose_reply(
                     .er(())?;
             }
         } else {
-            loop {
-                let answer = wire::read(&mut backend, wire::MAX_FRAME).await.er(())?;
-                if matches!(answer, wire::Message::Answer { .. }) {
-                    break;
-                }
-                wire::write(&mut client, answer, wire::MAX_FRAME)
-                    .await
-                    .er(())?;
-            }
+            wire::read(&mut backend, wire::MAX_FRAME).await.er(())?;
         }
         drop(client);
         connection::finish(backend, Duration::from_secs(2));
@@ -941,7 +587,7 @@ async fn lost_reply() -> ErTest {
         }
 
         stop_forwarding(forwarding).await?;
-        let _ = std::fs::remove_file(proxy);
+        std::fs::remove_file(proxy)?;
         server.shutdown().await.er_test()?;
         actors.close_now().await;
     }
@@ -967,17 +613,9 @@ async fn retry_limit() -> ErTest {
             .await
             .er(())?;
 
-        loop {
-            let answer = wire::read(&mut backend, wire::MAX_FRAME).await.er(())?;
-            if matches!(answer, wire::Message::Answer { .. }) {
-                held.send(()).er_val(|()| ForwardErr)?;
-                return core::future::pending::<ErResult<(), ForwardErr>>().await;
-            }
-
-            wire::write(&mut client, answer, wire::MAX_FRAME)
-                .await
-                .er(())?;
-        }
+        wire::read(&mut backend, wire::MAX_FRAME).await.er(())?;
+        held.send(()).er_val(|()| ForwardErr)?;
+        core::future::pending::<ErResult<(), ForwardErr>>().await
     });
     let delay = Duration::from_secs(5);
     let client = Client::<State>::new(
@@ -1190,20 +828,45 @@ async fn deadline() -> ErTest {
 
 #[tokio::test]
 async fn publication() -> ErTest {
+    use wire::Message;
+
     let (actors, actor) = actor().await?;
     let directory = tempfile::tempdir().er_test()?;
     let socket = directory.path().join("power.sock");
     let server = Server::listen(listen_address(Address::from(&socket)), &actor, limits())
         .await
         .er_test()?;
+
+    fn call(name: &str) -> Message<'_> {
+        Message::Call {
+            id: 1,
+            operation: name.into(),
+            input: (&[][..]).into(),
+        }
+    }
+
     let long = "nonexistent".repeat(30);
-    for (name, limit) in [(history::NAME, wire::MAX_FRAME), (&long, wire::MIN_FRAME)] {
+    let latest = Message::Latest {
+        operation: read::NAME.into(),
+        session: None,
+        generation: 1,
+    };
+    let unknown = Rejection::UnknownOperation;
+    let omitted = Rejection::UnadvertisedOperation;
+
+    for (request, limit, reason) in [
+        (call(history::NAME), wire::MAX_FRAME, unknown),
+        (call(&long), wire::MIN_FRAME, unknown),
+        (call(read::NAME), wire::MAX_FRAME, omitted),
+        (latest, wire::MAX_FRAME, omitted),
+    ] {
         let mut operations = aktor::worker::Operations::for_remote::<State, ()>();
-        operations.0.truncate(1);
+        operations.0.retain(|op| !op.starts_with(read::NAME));
+
         let mut stream = UnixStream::connect(&socket).await.er_test()?;
         wire::write(
             &mut stream,
-            wire::Message::Hello {
+            Message::Hello {
                 version: wire::VERSION,
                 operations,
                 max_frame: limit as u32,
@@ -1213,34 +876,31 @@ async fn publication() -> ErTest {
         .await?;
         assert!(matches!(
             wire::read(&mut stream, limit).await?,
-            wire::Message::Ready { .. }
+            Message::Ready { .. }
         ));
 
-        wire::write(
-            &mut stream,
-            wire::Message::Call {
-                id: 1,
-                operation: name.into(),
-                input: (&[][..]).into(),
-            },
-            wire::MAX_FRAME,
-        )
-        .await?;
-        let wire::Message::Answer {
-            output: Err(error), ..
-        } = wire::read(&mut stream, limit).await?
-        else {
-            panic!("expected a rejection for {name:?}");
+        let is_latest = matches!(request, Message::Latest { .. });
+        wire::write(&mut stream, request, wire::MAX_FRAME).await?;
+        let error = match wire::read(&mut stream, limit).await? {
+            Message::Reject(error) if is_latest => error,
+            Message::Answer {
+                output: Err(error), ..
+            } if !is_latest => error,
+            _ => panic!("expected {reason:?}"),
         };
         assert_eq!(
             (error.outcome, error.cause),
             (AktorDeliveryOutcome::NotAdmitted, Cause::Protocol)
         );
-        assert_eq!(error.reason, Rejection::UnknownOperation);
+        assert_eq!(error.reason, reason);
+        if reason == omitted {
+            assert!(error.owner_report.unwrap().contains(read::NAME));
+        }
     }
 
     let (error, details) = er_assert_err!(server.shutdown().await);
-    assert_eq!(error.0, vec![ServerFailure::session(Cause::Protocol); 2]);
+    assert_eq!(error.0, vec![ServerFailure::session(Cause::Protocol); 4]);
+    assert!(details.contains(read::NAME));
     assert!(details.contains(&long[..128]));
     assert!(!details.contains(long.as_str()));
     actors.close_now().await;
@@ -1305,8 +965,7 @@ async fn frame_limit() -> ErTest {
     let error = er_assert_err!(echo(&client, vec![0; 8192]).await);
     assert_eq!(error.0.outcome, AktorDeliveryOutcome::NotAdmitted);
 
-    let reply = large(&client).send().await.er_test()?;
-    er_assert_err!(reply.await, error if matches!(error.cause, aktor::message::RemoteDeliveryCause::Remote { rejection: Some(Rejection::ReplyTooLarge { .. }), .. }));
+    er_assert_err!(large(&client).await, error if matches!(error.cause, aktor::message::RemoteDeliveryCause::Remote { rejection: Some(Rejection::ReplyTooLarge { .. }), .. }));
     er_assert_err!(echo(&client, vec![0; 8192])
             .await, error if matches!(error.cause, aktor::message::RemoteDeliveryCause::Remote { cause: Cause::Codec, .. }));
     assert_eq!(read(&client).await.er_test()?.0, 0);
@@ -1342,7 +1001,9 @@ async fn pending_disconnect() -> ErTest {
             _ = entered.notified() => {},
             _ = &mut running => panic!("slow call completed before release"),
         }
-        let queued = increment(&actor, 10).send().await;
+
+        let mut queued = increment(&actor, 10).into_future();
+        assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut queued).poll(cx).is_pending())).await);
 
         let server = Server::listen(
             listen_address(address),
@@ -1393,9 +1054,13 @@ async fn listener_stop() -> ErTest {
     .await
     .er_test()?;
     let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
-    let reply = slow(&client).send().await.er_test()?;
-    entered.notified().await;
-    drop(reply);
+    let mut call = slow(&client).into_future();
+
+    tokio::select! {
+        _ = entered.notified() => {},
+        result = &mut call => panic!("slow call finished early: {result:?}"),
+    }
+    drop(call);
 
     tokio::time::timeout(Duration::from_secs(1), server.shutdown())
         .await
@@ -1416,7 +1081,10 @@ async fn stopping_admission() -> ErTest {
         _ = entered.notified() => {},
         _ = &mut running => panic!("owner did not block"),
     }
-    let queued = increment(&actor, 10).send().await;
+
+    let mut queued = increment(&actor, 10).into_future();
+    assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut queued).poll(cx).is_pending())).await);
+
     let directory = tempfile::tempdir().er_test()?;
     let server = Server::listen(
         listen_address(Address::Unix(directory.path().join("power.sock"))),
@@ -1520,11 +1188,11 @@ async fn protocol_deadlines() -> ErTest {
 #[tokio::test]
 async fn reordered_fields() -> ErTest {
     let (actors, actor) = actor().await?;
-    let (server, original_name) = {
+    let server = {
         mod schema {
             use super::*;
 
-            #[derive(AktorData)]
+            #[derive(Pak)]
             pub struct Point {
                 x: u32,
                 y: u32,
@@ -1535,8 +1203,7 @@ async fn reordered_fields() -> ErTest {
         }
 
         let address = Address::Tcp("127.0.0.1:0".parse().er_test()?);
-        let server = Server::listen(address, &actor, limits()).await.er_test()?;
-        (server, core::any::type_name::<schema::Point>())
+        Server::listen(address, &actor, limits()).await.er_test()?
     };
 
     {
@@ -1545,7 +1212,7 @@ async fn reordered_fields() -> ErTest {
 
             pub struct Role;
 
-            #[derive(AktorData)]
+            #[derive(Pak)]
             pub struct Point {
                 pub y: u32,
                 pub x: u32,
@@ -1555,7 +1222,6 @@ async fn reordered_fields() -> ErTest {
             pub async fn draw(_: &State, _: Point) {}
         }
 
-        assert_eq!(core::any::type_name::<schema::Point>(), original_name);
         let client = Client::<State, schema::Role>::new(server.address.clone(), client_options())
             .er_test()?;
         let (error, _) = er_assert_err!(schema::draw(&client, schema::Point { x: 1, y: 2 }).await);
@@ -1621,7 +1287,7 @@ async fn rejection() -> ErTest {
 fn socket(
     address: ListenAddress,
     on_client_error: impl Fn(String) + Send + Sync + 'static,
-) -> impl AktorDefinition<aktor::AktorTask<Address>, ListenError, (Aktor<State>,)> {
+) -> impl AktorTryDefinition<aktor::AktorTask<Address>, ListenError, Aktor<State>> {
     AktorNew {
         name: "power socket".into(),
         kind: AktorKind::TokioTask {
@@ -1642,22 +1308,28 @@ fn socket(
     }
 }
 
+async fn served(
+    address: Address,
+    on_client_error: impl Fn(String) + Send + Sync + 'static,
+) -> ErResult<AktorMain<Aktor<State>>, StartActorErr> {
+    let socket = socket(listen_address(address), on_client_error);
+    let app = main_app(async |app| -> ErResult<_, StartActorErr> {
+        let power = app.start(power(), ()).await;
+        app.start(socket, &power).await.er(())?;
+
+        Ok(power)
+    });
+
+    aktor_main(app).await.er(())
+}
+
 #[tokio::test]
 async fn close_with_the_app() -> ErTest {
     let directory = tempfile::tempdir().er_test()?;
     let address = Address::from(directory.path().join("power.sock"));
-    let (app, _) = aktor_start(AktorSetup {
-        actors: (power(), socket(listen_address(address.clone()), |_| {})),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    })
-    .await
-    .er_test()?;
+    let app = served(address.clone(), |_| {}).await?;
 
-    let (entered, release) = gates(&app.0).await;
+    let (entered, release) = gates(&app).await;
     let client = Client::<State>::new(address, client_options()).er_test()?;
     let mut call = slow(&client).into_future();
     tokio::select! {
@@ -1682,21 +1354,10 @@ async fn garbage_client() -> ErTest {
     let directory = tempfile::tempdir().er_test()?;
     let path = directory.path().join("power.sock");
     let (failed, mut client_errors) = tokio::sync::mpsc::unbounded_channel();
-    let (app, _) = aktor_start(AktorSetup {
-        actors: (
-            power(),
-            socket(listen_address(Address::from(&path)), move |report| {
-                let _ = failed.send(report);
-            }),
-        ),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+    let app = served(Address::from(&path), move |report| {
+        let _ = failed.send(report);
     })
-    .await
-    .er_test()?;
+    .await?;
 
     let mut stream = UnixStream::connect(&path).await.er_test()?;
     stream.write_u32(u32::MAX).await.er_test()?;

@@ -2,10 +2,10 @@ use super::*;
 use crate::dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState};
 use core::{future::Future, ops::AsyncFnOnce};
 
-impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    ReadCall<S, I, O, Role> for &'a AktorLocal<S, Role, Clock, Member>
+impl<'a, S: 'static, I: 'static, O: 'static, Role, Member: Copy + Send + Sync + 'static>
+    ReadCall<S, I, O, Role> for &'a AktorLocal<S, Role, Member>
 {
-    type Request<Fut> = AktorLocalRequest<'a, S, O, Role, Clock>;
+    type Request<Fut> = AktorLocalRequest<'a, S, O, Role>;
 
     fn dispatch<F, Fut>(
         self,
@@ -27,10 +27,10 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + 
     }
 }
 
-impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    WriteCall<S, I, O, Role> for &'a AktorLocal<S, Role, Clock, Member>
+impl<'a, S: 'static, I: 'static, O: 'static, Role, Member: Copy + Send + Sync + 'static>
+    WriteCall<S, I, O, Role> for &'a AktorLocal<S, Role, Member>
 {
-    type Request<Fut> = AktorLocalRequest<'a, S, O, Role, Clock>;
+    type Request<Fut> = AktorLocalRequest<'a, S, O, Role>;
 
     fn dispatch<F, Fut>(
         self,
@@ -47,13 +47,13 @@ impl<'a, S: 'static, I: 'static, O: 'static, Role, Clock, Member: Copy + Send + 
     }
 }
 
-impl<S: 'static, Role, Clock, Member: Copy + Send + Sync + 'static> ReadState<S, Role>
-    for &AktorLocal<S, Role, Clock, Member>
+impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> ReadState<S, Role>
+    for &AktorLocal<S, Role, Member>
 {
     type Lease = OwnedState<S>;
 }
-impl<S: 'static, Role, Clock, Member: Copy + Send + Sync + 'static> WriteState<S, Role>
-    for &AktorLocal<S, Role, Clock, Member>
+impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> WriteState<S, Role>
+    for &AktorLocal<S, Role, Member>
 {
     type Lease = OwnedState<S>;
 }

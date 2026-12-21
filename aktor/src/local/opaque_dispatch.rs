@@ -2,11 +2,11 @@ use super::*;
 use crate::dispatch::{CallOutput, ReadOpaque, WriteOpaque};
 use core::ops::AsyncFnOnce;
 
-impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    ReadOpaque<S, I, Role> for &'a AktorLocal<S, Role, Clock, Member>
+impl<'a, S: 'static, I: 'static, Role, Member: Copy + Send + Sync + 'static> ReadOpaque<S, I, Role>
+    for &'a AktorLocal<S, Role, Member>
 {
     type Output<Fut: Future>
-        = AktorLocalRequest<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
+        = AktorLocalRequest<'a, S, <Fut::Output as CallOutput>::Output, Role>
     where
         Fut::Output: CallOutput;
 
@@ -31,11 +31,11 @@ impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'stat
     }
 }
 
-impl<'a, S: 'static, I: 'static, Role, Clock, Member: Copy + Send + Sync + 'static>
-    WriteOpaque<S, I, Role> for &'a AktorLocal<S, Role, Clock, Member>
+impl<'a, S: 'static, I: 'static, Role, Member: Copy + Send + Sync + 'static> WriteOpaque<S, I, Role>
+    for &'a AktorLocal<S, Role, Member>
 {
     type Output<Fut: Future>
-        = AktorLocalRequest<'a, S, <Fut::Output as CallOutput>::Output, Role, Clock>
+        = AktorLocalRequest<'a, S, <Fut::Output as CallOutput>::Output, Role>
     where
         Fut::Output: CallOutput;
 

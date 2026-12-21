@@ -1,11 +1,11 @@
 use super::*;
-use crate::browser::page::startup;
+use crate::browser::page::startup_json;
 use aktor::{AktorWorker, AktorWorkerOptions, dispatch::DataCodec};
+use deser::Serialize;
 use futures_util::FutureExt;
-use serde::Serialize;
-use std::{cell::RefCell, future::Future, rc::Rc};
+use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc};
 
-thread_local! { static CLOSING: RefCell<Option<aktor::AktorStarted<AktorWorker<GroupWorker>, aktor::AktorGroup>>> = const { RefCell::new(None) }; }
+thread_local! { static CLOSING: RefCell<Option<aktor::AktorMain<AktorWorker<GroupWorker>>>> = const { RefCell::new(None) }; }
 
 #[wasm_bindgen(inline_js = r#"
 export function release_gate() {
@@ -75,15 +75,52 @@ pub async fn wait_for_worker_event(name: &'static str) -> ErResult<(), WorkerEve
     Ok(())
 }
 
+// Nothing starts before the first poll.
+pub fn begin<F: Future>(starting: F) -> Pin<Box<F>> {
+    let mut starting = Box::pin(starting);
+    assert!(starting.as_mut().now_or_never().is_none());
+    starting
+}
+
+async fn empty_app() -> aktor::AktorMain<()> {
+    aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |_| {},
+        grace: Duration::from_secs(1),
+        on_close: |_| {},
+    })
+    .await
+    .unwrap()
+}
+
+async fn run_worker<C: AktorWorkerContract<Ready = ()>>(
+    parent: &impl aktor::AktorApp,
+    worker: aktor::AktorWorkerNew<C>,
+    grace: Duration,
+    on_close: impl FnOnce(aktor::AktorShutdownReport) + 'static,
+) -> Result<
+    aktor::AktorRunner<aktor::AktorRunnerHandle<AktorWorker<C>>>,
+    (aktor::AktorStartError<C::StartError>, String),
+> {
+    aktor::aktor_runner(
+        parent,
+        aktor::AktorRunnerSetup {
+            start: async |runner| runner.start(worker, ()).await,
+            grace,
+            on_close,
+        },
+    )
+    .await
+}
+
 struct ClosingInput;
-impl AktorData for ClosingInput {
-    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+impl Pak for ClosingInput {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
         let worker = CLOSING.with(|worker| worker.borrow_mut().take()).unwrap();
         worker.close_now();
         writer.write(&7u32)
     }
 
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         let _: u32 = reader.read()?;
         Ok(Self)
     }
@@ -101,11 +138,11 @@ pub struct SerializationShutdownErr {
 async fn serialization_shutdown(url: &str) -> ErResult<bool, SerializationShutdownErr> {
     use aktor::{AktorOperation, dispatch::Transport};
 
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("serialization shutdown", url, (), options()),
-        grace: std::time::Duration::from_secs(5),
-        on_close: |_| {},
-    })
+    let actors = crate::open_worker(
+        crate::worker_setup::<GroupWorker>("serialization shutdown", url, (), options()),
+        Duration::from_secs(5),
+        |_| {},
+    )
     .await
     .er("start serialization shutdown")?;
     let worker = actors.clone();
@@ -113,7 +150,7 @@ async fn serialization_shutdown(url: &str) -> ErResult<bool, SerializationShutdo
     assert_eq!(worker.outstanding(), (0, 0));
     CLOSING.with(|stored| *stored.borrow_mut() = Some(actors.clone()));
 
-    let request = <&AktorWorker<GroupWorker> as Transport<
+    let mut request = <&AktorWorker<GroupWorker> as Transport<
         u32,
         ClosingInput,
         Result<u32, InvalidMode>,
@@ -128,37 +165,40 @@ async fn serialization_shutdown(url: &str) -> ErResult<bool, SerializationShutdo
         ClosingInput,
     );
 
-    let mut sending = Box::pin(request.send());
-    let admitted = sending.as_mut().now_or_never();
-    if let Some(reply) = admitted {
-        assert_eq!(reply.await, Ok(7));
+    assert!((&mut request).now_or_never().is_none());
+    if worker.outstanding().0 != 0 {
+        assert_eq!(request.await, Ok(7));
     }
-    actors.wait_until_closed().await.into_result().unwrap();
+
+    actors
+        .wait_until_closed()
+        .await
+        .into_result()
+        .er("close during serialization")?;
     assert_eq!(worker.outstanding(), (0, 0));
     let report = actors.close_now().await;
     assert!(!report.failed());
 
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("posting failure", url, (), options()),
-        grace: std::time::Duration::from_secs(5),
-        on_close: |_| {},
-    })
+    let actors = crate::open_worker(
+        crate::worker_setup::<GroupWorker>("posting failure", url, (), options()),
+        Duration::from_secs(5),
+        |_| {},
+    )
     .await
     .er("start posting failure")?;
     let worker = actors.clone();
 
     break_post();
-    let committed = operation(&worker, 0).send().now_or_never();
+    let reply = operation(&worker, 0).push();
     restore_post();
-    let reply = committed.expect("posting failure happens after admission");
     assert!(reply.now_or_never().is_none());
     assert!(actors.wait_until_closed().await.failed());
 
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("explicit termination", url, (), options()),
-        grace: std::time::Duration::from_secs(5),
-        on_close: |_| {},
-    })
+    let actors = crate::open_worker(
+        crate::worker_setup::<GroupWorker>("explicit termination", url, (), options()),
+        Duration::from_secs(5),
+        |_| {},
+    )
     .await
     .er("start explicit termination")?;
     fail_transport();
@@ -196,45 +236,37 @@ async fn gated_closure(
     cleanup: bool,
     crash: bool,
 ) -> ErResult<bool, GatedClosureErr> {
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>(
-            "gated",
-            url,
-            (),
-            AktorWorkerOptions {
-                max_outstanding_calls: if bytes { 2 } else { 1 },
-                max_outstanding_bytes: if bytes {
-                    1
-                } else {
-                    options().max_outstanding_bytes
-                },
+    let gated = crate::worker_setup::<GroupWorker>(
+        "gated",
+        url,
+        (),
+        AktorWorkerOptions {
+            max_outstanding_calls: if bytes { 2 } else { 1 },
+            max_outstanding_bytes: if bytes {
+                1
+            } else {
+                options().max_outstanding_bytes
             },
-        ),
-        grace: Duration::from_secs(2),
-        on_close: |_| {},
-    })
-    .await
-    .unwrap();
+        },
+    );
+    let actors = crate::open_worker(gated, Duration::from_secs(2), |_| {})
+        .await
+        .unwrap();
     let worker = actors.clone();
 
-    let mut reply = Some(
-        operation(
-            &worker,
-            if cleanup {
-                7
-            } else if crash {
-                5
-            } else {
-                4
-            },
-        )
-        .send()
-        .await,
-    );
+    let mode = if cleanup {
+        7
+    } else if crash {
+        5
+    } else {
+        4
+    };
+    let mut reply = operation(&worker, mode).into_future();
 
     if cleanup {
-        assert_eq!(reply.take().unwrap().await, Ok(7));
+        assert_eq!((&mut reply).await, Ok(7));
     } else {
+        assert!((&mut reply).now_or_never().is_none());
         while !worker.executing() {
             gloo_timers::future::TimeoutFuture::new(0).await;
         }
@@ -264,10 +296,8 @@ async fn gated_closure(
     let result = closing.await;
 
     if !cleanup && !crash {
-        assert_eq!(reply.take().unwrap().await, Ok(4));
+        assert_eq!(reply.await, Ok(4));
     }
-
-    drop(reply);
 
     let report = stopping.await;
 
@@ -288,16 +318,14 @@ async fn gated_closure(
 #[wasm_bindgen]
 pub async fn cancel_startup_check(url: String) -> Result<bool, JsValue> {
     let (closed, finished) = tokio::sync::oneshot::channel();
-    let starting = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<GroupWorker>("cancel startup", &url),
-        grace: Duration::from_secs(1),
-        on_close: move |report| closed.send(report).unwrap(),
-    });
-    let mut opening = Box::pin(starting);
-    let pending = opening.as_mut().now_or_never().is_none();
+    let stalled = group_setup::<GroupWorker>("cancel startup", &url);
+    let opening = begin(crate::open_worker(
+        stalled,
+        Duration::from_secs(1),
+        move |report| closed.send(report).unwrap(),
+    ));
 
     drop(opening);
-    assert!(pending);
     assert!(!finished.await.unwrap().failed());
     assert!(transport_released());
     Ok(true)
@@ -313,22 +341,15 @@ pub struct CancelConfiguredErr {
     pub msg: &'static str,
 }
 async fn cancel_configured(url: &str) -> ErResult<bool, CancelConfiguredErr> {
-    let (parent, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: (),
-        grace: Duration::from_secs(1),
-        on_close: |_| {},
-    })
-    .await
-    .er("start parent")?;
+    let parent = empty_app().await;
     let (done, report) = tokio::sync::oneshot::channel();
-    let starting = aktor::aktor_run(
+    let gated = crate::worker_setup::<GatedWorker>("gated", url, 7, options());
+    let starting = begin(run_worker(
         &parent,
-        aktor::AktorRunnerSetup {
-            actors: crate::worker_setup::<GatedWorker>("gated", url, 7, options()),
-            grace: Duration::from_secs(1),
-            on_close: move |r| done.send(r).unwrap(),
-        },
-    );
+        gated,
+        Duration::from_secs(1),
+        move |r| done.send(r).unwrap(),
+    ));
 
     wait_for_worker_event("configured")
         .await
@@ -371,11 +392,11 @@ async fn live_sessions(url: &str) -> ErResult<bool, LiveSessionsErr> {
         }
     }
 
-    let (group, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<GroupWorker>("sessions", url),
-        grace: std::time::Duration::from_secs(1),
-        on_close: |_| {},
-    })
+    let group = crate::open_worker(
+        group_setup::<GroupWorker>("sessions", url),
+        Duration::from_secs(1),
+        |_| {},
+    )
     .await
     .er("start sessions")?;
     let worker = group.clone();
@@ -412,11 +433,11 @@ pub struct RegistrationErr {
 }
 async fn registration(url: &str, other: bool) -> ErResult<String, RegistrationErr> {
     if other {
-        let (group, _) = aktor::aktor_start(aktor::AktorSetup {
-            actors: crate::worker_setup::<RoleWorker>("other", url, (), options()),
-            grace: std::time::Duration::from_secs(1),
-            on_close: |_| {},
-        })
+        let group = crate::open_worker(
+            crate::worker_setup::<RoleWorker>("other", url, (), options()),
+            Duration::from_secs(1),
+            |_| {},
+        )
         .await
         .er("start other")?;
         let actor = group.clone();
@@ -424,24 +445,19 @@ async fn registration(url: &str, other: bool) -> ErResult<String, RegistrationEr
         let output = other_operation(&actor).await;
 
         group.close_now().await.into_result().er("close other")?;
-        return serde_json::to_string(&output).er("encode output");
+        return deser_json::to_string(&output).er("encode output");
     }
 
-    let opened = match aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<ExpectedSignature>("registration", url),
-        grace: std::time::Duration::from_secs(1),
-        on_close: |_| {},
-    })
-    .await
-    {
-        Ok((group, opened)) => {
+    let expected = group_setup::<ExpectedSignature>("registration", url);
+    let opened = match crate::open_worker(expected, Duration::from_secs(1), |_| {}).await {
+        Ok(group) => {
             assert!(!group.close_now().await.failed());
-            Ok(opened)
+            Ok(())
         }
         Err(error) => Err(error),
     };
-    let result = startup(opened, |error| serde_json::json!(error));
-    serde_json::to_string(&result).er("encode startup")
+
+    startup_json(opened).er("encode startup")
 }
 
 #[derive(Serialize)]
@@ -449,7 +465,7 @@ struct Check {
     failed: bool,
     report: String,
     hook_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[deser(skip_serializing_if = Option::is_none)]
     ordinary_error: Option<bool>,
 }
 
@@ -470,7 +486,13 @@ pub struct GroupCheckErr {
 }
 async fn group_check_with<C>(url: String, mode: u32) -> ErResult<String, GroupCheckErr>
 where
-    C: AktorWorkerContract<State = u32, Role = (), Ready = (), Config = ()>,
+    C: AktorWorkerContract<
+            State = u32,
+            Role = (),
+            Ready = (),
+            Config = (),
+            StartError: std::error::Error + Send + Sync,
+        >,
 {
     let (notified, callback) = tokio::sync::oneshot::channel();
     let mut ordinary_error = false;
@@ -487,19 +509,24 @@ where
         _ => url.clone(),
     };
 
-    let started = aktor::aktor_start(aktor::AktorSetup {
-        actors: (
-            crate::worker_setup::<C>("storage", &storage_url, (), options()),
-            crate::worker_setup::<RoleWorker>("audio", &format!("{url}?other"), (), options()),
-        ),
+    let started = aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |app| -> ErResult<_, GroupCheckErr> {
+            let storage = crate::worker_setup::<C>("storage", &storage_url, (), options());
+            let storage = app.start(storage, ()).await.er("start storage")?;
+
+            let audio = group_setup::<RoleWorker>("audio", &format!("{url}?other"));
+            let audio = app.start(audio, ()).await.er("start audio")?;
+
+            Ok((storage, audio))
+        },
         grace,
         on_close: move |_| notified.send(()).unwrap(),
     })
     .await;
-    let (group, _) = match started {
-        Ok(started) => started,
+    let group = match started {
+        Ok(group) => group,
         Err((_, report)) if mode == 6 => {
-            return serde_json::to_string(&Check {
+            return deser_json::to_string(&Check {
                 failed: true,
                 report,
                 hook_count: usize::from(callback.await.is_ok()),
@@ -507,12 +534,9 @@ where
             })
             .er("encode build failure");
         }
-        Err((_, report)) => {
-            let error = GroupCheckErr::new("start group");
-            er_bail!(error.er_save("report", report))
-        }
+        Err(error) => er_bail!("start group", error),
     };
-    let (storage, audio) = (group.0.clone(), group.1.clone());
+    let (storage, audio) = (*group).clone();
     let work = async {
         assert_eq!(other_operation(&audio).await, 17);
 
@@ -533,11 +557,11 @@ where
                 ordinary_error = matches!(operation(&storage, 0).await, Err(InvalidMode(0)));
             }
             1 => {
-                deferred = Some(operation(&storage, 1).send().await);
+                deferred = Some(operation(&storage, 1).push());
                 core::future::pending::<()>().await;
             }
             2 | 3 => {
-                let reply = operation(&storage, mode).send().await;
+                let reply = operation(&storage, mode).push();
 
                 while !storage.executing() {
                     gloo_timers::future::TimeoutFuture::new(1).await;
@@ -565,7 +589,7 @@ where
                 core::future::pending::<()>().await;
             }
             8 => {
-                let _reply = bad_output(&storage).send().await;
+                let _reply = bad_output(&storage).push();
                 core::future::pending::<()>().await;
             }
             5 => {
@@ -577,7 +601,7 @@ where
                     invalid: Some(RejectedInput),
                 };
 
-                drop(roundtrip(&storage, value).send().await);
+                drop(roundtrip(&storage, value).push());
                 core::future::pending::<()>().await;
             }
             _ => {}
@@ -601,7 +625,7 @@ where
         assert!(deferred.unwrap().try_take().is_none());
     }
 
-    serde_json::to_string(&Check {
+    deser_json::to_string(&Check {
         failed: report.failed(),
         report: report.to_string(),
         hook_count: {
@@ -622,34 +646,34 @@ pub async fn group_listener_check(url: String) -> Result<bool, JsValue> {
 pub struct GroupListenerErr;
 async fn group_listener(url: &str) -> ErResult<bool, GroupListenerErr> {
     let (notified, callback) = tokio::sync::oneshot::channel();
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: (
-            crate::worker_setup::<GroupWorker>(
-                "storage",
-                url,
-                (),
-                AktorWorkerOptions {
-                    max_outstanding_calls: 1,
-                    ..options()
-                },
-            ),
-            crate::worker_setup::<RoleWorker>("audio", &format!("{url}?other"), (), options()),
-            aktor::AktorNew {
+    let actors = aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |app| -> ErResult<_, GroupListenerErr> {
+            let mut storage = group_setup::<GroupWorker>("storage", url);
+            storage.options.max_outstanding_calls = 1;
+            let storage = app.start(storage, ()).await.er(())?;
+
+            let audio = group_setup::<RoleWorker>("audio", &format!("{url}?other"));
+            let audio = app.start(audio, ()).await.er(())?;
+
+            let reader = aktor::AktorNew {
                 name: "audio reader".into(),
                 kind: aktor::AktorKind::BrowserLocal,
                 start: aktor::AktorStart::Ready(async |audio: AktorWorker<RoleWorker>| {
                     assert_eq!(other_operation(&audio).await, 17);
                 }),
                 end: (),
-            },
-        ),
+            };
+            app.start(reader, &audio).await;
+
+            Ok((storage, audio))
+        },
         grace: Duration::from_millis(300),
         on_close: move |_| notified.send(()).unwrap(),
     })
     .await
     .unwrap();
-    let (storage, audio) = (actors.0.clone(), actors.1.clone());
-    let mut reply = operation(&storage, 0).send().await;
+    let (storage, audio) = (*actors).clone();
+    let mut reply = operation(&storage, 0).push();
     let ordinary_error = loop {
         if let Some(result) = reply.try_take() {
             break matches!(result, Err(InvalidMode(0)));
@@ -660,7 +684,7 @@ async fn group_listener(url: &str) -> ErResult<bool, GroupListenerErr> {
 
     assert!(reply.try_take().is_none());
 
-    let mut pending = operation(&storage, 0).send().await;
+    let mut pending = operation(&storage, 0).push();
 
     assert!(pending.try_take().is_none());
 
@@ -691,14 +715,14 @@ async fn group_listener(url: &str) -> ErResult<bool, GroupListenerErr> {
     assert!(actors.wait_until_closed().now_or_never().is_none());
     assert_eq!(other_operation(&audio).await, 17);
 
-    let occupied = operation(&storage, 2).send().await;
-    let mut sending = Box::pin(operation(&storage, 0).send());
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut occupied = operation(&storage, 2).into_future();
+    assert!((&mut occupied).now_or_never().is_none());
 
-    assert!(sending.as_mut().poll(&mut context).is_pending());
+    let mut sending = operation(&storage, 0).into_future();
+    assert!((&mut sending).now_or_never().is_none());
     let closing = actors.close_now();
 
-    assert!(sending.as_mut().now_or_never().is_none());
+    assert!((&mut sending).now_or_never().is_none());
 
     drop(sending);
     drop(occupied);
@@ -710,11 +734,11 @@ async fn group_listener(url: &str) -> ErResult<bool, GroupListenerErr> {
         report.to_string()
     );
 
-    let (plain, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<RoleWorker>("audio", &format!("{url}?other"), (), options()),
-        grace: std::time::Duration::from_secs(5),
-        on_close: |_| {},
-    })
+    let plain = crate::open_worker(
+        crate::worker_setup::<RoleWorker>("audio", &format!("{url}?other"), (), options()),
+        Duration::from_secs(5),
+        |_| {},
+    )
     .await
     .er(())?;
     let _audio = plain.clone();
@@ -737,8 +761,9 @@ pub struct GroupStartupErr;
 async fn group_startup(url: String, mode: u32) -> ErResult<bool, GroupStartupErr> {
     let (notified, mut callback) = tokio::sync::oneshot::channel();
 
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<RoleWorker>("audio", &format!("{url}?other"), (), options()),
+    let audio = group_setup::<RoleWorker>("audio", &format!("{url}?other"));
+    let actors = aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |app| app.start(audio, ()).await,
         grace: Duration::from_millis(500),
         on_close: async move |_| {
             notified.send(()).unwrap();
@@ -746,7 +771,7 @@ async fn group_startup(url: String, mode: u32) -> ErResult<bool, GroupStartupErr
     })
     .await
     .er(())?;
-    let audio = actors.clone();
+    let audio = &*actors;
 
     let mut storage_options = options();
 
@@ -761,21 +786,17 @@ async fn group_startup(url: String, mode: u32) -> ErResult<bool, GroupStartupErr
     };
 
     let (observe, closed) = tokio::sync::oneshot::channel();
-    let spawned = aktor::aktor_run(
-        &audio,
-        aktor::AktorRunnerSetup {
-            actors: runner_worker("storage", &storage_url, storage_options),
-            grace: Duration::from_millis(500),
-            on_close: move |report| observe.send(report).unwrap(),
-        },
-    );
+    let storage = crate::worker_setup::<GroupWorker>("storage", &storage_url, (), storage_options);
+    let spawned = run_worker(audio, storage, Duration::from_millis(500), move |report| {
+        observe.send(report).unwrap()
+    });
     let (failed, report) = spawned.await.err().unwrap();
 
     assert!(matches!(
         callback.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
-    assert_eq!(other_operation(&audio).await, 17);
+    assert_eq!(other_operation(audio).await, 17);
 
     let typed_data = mode != 1
         || matches!(&failed, aktor::AktorStartError::Application(data) if data.code == 23);
@@ -804,14 +825,11 @@ impl AktorWorkerContract for ExpectedSignature {
 
 #[wasm_bindgen]
 pub async fn typed_setup_check(url: String) -> Result<bool, JsValue> {
-    let (error, report) = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<GroupWorker>("registration", &url),
-        grace: std::time::Duration::from_secs(1),
-        on_close: |_| {},
-    })
-    .await
-    .err()
-    .unwrap();
+    let registration = group_setup::<GroupWorker>("registration", &url);
+    let (error, report) = crate::open_worker(registration, Duration::from_secs(1), |_| {})
+        .await
+        .err()
+        .unwrap();
     assert!(report.contains("could not open storage"));
     Ok(
         matches!(error, aktor::AktorStartError::Application(data) if data.code == 23 && data.option == Some(None)),
@@ -857,34 +875,37 @@ async fn worker_failure(
 ) -> ErResult<bool, WorkerFailureErr> {
     let primary = managed_worker("primary", url, prepared);
     if same_worker {
-        let (app, _) = aktor::aktor_start(aktor::AktorSetup {
-            actors: primary,
-            grace: Duration::from_secs(1),
-            on_close: |_| {},
-        })
-        .await
-        .er(same_worker)?;
+        let app = crate::open_worker(primary, Duration::from_secs(1), |_| {})
+            .await
+            .er(same_worker)?;
         failed_call(&app, &app, &app).await;
         return Ok(true);
     }
 
-    let (app, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: (primary, managed_worker("secondary", url, prepared)),
+    let secondary = managed_worker("secondary", url, prepared);
+    let app = aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |app| -> ErResult<_, WorkerFailureErr> {
+            let primary = app.start(primary, ()).await.er(same_worker)?;
+            let secondary = app.start(secondary, ()).await.er(same_worker)?;
+
+            Ok((primary, secondary))
+        },
         grace: Duration::from_secs(1),
         on_close: |_| {},
     })
     .await
     .er(same_worker)?;
-    failed_call(&app, &app.0, &app.1).await;
+    let (primary, secondary) = &*app;
+    failed_call(&app, primary, secondary).await;
     Ok(true)
 }
 
 async fn failed_call<H>(
-    group: &aktor::AktorStarted<H, aktor::AktorGroup>,
+    group: &aktor::AktorMain<H>,
     primary: &AktorWorker<GroupWorker>,
     draining: &AktorWorker<GroupWorker>,
 ) {
-    let mut reply = operation(draining, 10).send().await;
+    let mut reply = operation(draining, 10).push();
 
     while !draining.executing() {
         gloo_timers::future::TimeoutFuture::new(1).await;
@@ -937,23 +958,23 @@ thread_local! {
 }
 
 pub struct BadInput(pub &'static str);
-impl AktorData for BadInput {
-    fn encode_data(&self, _: &mut Writer) -> Result<(), DataError> {
-        Err(DataError::new(self.0))
+impl Pak for BadInput {
+    fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
+        Err(PakError::new(self.0))
     }
 
-    fn decode_data(_: &mut Reader<'_>) -> Result<Self, DataError> {
-        Err(DataError::new("invalid input"))
+    fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
+        Err(PakError::new("invalid input"))
     }
 }
 
 struct CountedOutput(Rc<Cell<usize>>);
-impl AktorData for CountedOutput {
-    fn encode_data(&self, _: &mut Writer) -> Result<(), DataError> {
-        Err(DataError::new("decode only probe"))
+impl Pak for CountedOutput {
+    fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
+        Err(PakError::new("decode only probe"))
     }
 
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         let _result: Result<u32, InvalidMode> = reader.read()?;
         let count = COUNTED_DECODES.with(|count| {
             count.set(count.get() + 1);
@@ -969,11 +990,11 @@ pub async fn deferred_reply_check(url: String, drop_worker: bool) -> Result<bool
     REJECTED_DECODES.with(|count| count.set(0));
     COUNTED_DECODES.with(|count| count.set(0));
 
-    let (group, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: crate::worker_setup::<GroupWorker>("deferred", &url, (), options()),
-        grace: std::time::Duration::from_secs(5),
-        on_close: |_| {},
-    })
+    let group = crate::open_worker(
+        crate::worker_setup::<GroupWorker>("deferred", &url, (), options()),
+        Duration::from_secs(5),
+        |_| {},
+    )
     .await
     .unwrap();
     let completed = group.wait_until_closed();
@@ -985,9 +1006,8 @@ pub async fn deferred_reply_check(url: String, drop_worker: bool) -> Result<bool
         },
         (0_u32,),
     )
-    .send()
-    .await;
-    let mut reply = bad_output(&*group).send().await;
+    .push();
+    let mut reply = bad_output(&*group).push();
     let closing = group.close_now();
     if drop_worker {
         drop(group);
@@ -1016,24 +1036,12 @@ pub struct OptionalWorkerErr {
     pub msg: &'static str,
 }
 async fn optional_worker(url: &str, crash: bool) -> ErResult<bool, OptionalWorkerErr> {
-    let (parent, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: (),
-        grace: Duration::from_secs(1),
-        on_close: |_| {},
-    })
-    .await
-    .er("start parent")?;
-    let (app, _) = aktor::aktor_run(
-        &parent,
-        aktor::AktorRunnerSetup {
-            actors: runner_worker("archive", url, options()),
-            grace: Duration::from_secs(1),
-            on_close: |_| {},
-        },
-    )
-    .await
-    .er("run archive")?;
-    let owner = app;
+    let parent = empty_app().await;
+    let archive = group_setup::<GroupWorker>("archive", url);
+    let owner = run_worker(&parent, archive, Duration::from_secs(1), |_| {})
+        .await
+        .er("run archive")?;
+
     if crash {
         assert!(matches!(
             operation(&owner, 1).await,
@@ -1049,7 +1057,7 @@ async fn optional_worker(url: &str, crash: bool) -> ErResult<bool, OptionalWorke
         crash || url.contains("fail_cleanup=true"),
         "{report}"
     );
-    parent.close_now().await.into_result().unwrap();
+    parent.close_now().await.into_result().er("close parent")?;
     Ok(true)
 }
 
@@ -1065,14 +1073,12 @@ async fn leave_unready(url: &str) {
     let mut writer = crate::worker_setup::<GatedWorker>("writer", &program, 7, options());
     writer.stuck = AktorStuck::Leave;
 
-    let opening = aktor::aktor_start(aktor::AktorSetup {
-        actors: writer,
-        grace: Duration::from_secs(1),
-        on_close: move |r| done.send(r).unwrap(),
-    });
-    wasm_bindgen_futures::JsFuture::from(worker_event("configured"))
-        .await
-        .unwrap();
+    let opening = begin(crate::open_worker(
+        writer,
+        Duration::from_secs(1),
+        move |r| done.send(r).unwrap(),
+    ));
+    wait_for_worker_event("configured").await.er_unwrap();
     drop(opening);
     assert!(!report.await.unwrap().failed());
     assert!(init_dropped());
@@ -1081,29 +1087,24 @@ async fn leave_unready(url: &str) {
 async fn leave_queued(url: &str, fail_output: bool) {
     use aktor::*;
 
-    let spawned = aktor::aktor_start(aktor::AktorSetup {
-        actors: AktorWorkerNew::<GroupWorker> {
-            name: "storage".into(),
-            program: format!(
-                "{}?configured",
-                url.replace("group-worker.js", "gate-worker.js")
-            ),
-            stuck: AktorStuck::Leave,
-            config: (),
-            options: options(),
-        },
-        grace: Duration::from_secs(1),
-        on_close: |_| {},
-    });
-    let (group, _) = spawned.await.unwrap();
+    let program = format!(
+        "{}?configured",
+        url.replace("group-worker.js", "gate-worker.js")
+    );
+    let mut storage = group_setup::<GroupWorker>("storage", &program);
+    storage.stuck = AktorStuck::Leave;
+
+    let group = crate::open_worker(storage, Duration::from_secs(1), |_| {})
+        .await
+        .unwrap();
     let worker = group.clone();
-    let running = operation(&worker, 4).send().await;
+    let running = operation(&worker, 4).push();
     let rejected = if fail_output {
-        Some(bad_output(&worker).send().await)
+        Some(bad_output(&worker).push())
     } else {
         None
     };
-    let queued = operation(&worker, 7).send().await;
+    let queued = operation(&worker, 7).push();
 
     let stopping = group.close_now();
     assert!(group.wait_until_closed().now_or_never().is_none());
@@ -1120,20 +1121,6 @@ async fn leave_queued(url: &str, fail_output: bool) {
     assert_eq!(report.to_string().contains("output refused"), fail_output);
 }
 
-fn runner_worker(
-    name: &str,
-    program: &str,
-    options: AktorWorkerOptions,
-) -> aktor::AktorWorkerNew<GroupWorker> {
-    aktor::AktorWorkerNew {
-        name: name.into(),
-        program: program.into(),
-        stuck: aktor::AktorStuck::Kill,
-        config: (),
-        options,
-    }
-}
-
 #[wasm_bindgen]
 pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
     Ok(optional_group(&url).await.er_report()?)
@@ -1142,28 +1129,16 @@ pub async fn optional_group_check(url: String) -> Result<bool, JsValue> {
 #[derive(Er)]
 pub struct OptionalGroupErr;
 async fn optional_group(url: &str) -> ErResult<bool, OptionalGroupErr> {
-    let (parent, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: (),
-        grace: Duration::from_secs(1),
-        on_close: |_| {},
-    })
-    .await
-    .er(())?;
+    let parent = empty_app().await;
     use aktor::*;
 
     let setup = group_setup::<GroupWorker>;
     let configured = format!("{url}?configured");
     for during_call in [false, true] {
-        let (started, _) = aktor::aktor_run(
-            &parent,
-            aktor::AktorRunnerSetup {
-                actors: runner_worker("archive", &configured, options()),
-                grace: Duration::from_millis(100),
-                on_close: |_| {},
-            },
-        )
-        .await
-        .unwrap();
+        let archive = setup("archive", &configured);
+        let started = run_worker(&parent, archive, Duration::from_millis(100), |_| {})
+            .await
+            .unwrap();
 
         if during_call {
             let (input, mut results) = operation(&started, 7).latest();
@@ -1185,35 +1160,43 @@ async fn optional_group(url: &str) -> ErResult<bool, OptionalGroupErr> {
     }
 
     let [earlier, later] = ["earlier", "later"].map(|name| {
-        let mut limits = options();
-        limits.max_outstanding_calls = 1;
-        let mut worker = runner_worker(name, &configured, limits);
+        let mut worker = setup(name, &configured);
+        worker.options.max_outstanding_calls = 1;
         worker.stuck = AktorStuck::Leave;
         worker
     });
-    let (started, _) = aktor_run(
+    let started = aktor_runner(
         &parent,
         AktorRunnerSetup {
-            actors: (earlier, later),
+            start: async |runner| -> ErResult<_, OptionalGroupErr> {
+                let earlier = runner.start(earlier, ()).await.er(())?;
+                let later = runner.start(later, ()).await.er(())?;
+
+                Ok((earlier, later))
+            },
             grace: Duration::from_millis(300),
             on_close: |_| {},
         },
     )
     .await
     .unwrap();
-    let admitted = operation(&started.0, 2).send().await;
-    let later = operation(&started.1, 2).send().await;
-    let mut waiting = core::pin::pin!(async { operation(&started.0, 9).await });
+    let (earlier, later) = &*started;
+
+    let mut admitted = operation(earlier, 2).into_future();
+    assert!((&mut admitted).now_or_never().is_none());
+
+    let later = operation(later, 2).push();
+    let mut waiting = core::pin::pin!(async { operation(earlier, 9).await });
     assert!(waiting.as_mut().now_or_never().is_none());
 
     let (admitted, waiting, _, report) =
         futures_util::join!(admitted, waiting, later, started.close_now());
     assert_eq!(admitted, Err(AktorRunnerEnded));
     assert_eq!(waiting, Err(AktorRunnerEnded));
+    let report = report.to_string();
     assert!(
-        report
-            .to_string()
-            .contains("Shutdown did not start cleanup for earlier")
+        report.contains("Shutdown did not start cleanup for earlier"),
+        "{report}"
     );
 
     for (query, expected) in [
@@ -1221,88 +1204,56 @@ async fn optional_group(url: &str) -> ErResult<bool, OptionalGroupErr> {
         ("crash", "entered worker initializer"),
     ] {
         let program = format!("{configured}&mode={query}");
-        let (_, report) = aktor::aktor_run(
-            &parent,
-            aktor::AktorRunnerSetup {
-                actors: runner_worker(query, &program, options()),
-                grace: Duration::from_millis(100),
-                on_close: |_| {},
-            },
-        )
-        .await
-        .err()
-        .unwrap();
+        let grace = Duration::from_millis(100);
+        let failed = run_worker(&parent, setup(query, &program), grace, |_| {}).await;
+        let (_, report) = failed.err().unwrap();
         assert!(report.contains(expected), "{report}");
 
-        let attempt = aktor_start(AktorSetup {
-            actors: setup(query, &program),
-            on_close: |_| {},
-            grace: Duration::from_millis(100),
-        });
-        let (_, report) = attempt.await.err().unwrap();
+        let failed = crate::open_worker(setup(query, &program), grace, |_| {}).await;
+        let (_, report) = failed.err().unwrap();
         assert!(report.contains(expected), "{report}");
     }
 
     break_post();
-    let (error, _) = aktor::aktor_run(
-        &parent,
-        aktor::AktorRunnerSetup {
-            actors: runner_worker("initialize post", &configured, options()),
-            grace: Duration::from_millis(100),
-            on_close: |_| {},
-        },
-    )
-    .await
-    .err()
-    .unwrap();
+    let posting = setup("initialize post", &configured);
+    let failed = run_worker(&parent, posting, Duration::from_millis(100), |_| {}).await;
     restore_post();
+    let (error, _) = failed.err().unwrap();
     assert!(matches!(error, aktor::AktorStartError::Failed));
 
     let mut invalid = setup("empty byte budget", &configured);
     invalid.options.max_outstanding_bytes = 0;
-    let invalid = aktor_start(AktorSetup {
-        actors: invalid,
-        grace: Duration::from_millis(100),
-        on_close: |_| {},
-    })
-    .await
-    .err()
-    .expect("empty byte budget admitted");
+    let invalid = crate::open_worker(invalid, Duration::from_millis(100), |_| {})
+        .await
+        .err()
+        .expect("empty byte budget admitted");
     assert!(invalid.1.contains("InvalidByteBudget(0)"), "{}", invalid.1);
-    let missing = aktor::aktor_start(aktor::AktorSetup {
-        actors: (
-            setup("preferences", &configured),
-            setup("unavailable", "/missing-worker.js"),
-        ),
+    let missing = aktor_main(AktorMainSetup {
+        start: async |app| -> ErResult<(), OptionalGroupErr> {
+            let preferences = setup("preferences", &configured);
+            app.start(preferences, ()).await.er(())?;
+
+            let unavailable = setup("unavailable", "/missing-worker.js");
+            app.start(unavailable, ()).await.er(())?;
+
+            Ok(())
+        },
         grace: Duration::from_millis(100),
         on_close: |_| {},
     });
-    let (_, failed) = missing
-        .await
-        .err()
-        .expect("missing tuple member passed startup");
+    let (_, failed) = missing.await.err().expect("missing worker passed startup");
     assert!(failed.contains("/missing-worker.js"));
-    let (replacement, _) = aktor::aktor_run(
-        &parent,
-        aktor::AktorRunnerSetup {
-            actors: runner_worker("replacement", &configured, options()),
-            grace: Duration::from_millis(100),
-            on_close: |_| {},
-        },
-    )
-    .await
-    .unwrap();
+    let replacement = setup("replacement", &configured);
+    let replacement = run_worker(&parent, replacement, Duration::from_millis(100), |_| {})
+        .await
+        .unwrap();
     assert!(!replacement.close_now().await.failed());
 
     let typed_program = format!("{configured}&mode=typed_error");
     let mut turso = setup("turso", &typed_program);
     turso.stuck = AktorStuck::Leave;
 
-    let attempt = aktor_start(AktorSetup {
-        actors: turso,
-        on_close: |_| {},
-        grace: Duration::from_millis(100),
-    });
+    let attempt = crate::open_worker(turso, Duration::from_millis(100), |_| {});
     let (failure, report) = attempt.await.err().unwrap();
     assert!(
         matches!(
@@ -1317,7 +1268,7 @@ async fn optional_group(url: &str) -> ErResult<bool, OptionalGroupErr> {
     leave_queued(url, false).await;
     leave_queued(url, true).await;
 
-    parent.close_now().await.into_result().unwrap();
+    parent.close_now().await.into_result().er(())?;
     Ok(true)
 }
 
@@ -1332,11 +1283,12 @@ pub struct IncompatibleOwnerErr {
 }
 async fn incompatible_owner(url: &str, startup: bool) -> ErResult<bool, IncompatibleOwnerErr> {
     let (closed, stopped) = tokio::sync::oneshot::channel();
-    let opening = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<WrongDataWorker>("preflight", url),
-        grace: Duration::from_secs(1),
-        on_close: move |report| closed.send(report).unwrap(),
-    });
+    let preflight = group_setup::<WrongDataWorker>("preflight", url);
+    let opening = begin(crate::open_worker(
+        preflight,
+        Duration::from_secs(1),
+        move |report| closed.send(report).unwrap(),
+    ));
     if startup {
         wait_for_worker_event("configured")
             .await

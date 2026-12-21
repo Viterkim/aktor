@@ -11,7 +11,7 @@ impl Drop for PendingInput {
 #[test]
 fn discard_input() {
     for fail in [true, false] {
-        let shared = Arc::new(Shared::new(&Default::default(), Duration::from_secs(1)));
+        let shared = Arc::new(Shared::new(Duration::from_secs(1)));
         let inputs = Inputs {
             shared: shared.clone(),
         };
@@ -42,16 +42,18 @@ impl Drop for DecoderErr {
 }
 
 #[tokio::test]
-async fn take_failure() {
+async fn take_failure() -> ErTest {
     for terminal in [false, true] {
-        let receipt = Default::default();
-        let shared = Arc::new(Shared::new(&receipt, Duration::from_secs(1)));
+        let shared = Arc::new(Shared::new(Duration::from_secs(1)));
         let mut results = LatestResults {
+            operation: AktorOperation {
+                name: "latest",
+                caller: std::panic::Location::caller(),
+            },
             shared: shared.clone(),
-            receipt,
             driver: None,
         };
-        let cause = DataError::new(DecoderErr(shared.clone()));
+        let cause = PakError::new(DecoderErr(shared.clone()));
         let error = er_new!(
             (
                 AktorDeliveryOutcome::OutcomeUnknown,
@@ -71,6 +73,8 @@ async fn take_failure() {
             shared.publish(1, Err(error));
         }
 
-        assert!(results.next().await.unwrap().is_err());
+        er_assert_err!(results.next().await.er_test()?, error if matches!(error.cause, aktor::message::RemoteDeliveryCause::Remote { cause: Cause::Codec, .. }));
     }
+
+    Ok(())
 }

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.19
+
+Actors start one at a time now, in a `start` function you pass to `aktor_main`. Each one can get the handles of the ones before it, and whatever `start` returns is what you get back, like `app.db`.
+
+`aktor_start` is `aktor_main`, `AktorSetup` is `AktorMainSetup` and `AktorStarted` is `AktorMain`. `aktor_run` is `aktor_runner`, it starts the same way and gives you an `AktorRunner<Server>` you can keep in a struct without `into_owner()`. Finite work has its `result()` on what `start` gave you. A panic in a runner's `start` fails only that runner with `AktorStartError::Failed`. `Local`, `Custom` and Embassy use `AktorLocalMainSetup` with your `clock` and `spawn`.
+
+A start that can't fail (`AktorStart::Ready`, `Opened`, work and presets) gives you the handle straight from `app.start(..).await`, so drop the `?`, `.er(..)` or `match never {}` after it, and a runner `start` that did `.await.map(drop)` on one is now `{ runner.start(x, ()).await; }`. A helper returning one is `impl AktorDefinition<Handle, Needs>` without the `Infallible`, one that can fail is `impl AktorTryDefinition<Handle, OpenErr, Needs>` (same for `local::` and `embassy::`). A runner with one thread actor is `AktorRunnerOf<Database>`. A worker without a ready value gives you the worker instead of `(worker, ())`, for one with a value start `AktorWorkerNew { .. }.opened()` to get `(worker, ready)`.
+
+Replace `.cast().await` with `.await` and `.send().await` with `.push()` (`.await` in `aktor-remote`). For `.timeout(..)` use your runtime's timer, like `tokio::time::timeout(duration, &mut reply)`. A local handle is `AktorLocal<Counter>` without the clock.
+
+`AktorData` is its own crate now, [pakke](https://github.com/Viterkim/pakke). Write `#[derive(Pak)]` and `#[pak(max_len = 32)]`, `aktor::data::encode` is `pakke::encode` and `DataError` is `PakError`. Rebuild both sides of your workers and `aktor-remote`, and give your own `Codec` a `fn shape() -> String`.
+
+In the browser, `stop()` on `AktorThreadOwner` and `AktorAudioWorkletOwner` is `close_now()` and `aktor_browser_sleep` returns `AktorThreadState` instead of a `bool`. Added `aktor_browser_thread_tied` for a thread that lives as long as the worker that started it, `aktor_browser_yield` to give the browser a turn between chunks of work and `stop.until_stopped(future)` to wait for something without missing the stop.
+
 ## 0.0.18
 
 Added `aktor_browser_thread` for Web Workers without an actor, `aktor_browser_frames` for drawing and `aktor_browser_audio_worklet` for sound. You can use `aktor_slot` for the newest value, `AktorBell` to wait on several slots and `aktor_samples` for audio.

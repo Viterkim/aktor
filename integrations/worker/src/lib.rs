@@ -23,6 +23,25 @@ fn options() -> aktor::AktorWorkerOptions {
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+async fn open_worker<C: aktor::AktorWorkerContract>(
+    worker: aktor::AktorWorkerNew<C>,
+    grace: std::time::Duration,
+    on_close: impl FnOnce(aktor::AktorShutdownReport) + 'static,
+) -> Result<aktor::AktorMain<aktor::AktorWorker<C>>, (aktor::AktorStartError<C::StartError>, String)>
+{
+    aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |app| {
+            app.start(worker.opened(), ())
+                .await
+                .map(|(worker, _)| worker)
+        },
+        on_close,
+        grace,
+    })
+    .await
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod browser;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod group;
@@ -37,7 +56,10 @@ mod setup;
 #[cfg(test)]
 mod tests {
     use super::preferences::{StorageError, read::read, write::write};
-    use aktor::{AktorKind, AktorNew, AktorSetup, AktorStuck, aktor_start};
+    use aktor::{
+        AktorGrace, AktorKind, AktorMainSetup, AktorNew, AktorProcess, AktorStart, AktorStuck,
+        aktor_main,
+    };
     use er::*;
     use rusqlite::Connection;
     use std::time::Duration;
@@ -60,26 +82,29 @@ mod tests {
         };
         #[derive(Er)]
         struct CloseErr;
-        let db = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "preferences".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Try(start),
-                end: async |db: Connection| -> Result<(), (CloseErr, String)> {
-                    if let Err((_, error)) = db.close() {
-                        er_bail!((), error);
-                    }
+        let preferences = AktorNew {
+            name: "preferences".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Try(start),
+            end: async |db: Connection| -> Result<(), (CloseErr, String)> {
+                if let Err((_, error)) = db.close() {
+                    er_bail!((), error);
+                }
 
-                    Ok(())
-                },
+                Ok(())
             },
+        };
+
+        let db = aktor_main(AktorMainSetup {
+            start: async |app| app.start(preferences, ()).await,
             on_close: |_| {},
-            grace: aktor::AktorGrace {
+            grace: AktorGrace {
                 duration: Duration::from_secs(5),
-                process: aktor::AktorProcess::KeepRunning,
+                process: AktorProcess::KeepRunning,
             },
-        });
-        let (db, _) = db.await.unwrap();
+        })
+        .await
+        .er_test()?;
 
         write(&db, "volume".into(), "0.7".into()).await.er_test()?;
         assert_eq!(read(&db, "volume".into()).await.er_test()?, "0.7");
@@ -111,13 +136,10 @@ mod wrong_role {
     }
 
     async fn mismatched() {
-        let (worker, _) = aktor_start(AktorSetup {
-            actors: crate::worker_setup::<Session>("session", "session.js", (), crate::options()),
-            grace: std::time::Duration::from_secs(1),
-            on_close: |_| {},
-        })
-        .await
-        .unwrap();
+        let session = crate::worker_setup::<Session>("session", "session.js", (), crate::options());
+        let worker = crate::open_worker(session, std::time::Duration::from_secs(1), |_| {})
+            .await
+            .unwrap();
 
         read(&worker).await;
     }

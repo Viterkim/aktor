@@ -1,4 +1,4 @@
-use aktor::{AktorData, aktor};
+use aktor::{Pak, aktor};
 #[cfg(test)]
 use er::*;
 
@@ -21,13 +21,13 @@ impl PowerManager {
     }
 }
 
-#[derive(AktorData, Debug)]
+#[derive(Pak, Debug)]
 pub struct PowerState {
     pub cycles: u32,
     pub target: i32,
 }
 
-#[derive(AktorData, Debug)]
+#[derive(Pak, Debug)]
 pub enum PowerError {
     InvalidDuration,
 }

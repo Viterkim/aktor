@@ -4,6 +4,8 @@ mod impls;
 #[cfg(aktor_native_slots)]
 mod native;
 
+#[cfg(aktor_browser)]
+pub(crate) use impls::browser::yield_now;
 pub use impls::{aktor_audio_settings, aktor_slot, aktor_slot_with};
 
 #[cfg(not(aktor_atomic_slots))]

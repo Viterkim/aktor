@@ -1,5 +1,5 @@
 use aktor_checks::{Result, process};
-use serde_json::Value;
+use deser_value::Value;
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -40,21 +40,20 @@ fn filename(name: &str, kind: &str, source: &Path) -> Result<String> {
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let messages = args.next().ok_or("usage: attributes CARGO_ARTIFACTS")?;
-    let messages: Vec<Value> = fs::read_to_string(messages)?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<std::result::Result<_, _>>()?;
+    let messages = fs::read_to_string(messages)?;
     let mut library = None;
     let mut er = None;
     let mut dependencies = BTreeSet::new();
 
-    for message in messages {
+    for line in messages.lines() {
+        let message: Value = deser_json::from_str(line)?;
+
         if message["reason"] != "compiler-artifact" {
             continue;
         }
 
         let filenames = message["filenames"]
-            .as_array()
+            .as_seq()
             .ok_or("artifact has no filenames")?;
 
         for filename in filenames {

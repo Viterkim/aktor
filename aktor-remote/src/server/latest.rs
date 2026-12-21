@@ -1,12 +1,11 @@
-use super::*;
+use super::{impls::reply, *};
 use aktor::{
-    data::frame::Payload,
+    frame::Payload,
     latest::{SendLatest, Session},
 };
 
 pub struct Latest {
-    pub readers: crate::receipt::Readers,
-    pub operation: String,
+    pub operation: &'static str,
     pub session: [u8; 16],
     pub frames: wire::FrameReader,
     pub errors: Failures,
@@ -27,31 +26,11 @@ pub async fn serve<S: 'static, Role: 'static>(
     mut stopping: watch::Receiver<bool>,
 ) -> ErResult<(), ServeLatestErr> {
     let Latest {
-        readers,
         operation,
         session,
         frames,
         errors,
     } = latest;
-
-    let Some(registered) = registry.resolve(&operation) else {
-        let rejected = WireFailure::rejected(
-            AktorDeliveryOutcome::NotAdmitted,
-            Cause::Protocol,
-            Rejection::UnknownOperation,
-        );
-        errors.record(er_new!(
-            ServerFailure::session(Cause::Protocol),
-            UnknownOperationErr::new(preview(&operation))
-        ));
-        return reply(
-            &mut stream,
-            Message::Reject(rejected),
-            output_limit,
-            &options,
-        )
-        .await;
-    };
 
     reply(
         &mut stream,
@@ -59,17 +38,18 @@ pub async fn serve<S: 'static, Role: 'static>(
         output_limit,
         &options,
     )
-    .await?;
+    .await
+    .er_with(|err| (err.cause, "open latest session"))?;
 
     let service = registry.clone();
     let (sender, mut results) = Session::session(
         &handle,
         AktorOperation {
-            name: registered.name(),
-            caller: std::panic::Location::caller(),
+            name: operation,
+            caller: registry.caller,
         },
         async move |state: &mut S, (revision, input): (u64, Payload<'static>)| {
-            let output = service.dispatch(state, operation.clone(), input).await;
+            let output = service.dispatch(state, operation.to_owned(), input).await;
 
             (revision, output)
         },
@@ -78,141 +58,109 @@ pub async fn serve<S: 'static, Role: 'static>(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (seen, mut acknowledgements) = watch::channel(0);
 
-    let mut reading = Box::pin(async move {
-        let mut sender = Some(sender);
-        let mut previous = 0;
+    {
+        let reading = async {
+            let mut sender = Some(sender);
+            let mut previous = 0;
 
-        loop {
-            if *stopping.borrow() {
-                sender.take();
+            loop {
+                let frame = frames.read_idle(&mut reader, options.max_frame, options.io_timeout);
+                tokio::pin!(frame);
+                let message = tokio::select! {
+                    biased;
+                    _ = stopping.changed(), if sender.is_some() => {
+                        sender.take();
+                        frame.await
+                    }
+                    message = &mut frame => message,
+                };
+                let Some(message) = message.er_with(|err| (err.cause, "read latest update"))?
+                else {
+                    return ErOk::<_, ServeLatestErr>(());
+                };
+
+                let Message::Update {
+                    session: identity,
+                    revision,
+                    input,
+                } = message
+                else {
+                    er_bail!(ServeLatestErr::new(
+                        Cause::Protocol,
+                        "expected latest update"
+                    ));
+                };
+
+                if identity != session {
+                    er_bail!(ServeLatestErr::new(
+                        Cause::Protocol,
+                        "update belongs to a different latest session"
+                    ));
+                }
+
+                if revision <= previous {
+                    er_bail!(
+                        ServeLatestErr::new(Cause::Protocol, "latest revision did not advance"),
+                        RevisionErr::new(previous, revision)
+                    );
+                }
+
+                let Some(sender) = &sender else { continue };
+                sender.send((revision, input));
+                previous = revision;
+                seen.send_replace(revision);
             }
+        };
 
-            let frame = frames.read_idle(&mut reader, options.max_frame, options.io_timeout);
-            tokio::pin!(frame);
-            let message = tokio::select! {
-                message = &mut frame => message,
-                _ = stopping.changed(), if sender.is_some() => {
-                    sender.take();
-                    frame.await
-                },
-            };
-            let Some(message) = message.er_with(|err| (err.cause, "read latest update"))? else {
-                return ErOk::<_, ServeLatestErr>(None);
-            };
-
-            if let Message::DeliveryReceived(id) = message {
-                return Ok(Some(id));
-            }
-            let Message::Update {
-                session: identity,
-                revision,
-                input,
-            } = message
-            else {
-                er_bail!(ServeLatestErr::new(
-                    Cause::Protocol,
-                    "expected latest update"
-                ));
-            };
-
-            if identity != session {
-                er_bail!(ServeLatestErr::new(
-                    Cause::Protocol,
-                    "update belongs to a different latest session"
-                ));
-            }
-
-            if revision <= previous {
-                er_bail!(
-                    ServeLatestErr::new(Cause::Protocol, "latest revision did not advance"),
-                    RevisionErr::new(previous, revision)
-                );
-            }
-
-            let Some(sender) = &sender else { continue };
-            sender.send((revision, input));
-            previous = revision;
-            seen.send_replace(revision);
-        }
-    });
-
-    let (receipt, early) = {
-        let offered = std::sync::OnceLock::new();
         let writing = async {
-            let mut listening = true;
-
             loop {
                 let answer = tokio::select! {
                     biased;
                     output = results.forward() => match output {
                         Some(Ok((revision, output))) => Message::LatestAnswer { revision, output: service::answer(output, &errors).map(Into::into) },
-                        None => {
-                            reply(&mut writer, Message::LatestClosed, output_limit, &options).await?;
-                            return ErOk::<_, ServeLatestErr>(None);
-                        },
+                        None => return reply(&mut writer, Message::LatestClosed, output_limit, &options)
+                            .await
+                            .er_with(|err| (err.cause, "close latest session")),
                         Some(Err(error)) => Message::Reject(WireFailure::closed(error, Rejection::ActorClosed)),
                     },
-                    changed = acknowledgements.changed(), if listening => {
-                        if changed.is_err() {
-                            listening = false;
-                            continue;
-                        }
-
+                    changed = acknowledgements.changed() => {
+                        changed.er((Cause::Closed, "wait for latest update"))?;
                         Message::LatestSeen { revision: *acknowledgements.borrow_and_update() }
                     }
                 };
 
                 let (bytes, failure) = answer::encode(answer, output_limit, &errors)
                     .er((Cause::Codec, "encode latest answer"))?;
-                let receipt = failure.as_ref().and_then(WireFailure::receipt);
-                if let Some(id) = receipt {
-                    let _ = offered.set(id);
-                }
                 let bytes = bytes.compress(compress);
 
                 wire::write_reply(&mut writer, &bytes, options.io_timeout)
                     .await
                     .er_with(|err| (err.cause, "send latest answer"))?;
                 if failure.is_some() {
-                    return Ok(receipt);
+                    return ErOk::<_, ServeLatestErr>(());
                 }
             }
         };
 
-        tokio::pin!(writing);
         tokio::select! {
             biased;
-            result = &mut writing => (result?, None),
-            result = &mut reading => {
-                let Some(received) = result? else { return Ok(()) };
-                if offered.get() != Some(&received) {
-                    return Ok(());
-                }
-                (writing.await?, Some(received))
-            }
+            result = writing => result?,
+            result = reading => return result,
         }
-    };
-
-    if let Some(id) = receipt {
-        readers.spawn(options.io_timeout, async move {
-            let received = match early {
-                Some(id) => Some(id),
-                None => match reading.await {
-                    Ok(received) => received,
-                    Err(error) => {
-                        errors.record(er_new!(ServerFailure::session(error.top.cause), error));
-                        return;
-                    }
-                },
-            };
-            if received == Some(id)
-                && let Err(error) =
-                    wire::write(&mut writer, Message::DeliveryReceived(id), output_limit).await
-            {
-                errors.record(er_new!(ServerFailure::session(error.top.cause), error));
-            }
-        });
     }
+
+    let stream = reader.unsplit(writer);
+    match stream.get_ref() {
+        Stream::Tcp(_) | Stream::Unix(_) => {
+            timeout(options.io_timeout, crate::connection::drain(stream))
+                .await
+                .er((Cause::Timeout, "drain latest connection"))?
+                .er((Cause::Connection, "drain latest connection"))?;
+        }
+        #[cfg(feature = "udp")]
+        Stream::Udp(_) => {}
+    }
+
     Ok(())
 }
 
@@ -220,17 +168,4 @@ pub async fn serve<S: 'static, Role: 'static>(
 struct RevisionErr {
     previous: u64,
     received: u64,
-}
-
-async fn reply<W: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut W,
-    message: Message<'_>,
-    limit: usize,
-    options: &Limits,
-) -> ErResult<(), ServeLatestErr> {
-    let bytes = wire::Frame::encode(message, limit).er((Cause::Codec, "encode latest reply"))?;
-
-    wire::write_reply(stream, &bytes, options.io_timeout)
-        .await
-        .er_with(|err| (err.cause, "send latest reply"))
 }

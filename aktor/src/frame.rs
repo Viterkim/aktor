@@ -1,6 +1,6 @@
-use super::{AktorData, DataError, Reader, Writer};
 use alloc::{borrow::Cow, vec::Vec};
 use core::{cell::Cell, ops::Deref};
+use pakke::{Pak, PakError, Reader, Writer};
 
 #[derive(Clone, Debug, Default)]
 pub struct Payload<'a> {
@@ -31,16 +31,16 @@ impl From<Vec<u8>> for Payload<'_> {
     }
 }
 
-impl AktorData for Payload<'_> {
+impl Pak for Payload<'_> {
     const INLINE: usize = Vec::<u8>::INLINE;
     const MEMORY: usize = Vec::<u8>::MEMORY;
 
-    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
         writer.slice(self);
         Ok(())
     }
 
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         Ok(reader.slice()?.to_vec().into())
     }
 }
@@ -66,12 +66,12 @@ impl PayloadRange {
         self.start.get()
     }
 
-    pub fn own(&self, mut frame: Vec<u8>) -> Result<Payload<'static>, DataError> {
+    pub fn own(&self, mut frame: Vec<u8>) -> Result<Payload<'static>, PakError> {
         let start = self.start();
         let end = start
             .checked_add(self.len)
             .filter(|end| *end <= frame.len())
-            .ok_or(super::DataReason::Truncated)?;
+            .ok_or_else(|| PakError::new("truncated payload"))?;
         frame.truncate(end);
 
         Ok(Payload {
@@ -80,19 +80,19 @@ impl PayloadRange {
         })
     }
 }
-impl AktorData for PayloadRange {
+impl Pak for PayloadRange {
     const INLINE: usize = Vec::<u8>::INLINE;
     const MEMORY: usize = Vec::<u8>::MEMORY;
 
-    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
         writer.length(self.len);
-        self.start.set(writer.bytes.len());
+        self.start.set(writer.position());
         Ok(())
     }
 
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         let len = reader.slice()?.len();
-        let start = reader.total - reader.rest.len() - len;
+        let start = reader.position() - len;
         Ok(Self {
             start: Cell::new(start),
             len,

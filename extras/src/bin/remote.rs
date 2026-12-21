@@ -8,6 +8,7 @@ use er::*;
 use std::{
     hint::black_box,
     num::NonZeroUsize,
+    path::Path,
     time::{Duration, Instant},
 };
 use tokio::runtime::{Builder, Handle};
@@ -22,7 +23,7 @@ async fn echo(_: &(), bytes: Vec<u8>) -> Vec<u8> {
 
 fn socket(
     address: ListenAddress,
-) -> impl AktorDefinition<AktorTask<Address>, ListenError, (Aktor<()>,), Address> {
+) -> impl AktorTryDefinition<(AktorTask<Address>, Address), ListenError, Aktor<()>> {
     AktorNew {
         name: "socket".into(),
         kind: AktorKind::TokioTask {
@@ -45,6 +46,34 @@ fn socket(
         }),
         end: (),
     }
+}
+
+struct Addresses {
+    tcp: Address,
+    unix: Address,
+}
+
+#[derive(Er)]
+struct BootErr(&'static str);
+async fn boot(app: &AktorMainStarting, folder: &Path) -> ErResult<Addresses, BootErr> {
+    let echo = AktorNew {
+        name: "echo".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async || ()),
+        end: (),
+    };
+    let echo = app.start(echo, ()).await;
+
+    let tcp = socket(Address::Tcp(([127, 0, 0, 1], 0).into()));
+    let (_, tcp) = app.start(tcp, &echo).await.er("listen on TCP")?;
+
+    let unix = socket(Address::Unix(UnixListenerOptions {
+        path: folder.join("echo.sock"),
+        permissions: 0o600,
+    }));
+    let (_, unix) = app.start(unix, &echo).await.er("listen on Unix")?;
+
+    Ok(Addresses { tcp, unix })
 }
 
 #[derive(Er)]
@@ -87,21 +116,9 @@ fn main() -> ErMain {
     let _entered = runtime.enter();
     let directory = tempfile::tempdir().er(())?;
 
-    let (app, ((), tcp, unix)) = runtime
-        .block_on(aktor_start(AktorSetup {
-            actors: (
-                AktorNew {
-                    name: "echo".into(),
-                    kind: AktorKind::TokioThread(AktorStuck::Kill),
-                    start: AktorStart::Ready(async || ()),
-                    end: (),
-                },
-                socket(Address::Tcp(([127, 0, 0, 1], 0).into())),
-                socket(Address::Unix(UnixListenerOptions {
-                    path: directory.path().join("echo.sock"),
-                    permissions: 0o600,
-                })),
-            ),
+    let app = runtime
+        .block_on(aktor_main(AktorMainSetup {
+            start: async |app| boot(app, directory.path()).await,
             on_close: |_| {},
             grace: AktorGrace {
                 duration: TIMEOUT,
@@ -110,8 +127,8 @@ fn main() -> ErMain {
         }))
         .er(())?;
 
-    let network = client(tcp).er(())?;
-    let local = client(unix).er(())?;
+    let network = client(app.tcp.clone()).er(())?;
+    let local = client(app.unix.clone()).er(())?;
     let pattern: Vec<_> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let cases = [
         ("TCP, 8 bytes", &network, &pattern[..8]),

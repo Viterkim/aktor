@@ -2,19 +2,13 @@
 
 Run the benches from [performance.md](../aktor/docs/performance.md) in `extras/`.
 
-Direct calls, tasks, casts and dedicated threads
+Direct calls, tasks and dedicated threads
 
 ```sh
 cargo run --release
 ```
 
-Encoded size and CPU time to encode and decode the same values with each library
-
-```sh
-cargo run --release --bin data
-```
-
-How much Rust `#[aktor]` and `AktorData` generate (bytes without whitespace)
+How much Rust `#[aktor]` and `#[derive(Pak)]` generate (bytes without whitespace)
 
 ```sh
 cargo run --release --bin macros

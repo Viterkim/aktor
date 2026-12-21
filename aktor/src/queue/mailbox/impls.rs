@@ -85,9 +85,9 @@ impl<M> Queue<M> {
     }
 }
 
-fn wake_callers(callers: BTreeMap<u128, Option<Waker>>) {
+fn wake_callers(callers: VecDeque<(u128, Option<Waker>)>) {
     let mut failure = None;
-    for wake in callers.into_values().flatten() {
+    for wake in callers.into_iter().filter_map(|(_, wake)| wake) {
         Failure::catch(&mut failure, || wake.wake());
     }
 
@@ -97,9 +97,19 @@ fn wake_callers(callers: BTreeMap<u128, Option<Waker>>) {
 }
 
 impl<M> Entries<M> {
+    fn caller(&self, ticket: u128) -> Option<usize> {
+        if self.callers.back()?.0 == ticket {
+            return Some(self.callers.len() - 1);
+        }
+
+        self.callers
+            .binary_search_by_key(&ticket, |(ticket, _)| *ticket)
+            .ok()
+    }
+
     // Closing drains the waiting line. Earlier grants still belong to their callers.
     fn release(&mut self) -> Option<Waker> {
-        if let Some((ticket, wake)) = self.callers.pop_first() {
+        if let Some((ticket, wake)) = self.callers.pop_front() {
             self.granted = ticket;
             return wake;
         }
@@ -123,9 +133,14 @@ impl<M> Waiting<M> {
                 return Poll::Ready(false);
             }
 
-            let Some(waiting) = entries.callers.get_mut(&self.ticket) else {
+            if self.ticket <= entries.granted {
+                break entries;
+            }
+
+            let Some(index) = entries.caller(self.ticket) else {
                 break entries;
             };
+            let waiting = &mut entries.callers[index].1;
             if let Some(wake) = wake {
                 let previous = waiting.replace(wake);
                 drop(entries);
@@ -162,7 +177,10 @@ impl<M> Drop for Waiting<M> {
         let (caller, next) = if self.ticket <= entries.granted {
             (None, entries.release())
         } else {
-            (entries.callers.remove(&self.ticket), None)
+            let caller = entries
+                .caller(self.ticket)
+                .and_then(|i| entries.callers.remove(i));
+            (caller.map(|(_, wake)| wake), None)
         };
         drop(entries);
 
@@ -179,7 +197,7 @@ impl<M> Drop for Waiting<M> {
             }
 
             if let Some(owner) = self.sender.admission.owner.get() {
-                owner.unwinding(Box::new(failure));
+                owner.unwinding(Box::new(failure), None);
             } else {
                 crate::panic::dispose_secondary(Box::new(failure));
             }
@@ -187,28 +205,31 @@ impl<M> Drop for Waiting<M> {
     }
 }
 
+type Refused<M> = (Arc<HandleInner<M>>, M);
+
 impl<M> Sender<M> {
-    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<bool, Waiting<M>> {
+    pub fn send(sender: Arc<HandleInner<M>>, message: M) -> Result<Option<Waiting<M>>, Refused<M>> {
         let queue = &sender.sender.0;
         let mut entries = lock(&queue.entries);
         if !entries.receiving || queue.admission.is_closed() {
-            return Ok(false);
+            drop(entries);
+            return Err((sender, message));
         }
 
         if entries.places == 0 {
             let ticket = entries
                 .callers
-                .last_key_value()
+                .back()
                 .map_or(entries.granted, |(last, _)| *last)
                 + 1;
-            entries.callers.insert(ticket, None);
+            entries.callers.push_back((ticket, None));
             drop(entries);
 
-            return Err(Waiting {
+            return Ok(Some(Waiting {
                 sender,
                 ticket,
                 message: Some(message),
-            });
+            }));
         }
 
         entries.places -= 1;
@@ -216,7 +237,7 @@ impl<M> Sender<M> {
         let ready = queue.take_waiting(&mut entries);
         drop(entries);
         ready.wake();
-        Ok(true)
+        Ok(None)
     }
 
     pub fn commit_pushed(
@@ -433,7 +454,6 @@ impl<M> Receiver<M> {
     pub fn try_recv(&self) -> Result<M, mpsc::error::TryRecvError> {
         let result = self.pop(&mut lock(&self.queue.entries));
 
-        #[cfg(test)]
         if result.is_err() {
             tests::after_empty();
         }
@@ -493,7 +513,7 @@ pub fn channel<M: Send + 'static>(capacity: usize) -> (Sender<M>, Receiver<M>, A
                 receiving: true,
                 places: capacity,
                 granted: 0,
-                callers: BTreeMap::new(),
+                callers: VecDeque::new(),
                 messages: VecDeque::new(),
                 services: 0,
                 watch: Default::default(),
@@ -540,7 +560,7 @@ mod tests {
 
         EMPTY.with(|empty| {
             *empty.borrow_mut() = Some(Box::new(move || {
-                assert!(matches!(super::Sender::send(sender, 85), Ok(true)));
+                assert!(matches!(super::Sender::send(sender, 85), Ok(None)));
             }));
         });
 

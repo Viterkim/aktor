@@ -21,11 +21,12 @@ fi
 # cargo publish builds here too when you run it in this shell.
 export CARGO_TARGET_DIR="$PWD/target/packaged"
 
-release_dir=$(mktemp -d "${TMPDIR:-/tmp}/aktor-release.XXXXXX")
+release_dir="${XDG_CACHE_HOME:-$HOME/.cache}/aktor-release"
+rm -rf -- "$release_dir"
+mkdir -p "$release_dir"
 git archive HEAD | tar -xf - -C "$release_dir"
 release_url="https://github.com/Viterkim/aktor/blob/$(git rev-parse HEAD)"
 
-# A moved or renamed file would otherwise ship as a dead link on crates.io.
 repo_url="https://github.com/Viterkim/aktor/blob/main/"
 missing=0
 while IFS= read -r doc; do
@@ -45,11 +46,7 @@ while IFS= read -r doc; do
 done < <(cd -- "$release_dir" && find . -name '*.md' -not -path '*/target/*' -not -path '*/node_modules/*')
 [[ $missing == 0 ]]
 
-# The sibling Er checkout is only there while developing the two together.
-sed -i -E '/^er(-macros)? = \{ path = /d' \
-    "$release_dir/Cargo.toml" "$release_dir/integrations/Cargo.toml"
 
-# Only the published copy gets full links.
 sed -i -E \
     -e "s@\]\((\./)?aktor/@](${release_url}/aktor/@g" \
     -e "s@\]\((\./)?aktor-remote/@](${release_url}/aktor-remote/@g" \
@@ -72,8 +69,8 @@ bash checks/package.sh
 
 printf '\nDry run bingo! You are in %s\n' "$release_dir"
 printf 'Bash:\n'
-printf 'cargo publish -p aktor-macros && cargo publish -p aktor --features tokio && cargo publish -p aktor-remote\n'
+printf 'cargo publish -p aktor-macros && cargo publish -p aktor && cargo publish -p aktor-remote\n'
 printf 'Nushell:\n'
-printf 'cargo publish -p aktor-macros; cargo publish -p aktor --features tokio; cargo publish -p aktor-remote\n'
+printf 'cargo publish -p aktor-macros; cargo publish -p aktor; cargo publish -p aktor-remote\n'
 printf 'exit this shell when you are done.\n\n'
 exec "${SHELL:-bash}" -i

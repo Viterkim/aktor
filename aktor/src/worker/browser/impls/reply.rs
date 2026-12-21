@@ -11,41 +11,6 @@ impl<O> AktorWorkerReply<O> {
         self.dead.pending_in_group(cx, runner)
     }
 
-    pub(in crate::worker::browser) fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<O> {
-        match self.status {
-            ReplyStatus::Waiting => {}
-            ReplyStatus::Lost => return self.lost(cx),
-            ReplyStatus::Taken => crate::message::consumed(),
-        }
-
-        let Some((_, response)) = &mut self.response else {
-            return self.lost(cx);
-        };
-
-        match Pin::new(response).poll(cx) {
-            Poll::Ready(Ok(value)) => {
-                self.status = ReplyStatus::Taken;
-                Poll::Ready(value)
-            }
-            Poll::Ready(Err(_)) => {
-                self.status = ReplyStatus::Lost;
-                self.lost(cx)
-            }
-            Poll::Pending => {
-                if let Some((group, _)) = &self.runner
-                    && self.dead.runner_closed(cx, group)
-                {
-                    return match self.try_take() {
-                        Some(value) => Poll::Ready(value),
-                        None => self.lost(cx),
-                    };
-                }
-
-                Poll::Pending
-            }
-        }
-    }
-
     pub fn try_take(&mut self) -> Option<O> {
         if self.status != ReplyStatus::Waiting {
             return None;
@@ -64,11 +29,6 @@ impl<O> AktorWorkerReply<O> {
         }
     }
 
-    pub fn timeout(&mut self, duration: core::time::Duration) -> crate::AktorTimeout<&mut Self> {
-        crate::AktorTimeout::browser(self, duration)
-    }
-}
-impl<O> AktorWorkerReply<O> {
     fn abandon(&self) {
         if let Some((id, _)) = &self.response
             && let Some(inner) = self.inner.upgrade()
@@ -93,7 +53,39 @@ impl<O> Drop for AktorWorkerReply<O> {
 impl<O> Future for AktorWorkerReply<O> {
     type Output = O;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        self.get_mut().poll_outcome(context)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+        let this = self.get_mut();
+        match this.status {
+            ReplyStatus::Waiting => {}
+            ReplyStatus::Lost => return this.lost(cx),
+            ReplyStatus::Taken => crate::message::consumed(),
+        }
+
+        let Some((_, response)) = &mut this.response else {
+            return this.lost(cx);
+        };
+
+        match Pin::new(response).poll(cx) {
+            Poll::Ready(Ok(value)) => {
+                this.status = ReplyStatus::Taken;
+                Poll::Ready(value)
+            }
+            Poll::Ready(Err(_)) => {
+                this.status = ReplyStatus::Lost;
+                this.lost(cx)
+            }
+            Poll::Pending => {
+                if let Some((group, _)) = &this.runner
+                    && this.dead.runner_closed(cx, group)
+                {
+                    return match this.try_take() {
+                        Some(value) => Poll::Ready(value),
+                        None => this.lost(cx),
+                    };
+                }
+
+                Poll::Pending
+            }
+        }
     }
 }

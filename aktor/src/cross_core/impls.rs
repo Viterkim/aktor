@@ -1,15 +1,19 @@
 use super::*;
+use crate::local::EndWait;
 use crate::report::SHUTDOWN_CUT;
-use crate::{AktorExecution, AktorFailureInput, AktorPhase, FailureId};
+#[cfg(feature = "std")]
+use crate::report::Stored;
+use crate::{AktorExecution, AktorFailureInput, AktorPhase, FailureId, below};
 #[cfg(feature = "std")]
 use crate::{
     local::panic,
-    panic::{dispose_with, panic_tree},
+    panic::{dispose_with, panic_texts},
     report::report_late_panic,
 };
 use core::{
     cell::Cell,
     future::{Future, poll_fn},
+    ops::AsyncFnOnce,
     task::Poll,
 };
 #[cfg(test)]
@@ -34,35 +38,13 @@ pub(crate) fn channel<S>(
     Ok((handle, Owner::new(inner)))
 }
 
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
+#[cfg(aktor_browser_threads)]
 pub(crate) fn browser_channel<S>(
     capacity: usize,
     id: crate::ActorId,
 ) -> (AktorCrossCore<S>, impl FnOnce() -> Owner<S> + Send) {
-    let (handle, inner) = build(
-        capacity,
-        id,
-        #[cfg(aktor_host_producer)]
-        producer,
-    );
+    let (handle, inner) = build(capacity, id);
     (handle, move || Owner::new(inner))
-}
-
-pub(crate) fn closed_channel<S>(
-    id: crate::ActorId,
-    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> (AktorCrossCore<S>, Owner<S>) {
-    let (handle, inner) = build(
-        1,
-        id,
-        #[cfg(aktor_host_producer)]
-        producer,
-    );
-    (handle, Owner::new(inner))
 }
 
 fn build<S, Member>(
@@ -80,11 +62,7 @@ fn build<S, Member>(
             handles: 1,
             grace: None,
             stuck: None,
-            #[cfg(all(
-                feature = "wasm_threads",
-                target_family = "wasm",
-                target_feature = "atomics"
-            ))]
+            #[cfg(aktor_browser_threads)]
             thread: None,
             ordinary: Calls::new(capacity),
             services: Default::default(),
@@ -101,15 +79,13 @@ fn build<S, Member>(
                 init: crate::InitState::NeverEntered,
                 cleanup_completed: false,
                 group_stopped: false,
-                closing: false,
-                finishing: false,
                 ready: None,
                 completed: None,
                 diagnostics: Vec::new(),
                 #[cfg(feature = "std")]
                 pending_drops: None,
                 #[cfg(feature = "std")]
-                saved: None,
+                saved: Vec::new(),
                 #[cfg(feature = "std")]
                 phase: None,
                 cleanup_failed: false,
@@ -204,23 +180,16 @@ impl<S> Inner<S> {
             self.status.state.lock(|state| {
                 let mut state = state.borrow_mut();
                 state.refused = state.lost.clone();
-                state.closing = true;
             });
         }
     }
 
     fn discard_queued(&self) {
-        self.close();
-        let discarded = self.queue.lock(|queue| {
+        let (ordinary, services) = self.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
-
-            self.status
-                .state
-                .lock(|state| state.borrow_mut().finishing = true);
             (queue.ordinary.take(), core::mem::take(&mut queue.services))
         });
 
-        let (ordinary, services) = discarded;
         #[cfg(feature = "std")]
         let primary = panic::discard(ordinary.chain(services), |payload| {
             self.status.secondary(payload)
@@ -236,9 +205,10 @@ impl<S> Inner<S> {
     }
 
     pub fn teardown(&self, result: Result<(), OwnerFailure>, delivery: Option<crate::Delivery>) {
-        self.status
-            .state
-            .lock(|state| state.borrow_mut().returned.extend(delivery));
+        if let Some(delivery) = delivery {
+            self.status.record_loss(delivery);
+        }
+
         // Even if a waker panics in close, we still have to drop the queue and publish the result.
         #[cfg(feature = "std")]
         let mut primary =
@@ -276,7 +246,7 @@ impl<S> Inner<S> {
 
         #[cfg(feature = "std")]
         if let Some(payload) = &primary {
-            let error = er_new!(RunErr::new(None), panic_tree(payload)).into();
+            let error = er_new!(RunErr::new(None), panic_texts(payload)).into();
             self.status
                 .state
                 .lock(|state| state.borrow_mut().diagnostics.push(error));
@@ -322,22 +292,14 @@ impl<S> Inner<S> {
         })?;
 
         if stuck {
-            #[cfg(all(
-                feature = "wasm_threads",
-                target_family = "wasm",
-                target_feature = "atomics"
-            ))]
+            #[cfg(aktor_browser_threads)]
             self.stop_thread();
             self.notify();
         }
         Ok(wake)
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     fn stop_thread(&self) {
         let thread = self.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
@@ -352,26 +314,8 @@ impl<S> Inner<S> {
             );
             let failure = AktorFailureInput::from_tree(er_new!(source, stuck));
             let delivery = kill.record_failure(failure, false, |_| {});
-            self.status.state.lock(|state| {
-                let mut state = state.borrow_mut();
-                state.lost = Some(delivery.clone());
-                state.returned.push(delivery);
-            });
+            self.status.record_loss(delivery);
         }
-    }
-
-    pub fn commit_service(&self, message: Message<S>) -> Result<Option<Waker>, Message<S>> {
-        self.queue.lock(|queue| {
-            let mut queue = queue.borrow_mut();
-
-            // A latest session can still run its last input while the mailbox closes.
-            if self.status.state.lock(|state| state.borrow().finishing) {
-                return Err(message);
-            }
-
-            queue.services.push_back(message);
-            Ok(queue.owner.take())
-        })
     }
 }
 
@@ -384,15 +328,20 @@ impl Supervisor {
             kind: self.kind,
             phase,
         };
-        let failure = AktorFailureInput {
-            source,
-            cause: crate::types::Recorded::CrossCore(report),
-        };
+        let failure = AktorFailureInput::from_tree(below(source, &report));
         self.kill.record(failure, startup).0
     }
 }
 
 impl Status {
+    fn record_loss(&self, delivery: crate::Delivery) {
+        self.state.lock(|state| {
+            let mut state = state.borrow_mut();
+            state.lost.get_or_insert_with(|| delivery.clone());
+            state.returned.push(delivery);
+        });
+    }
+
     pub fn wake(&self, event: &Event) {
         #[cfg(feature = "std")]
         event.notify(|payload| self.secondary(payload));
@@ -434,7 +383,7 @@ impl Status {
 
     #[cfg(feature = "std")]
     pub fn secondary(&self, payload: &Box<dyn std::any::Any + Send>) {
-        let report = er_new!(RunErr::new(None), panic_tree(payload)).into();
+        let report: OwnerFailure = er_new!(RunErr::new(None), panic_texts(payload)).into();
         let late = self.state.lock(|state| {
             let mut state = state.borrow_mut();
             if let Some(Ok(())) = &state.completed {
@@ -442,9 +391,11 @@ impl Status {
             }
 
             if let Some(pending) = &mut state.pending_drops {
-                pending.push(report);
-            } else if state.completed.is_none() && state.saved.is_none() {
-                state.saved = Some(report);
+                pending.push(report.clone());
+            }
+
+            if state.completed.is_none() {
+                state.saved.push(report);
             } else {
                 state.diagnostics.push(report);
             }
@@ -467,13 +418,11 @@ impl Status {
             let state = &mut *state;
 
             #[cfg(feature = "std")]
-            let result = match (result, state.saved.take()) {
-                (Ok(()), Some(saved)) => Err(saved),
-                (Err(error), Some(saved)) => {
-                    state.diagnostics.push(saved);
-                    Err(error)
-                }
-                (result, None) => result,
+            let result = {
+                let mut saved = core::mem::take(&mut state.saved).into_iter();
+                let result = result.and_then(|()| saved.next().map_or(Ok(()), Err));
+                state.diagnostics.extend(saved);
+                result
             };
 
             match (&state.completed, result) {
@@ -515,36 +464,23 @@ impl<S> Control<S> {
         self.inner.cancel_calls();
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_os = "unknown",
-        target_feature = "atomics"
-    ))]
+    #[cfg(all(aktor_browser_threads, target_os = "unknown"))]
     pub(crate) fn completion(&self) -> Completion {
         Completion {
             status: self.inner.status.clone(),
         }
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_os = "unknown",
-        target_feature = "atomics"
-    ))]
+    #[cfg(all(aktor_browser_threads, target_os = "unknown"))]
     pub(crate) fn finish_failed(&self, failure: ErTree<RunErr>, delivery: crate::Delivery) {
         let failure = failure.into();
 
         // We've already recorded the panic in teardown. Unwinding here could skip the page monitor's final signal.
-        #[cfg(feature = "std")]
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.inner.teardown(Err(failure), Some(delivery))
         })) {
             crate::panic::dispose_with(payload, |nested| self.inner.status.secondary(nested));
         }
-        #[cfg(not(feature = "std"))]
-        self.inner.teardown(Err(failure), Some(delivery));
     }
 }
 
@@ -596,6 +532,11 @@ impl<S, Role, Member: Copy> AktorCrossCore<S, Role, Member> {
             Ok(()) => Ok(()),
             Err(report) => Err(self.completion().failure(OwnerError::Setup, report)),
         }
+    }
+}
+impl<S, Role> AktorCrossCore<S, Role> {
+    pub(crate) fn actor_id(&self) -> crate::ActorId {
+        self.membership
     }
 }
 impl<S, Role> AktorCrossCore<S, Role, ()> {
@@ -705,31 +646,19 @@ impl Completion {
         })
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn initialized(&self) -> bool {
         self.status.readiness().is_some_and(|ready| ready.is_ok())
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn cleanup_completed(&self) -> bool {
         self.status
             .state
             .lock(|status| status.borrow().cleanup_completed)
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn cut_call(&self) -> bool {
         self.status.state.lock(|status| {
             let status = status.borrow();
@@ -738,40 +667,24 @@ impl Completion {
         })
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn ran_out(&self) -> bool {
         self.status.state.lock(|status| status.borrow().ran_out)
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn cleanup_failed(&self) -> bool {
         self.status
             .state
             .lock(|state| state.borrow().cleanup_failed)
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn init(&self) -> crate::InitState {
         self.status.state.lock(|s| s.borrow().init)
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn interrupted_phase(&self) -> AktorPhase {
         self.status.state.lock(|s| {
             s.borrow()
@@ -795,17 +708,10 @@ impl Completion {
         .await;
 
         if let Err(report) = result {
-            let error = self.report(OwnerError::Completion, report);
-            return Err(error);
+            return Err(self.failure(OwnerError::Completion, report).er_split());
         }
 
         Ok(())
-    }
-
-    fn report(&self, kind: OwnerError, report: OwnerFailure) -> (OwnerError, String) {
-        let tree = self.failure(kind, report);
-        let text = tree.er_report();
-        (tree.top, text)
     }
 
     fn failure(&self, kind: OwnerError, report: OwnerFailure) -> ErTree<OwnerError> {
@@ -837,17 +743,9 @@ impl Activity {
 impl Interval {
     fn arm(&mut self) {
         use crate::local::clock::AktorGroupClock;
-        #[cfg(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        ))]
+        #[cfg(aktor_browser_threads)]
         use crate::local::clock::Browser as Clock;
-        #[cfg(not(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )))]
+        #[cfg(not(aktor_browser_threads))]
         use crate::local::clock::Embassy as Clock;
 
         self.ready = false;
@@ -1038,7 +936,7 @@ impl<S> Owner<S> {
             #[cfg(aktor_host_producer)]
             self.inner.producer,
         );
-        let delivery = crate::Delivery::new(id, crate::types::Recorded::CrossCore(diagnostic));
+        let delivery = crate::Delivery::new(id, diagnostic);
         self.inner
             .status
             .state
@@ -1046,18 +944,13 @@ impl<S> Owner<S> {
         Some(id)
     }
 
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     pub(crate) fn manage_thread(&mut self, name: String, kill: crate::AktorKillSwitch) {
         self.inner.queue.lock(|queue| {
             let mut queue = queue.borrow_mut();
             queue.grace = Some(kill.grace());
             queue.thread = Some((name.clone(), kill.clone()));
         });
-        #[cfg(feature = "std")]
         self.inner.status.state.lock(|s| {
             s.borrow_mut().pending_drops = Some(Vec::new());
         });
@@ -1069,8 +962,17 @@ impl<S> Owner<S> {
     }
 
     #[cfg(feature = "std")]
-    fn diagnostic(&self, phase: AktorPhase, error: OwnerFailure) {
-        self.remember(self.fail(phase, error.clone()));
+    #[track_caller]
+    fn record_drop(&self, payload: &panic::Payload) -> OwnerFailure {
+        let error: OwnerFailure = er_new!(RunErr::new(None), panic_texts(payload)).into();
+        self.remember(self.fail(AktorPhase::Drop, error.clone()));
+        error
+    }
+
+    #[cfg(feature = "std")]
+    #[track_caller]
+    fn secondary_drop(&self, payload: &panic::Payload) {
+        let error = self.record_drop(payload);
         self.inner
             .status
             .state
@@ -1078,13 +980,8 @@ impl<S> Owner<S> {
     }
 
     #[cfg(feature = "std")]
-    fn dispose_panic(&self, payload: Box<dyn std::any::Any + Send>) {
-        dispose_with(payload, |nested| {
-            self.diagnostic(
-                AktorPhase::Drop,
-                er_new!(RunErr::new(None), panic_tree(nested)).into(),
-            )
-        });
+    fn dispose_panic(&self, payload: panic::Payload) {
+        dispose_with(payload, |nested| self.secondary_drop(nested));
     }
 
     #[cfg(feature = "std")]
@@ -1095,25 +992,14 @@ impl<S> Owner<S> {
             .lock(|s| s.borrow_mut().phase = Some(Activity::Phase(AktorPhase::Drop)));
         let hooks = core::mem::replace(&mut self.hooks, crate::local::hooks::CallHooks::NONE);
         let intervals = core::mem::take(&mut self.intervals);
-        let report = |payload: &Box<dyn std::any::Any + Send>| {
-            self.diagnostic(
-                AktorPhase::Drop,
-                er_new!(RunErr::new(None), panic_tree(payload)).into(),
-            );
-        };
-
+        let report = |payload: &_| self.secondary_drop(payload);
         let mut primary = panic::discard_hooks(hooks, report);
 
-        if let Some(payload) = &primary {
-            report(payload);
-        }
-
         if let Some(payload) = panic::discard(intervals, report) {
-            report(&payload);
-
             if primary.is_none() {
                 primary = Some(payload);
             } else {
+                report(&payload);
                 self.dispose_panic(payload);
             }
         }
@@ -1155,7 +1041,7 @@ impl<S> Owner<S> {
                 Ok(state) => Ok(state),
                 Err(error) => Err(failed(error)),
             },
-            async |state| {
+            async |state, _| {
                 Some(match end(state).await {
                     Ok(()) => Ok(()),
                     Err(error) => Err(failed(error)),
@@ -1169,7 +1055,7 @@ impl<S> Owner<S> {
                 completion.succeed();
                 Ok(())
             }
-            Err((_, error)) => Err(completion.report(kind.get(), error)),
+            Err((_, error)) => Err(completion.failure(kind.get(), error).er_split()),
         }
     }
 
@@ -1186,7 +1072,7 @@ impl<S> Owner<S> {
                 } else {
                     phase.clone()
                 },
-                er_new!(RunErr::new(None), panic_tree(payload)).into(),
+                er_new!(RunErr::new(None), panic_texts(payload)).into(),
             );
             if !secondary {
                 self.lost(id);
@@ -1195,7 +1081,7 @@ impl<S> Owner<S> {
         .await
     }
 
-    pub(crate) async fn run_prepared<Start, StartFuture, End, EndFuture>(
+    pub(crate) async fn run_prepared<Start, StartFuture, End>(
         mut self,
         start: Start,
         end: End,
@@ -1203,8 +1089,7 @@ impl<S> Owner<S> {
     where
         Start: FnOnce() -> StartFuture,
         StartFuture: Future<Output = ErResult<S, RunErr>>,
-        End: FnOnce(S) -> EndFuture,
-        EndFuture: Future<Output = Option<ErResult<(), RunErr>>>,
+        End: AsyncFnOnce(S, &mut EndWait) -> Option<ErResult<(), RunErr>>,
     {
         let inner = self.inner.clone();
         #[cfg(feature = "std")]
@@ -1247,17 +1132,14 @@ impl<S> Owner<S> {
         let started = match started {
             Ok(result) => result,
             Err(payload) => {
-                let error = er_new!(RunErr::new(None), panic_tree(&payload)).into();
+                let error = er_new!(RunErr::new(None), panic_texts(&payload)).into();
 
                 if let Err(secondary) = panic::catch(
                     async {
                         self.inner.teardown(Err(error), None);
                     },
                     |_, secondary| {
-                        self.diagnostic(
-                            AktorPhase::Drop,
-                            er_new!(RunErr::new(None), panic_tree(secondary)).into(),
-                        );
+                        drop(self.record_drop(secondary));
                     },
                 )
                 .await
@@ -1306,6 +1188,7 @@ impl<S> Owner<S> {
                 });
                 #[cfg(feature = "std")]
                 if let Some(payload) = self.dispose_hooks() {
+                    self.secondary_drop(&payload);
                     self.dispose_panic(payload);
                 }
                 #[cfg(not(feature = "std"))]
@@ -1323,7 +1206,8 @@ impl<S> Owner<S> {
         self.serve(&mut state).await;
 
         let ending = async {
-            let end = async { end(state).await };
+            let mut wait = EndWait::default();
+            let end = async { end(state, &mut wait).await };
             let ended = if self.supervisor.is_some() {
                 let changed = Event::listen(&inner.status.changed);
                 let mut end = core::pin::pin!(end);
@@ -1341,8 +1225,15 @@ impl<S> Owner<S> {
                 end.await
             };
             let ran_out = ended.is_none();
-            let result = ended
-                .unwrap_or_else(|| Err(er_new!(RunErr::new(None), OwnerRunCause::EndTimedOut)));
+            let result = ended.unwrap_or_else(|| {
+                let error = er_new!(RunErr::new(None), OwnerRunCause::EndTimedOut);
+                #[cfg(feature = "std")]
+                if let Some(message) = wait.timeout() {
+                    return Err(error.er_save("cleanup", message));
+                }
+
+                Err(error)
+            });
             let result = match result {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -1375,9 +1266,9 @@ impl<S> Owner<S> {
         let result = match cleaned {
             Ok(result) => result,
             Err(payload) => {
-                let panic = panic_tree(&payload);
+                let panic = panic_texts(&payload);
                 if primary.is_some() {
-                    let diagnostic = er_new!(RunErr::new(None), panic_tree(&payload)).into();
+                    let diagnostic = er_new!(RunErr::new(None), panic_texts(&payload)).into();
                     self.inner
                         .status
                         .state
@@ -1410,7 +1301,23 @@ impl<S> Owner<S> {
         #[cfg(feature = "std")] mut primary: ServeResult,
     ) -> Result<(), (Option<FailureId>, OwnerFailure)> {
         #[cfg(feature = "std")]
+        let mut result = if let Some(payload) = &primary {
+            Err((
+                None,
+                er_new!(RunErr::new(None), panic_texts(payload)).into(),
+            ))
+        } else {
+            result
+        };
+
+        #[cfg(feature = "std")]
         if let Some(payload) = self.dispose_hooks() {
+            if result.is_err() {
+                self.secondary_drop(&payload);
+            } else {
+                result = Err((None, self.record_drop(&payload)));
+            }
+
             if primary.is_none() {
                 primary = Some(payload);
             } else {
@@ -1419,29 +1326,17 @@ impl<S> Owner<S> {
         }
         #[cfg(not(feature = "std"))]
         self.dispose_hooks();
-        #[cfg(feature = "std")]
-        let result = if let Some(payload) = &primary {
-            Err((None, er_new!(RunErr::new(None), panic_tree(payload)).into()))
-        } else {
-            result
+
+        let completion = match &result {
+            Ok(()) => Ok(()),
+            Err((_, error)) => Err(error.clone()),
         };
 
         #[cfg(feature = "std")]
         if let Err(payload) = panic::catch(
-            async {
-                self.inner.teardown(
-                    result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|(_, error)| error.clone()),
-                    None,
-                );
-            },
+            async { self.inner.teardown(completion, None) },
             |_, payload| {
-                self.diagnostic(
-                    AktorPhase::Drop,
-                    er_new!(RunErr::new(None), panic_tree(payload)).into(),
-                );
+                drop(self.record_drop(payload));
             },
         )
         .await
@@ -1453,13 +1348,7 @@ impl<S> Owner<S> {
             }
         }
         #[cfg(not(feature = "std"))]
-        self.inner.teardown(
-            result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|(_, error)| error.clone()),
-            None,
-        );
+        self.inner.teardown(completion, None);
         self.armed = false;
 
         #[cfg(feature = "std")]
@@ -1489,20 +1378,17 @@ impl<S> Owner<S> {
             interval.arm();
         }
 
-        self.inner
-            .status
-            .state
-            .lock(|status| status.borrow_mut().ready = Some(Ok(())));
+        self.inner.status.state.lock(|status| {
+            let mut status = status.borrow_mut();
+            status.init = crate::InitState::Ready;
+            status.ready = Some(Ok(()));
+        });
         self.inner.status.wake(&self.inner.status.changed);
 
         if let Some(supervisor) = &self.supervisor {
             supervisor.kill.init_evidence(crate::InitState::Ready);
         }
         let cancel_changed = Event::listen(&inner.status.changed);
-        inner
-            .status
-            .state
-            .lock(|s| s.borrow_mut().init = crate::InitState::Ready);
         #[cfg(feature = "std")]
         let supervisor = self.supervisor.clone();
         let mut running = Running {
@@ -1512,11 +1398,7 @@ impl<S> Owner<S> {
         };
         let active = Cell::new(false);
         let serve = async {
-            #[cfg(all(
-                feature = "wasm_threads",
-                target_family = "wasm",
-                target_feature = "atomics"
-            ))]
+            #[cfg(aktor_browser_threads)]
             let mut remaining = 32;
 
             loop {
@@ -1562,18 +1444,14 @@ impl<S> Owner<S> {
                 #[cfg(feature = "std")]
                 phase(Activity::Phase(AktorPhase::Runner));
 
-                #[cfg(all(
-                    feature = "wasm_threads",
-                    target_family = "wasm",
-                    target_feature = "atomics"
-                ))]
+                #[cfg(aktor_browser_threads)]
                 {
                     remaining -= 1;
 
                     // On a browser thread, waking ourselves can lead straight to another poll without giving timers a chance to fire.
                     if remaining == 0 {
                         remaining = 32;
-                        crate::timeout::browser_sleep(core::time::Duration::ZERO).await;
+                        crate::slot::yield_now().await;
                         continue;
                     }
                 }
@@ -1634,13 +1512,9 @@ impl<S> Owner<S> {
             };
             if let Some(supervisor) = &supervisor {
                 let id =
-                    supervisor.fail(at, er_new!(RunErr::new(None), panic_tree(payload)).into());
+                    supervisor.fail(at, er_new!(RunErr::new(None), panic_texts(payload)).into());
                 if !secondary && let Some(delivery) = supervisor.kill.delivery(id) {
-                    inner.status.state.lock(|state| {
-                        let mut state = state.borrow_mut();
-                        state.lost.get_or_insert_with(|| delivery.clone());
-                        state.returned.push(delivery);
-                    });
+                    inner.status.record_loss(delivery);
                 }
             } else if !secondary {
                 let delivery = crate::Delivery::new(
@@ -1648,13 +1522,9 @@ impl<S> Owner<S> {
                         #[cfg(aktor_host_producer)]
                         inner.producer,
                     ),
-                    crate::types::Recorded::owner(er_new!(at, panic_tree(payload))),
+                    Stored::from(er_new!(at, panic_texts(payload))),
                 );
-                inner.status.state.lock(|state| {
-                    let mut state = state.borrow_mut();
-                    state.lost.get_or_insert_with(|| delivery.clone());
-                    state.returned.push(delivery);
-                });
+                inner.status.record_loss(delivery);
             }
         })
         .await
@@ -1685,20 +1555,19 @@ impl<S> Owner<S> {
             }
         }
 
-        drop(running);
-        self.inner.close();
+        let discarding = async {
+            inner.close();
+            drop(running);
+            inner.discard_queued();
+        };
         #[cfg(feature = "std")]
-        if let Err(payload) = panic::catch(
-            async {
-                self.inner.discard_queued();
-            },
-            |_, payload| {
-                self.diagnostic(
-                    AktorPhase::Drop,
-                    er_new!(RunErr::new(None), panic_tree(payload)).into(),
-                );
-            },
-        )
+        if let Err(payload) = panic::catch(discarding, |_, payload| {
+            if primary.is_some() {
+                self.secondary_drop(payload);
+            } else {
+                drop(self.record_drop(payload));
+            }
+        })
         .await
         {
             if primary.is_none() {
@@ -1708,7 +1577,7 @@ impl<S> Owner<S> {
             }
         }
         #[cfg(not(feature = "std"))]
-        self.inner.discard_queued();
+        discarding.await;
 
         #[cfg(feature = "std")]
         phase(Activity::Phase(AktorPhase::End));
@@ -1760,22 +1629,20 @@ fn record_cancelled<S>(inner: &Inner<S>, supervisor: Option<&Supervisor>, report
                 #[cfg(aktor_host_producer)]
                 inner.producer,
             ),
-            crate::types::Recorded::CrossCore(report),
+            report,
         )),
     };
     if let Some(receipt) = receipt {
-        inner.status.state.lock(|state| {
-            let mut state = state.borrow_mut();
-            state.lost = Some(receipt.clone());
-            state.returned.push(receipt);
-        });
+        inner.status.record_loss(receipt);
     }
 }
 
 impl<S> Drop for Owner<S> {
     fn drop(&mut self) {
         #[cfg(feature = "std")]
-        let mut primary = self.dispose_hooks();
+        let mut primary = self
+            .dispose_hooks()
+            .inspect(|payload| self.secondary_drop(payload));
         #[cfg(not(feature = "std"))]
         self.dispose_hooks();
 
@@ -1788,10 +1655,7 @@ impl<S> Drop for Owner<S> {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.inner.teardown(Err(error), None);
             })) {
-                self.diagnostic(
-                    AktorPhase::Drop,
-                    er_new!(RunErr::new(None), panic_tree(&payload)).into(),
-                );
+                drop(self.record_drop(&payload));
 
                 if primary.is_none() {
                     primary = Some(payload);
@@ -1939,7 +1803,7 @@ mod tests {
                 (),
             );
 
-            ready(request.cast()).er_test()?;
+            drop(request.push());
 
             let cleaned = Rc::new(RefCell::new(Vec::new()));
             let observed = cleaned.clone();
@@ -1952,18 +1816,8 @@ mod tests {
                     Ok(0)
                 },
                 async move |state| {
-                    let mut yielded = false;
+                    crate::local::event::yield_now().await;
 
-                    poll_fn(|cx| {
-                        if yielded {
-                            Poll::Ready(())
-                        } else {
-                            yielded = true;
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                    })
-                    .await;
                     observed.borrow_mut().push(state);
                     Ok(())
                 }
@@ -2039,7 +1893,6 @@ mod tests {
         let mut first = request();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(core::pin::Pin::new(&mut first).poll(&mut cx).is_pending());
-        ready(first.cast()).unwrap();
 
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(wakes.clone());
@@ -2058,7 +1911,6 @@ mod tests {
 
         drop(owner.poll_work(&mut cx));
         assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-        ready(waiting.cast()).unwrap();
     }
 
     #[test]
@@ -2081,7 +1933,7 @@ mod tests {
                     (),
                 );
 
-                ready(request.cast()).unwrap();
+                drop(request.push());
 
                 if explicit {
                     drop(handle.shutdown());
@@ -2121,26 +1973,24 @@ mod tests {
 
         drop(handle);
 
-        let mut reply = ready(
-            AktorCrossCoreRequest::new(
-                &survivor,
-                AktorOperation {
-                    name: "increment",
-                    caller: core::panic::Location::caller(),
-                },
-                Box::new(request::WriteBody(async |state: &mut u32, ()| {
-                    *state += 1;
-                    *state
-                })),
-                (),
-            )
-            .send(),
-        );
+        let mut reply = AktorCrossCoreRequest::new(
+            &survivor,
+            AktorOperation {
+                name: "increment",
+                caller: core::panic::Location::caller(),
+            },
+            Box::new(request::WriteBody(async |state: &mut u32, ()| {
+                *state += 1;
+                *state
+            })),
+            (),
+        )
+        .push();
 
         drop(survivor);
 
         drive(owner.run_with(async || Ok(0), async |_| Ok(()))).er_test()?;
-        assert_eq!(reply.as_mut().unwrap().try_take(), Some(Ok(1)));
+        assert_eq!(reply.try_take(), Some(Ok(1)));
 
         let (handle, owner) = channel::<u32>(1).unwrap();
         let weak = handle.downgrade();

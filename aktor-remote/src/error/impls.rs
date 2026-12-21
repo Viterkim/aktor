@@ -24,10 +24,6 @@ impl WireFailure {
         }
     }
 
-    pub fn receipt(&self) -> Option<aktor::FailureId> {
-        self.failure_id.filter(|_| self.owner_report.is_some())
-    }
-
     pub fn received(self) -> ErTree<Rejection> {
         self.reason.er_save("remote", self.owner_report)
     }

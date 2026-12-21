@@ -2,9 +2,7 @@ mod impls;
 #[cfg(all(aktor_browser, feature = "wasm_browser_workers"))]
 mod worker;
 
-use super::{
-    AktorRunner, AktorRunnerEnded, AktorRunnerHandle, AktorRunnerOwner, RunnerMember, Target,
-};
+use super::{AktorRunner, AktorRunnerEnded, AktorRunnerHandle, Target};
 #[cfg(aktor_dedicated)]
 use crate::queue::latest::{AktorLatestResults, runner_results};
 #[cfg(all(aktor_browser, feature = "wasm_browser_workers"))]

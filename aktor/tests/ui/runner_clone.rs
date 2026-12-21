@@ -1,5 +1,5 @@
 use aktor::*;
 
-fn share(runner: AktorRunner<Aktor<()>>) {
+fn share(runner: AktorRunnerOf<()>) {
     let _copy = runner.clone();
 }

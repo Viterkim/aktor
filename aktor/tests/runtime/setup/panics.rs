@@ -35,32 +35,29 @@ async fn hook_and_value_panic() -> ErTest {
         for latest in [true, false] {
             macro_rules! run {
                 ($kind:expr) => {{
-                    let (app, _) = aktor_start(AktorSetup {
-                        actors: AktorNew {
-                            name: "hook".into(),
-                            kind: $kind,
-                            start: AktorStart::Ready(async || ()),
-                            end: (),
-                        }
-                        .hooks(AktorHooks {
-                            before_each: move |_: &mut (), _| {
-                                if before {
-                                    panic!("hook failed");
-                                }
-                            },
-                            after_each: move |_: &mut (), _| {
-                                if !before {
-                                    panic!("hook failed");
-                                }
-                            },
-                            intervals: vec![],
-                        }),
-                        on_close: |_| {},
-                        grace: AktorGrace {
-                            duration: Duration::from_secs(2),
-                            process: AktorProcess::KeepRunning,
+                    let actor = AktorNew {
+                        name: "hook".into(),
+                        kind: $kind,
+                        start: AktorStart::Ready(async || ()),
+                        end: (),
+                    }
+                    .hooks(AktorHooks {
+                        before_each: move |_: &mut (), _| {
+                            if before {
+                                panic!("hook failed");
+                            }
                         },
-                    })
+                        after_each: move |_: &mut (), _| {
+                            if !before {
+                                panic!("hook failed");
+                            }
+                        },
+                        intervals: vec![],
+                    });
+
+                    let app = aktor_main(main_setup(Duration::from_secs(2), async |app| {
+                        app.start(actor, ()).await
+                    }))
                     .await
                     .er_test()?;
 
@@ -68,7 +65,7 @@ async fn hook_and_value_panic() -> ErTest {
                     let _session = if latest {
                         Some(call.latest())
                     } else {
-                        drop(call.send().await);
+                        drop(call.push());
                         None
                     };
 
@@ -131,22 +128,19 @@ async fn local_late_cleanup() -> ErTest {
         .run_until(async {
             let original = Rc::new(Cell::new(7));
             let cleanup = original.clone();
-            let (app, _) = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: "writer".into(),
-                    kind: AktorKind::TokioLocal { executor: &local },
-                    start: AktorStart::Ready(async || 0_u32),
-                    end: async move |_| Err::<(), _>((cleanup, String::from("late flush"))),
-                },
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(1),
-                    process: AktorProcess::KeepRunning,
-                },
-            })
+            let actor = AktorNew {
+                name: "writer".into(),
+                kind: AktorKind::TokioLocal { executor: &local },
+                start: AktorStart::Ready(async || 0_u32),
+                end: async move |_| Err::<(), _>((cleanup, String::from("late flush"))),
+            };
+
+            let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
+                app.start(actor, ()).await
+            }))
             .await
             .er_test()?;
-            fail_operation(&app).cast().await;
+            drop(fail_operation(&app).push());
             let report = app.wait_until_closed().await;
             let evidence = report.to_string();
             assert_eq!(evidence.matches("primary operation sentinel").count(), 1);
@@ -178,19 +172,16 @@ async fn local_job_drop() -> ErTest {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (app, _) = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: "writer".into(),
-                    kind: AktorKind::TokioLocal { executor: &local },
-                    start: AktorStart::Ready(async || ()),
-                    end: (),
-                },
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(1),
-                    process: AktorProcess::KeepRunning,
-                },
-            })
+            let actor = AktorNew {
+                name: "writer".into(),
+                kind: AktorKind::TokioLocal { executor: &local },
+                start: AktorStart::Ready(async || ()),
+                end: (),
+            };
+
+            let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
+                app.start(actor, ()).await
+            }))
             .await
             .er_test()?;
             app.spawn(Broken, AktorJob::FinishBeforeEnd);
@@ -234,26 +225,15 @@ async fn native_cleanup_primary() -> ErTest {
             };
         }
 
-        let group = if standard {
-            aktor_start(AktorSetup {
-                actors: actor!(AktorKind::StdThread),
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(5),
-                    process: aktor::AktorProcess::KeepRunning,
-                },
-            })
-        } else {
-            aktor_start(AktorSetup {
-                actors: actor!(AktorKind::TokioThread),
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(5),
-                    process: aktor::AktorProcess::KeepRunning,
-                },
-            })
-        };
-        let (group, _) = group.await.er_test()?;
+        let group = aktor_main(main_setup(Duration::from_secs(5), async |app| {
+            if standard {
+                app.start(actor!(AktorKind::StdThread), ()).await
+            } else {
+                app.start(actor!(AktorKind::TokioThread), ()).await
+            }
+        }))
+        .await
+        .er_test()?;
 
         let report = group.close_now().await.to_string();
         assert!(report.contains("cleanup refused"), "{report}");
@@ -276,32 +256,28 @@ async fn native() -> ErTest {
             panic!("secondary cleanup sentinel");
         };
         let start = aktor::AktorStart::Ready(async || 0u32);
-        macro_rules! launch {
+        macro_rules! actor {
             ($kind:expr) => {
-                aktor_start(AktorSetup {
-                    actors: AktorNew {
-                        name: "failed operation".into(),
-                        kind: $kind(AktorStuck::Kill),
-                        start,
-                        end,
-                    },
-                    on_close: |_| {},
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_secs(5),
-                        process: aktor::AktorProcess::KeepRunning,
-                    },
-                })
+                AktorNew {
+                    name: "failed operation".into(),
+                    kind: $kind(AktorStuck::Kill),
+                    start,
+                    end,
+                }
             };
         }
-        let started = if standard {
-            launch!(AktorKind::StdThread)
-        } else {
-            launch!(AktorKind::TokioThread)
-        };
-        let (started, _) = started.await.er_test()?;
+        let started = aktor_main(main_setup(Duration::from_secs(5), async |app| {
+            if standard {
+                app.start(actor!(AktorKind::StdThread), ()).await
+            } else {
+                app.start(actor!(AktorKind::TokioThread), ()).await
+            }
+        }))
+        .await
+        .er_test()?;
         let completion = started.wait_until_closed();
         let actor = &started;
-        fail_operation(actor).cast().await;
+        drop(fail_operation(actor).push());
         let report = tokio::time::timeout(Duration::from_secs(3), completion)
             .await
             .er_test()?;
@@ -321,45 +297,39 @@ async fn native() -> ErTest {
         }
         let cleaned = Arc::new(AtomicUsize::new(0));
         let count = cleaned.clone();
-        let (acquired, ready) = tokio::sync::oneshot::channel();
+        let (acquired, opened) = tokio::sync::oneshot::channel();
         macro_rules! rollback {
-            ($kind:expr) => {
-                aktor_start(AktorSetup {
-                    actors: (
-                        AktorNew {
-                            name: "ready".into(),
-                            kind: $kind(AktorStuck::Kill),
-                            start: aktor::AktorStart::Ready(async move || {
-                                acquired.send(()).unwrap()
-                            }),
-                            end: async move |_| {
-                                count.fetch_add(1, Ordering::SeqCst);
-                                Err(((), format!("{}", FormatPanic(false))))
-                            },
-                        },
-                        AktorNew {
-                            name: "failed setup".into(),
-                            kind: $kind(AktorStuck::Kill),
-                            start: aktor::AktorStart::Try(async move || {
-                                ready.await.unwrap();
-                                Err::<(), _>(((), format!("{}", FormatPanic(false))))
-                            }),
-                            end: (),
-                        },
-                    ),
-                    on_close: |_| {},
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_secs(5),
-                        process: aktor::AktorProcess::KeepRunning,
+            ($app:expr, $kind:expr) => {{
+                let ready = AktorNew {
+                    name: "ready".into(),
+                    kind: $kind(AktorStuck::Kill),
+                    start: aktor::AktorStart::Ready(async move || acquired.send(()).unwrap()),
+                    end: async move |_| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Err(((), format!("{}", FormatPanic(false))))
                     },
-                })
-            };
+                };
+                let failed = AktorNew {
+                    name: "failed setup".into(),
+                    kind: $kind(AktorStuck::Kill),
+                    start: aktor::AktorStart::Try(async move || {
+                        opened.await.unwrap();
+                        Err::<(), _>(((), format!("{}", FormatPanic(false))))
+                    }),
+                    end: (),
+                };
+
+                $app.start(ready, ()).await;
+                $app.start(failed, ()).await
+            }};
         }
-        let attempt = if standard {
-            rollback!(AktorKind::StdThread)
-        } else {
-            rollback!(AktorKind::TokioThread)
-        };
+        let attempt = aktor_main(main_setup(Duration::from_secs(5), async |app| {
+            if standard {
+                rollback!(app, AktorKind::StdThread)
+            } else {
+                rollback!(app, AktorKind::TokioThread)
+            }
+        }));
         let (error, error_report) = er_assert_err!(attempt.await);
         let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (error_report.clone(), format!("{error:?}"))
@@ -381,23 +351,20 @@ async fn native() -> ErTest {
     }
 
     for source in [false, true] {
-        let attempt = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "hostile startup".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Try(async move || {
-                    let error = FormatPanic(source);
-                    error.source();
-                    Err::<(), _>(((), format!("{error}")))
-                }),
-                end: (),
-            },
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_secs(5),
-                process: aktor::AktorProcess::KeepRunning,
-            },
-        });
+        let actor = AktorNew {
+            name: "hostile startup".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: aktor::AktorStart::Try(async move || {
+                let error = FormatPanic(source);
+                error.source();
+                Err::<(), _>(((), format!("{error}")))
+            }),
+            end: (),
+        };
+
+        let attempt = aktor_main(main_setup(Duration::from_secs(5), async |app| {
+            app.start(actor, ()).await
+        }));
         let (error, error_report) = er_assert_err!(attempt.await);
         let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (error_report.clone(), format!("{error:?}"))
@@ -444,24 +411,21 @@ async fn siblings() -> ErTest {
             }
             let release_b = Arc::new(Notify::new());
             let closing = release_b.clone();
-            let actors = aktor_start(AktorSetup {
-                actors: (
-                    actor!("first"),
-                    actor!("later"),
-                    AktorNew {
-                        name: "close signal".into(),
-                        kind: $kind,
-                        start: aktor::AktorStart::Ready(async || ()),
-                        end: move |()| closing.notify_one(),
-                    },
-                ),
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(5),
-                    process: aktor::AktorProcess::KeepRunning,
-                },
-            });
-            let (actors, _) = actors.await.unwrap();
+            let close_signal = AktorNew {
+                name: "close signal".into(),
+                kind: $kind,
+                start: aktor::AktorStart::Ready(async || ()),
+                end: move |()| closing.notify_one(),
+            };
+
+            let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| -> Boot<_> {
+                let first = app.start(actor!("first"), ()).await;
+                let later = app.start(actor!("later"), ()).await;
+                app.start(close_signal, ()).await;
+
+                Ok((first, later))
+            }));
+            let actors = actors.await.unwrap();
             let entered_a = Arc::new(Notify::new());
             let entered_b = Arc::new(Notify::new());
             let release_a = Arc::new(Notify::new());
@@ -471,16 +435,14 @@ async fn siblings() -> ErTest {
                 release_a.clone(),
                 "first actor sentinel",
             )
-            .send()
-            .await;
+            .push();
             let later = gated(
                 &actors.1,
                 entered_b.clone(),
                 release_b.clone(),
                 "later actor sentinel",
             )
-            .send()
-            .await;
+            .push();
 
             tokio::time::timeout(Duration::from_secs(3), async {
                 entered_a.notified().await;
@@ -557,25 +519,20 @@ fn closures() -> ErTest {
     runtime.block_on(executor.run_until(async {
         let dropped = Rc::new(Cell::new(0));
         let cleanup = Broken(dropped.clone(), 1, "cleanup capture sentinel");
-        let attempt = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "closure drops".into(),
-                kind: AktorKind::TokioLocal {
-                    executor: &executor,
-                },
-                start: AktorStart::Try(async || {
-                    Err::<(), _>(((), "initialization refused".into()))
-                }),
-                end: async move |_| {
-                    std::hint::black_box(&cleanup);
-                },
+        let actor = AktorNew {
+            name: "closure drops".into(),
+            kind: AktorKind::TokioLocal {
+                executor: &executor,
             },
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: std::time::Duration::from_secs(1),
-                process: aktor::AktorProcess::KeepRunning,
+            start: AktorStart::Try(async || Err::<(), _>(((), "initialization refused".into()))),
+            end: async move |_| {
+                std::hint::black_box(&cleanup);
             },
-        });
+        };
+
+        let attempt = aktor_main(main_setup(std::time::Duration::from_secs(1), async |app| {
+            app.start(actor, ()).await
+        }));
 
         let (_, report) = er_assert_err!(attempt.await);
         assert_eq!(dropped.get(), 1);
@@ -597,51 +554,39 @@ async fn cleanup_error_drop_panic_keeps_report() -> ErTest {
     }
 
     for is_task in [false, true] {
-        let kind_name = if is_task { "task" } else { "thread" };
-        let report = if is_task {
-            let (app, _) = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: kind_name.into(),
-                    kind: AktorKind::TokioTask {
+        macro_rules! actor {
+            ($name:expr, $kind:expr) => {
+                AktorNew {
+                    name: $name.into(),
+                    kind: $kind,
+                    start: AktorStart::Ready(async || ()),
+                    end: async |_| {
+                        Err::<(), _>((DropPanicError, String::from("original cleanup sentinel")))
+                    },
+                }
+            };
+        }
+
+        let app = aktor_main(main_setup(
+            Duration::from_secs(1),
+            async |app| -> Boot<()> {
+                if is_task {
+                    let kind = AktorKind::TokioTask {
                         stuck: AktorStuck::Kill,
                         runtime: tokio::runtime::Handle::current(),
-                    },
-                    start: AktorStart::Ready(async || ()),
-                    end: async |_| {
-                        Err::<(), _>((DropPanicError, String::from("original cleanup sentinel")))
-                    },
-                },
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(1),
-                    process: AktorProcess::KeepRunning,
-                },
-            })
-            .await
-            .er_test()?;
+                    };
+                    app.start(actor!("task", kind), ()).await;
+                } else {
+                    let kind = AktorKind::TokioThread(AktorStuck::Kill);
+                    app.start(actor!("thread", kind), ()).await;
+                }
 
-            app.close_now().await
-        } else {
-            let (app, _) = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: kind_name.into(),
-                    kind: AktorKind::TokioThread(AktorStuck::Kill),
-                    start: AktorStart::Ready(async || ()),
-                    end: async |_| {
-                        Err::<(), _>((DropPanicError, String::from("original cleanup sentinel")))
-                    },
-                },
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(1),
-                    process: AktorProcess::KeepRunning,
-                },
-            })
-            .await
-            .er_test()?;
-
-            app.close_now().await
-        };
+                Ok(())
+            },
+        ))
+        .await
+        .er_test()?;
+        let report = app.close_now().await;
 
         assert!(report.failed());
         let text = report.to_string();

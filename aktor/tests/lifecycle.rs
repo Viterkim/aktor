@@ -6,6 +6,19 @@ use aktor::*;
 use er::*;
 use std::{io, sync::Arc, time::Duration};
 
+async fn start<S>(actor: impl AktorDefinition<Aktor<S>>) -> AktorMain<Aktor<S>> {
+    aktor_main(AktorMainSetup {
+        start: async |app| app.start(actor, ()).await,
+        on_close: |_| {},
+        grace: AktorGrace {
+            duration: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
+        },
+    })
+    .await
+    .unwrap()
+}
+
 async fn open() -> Result<u32, (core::convert::Infallible, String)> {
     Ok(31)
 }
@@ -25,20 +38,13 @@ fn close(value: u32) -> Result<(), (CloseErr, String)> {
 
 #[tokio::test]
 async fn direct() -> ErTest {
-    let actors = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "tree".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Try(open),
-            end: close,
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.er_test()?;
+    let actors = start(AktorNew {
+        name: "tree".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async || 31),
+        end: close,
+    })
+    .await;
 
     let report = actors.close_now().await;
 
@@ -58,32 +64,27 @@ async fn rollback() -> ErTest {
     let tree = er_new!(OpenErr::new(17_u32), io::Error::other("open sentinel"));
     let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cleanup = cleaned.clone();
-    let (acquired, ready) = tokio::sync::oneshot::channel();
-    let actors = aktor_start(AktorSetup {
-        actors: (
-            AktorNew {
-                name: "ready".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Try(async move || {
-                    let value = open().await?;
-                    acquired.send(()).unwrap();
-                    Ok::<_, (core::convert::Infallible, String)>(value)
-                }),
-                end: async move |value| {
-                    cleanup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    close(value)
-                },
-            },
-            AktorNew {
-                name: "journal".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Try(async move || {
-                    ready.await.unwrap();
-                    Err::<(), _>(tree)
-                }),
-                end: (),
-            },
-        ),
+    let ready = AktorNew {
+        name: "ready".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Try(open),
+        end: async move |value| {
+            cleanup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            close(value)
+        },
+    };
+    let journal = AktorNew {
+        name: "journal".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Try(async move || Err::<(), _>(tree)),
+        end: (),
+    };
+
+    let actors = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(ready, ()).await.unwrap();
+            app.start(journal, ()).await
+        },
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
@@ -94,7 +95,7 @@ async fn rollback() -> ErTest {
     let (error, error_report) = er_assert_err!(actors.await);
     assert!(matches!(
         &error,
-        AktorStartError::Application(AktorBranch::Second(OpenErr { value: 17 }))
+        AktorStartError::Application(OpenErr { value: 17 })
     ));
     assert_eq!(cleaned.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(error_report.matches("open sentinel").count(), 1);
@@ -105,23 +106,30 @@ async fn rollback() -> ErTest {
 
 #[tokio::test]
 async fn task() -> ErTest {
-    let actors = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "task tree".into(),
-            kind: AktorKind::TokioTask {
-                stuck: AktorStuck::Kill,
-                runtime: tokio::runtime::Handle::current(),
-            },
-            start: AktorStart::Try(open),
-            end: close,
+    let actors = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "task tree".into(),
+                    kind: AktorKind::TokioTask {
+                        stuck: AktorStuck::Kill,
+                        runtime: tokio::runtime::Handle::current(),
+                    },
+                    start: AktorStart::Try(open),
+                    end: close,
+                },
+                (),
+            )
+            .await
         },
         on_close: async |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(5),
             process: AktorProcess::KeepRunning,
         },
-    });
-    let (actors, _) = actors.await.er_test()?;
+    })
+    .await
+    .er_test()?;
     let report = actors.close_now().await;
 
     assert_eq!(report.to_string().matches("journal sentinel").count(), 1);
@@ -138,20 +146,13 @@ async fn reports() -> ErTest {
         )],
     );
 
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "report".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Ready(async || ()),
-            end: move |_| Err::<(), _>(failure),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "report".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async || ()),
+        end: move |_| Err::<(), _>(failure),
+    })
+    .await;
     let report = started.close_now().await;
 
     assert!(report.to_string().contains("second cause"));
@@ -170,17 +171,9 @@ async fn definition() -> ErTest {
             end: async |_| {},
         }
     }
-    let actors = aktor_start(AktorSetup {
-        actors: definition(),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.er_test()?;
+    let actors = start(definition()).await;
 
-    assert!(!actors.close_now().await.failed());
+    actors.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -195,22 +188,29 @@ async fn local() -> ErTest {
             let original = payload.clone();
             let job_error = original.clone();
 
-            let actors = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: "local payload".into(),
-                    kind: AktorKind::TokioLocal {
-                        executor: &executor,
-                    },
-                    start: AktorStart::Try(open),
-                    end: move |_| Err((payload.clone(), format!("local error {payload}"))),
+            let actors = aktor_main(AktorMainSetup {
+                start: async |app| {
+                    app.start(
+                        AktorNew {
+                            name: "local payload".into(),
+                            kind: AktorKind::TokioLocal {
+                                executor: &executor,
+                            },
+                            start: AktorStart::Try(open),
+                            end: move |_| Err((payload.clone(), format!("local error {payload}"))),
+                        },
+                        (),
+                    )
+                    .await
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
                     duration: Duration::from_secs(5),
                     process: AktorProcess::KeepRunning,
                 },
-            });
-            let (actors, _) = actors.await.er_test()?;
+            })
+            .await
+            .er_test()?;
             let job = actors.spawn(
                 async move { Err::<(), _>((job_error, String::new())) },
                 AktorJob::FinishBeforeEnd,
@@ -225,16 +225,22 @@ async fn local() -> ErTest {
             assert!(std::rc::Rc::ptr_eq(&error, &original));
 
             let startup_payload = original.clone();
-            let attempt = aktor_start(AktorSetup {
-                actors: AktorNew {
-                    name: "local startup".into(),
-                    kind: AktorKind::TokioLocal {
-                        executor: &executor,
-                    },
-                    start: AktorStart::Try(async move || {
-                        Err::<(), _>(((), format!("local error {startup_payload}")))
-                    }),
-                    end: (),
+            let attempt = aktor_main(AktorMainSetup {
+                start: async |app| {
+                    app.start(
+                        AktorNew {
+                            name: "local startup".into(),
+                            kind: AktorKind::TokioLocal {
+                                executor: &executor,
+                            },
+                            start: AktorStart::Try(async move || {
+                                Err::<(), _>(((), format!("local error {startup_payload}")))
+                            }),
+                            end: (),
+                        },
+                        (),
+                    )
+                    .await
                 },
                 on_close: |_| {},
                 grace: aktor::AktorGrace {
@@ -256,13 +262,13 @@ async fn local() -> ErTest {
 async fn validation() -> ErTest {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    async fn check<Path, Setups>(actors: Setups, capacity: usize)
-    where
-        Setups: AktorActors<Path, Group = AktorGroup>,
-    {
+    async fn check<S: AktorJobOutput<Form>, Form>(
+        start: impl AsyncFnOnce(&AktorMainStarting) -> S,
+        capacity: usize,
+    ) {
         let (seen, callback) = tokio::sync::oneshot::channel();
-        let startup = aktor_start(AktorSetup {
-            actors,
+        let startup = aktor_main(AktorMainSetup {
+            start,
             on_close: move |report| {
                 seen.send(report).unwrap();
             },
@@ -281,46 +287,31 @@ async fn validation() -> ErTest {
         assert!(callback.await.is_err());
     }
 
-    for sibling in [false, true] {
-        let invalid = AktorNew {
-            name: "invalid".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Ready(async || 0_u32),
-            end: (),
-        }
-        .capacity(0);
-        let entered = Arc::new(AtomicBool::new(false));
-        let entry = entered.clone();
-
-        if sibling {
-            let healthy = AktorNew {
-                name: "healthy".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async move || entry.store(true, Ordering::SeqCst)),
-                end: (),
-            };
-
-            check(((), (healthy, invalid), ()), 0).await;
-            assert!(!entered.load(Ordering::SeqCst));
-        } else {
-            check(invalid, 0).await;
-        }
+    let entered = Arc::new(AtomicBool::new(false));
+    let entry = entered.clone();
+    let thread = AktorNew {
+        name: "invalid".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async move || entry.store(true, Ordering::SeqCst)),
+        end: (),
     }
+    .capacity(0);
 
-    check(
-        AktorNew {
-            name: "invalid".into(),
-            kind: AktorKind::TokioTask {
-                stuck: AktorStuck::Kill,
-                runtime: tokio::runtime::Handle::current(),
-            },
-            start: AktorStart::Ready(async || ()),
-            end: (),
-        }
-        .capacity(usize::MAX),
-        usize::MAX,
-    )
-    .await;
+    check(async |app| app.start(thread, ()).await, 0).await;
+    assert!(!entered.load(Ordering::SeqCst));
+
+    let task = AktorNew {
+        name: "invalid".into(),
+        kind: AktorKind::TokioTask {
+            stuck: AktorStuck::Kill,
+            runtime: tokio::runtime::Handle::current(),
+        },
+        start: AktorStart::Ready(async || ()),
+        end: (),
+    }
+    .capacity(usize::MAX);
+
+    check(async |app| app.start(task, ()).await, usize::MAX).await;
 
     Ok(())
 }
@@ -331,12 +322,18 @@ async fn startup_during_shutdown() -> ErTest {
     use tokio::sync::Notify;
 
     let (seen, callback) = tokio::sync::oneshot::channel();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "running".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Ready(async || ()),
-            end: (),
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "running".into(),
+                    kind: AktorKind::TokioThread(AktorStuck::Kill),
+                    start: AktorStart::Ready(async || ()),
+                    end: (),
+                },
+                (),
+            )
+            .await
         },
         on_close: move |report| {
             seen.send(report).unwrap();
@@ -345,26 +342,34 @@ async fn startup_during_shutdown() -> ErTest {
             duration: Duration::from_secs(1),
             process: AktorProcess::KeepRunning,
         },
-    });
-    let (started, _) = started.await.er_test()?;
+    })
+    .await
+    .er_test()?;
     let closing = started.wait_until_closed();
     let actor = &started;
     let entered = Arc::new(Notify::new());
     let begin = entered.clone();
-    let spawning = aktor::aktor_run(
+    let spawning = aktor::aktor_runner(
         &started,
         aktor::AktorRunnerSetup {
-            actors: aktor::AktorNew {
-                name: "starting".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: aktor::AktorStuck::Leave,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: AktorStart::Ready(async move || {
-                    begin.notify_one();
-                    core::future::pending::<()>().await
-                }),
-                end: (),
+            start: async |runner| {
+                runner
+                    .start(
+                        aktor::AktorNew {
+                            name: "starting".into(),
+                            kind: AktorKind::TokioTask {
+                                stuck: aktor::AktorStuck::Leave,
+                                runtime: tokio::runtime::Handle::current(),
+                            },
+                            start: AktorStart::Ready(async move || {
+                                begin.notify_one();
+                                core::future::pending::<()>().await
+                            }),
+                            end: (),
+                        },
+                        (),
+                    )
+                    .await
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -377,9 +382,7 @@ async fn startup_during_shutdown() -> ErTest {
         _ = entered.notified() => {},
     }
 
-    closure::call(actor, async |_| panic!("primary operation sentinel"))
-        .cast()
-        .await;
+    drop(closure::call(actor, async |_| panic!("primary operation sentinel")).push());
     let (error, _) = er_assert_err!(startup.await);
     assert!(matches!(error, aktor::AktorStartError::Failed));
 

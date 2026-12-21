@@ -71,7 +71,7 @@ aktor = { path = "../../../aktor", features = ["tokio"] }
     .er(())?;
 
     let function = "async fn set_volume(volume: &mut u64, value: u64) { *volume = value; }";
-    let derive = "#[derive(aktor::AktorData)]";
+    let derive = "#[derive(aktor::Pak)]";
     let variants = (0..100)
         .map(|i| format!("Event{i}(u64),"))
         .collect::<String>();
@@ -85,16 +85,16 @@ aktor = { path = "../../../aktor", features = ["tokio"] }
             function,
         ),
         (
-            "AktorData struct, 2 fields",
+            "Pak struct, 2 fields",
             derive,
             "struct User { id: u64, name: String }",
         ),
         (
-            "AktorData enum, 3 variants",
+            "Pak enum, 3 variants",
             derive,
             "enum Status { Pending, Ready(u64), Failed(String) }",
         ),
-        ("AktorData enum, 100 variants", derive, big.as_str()),
+        ("Pak enum, 100 variants", derive, big.as_str()),
     ] {
         let plain = expand(folder, source).er(())?;
         let full = expand(folder, &format!("{attr} {source}")).er(())?;

@@ -71,15 +71,21 @@ fn push_order() -> ErTest {
 #[tokio::test]
 async fn burst_after_idle() -> ErTest {
     let grace = Duration::from_millis(100);
-    let (app, _) = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "db".into(),
-            kind: AktorKind::TokioTask {
-                stuck: AktorStuck::Kill,
-                runtime: tokio::runtime::Handle::current(),
-            },
-            start: AktorStart::Ready(async || Db::default()),
-            end: (),
+    let app = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "db".into(),
+                    kind: AktorKind::TokioTask {
+                        stuck: AktorStuck::Kill,
+                        runtime: tokio::runtime::Handle::current(),
+                    },
+                    start: AktorStart::Ready(async || Db::default()),
+                    end: (),
+                },
+                (),
+            )
+            .await
         },
         grace: AktorGrace {
             duration: grace,
@@ -95,9 +101,8 @@ async fn burst_after_idle() -> ErTest {
         drop(insert(&*app, String::new()).push());
     }
 
-    let position = insert(&*app, String::new())
-        .timeout(Duration::from_secs(2))
-        .await?;
+    let position =
+        tokio::time::timeout(Duration::from_secs(2), insert(&*app, String::new())).await?;
     assert_eq!(position, 100);
     app.close_now().await.into_result().er_test()
 }
@@ -110,16 +115,23 @@ async fn stuck_runner() -> ErTest {
         aktor_stopping().stopped().await;
     }
 
-    let (_, app) = start(());
+    let (_, app) = start(async |_| {});
     let grace = Duration::from_millis(50);
-    let (runner, _) = aktor_run(
+    let runner = aktor_runner(
         &app,
         AktorRunnerSetup {
-            actors: AktorNew {
-                name: "db".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async || Db::default()),
-                end: (),
+            start: async |runner| {
+                runner
+                    .start(
+                        AktorNew {
+                            name: "db".into(),
+                            kind: AktorKind::TokioThread(AktorStuck::Kill),
+                            start: AktorStart::Ready(async || Db::default()),
+                            end: (),
+                        },
+                        (),
+                    )
+                    .await
             },
             grace,
             on_close: |_| {},
@@ -129,7 +141,7 @@ async fn stuck_runner() -> ErTest {
     .er_test()?;
 
     let (entered, busy) = tokio::sync::oneshot::channel();
-    let blocked = block(&runner, entered).send().await;
+    let blocked = block(&runner, entered).push();
     busy.await?;
 
     let queued = insert(&runner, String::new()).push();
@@ -157,13 +169,13 @@ async fn typed() -> ErTest {
     assert_eq!(row.as_deref(), Some("BingoManden"));
     assert_eq!(fail(&db).await, Err(QueryError));
 
-    let reply: AktorReply<DbResult<usize>> = aliased(&db).send().await;
+    let reply: AktorReply<DbResult<usize>> = aliased(&db).push();
 
     assert_eq!(reply.await, Ok(1));
 
     drop(db);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     let (db, app) = thread_actor(Db {
         rows: vec!["BingoManden".into(), "BingoKvinde".into()],
@@ -193,7 +205,7 @@ async fn typed() -> ErTest {
     drop(other);
     assert_eq!(other_results.next().await, None);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }

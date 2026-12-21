@@ -5,18 +5,20 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct Shared {
-    actor: AktorStarted<AktorCrossCore<()>>,
+    actor: AktorMain<AktorCrossCore<()>>,
 }
 #[wasm_bindgen]
 impl Shared {
     pub async fn open() -> Result<Self, String> {
-        let (actor, _) = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "shared echo".into(),
-                kind: AktorKind::BrowserThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async || ()),
-                end: (),
-            },
+        let echo = AktorNew {
+            name: "shared echo".into(),
+            kind: AktorKind::BrowserThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || ()),
+            end: (),
+        };
+
+        let actor = aktor_main(AktorMainSetup {
+            start: async |app| app.start(echo, ()).await,
             grace: Duration::from_secs(5),
             on_close: |_| {},
         })

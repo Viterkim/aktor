@@ -19,7 +19,6 @@ use std::{
 pub struct DriverError;
 
 impl Driver {
-    #[cfg(aktor_dedicated)]
     pub fn new(backend: crate::owner::ThreadBackend) -> ErResult<Self, DriverError> {
         match backend {
             #[cfg(feature = "std_thread")]
@@ -35,7 +34,6 @@ impl Driver {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn clock(&self) -> crate::serve::Clock {
         match self {
             #[cfg(feature = "tokio")]
@@ -49,19 +47,17 @@ impl Driver {
         match self {
             #[cfg(feature = "tokio")]
             Self::Tokio(runtime) => runtime.block_on(future),
-            #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+            #[cfg(feature = "std_thread")]
             Self::Std => block_on(future),
         }
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[derive(Er)]
 pub(crate) struct SpawnErr {
     name: &'static str,
 }
 impl Spawner {
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn spawn_named(
         &self,
         name: &'static str,
@@ -86,7 +82,7 @@ impl Spawner {
 
                 Ok(())
             }
-            #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+            #[cfg(feature = "std_thread")]
             Self::Std => {
                 #[cfg(test)]
                 let future = {
@@ -113,7 +109,7 @@ impl Spawner {
         match self {
             #[cfg(feature = "tokio")]
             Self::Tokio(_) => thread.join_async().await,
-            #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+            #[cfg(feature = "std_thread")]
             Self::Std => {
                 let mut thread = thread;
                 thread.wait().await;
@@ -194,7 +190,6 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub async fn sleep_until(deadline: std::time::Instant) {
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());

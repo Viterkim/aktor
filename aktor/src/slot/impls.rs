@@ -1,5 +1,5 @@
 #[cfg(aktor_browser)]
-mod browser;
+pub mod browser;
 #[cfg(any(aktor_dedicated, aktor_browser, feature = "embassy"))]
 mod timed;
 #[cfg(all(
@@ -77,7 +77,6 @@ impl<T> AktorSlot<T> {
     }
 
     pub fn change<R>(&mut self, change: impl FnOnce(&mut Option<T>) -> R) -> R {
-        // There's only one writer, so we can let the reader carry on while we work.
         let mut value = self.shared.write(None);
         let result = change(&mut value);
 

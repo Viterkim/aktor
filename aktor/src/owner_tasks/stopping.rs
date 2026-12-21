@@ -5,7 +5,7 @@ use std::sync::Weak;
 #[derive(Clone)]
 pub struct NativeStopping {
     admission: Arc<Admission>,
-    owner: Arc<JobOwner>,
+    pub owner: Arc<JobOwner>,
 }
 
 #[must_use]

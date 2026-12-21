@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 er = { workspace = true, features = ["macros"] }
 aktor = { workspace = true, features = ["testing", "macros"] }
-serde.workspace = true
+deser.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 aktor = { workspace = true, features = ["tokio"] }
@@ -27,7 +27,7 @@ gloo-timers.workspace = true
 bevy_tasks = { workspace = true, optional = true }
 futures-util = { workspace = true, default-features = true, optional = true }
 tokio = { workspace = true, features = ["macros", "sync"], optional = true }
-serde_json = { workspace = true, optional = true }
+deser-json = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 sqlite-wasm-rs = { workspace = true, optional = true }
 sqlite-wasm-vfs = { workspace = true, optional = true }
@@ -36,7 +36,7 @@ sqlite-wasm-vfs = { workspace = true, optional = true }
 default = ["page"]
 page = [
     "aktor/wasm_browser_workers", "aktor/browser_local", "aktor/bevy",
-    "dep:bevy_tasks", "dep:futures-util", "dep:tokio", "dep:serde_json",
+    "dep:bevy_tasks", "dep:futures-util", "dep:tokio", "dep:deser-json",
 ]
 worker = [
     "aktor/wasm_browser_worker_server",

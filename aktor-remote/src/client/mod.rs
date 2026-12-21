@@ -3,22 +3,22 @@ mod impls;
 use crate::{
     AktorDeliveryOutcome, AktorRetryOptions, Cause, Rejection, Request,
     connection::{Address, BufferedStream, Stream, idle},
+    lock::Mutex,
     request::RetryOptionsErr,
     wire::{self, Message},
 };
 use aktor::{
     AktorOperation,
-    data::frame::Payload,
     dispatch::Transport,
+    frame::Payload,
     worker::{Codec, Operations},
 };
 use er::*;
 use impls::AttemptErr;
 pub use impls::ClientOptionsError;
-use parking_lot::Mutex;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 use tokio::{
-    sync::{oneshot, watch},
+    sync::watch,
     time::{Instant, sleep, sleep_until},
 };
 
@@ -53,11 +53,6 @@ struct Connection {
 
 // Each idle connection reserves a slot on the server.
 const IDLE: usize = 4;
-
-pub(crate) struct Call {
-    pub admitted: Option<oneshot::Sender<()>>,
-    pub detach: Arc<tokio::sync::Notify>,
-}
 
 enum Tried {
     Answered(ErResult<Payload<'static>, AttemptErr>),

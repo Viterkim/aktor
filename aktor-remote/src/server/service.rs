@@ -1,11 +1,12 @@
 use super::{Failures, ServerFailure};
 use crate::{AktorDeliveryOutcome, Cause, Rejection, WireFailure};
-use aktor::data::frame::Payload;
+use aktor::frame::Payload;
 use aktor::{
     message::LocalFuture,
-    worker::{Operations, Registry, WorkerCause, WorkerError},
+    worker::{Registry, WorkerCause, WorkerError},
 };
 use er::*;
+use std::collections::HashMap;
 
 pub(super) type Run<S> = for<'a> fn(
     &'a Registry,
@@ -16,8 +17,9 @@ pub(super) type Run<S> = for<'a> fn(
 
 pub struct Service<S> {
     pub registry: Registry,
-    pub operations: Operations,
+    pub operations: HashMap<String, &'static str>,
     pub run: Run<S>,
+    pub caller: &'static core::panic::Location<'static>,
     #[cfg(test)]
     pub pending: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(test)]

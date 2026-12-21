@@ -3,7 +3,7 @@ use er::*;
 
 #[test]
 fn queued_input() -> ErTest {
-    let (handle, mut owner) = crate::local::channel::<u32, ()>(1).unwrap();
+    let (handle, mut owner) = crate::local::channel::<u32>(1).unwrap();
     let (sender, results) = (&handle).session(AktorOperation::INTERVAL, async |state, input| {
         *state = input;
     });
@@ -13,7 +13,7 @@ fn queued_input() -> ErTest {
     sender.send(2);
     drop(sender);
 
-    let mut message = handle.inner.services.borrow_mut().pop_front().er_test()?;
+    let message = handle.inner.services.borrow_mut().pop_front().er_test()?;
     let mut state = 0;
     let mut call = message
         .job

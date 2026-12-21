@@ -8,12 +8,9 @@ use crate::AktorGroupError;
 #[cfg(not(target_family = "wasm"))]
 use crate::AktorProcess;
 use crate::lock::lock;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
-use crate::panic::panic_tree;
+#[cfg(aktor_browser_threads)]
+use crate::panic::panic_texts;
+use crate::setup::run_cleanup;
 #[cfg(aktor_shared_group)]
 use crate::types::group::RegisterOwnerErr;
 use crate::types::group::{ClaimListenerErr, RegistrationErr};
@@ -67,6 +64,13 @@ impl State {
         (failure.delivery.clone(), Some(failure))
     }
 
+    fn app_stopping(&self) -> bool {
+        self.parent
+            .as_ref()
+            .and_then(|parent| parent.group.upgrade())
+            .is_some_and(|app| app.stopping.get().is_some())
+    }
+
     fn claim_listener(&mut self) -> ErResult<(), ClaimListenerErr> {
         if self.finished {
             er_bail!(ClaimListenerErr::Stopped);
@@ -111,7 +115,7 @@ impl State {
 }
 
 impl crate::start_context::GroupCreation {
-    pub fn attach_runner(group: &AktorGroup, parent: &AktorKillSwitch) -> bool {
+    pub fn attach_runner(group: &AktorGroup, parent: &AktorKillSwitch) {
         let runner = group.killswitch();
         let app = match &parent.control.lock().parent {
             Some(parent) => parent.group.upgrade(),
@@ -119,14 +123,14 @@ impl crate::start_context::GroupCreation {
         };
         let Some(app) = app else {
             runner.stop_with(StopCause::Requested);
-            return false;
+            return;
         };
 
         let mut state = app.lock();
         if state.deadline.is_some() || state.finished {
             drop(state);
             runner.stop_with(StopCause::Requested);
-            return false;
+            return;
         }
 
         let registration = crate::ActorId::next();
@@ -135,15 +139,11 @@ impl crate::start_context::GroupCreation {
             registration,
         });
         state.runners.0.insert(registration, runner);
-        true
     }
 }
 
 impl AktorGroup {
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "tokio", feature = "std_thread")
-    ))]
+    #[cfg(aktor_dedicated)]
     pub(crate) fn on_shutdown<Cleanup, Output, Mode>(
         &self,
         cleanup: Cleanup,
@@ -154,7 +154,7 @@ impl AktorGroup {
         Output::Future: Send + 'static,
     {
         self.register_shutdown(Box::new(move |report| {
-            Box::pin(async move { cleanup(report).into_shutdown().await })
+            Box::pin(async move { run_cleanup(cleanup(report).into_shutdown()).await })
         }))
         .er_with(crate::types::group::RegisterShutdownErr::public)
     }
@@ -170,7 +170,7 @@ impl AktorGroup {
         Output::Future: 'static,
     {
         self.register_shutdown(Box::new(move |report| {
-            Box::pin(async move { cleanup(report).into_shutdown().await })
+            Box::pin(async move { run_cleanup(cleanup(report).into_shutdown()).await })
         }))
         .er_with(crate::types::group::RegisterShutdownErr::public)
     }
@@ -310,6 +310,7 @@ impl AktorGroup {
     }
 
     #[cfg(any(test, target_family = "wasm"))]
+    #[track_caller]
     pub(crate) fn with_grace(grace: Duration) -> Self {
         Self::new_group(
             grace,
@@ -318,11 +319,15 @@ impl AktorGroup {
         )
     }
 
+    #[track_caller]
     pub(crate) fn new_group(
         grace: Duration,
         #[cfg(not(target_family = "wasm"))] process: AktorProcess,
     ) -> Self {
         let state = State {
+            ended_early: None,
+            #[cfg(any(aktor_dedicated, aktor_browser_local))]
+            waiting_work: Vec::new(),
             runners: Runners::default(),
             parent: None,
             report: crate::Recorder::default(),
@@ -343,6 +348,7 @@ impl AktorGroup {
             shutdown_hook: None,
             owner_report_lost: false,
             owner_deadlines: Default::default(),
+            polling: Default::default(),
             registered: 0,
             #[cfg(not(target_family = "wasm"))]
             running: Vec::new(),
@@ -350,39 +356,35 @@ impl AktorGroup {
         let root = state.report.root;
 
         // A panic in a waker unwinds through Tokio's `send_replace`. With our watch you see it in the group report.
-        #[cfg(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        ))]
+        #[cfg(aktor_browser_threads)]
         let control = Arc::new_cyclic(|control| Control {
-            stopping: AtomicBool::new(false),
+            stopping: Default::default(),
             state: Mutex::new(state),
             changed: watch::channel(None, signal_recorder(control, root)).0,
             completed: watch::channel(None, signal_recorder(control, root)).0,
+            late_calls: Default::default(),
             grace,
             application_changed: watch::channel((), signal_recorder(control, root)).0,
         });
-        #[cfg(not(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )))]
+        #[cfg(not(aktor_browser_threads))]
         let control = Arc::new(Control {
-            stopping: AtomicBool::new(false),
+            stopping: Default::default(),
             state: Mutex::new(state),
             changed: watch::channel(None).0,
             completed: watch::channel(None).0,
+            late_calls: Default::default(),
             #[cfg(aktor_dedicated)]
             callers: Default::default(),
             grace,
             #[cfg(not(target_family = "wasm"))]
-            process,
+            process: Default::default(),
             application_changed: watch::channel(()).0,
         });
 
         Self {
             stop_on_drop: false,
+            #[cfg(not(target_family = "wasm"))]
+            process,
             #[cfg(aktor_dedicated)]
             supervisor: None,
             control,
@@ -396,10 +398,7 @@ impl AktorGroup {
         }
     }
 
-    #[cfg(all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ))]
+    #[cfg(aktor_dedicated)]
     pub(crate) fn spawner(
         &self,
         backend: crate::owner::ThreadBackend,
@@ -440,11 +439,7 @@ impl crate::owner::ThreadBackend {
 }
 
 // record_for only locks state and never sends, so this can't recurse into watch.
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
+#[cfg(aktor_browser_threads)]
 fn signal_recorder(control: &std::sync::Weak<Control>, root: crate::ActorId) -> watch::Record {
     let control = control.clone();
 
@@ -452,7 +447,7 @@ fn signal_recorder(control: &std::sync::Weak<Control>, root: crate::ActorId) -> 
         let Some(control) = control.upgrade() else {
             return;
         };
-        let failure = er_new!(crate::AktorFailureSource::GroupDriver, panic_tree(payload));
+        let failure = er_new!(crate::AktorFailureSource::GroupDriver, panic_texts(payload));
         let (_, late) = control
             .lock()
             .record_for(root, AktorFailureInput::from_tree(failure));
@@ -494,6 +489,8 @@ impl AktorGroup {
     pub(crate) fn new_registration(&self) -> Self {
         Self {
             stop_on_drop: false,
+            #[cfg(not(target_family = "wasm"))]
+            process: self.process,
             control: self.control.clone(),
             startup_failure: self.startup_failure.clone(),
             actors: self.actors.clone(),
@@ -626,9 +623,13 @@ impl AktorGroup {
 }
 #[cfg(aktor_shared_group)]
 impl AktorGroup {
+    #[track_caller]
     pub(crate) fn track_member(&mut self) -> crate::ActorId {
         let id = crate::ActorId::next();
         self.startup_failure.push(id);
+
+        let line = core::panic::Location::caller();
+        self.control.lock().report.started_at.push((id, line));
         id
     }
 }
@@ -648,22 +649,26 @@ impl crate::start_context::StartScope for AktorGroup {
     fn commit_start(&mut self) -> bool {
         let mut state = self.control.lock();
         if state.check_registration().is_err()
-            || state
-                .parent
-                .as_ref()
-                .and_then(|parent| parent.group.upgrade())
-                .is_some_and(|parent| parent.stopping.load(Ordering::Acquire))
+            || state.app_stopping()
             || self.killswitch().startup_id().is_some()
         {
             return false;
         }
+
+        #[cfg(not(target_family = "wasm"))]
+        self.control.process.get_or_init(|| self.process);
         state.observer = Observer::Shutdown;
+        let ended_early = state.ended_early.take();
         drop(state);
         self.stop_on_drop = false;
+
+        if let Some(cause) = ended_early {
+            self.killswitch().stop_with(cause);
+        }
         true
     }
 
-    fn accept_failure(&self) -> AktorShutdownReport {
+    fn accept_failure(&self) -> impl Future<Output = AktorShutdownReport> + 'static {
         #[cfg(not(target_family = "wasm"))]
         let observer = self.control.lock().shutdown_hook.take();
         #[cfg(target_family = "wasm")]
@@ -690,17 +695,38 @@ impl crate::start_context::StartScope for AktorGroup {
             kill.publish_stopped();
         }
 
-        (*report).clone()
+        core::future::ready((*report).clone())
     }
 
     fn abandon_start(&self, _: crate::start_context::GroupCreation) {
         #[cfg(not(target_family = "wasm"))]
         let kill = self.killswitch();
+        #[cfg(any(aktor_dedicated, aktor_browser_local))]
+        let dropped;
         {
             let mut state = self.control.lock();
+            #[cfg(any(aktor_dedicated, aktor_browser_local))]
+            {
+                dropped = core::mem::take(&mut state.waiting_work);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if state.observer == Observer::RolledBack {
+                if state.shutdown_hook.is_some() {
+                    let deadline = shutdown_deadline(Instant::now(), self.control.grace);
+                    state.deadline = Some(deadline);
+                    state.hard_deadline = Some(deadline);
+                } else {
+                    state.finished = true;
+                    state.callback_running = false;
+                }
+            }
             state.observer = Observer::Shutdown;
         }
+        #[cfg(any(aktor_dedicated, aktor_browser_local))]
+        drop(dropped);
         self.control.application_changed.send_replace(());
+        #[cfg(not(target_family = "wasm"))]
+        super::native::poke(&kill);
         #[cfg(not(target_family = "wasm"))]
         kill.notify_unstarted();
     }
@@ -728,6 +754,12 @@ impl AktorKillSwitch {
         self.control.lock().parent.is_some()
     }
 
+    pub fn late_call(&self, name: &str, operation: crate::AktorOperation) {
+        if self.control.completed.borrow().is_some() {
+            self.control.late_calls.warn(name, operation);
+        }
+    }
+
     pub fn completion(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let mut completed = self.control.completed.subscribe();
 
@@ -743,6 +775,37 @@ impl AktorKillSwitch {
     #[cfg(aktor_dedicated)]
     pub fn same_group(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.control, &other.control)
+    }
+
+    pub fn has_actor(&self, id: crate::ActorId) -> bool {
+        self.control
+            .lock()
+            .report
+            .actors
+            .iter()
+            .any(|actor| actor.id == id)
+    }
+
+    #[cfg(any(aktor_dedicated, aktor_browser_local))]
+    pub fn hold_work(&self, begin: tokio::sync::oneshot::Sender<()>) {
+        self.control.lock().waiting_work.push(begin);
+    }
+
+    pub fn begin_work(&self) {
+        #[cfg(any(aktor_dedicated, aktor_browser_local))]
+        {
+            let waiting = {
+                let mut state = self.control.lock();
+                let starting = state.observer == Observer::Startup;
+                if starting && (self.is_stopping() || state.app_stopping()) {
+                    return;
+                }
+                core::mem::take(&mut state.waiting_work)
+            };
+            for begin in waiting {
+                let _ = begin.send(());
+            }
+        }
     }
 
     pub(crate) fn actor_id(&self) -> crate::ActorId {
@@ -769,28 +832,33 @@ impl AktorKillSwitch {
         if let Some(attempt) = self.control.lock().report.actor_mut(self.actor_id()) {
             attempt.init = attempt.init.observed(init);
         }
-        if init == crate::InitState::Ready {
-            self.control.application_changed.send_replace(());
-        }
     }
 
-    #[cfg(any(
-        all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ),
-        feature = "bevy",
-        aktor_browser_local
-    ))]
+    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
     pub(crate) fn retire_self(&self) {
+        {
+            let mut state = self.control.lock();
+            if state.observer == Observer::Startup {
+                state
+                    .ended_early
+                    .get_or_insert(StopCause::Retired(self.actor_id()));
+                return;
+            }
+        }
+
         self.stop_with(StopCause::Retired(self.actor_id()));
     }
 
     #[cfg(any(aktor_dedicated, aktor_browser_local))]
-    pub fn is_starting(&self) -> bool {
-        match self.control.lock().observer {
-            Observer::Startup | Observer::RolledBack => true,
-            Observer::Shutdown => false,
+    pub fn may_begin_work(&self, job: crate::AktorJob) -> bool {
+        let state = self.control.lock();
+        if !self.is_stopping() && !state.app_stopping() {
+            return true;
+        }
+
+        match job {
+            crate::AktorJob::DropAtStop => false,
+            crate::AktorJob::FinishBeforeEnd => state.observer == Observer::Shutdown,
         }
     }
 
@@ -834,14 +902,15 @@ impl AktorKillSwitch {
                 .unwrap_or_default();
             runners.saturating_add(budget)
         };
-        let deadline = shutdown_deadline(Instant::now(), budget);
+        let now = Instant::now();
+        let deadline = shutdown_deadline(now, budget);
 
         state.deadline = Some(deadline);
         #[cfg(not(target_family = "wasm"))]
         {
             state.hard_deadline = Some(deadline);
         }
-        self.control.stopping.store(true, Ordering::Release);
+        self.control.stopping.get_or_init(|| now);
 
         let action = if state.listening {
             StopAction::WaitForListener
@@ -867,7 +936,7 @@ impl AktorKillSwitch {
                 .stop_cause
                 .get_or_insert(StopCause::StartupFailure(id));
             self.mark_startup(id);
-            self.control.stopping.store(true, Ordering::Release);
+            self.control.stopping.get_or_init(Instant::now);
 
             let first_stop = state.deadline.is_none();
             let deadline = *state
@@ -964,7 +1033,7 @@ impl AktorKillSwitch {
         async move {
             if control
                 .upgrade()
-                .is_some_and(|control| !control.stopping.load(Ordering::Acquire))
+                .is_some_and(|control| control.stopping.get().is_none())
             {
                 #[cfg(not(target_family = "wasm"))]
                 registered_stop(&mut changed).await;
@@ -983,7 +1052,7 @@ impl AktorKillSwitch {
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
-        self.control.stopping.load(Ordering::Acquire)
+        self.control.stopping.get().is_some()
     }
 
     #[cfg(any(aktor_dedicated, aktor_browser_local))]
@@ -994,11 +1063,16 @@ impl AktorKillSwitch {
         }
     }
 
-    pub(crate) fn has_startup_failure(&self) -> bool {
-        self.startup_id().is_some_and(|id| {
-            let state = self.control.lock();
-            state.report.stop_cause == Some(StopCause::StartupFailure(id))
-        })
+    pub fn start_failed_it(&self) -> bool {
+        matches!(
+            self.control.lock().report.stop_cause,
+            Some(StopCause::StartupFailure(_))
+        )
+    }
+
+    pub fn failure_text(&self, id: FailureId) -> Option<String> {
+        let failure = self.control.lock().report.failure(id).cloned()?;
+        Some(failure.report())
     }
 
     pub(crate) fn startup_id(&self) -> Option<FailureId> {
@@ -1044,11 +1118,7 @@ impl AktorKillSwitch {
                 aktor_browser_local
             )
         ),
-        all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )
+        aktor_browser_threads
     ))]
     pub(crate) fn startup_error_with(
         &self,
@@ -1110,7 +1180,7 @@ impl AktorKillSwitch {
         cause: Option<&std::sync::OnceLock<crate::Delivery>>,
         before_stop: impl FnOnce(FailureId),
     ) -> crate::Delivery {
-        self.record_keeping(failure, startup, cause, before_stop, || {})
+        self.record_keeping(failure, startup, cause, before_stop, None::<fn()>)
             .0
     }
 
@@ -1120,14 +1190,15 @@ impl AktorKillSwitch {
         startup: bool,
         cause: Option<&std::sync::OnceLock<crate::Delivery>>,
         before_stop: impl FnOnce(FailureId),
-        in_report: impl FnOnce() -> R,
+        mut work_result: Option<impl FnOnce() -> R>,
     ) -> (crate::Delivery, Option<R>) {
         let (receipt, stop, late, kept) = {
             let mut state = self.control.lock();
             let (receipt, late) = state.record_for(self.actor_id(), failure);
+            let early = work_result.is_some() && state.observer == Observer::Startup && !startup;
             let kept = match &late {
-                None => Ok(in_report()),
-                Some(_) => Err(in_report),
+                None => work_result.take().map(|save| save()),
+                Some(_) => None,
             };
             if let Some(cause) = cause {
                 cause.get_or_init(|| receipt.clone());
@@ -1141,7 +1212,12 @@ impl AktorKillSwitch {
             } else {
                 StopCause::Failure(id)
             };
-            let stop = self.begin_stop(&mut state, cause);
+            let stop = if early {
+                state.ended_early.get_or_insert(cause);
+                None
+            } else {
+                self.begin_stop(&mut state, cause)
+            };
             (receipt, stop, late, kept)
         };
 
@@ -1153,14 +1229,7 @@ impl AktorKillSwitch {
             self.finish_stop(deadline, action, true);
         }
 
-        // Drop the unused closure outside the lock in case its Drop calls back into the group.
-        match kept {
-            Ok(kept) => (receipt, Some(kept)),
-            Err(rejected) => {
-                drop(rejected);
-                (receipt, None)
-            }
-        }
+        (receipt, kept)
     }
 
     fn report_late(&self, failure: &crate::AktorFailure) {
@@ -1269,6 +1338,14 @@ impl Drop for Control {
 }
 
 impl Control {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn process(&self) -> AktorProcess {
+        self.process
+            .get()
+            .copied()
+            .unwrap_or(AktorProcess::KeepRunning)
+    }
+
     fn publish(&self, driver_lost: bool) {
         if self.completed.borrow().is_some() {
             return;
@@ -1287,12 +1364,19 @@ impl Control {
             .lock()
             .parent
             .as_ref()
-            .and_then(|parent| Some((parent.group.upgrade()?, parent.registration)));
-        if let Some((group, registration)) = parent {
+            .map(|parent| (parent.group.upgrade(), parent.registration));
+        if let Some((Some(group), registration)) = parent {
             let mut state = group.lock();
             if state.deadline.is_none() {
                 state.runners.0.remove(&registration);
             }
+        } else if parent.is_none() {
+            #[cfg(not(target_family = "wasm"))]
+            if self.process() == AktorProcess::KeepRunning {
+                self.late_calls.finish();
+            }
+            #[cfg(aktor_browser)]
+            self.late_calls.finish();
         }
 
         #[cfg(aktor_dedicated)]
@@ -1458,9 +1542,10 @@ mod tests {
             return Ok(());
         }
 
-        let group = AktorGroup::new_group(Duration::from_secs(2), AktorProcess::End);
+        let mut group = AktorGroup::new_group(Duration::from_secs(2), AktorProcess::End);
         group.on_shutdown(|report| println!("{report}")).er_test()?;
         let (driver, launching) = group.listen().er_test()?;
+        assert!(crate::start_context::StartScope::commit_start(&mut group));
         drop(launching);
         drop(driver);
 
@@ -1528,30 +1613,5 @@ mod tests {
         assert!(group.killswitch().deadline() > Instant::now() + Duration::from_secs(5));
 
         Ok(())
-    }
-}
-
-#[cfg(aktor_shared_group)]
-impl crate::start_context::AktorStartContext<AktorGroup> {
-    pub fn wait_prerequisites(&mut self) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let ids = core::mem::take(&mut self.prerequisites);
-        let control = (!ids.is_empty()).then(|| self.group.control.clone());
-        async move {
-            let Some(control) = control else { return };
-
-            let mut changed = control.application_changed.subscribe();
-            loop {
-                {
-                    let state = control.lock();
-                    if state.deadline.is_none() && state.report.ready(&ids) {
-                        return;
-                    }
-                }
-
-                if changed.changed().await.is_err() {
-                    core::future::pending::<()>().await;
-                }
-            }
-        }
     }
 }

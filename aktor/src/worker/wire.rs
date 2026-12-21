@@ -1,69 +1,75 @@
-use crate::{
-    data::{self, AktorData, DataError},
-    dispatch::DataCodec,
-};
+use crate::dispatch::DataCodec;
 #[cfg(any(
     test,
     all(feature = "remote", unix, not(target_family = "wasm")),
     all(feature = "wasm_browser_workers", target_family = "wasm")
 ))]
 use er::*;
+use pakke::{Pak, PakError};
 
 #[cfg(any(
     test,
     all(feature = "remote", unix, not(target_family = "wasm")),
     all(feature = "wasm_browser_workers", target_family = "wasm")
 ))]
+#[track_caller]
 pub(super) fn codec<T, E: core::error::Error + 'static>(
-    result: Result<T, DataError>,
+    result: Result<T, PakError>,
     context: impl FnOnce() -> E,
 ) -> ErResult<T, E> {
     match result {
         Ok(value) => Ok(value),
-        Err(error) => Err(context().er_add(crate::report::codec_error(error))),
+        Err(error) => Err(context().er_add(codec_tree(error))),
     }
+}
+
+#[cfg(any(
+    test,
+    all(feature = "remote", unix, not(target_family = "wasm")),
+    all(feature = "wasm_browser_workers", target_family = "wasm")
+))]
+#[track_caller]
+pub(super) fn codec_tree(error: PakError) -> ErTree<PakError> {
+    let (error, report) = error.into_parts();
+    error.er_save("codec", (!report.is_empty()).then_some(report))
 }
 
 pub trait Codec<T> {
     const NAME: &'static str;
 
-    #[doc(hidden)]
-    fn wire_shape(shape: &mut data::WireShape) {
-        shape.name(core::any::type_name::<T>());
-    }
-
-    fn encode(value: &T) -> Result<Vec<u8>, DataError>;
-    fn decode(bytes: &[u8]) -> Result<T, DataError>;
+    fn shape() -> String;
+    fn encode(value: &T) -> Result<Vec<u8>, PakError>;
+    fn decode(bytes: &[u8]) -> Result<T, PakError>;
 }
 impl<T, C: Codec<T>> Codec<T> for crate::dispatch::RemoteCodec<C> {
     const NAME: &'static str = C::NAME;
 
-    fn wire_shape(shape: &mut data::WireShape) {
-        C::wire_shape(shape);
+    fn shape() -> String {
+        C::shape()
     }
 
-    fn encode(value: &T) -> Result<Vec<u8>, DataError> {
+    fn encode(value: &T) -> Result<Vec<u8>, PakError> {
         C::encode(value)
     }
 
-    fn decode(bytes: &[u8]) -> Result<T, DataError> {
+    fn decode(bytes: &[u8]) -> Result<T, PakError> {
         C::decode(bytes)
     }
 }
 
-impl<T: AktorData> Codec<T> for DataCodec {
-    const NAME: &'static str = " [aktor-data]";
+impl<T: Pak> Codec<T> for DataCodec {
+    const NAME: &'static str = " [pakke]";
 
-    fn wire_shape(shape: &mut data::WireShape) {
-        shape.ty::<T>();
+    fn shape() -> String {
+        pakke::shape::<T>()
     }
 
-    fn encode(value: &T) -> Result<Vec<u8>, DataError> {
-        data::encode_value(value)
+    fn encode(value: &T) -> Result<Vec<u8>, PakError> {
+        pakke::encode_value(value)
     }
 
-    fn decode(bytes: &[u8]) -> Result<T, DataError> {
-        data::decode_value(bytes)
+    fn decode(bytes: &[u8]) -> Result<T, PakError> {
+        pakke::decode_value(bytes)
     }
 }
 
@@ -72,9 +78,9 @@ impl<T: AktorData> Codec<T> for DataCodec {
     target_family = "wasm",
     target_os = "unknown"
 ))]
-#[derive(Clone, Debug, aktor_macros::AktorData)]
+#[derive(Clone, Debug, pakke::Pak)]
 pub struct WireFailure {
-    #[aktor(skip)]
+    #[pak(skip)]
     pub failure_id: Option<crate::FailureId>,
     pub error: super::WorkerError<Vec<u8>>,
     pub report: String,

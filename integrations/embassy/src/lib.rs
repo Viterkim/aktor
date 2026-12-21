@@ -7,7 +7,7 @@ extern crate alloc;
 
 use aktor::*;
 use alloc::{rc::Rc, string::String, vec::Vec};
-use core::cell::RefCell;
+use core::{cell::RefCell, convert::Infallible};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Timer;
 use er::*;
@@ -86,7 +86,7 @@ pub async fn setup_driver(driver: aktor::message::LocalFuture<'static, ()>) {
     driver.await;
 }
 
-pub fn sensor_setup() -> impl aktor::embassy::AktorDefinition<aktor::AktorEmbassy<Sensor, ()>> {
+pub fn sensor_setup() -> impl embassy::AktorDefinition<AktorEmbassy<Sensor>> {
     AktorNew {
         name: "sensor".into(),
         kind: AktorKind::EmbassyLocal,
@@ -97,8 +97,7 @@ pub fn sensor_setup() -> impl aktor::embassy::AktorDefinition<aktor::AktorEmbass
     }
 }
 
-pub fn shared_sensor_setup() -> impl aktor::embassy::AktorDefinition<aktor::AktorCrossCore<Sensor>>
-{
+pub fn shared_sensor_setup() -> impl embassy::AktorDefinition<AktorCrossCore<Sensor>> {
     AktorNew {
         name: "shared sensor".into(),
         kind: AktorKind::EmbassyCrossCore,
@@ -107,4 +106,16 @@ pub fn shared_sensor_setup() -> impl aktor::embassy::AktorDefinition<aktor::Akto
         }),
         end: (),
     }
+}
+
+pub struct Sensors {
+    pub sensor: AktorEmbassy<Sensor>,
+    pub shared: AktorCrossCore<Sensor>,
+}
+
+pub async fn boot(app: &embassy::AktorMainStarting) -> Result<Sensors, Infallible> {
+    let sensor = app.start(sensor_setup(), ()).await;
+    let shared = app.start(shared_sensor_setup(), ()).await;
+
+    Ok(Sensors { sensor, shared })
 }

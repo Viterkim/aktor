@@ -1,35 +1,39 @@
 extern crate alloc;
 use aktor::{
-    AktorLocalGrace, AktorSetup, AktorShutdownReport, AktorStarted,
-    local::{AktorGroup, clock::AktorGroupClock},
+    AktorJobOutput, AktorLocalMainSetup, AktorMain, AktorShutdownReport, AktorStartError,
+    local::{AktorGroup, AktorMainStarting, clock::AktorGroupClock},
     message::LocalFuture,
 };
 use alloc::{boxed::Box, rc::Rc, string::String};
-use core::{cell::RefCell, time::Duration};
+use core::{
+    cell::RefCell,
+    task::{Context, Waker},
+    time::Duration,
+};
 
-type Opening<C, A> = Result<
+type Opened<C, Started, Form> = Result<
+    AktorMain<<Started as AktorJobOutput<Form>>::Value, AktorGroup<C>>,
     (
-        AktorStarted<<A as aktor::setup::Member>::Handles, AktorGroup<C>>,
-        <A as aktor::setup::Member>::Opened,
-    ),
-    (
-        aktor::AktorStartError<<A as aktor::setup::Member>::Error>,
+        AktorStartError<<Started as AktorJobOutput<Form>>::Err>,
         String,
     ),
 >;
+type Driver = LocalFuture<'static, Option<AktorShutdownReport>>;
 
-pub fn launch<C, A, F, O, M, Path>(
-    actors: A,
+pub fn launch<C, S, Started, Form, F, O, M>(
+    clock: C,
+    start: S,
     grace: Duration,
     on_close: F,
     #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
 ) -> (
-    impl Future<Output = Opening<C, A>>,
-    LocalFuture<'static, Option<AktorShutdownReport>>,
+    impl Future<Output = Opened<C, Started, Form>> + Unpin,
+    Driver,
 )
 where
     C: AktorGroupClock,
-    A: aktor::AktorActors<Path, Group = AktorGroup<C>>,
+    S: AsyncFnOnce(&AktorMainStarting<C>) -> Started,
+    Started: AktorJobOutput<Form>,
     F: FnOnce(AktorShutdownReport) -> O + 'static,
     O: aktor::AktorShutdownOutput<M>,
     O::Future: 'static,
@@ -38,22 +42,27 @@ where
     let executor = scheduled.clone();
     let snapshot = Rc::new(core::cell::OnceCell::new());
     let observed = snapshot.clone();
-    let opening = aktor::aktor_start(AktorSetup {
-        actors,
+
+    let mut opening = Box::pin(aktor::aktor_main(AktorLocalMainSetup {
+        #[cfg(target_family = "wasm")]
+        producer,
+        clock,
+        spawn: move |future| {
+            *executor.borrow_mut() = Some(future);
+        },
+        start,
         on_close: move |report: AktorShutdownReport| {
             observed.set(report.clone()).unwrap();
             on_close(report)
         },
-        grace: AktorLocalGrace {
-            duration: grace,
-            spawn: move |future| {
-                *executor.borrow_mut() = Some(future);
-            },
-        },
-        #[cfg(target_family = "wasm")]
-        producer,
-    });
+        grace,
+    }));
+
+    // The driver only exists after the first poll.
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(opening.as_mut().poll(&mut cx).is_pending());
     let driver = scheduled.borrow_mut().take().unwrap();
+
     (
         opening,
         Box::pin(async move {

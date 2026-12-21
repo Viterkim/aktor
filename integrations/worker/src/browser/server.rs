@@ -30,7 +30,10 @@ pub async fn timer(_: &Connection, millis: Rc<u32>) -> u32 {
 #[derive(Er)]
 pub struct CloseErr;
 fn close_database(db: Connection, pool: &OpfsSAHPoolUtil) -> ErResult<(), CloseErr> {
-    let closed = db.close().map_err(|(_, error)| error);
+    let closed = match db.close() {
+        Ok(()) => Ok(()),
+        Err((_, error)) => Err(error),
+    };
 
     er_all!((), [closed, pool.pause()])?;
     Ok(())
@@ -65,11 +68,7 @@ async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), Open
                         er_bail!(OpenErr::Busy, error);
                     }
                     Err(thrown) => {
-                        return Err(er_new!(OpenErr::Storage, error).er_add(er_new!(
-                            ReadStorageName {
-                                thrown: thrown.into()
-                            }
-                        )));
+                        er_bail!(OpenErr::Storage, [error, ReadStorageName::new(thrown)]);
                     }
                     Ok(_) => {}
                 }
@@ -99,7 +98,7 @@ async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), Open
     })();
     match setup {
         Ok((db, opened)) => Ok((db, pool, opened)),
-        Err(error) => Err(error.er_add(pool.pause().er(OpenErr::storage))),
+        Err(error) => er_bail!(error, [pool.pause().er(OpenErr::storage)]),
     }
 }
 

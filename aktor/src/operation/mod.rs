@@ -44,13 +44,12 @@ impl AktorOperation {
         all(feature = "wasm_browser_workers", target_family = "wasm")
     ))]
     pub(crate) fn phase(self) -> crate::AktorPhase {
-        use alloc::string::ToString;
         if self.caller == Self::INTERVAL.caller {
             return crate::AktorPhase::Interval;
         }
         crate::AktorPhase::Call {
             name: self.name.into(),
-            caller: Some(self.caller.to_string().into()),
+            caller: Some(self.caller),
         }
     }
 }

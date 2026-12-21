@@ -45,7 +45,7 @@ enum SessionOutput<O> {
 
 impl<O> WorkerResults<O> {
     pub async fn next(&mut self) -> Option<O> {
-        let mut dead = crate::turn::DeadCall::default();
+        let mut dead = self.dead.fresh();
         poll_fn(|cx| Self::poll_value(&*self.output, &mut self.stopped, cx, &mut dead)).await
     }
 
@@ -396,7 +396,7 @@ where
             WorkerResults {
                 output: shared,
                 stopped: false,
-                dead: Default::default(),
+                dead: crate::turn::DeadCall::new(operation),
             }
             .into(),
         )

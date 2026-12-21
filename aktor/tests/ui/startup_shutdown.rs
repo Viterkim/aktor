@@ -2,14 +2,9 @@ use aktor::*;
 use core::time::Duration;
 
 fn missing_on_close() {
-    let _startup = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "counter".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Ready(async || 0_u32),
-            end: (),
-        },
-        grace: aktor::AktorGrace {
+    let _startup = aktor_main(AktorMainSetup {
+        start: async |_| {},
+        grace: AktorGrace {
             duration: Duration::from_secs(5),
             process: AktorProcess::KeepRunning,
         },

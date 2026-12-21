@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     AktorHooks, AktorJobOutput, AktorReady, AktorStart, AktorWorkerContract,
     local::hooks::CallHooks,
-    setup::{AktorAppError, OpenedInit, ReadyInit, closures::AktorEndCall, kind::BrowserWebWorker},
+    setup::{
+        AktorAppError, OpenedInit, ReadyInit, TryInit, closures::AktorEndCall,
+        kind::BrowserWebWorker,
+    },
     stopping::{LocalStop, WORKER},
 };
 use server::{ServerSetup, WorkerInterval, respond, scope};
@@ -48,22 +51,21 @@ async fn configuration<C: AktorWorkerContract>() -> ErResult<(C::Config, ServerS
     let registry = Registry::for_worker::<C>().er(setup_failed)?;
     let build = registry.worker_build::<C>();
 
-    let (options, config) = receive_config(&scope, &build).await?;
+    let (options, config) = receive_config(&scope, build).await?;
 
     Ok((
         config,
         ServerSetup {
             scope,
             options,
-            build,
             registry,
         },
     ))
 }
 
-async fn receive_config<Config: AktorData + 'static>(
+async fn receive_config<Config: Pak + 'static>(
     scope: &web_sys::DedicatedWorkerGlobalScope,
-    build: &str,
+    build: WorkerBuild,
 ) -> ErResult<(AktorWorkerOptions, Config), ConfigureErr> {
     let (sender, config) = oneshot::channel();
     let mut sender = Some(sender);
@@ -105,7 +107,7 @@ async fn receive_config<Config: AktorData + 'static>(
         scope,
         Outgoing::Configure {
             version: VERSION,
-            build: build.into(),
+            build,
         },
     )
     .er_with(|err| ConfigureErr::new(err.cause.clone()))?;
@@ -292,25 +294,27 @@ where
     }
 }
 
-impl<C, F, X, Form> InitializeWorker<C, (Form,)> for AktorStart<F>
+impl<C, F, X, Form> InitializeWorker<C, (Form,)> for AktorStart<TryInit<F>>
 where
     C: AktorWorkerContract<Ready = ()>,
     F: AsyncFnOnce() -> Result<C::State, X>,
-    X: AktorAppError<Form, Error = C::StartError>,
+    X: AktorAppError<Form, Err = C::StartError>,
 {
     async fn initialize(self) -> WorkerStart<C> {
-        let state = (self.0)().await.into_job()?;
+        let TryInit(start) = self.0;
+        let state = start().await.into_job()?;
         Ok(AktorReady { state, ready: () })
     }
 }
-impl<C, F, X, Form> InitializeWorker<C, (Form,)> for OpenedInit<F, ()>
+impl<C, F, X, Form> InitializeWorker<C, (Form,)> for OpenedInit<TryInit<F>, ()>
 where
     C: AktorWorkerContract,
     F: AsyncFnOnce() -> Result<AktorReady<C::State, C::Ready>, X>,
-    X: AktorAppError<Form, Error = C::StartError>,
+    X: AktorAppError<Form, Err = C::StartError>,
 {
     async fn initialize(self) -> WorkerStart<C> {
-        (self.0)().await.into_job()
+        let TryInit(start) = self.0;
+        start().await.into_job()
     }
 }
 
@@ -383,6 +387,7 @@ where
             Ok(bytes) => Ok(bytes),
             Err(error) => Err(WireFailure::from_tree(error)),
         };
+        drop(ready);
 
         server::serve_logic(
             state,

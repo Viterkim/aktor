@@ -1,4 +1,4 @@
 error[E0277]
-AktorWorkNew
-cannot start as main
-Use `aktor_run` for `AktorWorkNew`.
+can't start on main
+start it in a runner with `aktor_runner`
+!setup::starting::impls::start_one

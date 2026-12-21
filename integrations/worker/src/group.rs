@@ -5,11 +5,11 @@ pub mod server;
 
 use super::options;
 use aktor::{
-    AktorData, AktorWorkerContract,
-    data::{DataError, Reader, Writer},
+    AktorWorkerContract, Pak,
+    pakke::{PakError, Reader, Writer},
 };
 use er::*;
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, convert::Infallible, time::Duration};
 use wasm_bindgen::prelude::*;
 
 #[derive(ErFormat)]
@@ -31,7 +31,7 @@ thread_local! {
     static REJECTED_DECODES: Cell<usize> = const { Cell::new(0) };
 }
 
-#[derive(Clone, PartialEq, Eq, AktorData, Er)]
+#[derive(Clone, PartialEq, Eq, Pak, Er)]
 struct InvalidMode(u32);
 
 #[aktor::aktor(worker, latest)]
@@ -68,13 +68,10 @@ async fn operation(_: &u32, mode: u32) -> Result<u32, InvalidMode> {
 
 #[aktor::aktor(worker, latest)]
 async fn stranded(_: &u32, url: String, break_post: bool) -> u32 {
-    let (role_app, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: group_setup::<RoleWorker>("role-app", &url),
-        on_close: |_| {},
-        grace: Duration::from_secs(1),
-    })
-    .await
-    .unwrap();
+    let role_app = group_setup::<RoleWorker>("role-app", &url);
+    let role_app = crate::open_worker(role_app, Duration::from_secs(1), |_| {})
+        .await
+        .unwrap();
     role_app.close_now().await.into_result().unwrap();
 
     if break_post {
@@ -83,13 +80,13 @@ async fn stranded(_: &u32, url: String, break_post: bool) -> u32 {
     other_operation(&*role_app).await
 }
 
-#[derive(Debug, Clone, PartialEq, AktorData)]
+#[derive(Debug, Clone, PartialEq, Pak)]
 enum Choice {
     Text { text: String },
     Number(u64),
 }
 
-#[derive(Debug, Clone, PartialEq, AktorData)]
+#[derive(Debug, Clone, PartialEq, Pak)]
 struct Portable {
     options: Vec<Option<Option<u8>>>,
     map: std::collections::BTreeMap<(u32, String), u128>,
@@ -104,25 +101,25 @@ struct RejectedInput;
 #[derive(Er)]
 struct ReadInputErr;
 
-impl AktorData for RejectedInput {
-    fn encode_data(&self, _: &mut Writer) -> Result<(), DataError> {
+impl Pak for RejectedInput {
+    fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
         Ok(())
     }
 
-    fn decode_data(_: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         Err(er_new!(ReadInputErr, "input refused").er_split().into())
     }
 }
 
 struct RejectedOutput;
-impl AktorData for RejectedOutput {
-    fn encode_data(&self, _: &mut Writer) -> Result<(), DataError> {
+impl Pak for RejectedOutput {
+    fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
         Ok(())
     }
 
-    fn decode_data(_: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         REJECTED_DECODES.with(|count| count.set(count.get() + 1));
-        Err(DataError::new("output refused"))
+        Err(PakError::new("output refused"))
     }
 }
 
@@ -131,14 +128,14 @@ async fn bad_output(_: &u32) -> RejectedOutput {
     RejectedOutput
 }
 
-#[derive(Debug)]
+#[derive(Er)]
 struct BrokenData;
-impl AktorData for BrokenData {
-    fn encode_data(&self, _: &mut Writer) -> Result<(), DataError> {
-        Err(DataError::new("cleanup data refused"))
+impl Pak for BrokenData {
+    fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
+        Err(PakError::new("cleanup data refused"))
     }
 
-    fn decode_data(_: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         Ok(Self)
     }
 }
@@ -148,7 +145,7 @@ async fn roundtrip(_: &u32, value: Portable) -> Portable {
     value
 }
 
-#[derive(serde::Serialize, Debug, PartialEq, aktor::AktorData)]
+#[derive(deser::Serialize, Er, PartialEq, aktor::Pak)]
 pub(super) struct CleanupData {
     code: u32,
     option: Option<Option<u8>>,
@@ -176,7 +173,7 @@ impl AktorWorkerContract for RoleWorker {
     type Role = Other;
     type Config = ();
     type Ready = ();
-    type StartError = ();
+    type StartError = Infallible;
 }
 
 struct BrokenWorker;

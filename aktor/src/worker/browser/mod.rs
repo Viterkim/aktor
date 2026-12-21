@@ -9,7 +9,6 @@ mod server;
 mod setup;
 
 pub(crate) use impls::{WorkerControl, opened};
-pub use impls::{WorkerRequestCast, WorkerRequestSend};
 pub use latest::{AktorLatestResults, AktorWorkerLatestSender, WorkerResults};
 #[cfg(feature = "wasm_browser_worker_server")]
 pub use setup::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
@@ -17,10 +16,7 @@ pub use setup::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
 use super::*;
 use crate::{
     AktorWorkerContract, OwnerExit,
-    data::{
-        AktorData, decode_value, encode_value,
-        frame::{Payload, PayloadRange},
-    },
+    frame::{Payload, PayloadRange},
     message::LocalFuture,
     operation::AktorOperation,
 };
@@ -30,6 +26,7 @@ use core::{future::Future, marker::PhantomData};
 use er::*;
 #[cfg(feature = "wasm_browser_worker_server")]
 use impls::fatal;
+use pakke::{Pak, decode_value, encode_value};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -40,7 +37,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use wasm_bindgen::closure::Closure;
 use web_sys::{Event, MessageEvent};
 
-type Encoder<T> = fn(&T) -> Result<Vec<u8>, crate::data::DataError>;
+type Encoder<T> = fn(&T) -> Result<Vec<u8>, pakke::PakError>;
 type Decoder<T> = fn(&[u8]) -> Result<T, WireFailure>;
 
 fn decode_output<C: Codec<T>, T>(bytes: &[u8]) -> Result<T, WireFailure> {
@@ -70,7 +67,7 @@ pub struct AktorWorker<C: AktorWorkerContract, S = <C as AktorWorkerContract>::S
     inner: Rc<Inner>,
 }
 
-#[must_use = "await the request, push it, send it or cast it"]
+#[must_use = "await the request or push it"]
 pub struct AktorWorkerRequest<S, I, O, Role = ()> {
     sender: Option<Rc<Inner>>,
     runner: Option<(crate::AktorKillSwitch, Rc<str>)>,
@@ -97,7 +94,11 @@ pub struct AktorWorkerReply<O> {
     dead: crate::turn::DeadCall,
 }
 
-type Callback<Event> = RefCell<Option<Closure<dyn FnMut(Event)>>>;
+struct WorkerTransport {
+    worker: web_sys::Worker,
+    _message: Closure<dyn FnMut(MessageEvent)>,
+    _error: Closure<dyn FnMut(Event)>,
+}
 
 struct Work {
     operation: AktorOperation,
@@ -108,12 +109,12 @@ struct Work {
 }
 
 enum End {
-    Waiting,
+    Waiting(Option<String>),
     Returned(Result<(), WireFailure>),
 }
 
 struct Inner {
-    worker: Option<web_sys::Worker>,
+    transport: RefCell<Option<WorkerTransport>>,
     outstanding: RefCell<HashMap<u64, Work>>,
     queue: RefCell<VecDeque<u64>>,
     active: Cell<Option<u64>>,
@@ -133,7 +134,6 @@ struct Inner {
     panic_posted: Cell<bool>,
     options: AktorWorkerOptions,
     buffers: Buffers,
-    initialize: RefCell<Option<Vec<u8>>>,
     name: Rc<str>,
     group: crate::AktorKillSwitch,
     runner: bool,
@@ -146,8 +146,6 @@ struct Inner {
     retirement: watch::Sender<Option<OwnerExit>>,
     end: watch::Sender<End>,
     retained: RefCell<Option<Rc<Inner>>>,
-    message: Callback<MessageEvent>,
-    error: Callback<Event>,
 }
 
 use crate::js::JsData;
@@ -180,7 +178,7 @@ impl<P> Outgoing<P> {
     }
 }
 
-fn read_frame<T: AktorData>(
+fn read_frame<T: Pak>(
     event: MessageEvent,
     payload: impl FnOnce(&T) -> Option<&PayloadRange>,
 ) -> ErResult<(T, Payload<'static>, js_sys::ArrayBuffer), ReadFrameErr> {

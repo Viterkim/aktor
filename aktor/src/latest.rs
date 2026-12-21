@@ -93,14 +93,7 @@ macro_rules! installed_sender {
 installed_sender!(crate::queue::latest::AktorLatestSender<I>);
 #[cfg(feature = "local")]
 installed_sender!(crate::local::AktorLocalLatestSender<I>);
-#[cfg(any(
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
+#[cfg(aktor_cross_core)]
 installed_sender!(crate::cross_core::AktorCrossCoreLatestSender<I>);
 #[cfg(all(
     feature = "wasm_browser_workers",

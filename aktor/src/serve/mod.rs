@@ -1,6 +1,5 @@
 use crate::{
-    AktorCleanupError, AktorCleanupFailure, AktorExecution, AktorKillSwitch, AktorStuck,
-    OwnerOutcome,
+    AktorCleanupFailure, AktorExecution, AktorKillSwitch, AktorStuck, OwnerOutcome,
     operation::{AktorOperation, hooks::CallHooks},
     owner_tasks::JobOwner,
     queue::{HandleInner, Mailbox},
@@ -75,6 +74,7 @@ pub struct Interval<M> {
 
 pub struct Due(Arc<DueState>);
 
+#[derive(Default)]
 struct DueState {
     done: AtomicBool,
     waker: AtomicWaker,

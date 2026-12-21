@@ -1,5 +1,5 @@
 use crate::{Result, process::Process, server::Server};
-use serde_json::{Value, json};
+use deser_value::{Value, value};
 use std::{
     collections::HashSet,
     env, fs,
@@ -62,7 +62,6 @@ impl Browser {
                 };
 
                 if let Some(address) = line.strip_prefix("DevTools listening on ") {
-                    // The harness may have timed out waiting for Chromium.
                     let _ = ready.send(address.to_owned());
                 } else if line.contains("ERROR") {
                     eprintln!("Chromium: {line}");
@@ -93,17 +92,17 @@ impl Browser {
             deadline,
             errors: Vec::new(),
         };
-        let context = browser.command("Target.createBrowserContext", json!({}))?;
+        let context = browser.command("Target.createBrowserContext", value!({}))?;
         let target = browser.command(
             "Target.createTarget",
-            json!({
-                "url": "about:blank", "browserContextId": context["browserContextId"],
+            value!({
+                "url": "about:blank", "browserContextId": context["browserContextId"].clone(),
             }),
         )?;
         let attached = browser.command(
             "Target.attachToTarget",
-            json!({
-                "targetId": target["targetId"], "flatten": true,
+            value!({
+                "targetId": target["targetId"].clone(), "flatten": true,
             }),
         )?;
 
@@ -111,9 +110,9 @@ impl Browser {
             .as_str()
             .ok_or("no page session")?
             .to_owned();
-        browser.command("Runtime.enable", json!({}))?;
-        browser.command("Page.enable", json!({}))?;
-        browser.command("Page.setLifecycleEventsEnabled", json!({"enabled": true}))?;
+        browser.command("Runtime.enable", value!({}))?;
+        browser.command("Page.enable", value!({}))?;
+        browser.command("Page.setLifecycleEventsEnabled", value!({"enabled": true}))?;
 
         Ok(browser)
     }
@@ -121,25 +120,25 @@ impl Browser {
     pub fn command(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
-        let mut request = json!({ "id": id, "method": method, "params": params });
+        let mut request = value!({ "id": id, "method": method, "params": params });
 
         if !self.session.is_empty() {
-            request["sessionId"] = json!(self.session);
+            request["sessionId"] = Value::from(&self.session);
         }
 
         self.socket
-            .send(Message::Text(request.to_string().into()))?;
+            .send(Message::Text(deser_json::to_string(&request)?.into()))?;
 
         loop {
             let message = self.read()?;
 
             if let Message::Text(text) = message {
-                let message: Value = serde_json::from_str(&text)?;
+                let message: Value = deser_json::from_str(&text)?;
                 self.record(&message)?;
 
                 if message["id"] == id {
                     if let Some(error) = message.get("error") {
-                        return Err(format!("{method}: {error}").into());
+                        return Err(format!("{method}: {error:?}").into());
                     }
 
                     return Ok(message["result"].clone());
@@ -161,7 +160,7 @@ impl Browser {
 
     fn record(&mut self, message: &Value) -> Result<()> {
         if message["method"] == "Runtime.consoleAPICalled"
-            && let Some(arguments) = message["params"]["args"].as_array()
+            && let Some(arguments) = message["params"]["args"].as_seq()
         {
             let arguments: Vec<_> = arguments
                 .iter()
@@ -170,7 +169,7 @@ impl Browser {
 
                     value
                         .as_str()
-                        .map_or_else(|| value.to_string(), str::to_owned)
+                        .map_or_else(|| format!("{value:?}"), str::to_owned)
                 })
                 .collect();
 
@@ -197,10 +196,10 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<()> {
-        let result = self.command("Page.navigate", json!({"url": url}))?;
+        let result = self.command("Page.navigate", value!({"url": url}))?;
 
         if let Some(error) = result.get("errorText") {
-            return Err(format!("page navigation failed: {error}").into());
+            return Err(format!("page navigation failed: {error:?}").into());
         }
 
         let loader = result["loaderId"]
@@ -209,7 +208,7 @@ impl Browser {
 
         while !self.loaded.contains(loader) {
             if let Message::Text(message) = self.read()? {
-                self.record(&serde_json::from_str(&message)?)?;
+                self.record(&deser_json::from_str(&message)?)?;
             }
         }
 
@@ -219,7 +218,7 @@ impl Browser {
     pub fn evaluate(&mut self, expression: &str) -> Result<Value> {
         let result = self.command(
             "Runtime.evaluate",
-            json!({
+            value!({
                 "expression": expression, "awaitPromise": true, "returnByValue": true,
             }),
         )?;
@@ -242,7 +241,7 @@ fn exception_text(details: &Value) -> String {
         .as_str()
         .or_else(|| details["exception"]["value"].as_str())
         .or_else(|| details["text"].as_str())
-        .map_or_else(|| details.to_string(), str::to_owned)
+        .map_or_else(|| format!("{details:?}"), str::to_owned)
 }
 
 pub fn executable() -> Result<PathBuf> {
@@ -337,11 +336,11 @@ pub fn check(root: &Path) -> Result<()> {
 
     browser.command(
         "Page.addScriptToEvaluateOnNewDocument",
-        json!({"source": preload}),
+        value!({"source": preload}),
     )?;
     browser.navigate(&server.url())?;
 
-    let token = json!(server.token);
+    let token = deser_json::to_string(&server.token)?;
     browser.evaluate(&format!(
         "import('/__aktor_checks.js').then(checks => checks.beforeReload({token}))"
     ))?;
@@ -350,7 +349,7 @@ pub fn check(root: &Path) -> Result<()> {
     browser.evaluate("import('/__aktor_checks.js').then(checks => checks.afterReload())")?;
 
     if !browser.errors.is_empty() {
-        return Err(format!("frontend errors: {}", json!(browser.errors)).into());
+        return Err(format!("frontend errors: {:?}", browser.errors).into());
     }
 
     println!(

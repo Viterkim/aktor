@@ -4,12 +4,11 @@ version = 4
 
 [[package]]
 name = "aktor"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "aktor-macros",
  "bevy_platform",
  "bevy_tasks",
- "bytemuck",
  "critical-section",
  "crossbeam-utils",
  "embassy-sync",
@@ -22,6 +21,7 @@ dependencies = [
  "gloo-timers",
  "inventory",
  "js-sys",
+ "pakke",
  "parking_lot 0.13.0",
  "pin-project-lite",
  "portable-atomic",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-macros"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-remote"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "aktor",
  "er",
@@ -54,6 +54,7 @@ dependencies = [
  "getrandom 0.4.4",
  "librqbit-utp",
  "lz4_flex",
+ "pakke",
  "parking_lot 0.13.0",
  "rustix",
  "socket2",
@@ -61,6 +62,12 @@ dependencies = [
  "tokio",
  "tokio-util",
 ]
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "async-channel"
@@ -391,18 +398,18 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "er"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd8e4ac41ba7fe129c6b85d1f17de073def3f23f26065749163a02e0a1d1bef2"
+checksum = "5a425e397ca6324933a97ec9629bb6307c910cec82634ed5360376800c61df54"
 dependencies = [
  "er-macros",
 ]
 
 [[package]]
 name = "er-macros"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a1a54c6fccde737bc63ad57a287b777b63462fe77a5ad4d210b8138fbf8a7cb"
+checksum = "46a72a07462c52935d332e2c8064a74c45a0becdd62d5da8c97fae7f1cd2c9be"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -686,6 +693,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "portable-atomic",
+ "portable-atomic-util",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -789,6 +829,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
 name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -849,6 +895,32 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "pakke"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f072680b7fab98896265cb81b23552e441dc707959c6d9702c6a65573e11780"
+dependencies = [
+ "arrayvec",
+ "bytemuck",
+ "er",
+ "jiff",
+ "pakke-macros",
+ "uuid",
+]
+
+[[package]]
+name = "pakke-macros"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d41b3299296c8db2ebcc586940e46b90050d2fec62f9e9a978be72a724568c34"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "parking"
@@ -1369,6 +1441,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 
 [[package]]
 name = "vcpkg"

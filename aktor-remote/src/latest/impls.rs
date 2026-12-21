@@ -47,18 +47,32 @@ impl<I, O> LatestResults<I, O> {
         self.shared.lock().output.is_some()
     }
 }
-fn public<O>(output: ErResult<O, LatestErr>) -> Result<O, (crate::AktorDeliveryError, String)> {
-    output
-        .er_with(|err| {
-            crate::AktorDeliveryError::new(
-                err.outcome,
-                aktor::message::RemoteDeliveryCause::Remote {
-                    cause: err.cause,
-                    rejection: err.rejection,
-                },
-            )
-        })
-        .er_split()
+
+#[derive(Er)]
+struct LatestCallErr {
+    operation: &'static str,
+}
+fn public<O>(
+    operation: AktorOperation,
+    output: ErResult<O, LatestErr>,
+) -> Result<O, (crate::AktorDeliveryError, String)> {
+    let error = match output {
+        Ok(output) => return Ok(output),
+        Err(error) => error,
+    };
+    let delivery = crate::AktorDeliveryError::new(
+        error.top.outcome,
+        aktor::message::RemoteDeliveryCause::Remote {
+            cause: error.top.cause,
+            rejection: error.top.rejection,
+        },
+    );
+
+    let error = error
+        .er::<LatestCallErr>(operation.name)
+        .er_at(operation.caller);
+
+    Err((delivery, error.er_report()))
 }
 
 impl<I, O> futures_core::Stream for LatestResults<I, O> {
@@ -66,11 +80,7 @@ impl<I, O> futures_core::Stream for LatestResults<I, O> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        this.receipt
-            .poll(cx, |cx| {
-                poll_output(&this.shared, &mut this.driver, cx).map(Option::transpose)
-            })
-            .map(Result::transpose)
+        poll_output(this.operation, &this.shared, &mut this.driver, cx)
     }
 }
 
@@ -80,6 +90,7 @@ struct PollDriverErr {
 }
 
 fn poll_output<I, O>(
+    operation: AktorOperation,
     shared: &Shared<I, O>,
     driver: &mut Option<tokio::task::JoinHandle<()>>,
     cx: &mut Context<'_>,
@@ -106,7 +117,7 @@ fn poll_output<I, O>(
 
     if let Some(output) = slot.output.take().or_else(|| slot.terminal.take().map(Err)) {
         drop(slot);
-        return Poll::Ready(Some(public(output)));
+        return Poll::Ready(Some(public(operation, output)));
     }
     if slot.finished {
         return Poll::Ready(None);
@@ -143,6 +154,33 @@ struct SubmitUpdateErr {
     revision: u64,
     options: AktorRetryOptions,
 }
+impl Update {
+    fn next(previous: u64, options: AktorRetryOptions) -> ErResult<Self, LatestErr> {
+        let revision = previous.checked_add(1).er((
+            AktorDeliveryOutcome::NotAdmitted,
+            Cause::Closed,
+            "latest revisions exhausted",
+        ))?;
+        let deadline = options
+            .deadline(Instant::now())
+            .er::<SubmitUpdateErr>((revision, options))
+            .er((
+                AktorDeliveryOutcome::NotAdmitted,
+                Cause::Protocol,
+                "check retry options",
+            ))?;
+
+        Ok(Self {
+            revision,
+            input: None,
+            deadline,
+            outcome: AktorDeliveryOutcome::NotAdmitted,
+            uncertain: false,
+            attempts: 0,
+            options,
+        })
+    }
+}
 
 impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
     fn send(&self, input: I) {
@@ -152,41 +190,17 @@ impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
                 return;
             }
 
-            let Some(revision) = slot.revision.checked_add(1) else {
-                return;
-            };
-            slot.revision = revision;
-            let options = slot.options;
-            match options
-                .deadline(Instant::now())
-                .er::<SubmitUpdateErr>((revision, options))
-            {
-                Ok(deadline) => {
-                    let update = Pending {
+            match Update::next(slot.revision, slot.options) {
+                Ok(update) => {
+                    slot.revision = update.revision;
+                    let pending = Pending {
                         attempts: Vec::new(),
                         input: Some(input),
-                        update: Update {
-                            revision,
-                            input: None,
-                            deadline,
-                            outcome: AktorDeliveryOutcome::NotAdmitted,
-                            uncertain: false,
-                            attempts: 0,
-                            options,
-                        },
+                        update,
                     };
-                    (slot.pending.replace(update), slot.output.take(), None)
+                    (slot.pending.replace(pending), slot.output.take(), None)
                 }
                 Err(error) => {
-                    let error = er_new!(
-                        (
-                            AktorDeliveryOutcome::NotAdmitted,
-                            Cause::Protocol,
-                            "check retry options"
-                        ),
-                        error
-                    );
-
                     slot.finished = true;
                     (
                         slot.pending.take(),
@@ -218,9 +232,8 @@ impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
 }
 
 impl<I, O> Shared<I, O> {
-    pub(super) fn new(receipt: &crate::receipt::Receipt, timeout: std::time::Duration) -> Self {
+    pub fn new(timeout: std::time::Duration) -> Self {
         Self {
-            receipt: Arc::downgrade(&receipt.pending),
             slot: Mutex::new(Slot {
                 revision: 0,
                 pending: None,
@@ -255,7 +268,7 @@ impl<I, O> Shared<I, O> {
         };
         let encoded = encode(&input)
             .map(Arc::new)
-            .er_fix(aktor::data::DataError::into_parts)
+            .er_fix(pakke::PakError::into_parts)
             .er(())
             .er_share();
 
@@ -356,7 +369,7 @@ impl<I, O> Shared<I, O> {
     pub fn publish(&self, revision: u64, output: ErResult<O, LatestErr>) {
         let mut slot = self.lock();
 
-        if slot.revision != revision && output.is_ok() {
+        if slot.revision != revision {
             return;
         }
         let Some(mut pending) = slot.pending.take() else {
@@ -385,11 +398,10 @@ impl<I, O> Shared<I, O> {
 
     pub fn finish(&self) {
         let mut slot = self.lock();
-        if let Some(pending) = &slot.pending {
-            let outcome = pending.update.outcome;
+        if slot.pending.is_some() {
             drop(slot);
             self.fail(er_new!((
-                outcome,
+                AktorDeliveryOutcome::NotAdmitted,
                 Cause::Closed,
                 "actor closed before answering the update"
             )));
@@ -462,20 +474,16 @@ where
 }
 
 #[derive(Er)]
-struct StartLatestErr {
-    operation: &'static str,
-}
-
+struct StartLatestErr;
 pub fn start<I: Send + 'static, O: Send + 'static, C: Codec<I> + Codec<O>>(
     inner: Arc<Inner>,
     operation: AktorOperation,
 ) -> (LatestSender<I>, LatestResults<I, O>) {
-    let receipt = crate::receipt::Receipt::default();
-    let shared = Arc::new(Shared::new(&receipt, inner.options.timeout));
+    let shared = Arc::new(Shared::new(inner.options.timeout));
     let input = Arc::new(Inputs {
         shared: shared.clone(),
     });
-    let driver = match tokio::runtime::Handle::try_current().er::<StartLatestErr>(operation.name) {
+    let driver = match tokio::runtime::Handle::try_current().er::<StartLatestErr>(()) {
         Ok(runtime) => Some(runtime.spawn(driver::drive(
             inner,
             shared.clone(),
@@ -495,14 +503,12 @@ pub fn start<I: Send + 'static, O: Send + 'static, C: Codec<I> + Codec<O>>(
             None
         }
     };
-    (
-        LatestSender { input },
-        LatestResults {
-            shared,
-            driver,
-            receipt,
-        },
-    )
+    let results = LatestResults {
+        operation,
+        shared,
+        driver,
+    };
+    (LatestSender { input }, results)
 }
 
 impl<I> aktor::call::RetryRequest for LatestSender<I> {

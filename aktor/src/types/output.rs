@@ -2,42 +2,10 @@ use alloc::string::String;
 use core::convert::Infallible;
 use er::*;
 
-#[cfg(any(
-    aktor_dedicated,
-    feature = "bevy",
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
-#[derive(Clone, Er)]
-pub(crate) struct AktorCleanupError;
-
+#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_threads))]
 pub struct AktorCleanupFailure {
-    #[cfg(any(
-        aktor_dedicated,
-        feature = "bevy",
-        all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )
-    ))]
     pub(crate) report: String,
-    #[cfg(not(any(
-        aktor_dedicated,
-        feature = "bevy",
-        all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )
-    )))]
-    pub(crate) _report: String,
-    #[cfg(any(aktor_dedicated, feature = "bevy"))]
-    pub(crate) dropped: ErResult<(), crate::report::PanicErr>,
+    pub(crate) dropped: Result<(), Vec<String>>,
 }
 
 pub struct AktorShutdownSync;
@@ -53,60 +21,49 @@ pub trait AktorShutdownOutput<Mode> {
 #[derive(Er)]
 pub(crate) struct JobFailed {
     pub error_type: &'static str,
-    pub spawned_at: &'static core::panic::Location<'static>,
+}
+
+er_lib_callback! {
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` can't go in an aktor report",
+        label = "expected an `Error`, a `Box<dyn Error>`, an `ErResult` or a `(YourError, String)`"
+    )]
+    pub trait AktorAppError;
 }
 
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't go in an aktor report",
-    label = "expected an `Error + 'static` or a conversion into `(YourError, String)`"
-)]
-pub trait AktorAppError<Form> {
-    type Error;
-
-    fn into_report(self) -> (Self::Error, String);
-}
-impl<E, X: Into<(E, String)>> AktorAppError<(E,)> for X {
-    type Error = E;
-
-    fn into_report(self) -> (E, String) {
-        self.into()
-    }
-}
-impl<E: core::error::Error + 'static> AktorAppError<()> for E {
-    type Error = E;
-
-    fn into_report(self) -> (E, String) {
-        let report = self.er_report();
-        (self, report)
-    }
-}
-
-#[diagnostic::on_unimplemented(
-    message = "aktor can't run work that returns `{Self}`",
-    label = "return `()`, or `Ok(value)` from a `Result`"
+    message = "a function you give to aktor can't return `{Self}`",
+    label = "return `()`, or `Ok(value)` from a `Result`",
+    note = "when returning a start, await it first: `app.start(actor, ()).await`",
+    note = "when nothing in it can fail, return `Result<{Self}, Infallible>`"
 )]
 pub trait AktorJobOutput<Form> {
     type Value;
-    type Error;
+    type Err;
 
-    fn into_job(self) -> Result<Self::Value, (Self::Error, String)>;
+    fn into_job(self) -> Result<Self::Value, (Self::Err, String)>;
 }
 impl AktorJobOutput<()> for () {
     type Value = ();
-    type Error = Infallible;
+    type Err = Infallible;
 
     fn into_job(self) -> Result<(), (Infallible, String)> {
         Ok(())
     }
 }
+impl AktorJobOutput<()> for Infallible {
+    type Value = ();
+    type Err = Infallible;
+
+    fn into_job(self) -> Result<(), (Infallible, String)> {
+        match self {}
+    }
+}
 impl<T, Form, X: AktorAppError<Form>> AktorJobOutput<Form> for Result<T, X> {
     type Value = T;
-    type Error = X::Error;
+    type Err = X::Err;
 
-    fn into_job(self) -> Result<T, (X::Error, String)> {
-        match self {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.into_report()),
-        }
+    fn into_job(self) -> Result<T, (X::Err, String)> {
+        AktorAppError::er_split(self)
     }
 }

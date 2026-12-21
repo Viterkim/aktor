@@ -1,7 +1,6 @@
 use super::*;
 use crate::AktorFailureInput;
 use crate::AktorProcess;
-#[cfg(any(feature = "tokio", feature = "std_thread"))]
 use crate::OwnerExit;
 use er::*;
 
@@ -19,8 +18,8 @@ struct Watched {
 #[derive(Clone)]
 struct Watch {
     kill: AktorKillSwitch,
-    guarding: bool,
-    reporting: bool,
+    active: bool,
+    reported: bool,
 }
 
 static WATCHDOG: Watchdog = Watchdog {
@@ -37,7 +36,7 @@ fn watched() -> crate::lock::MutexGuard<'static, Watched> {
 }
 
 pub fn poke(kill: &AktorKillSwitch) {
-    match kill.control.process {
+    match kill.control.process() {
         AktorProcess::KeepRunning => return,
         AktorProcess::End => {}
     }
@@ -60,7 +59,7 @@ fn start_watchdog() -> ErResult<(), StartWatchdogErr> {
 }
 
 pub fn watchdog(kill: &AktorKillSwitch) {
-    match kill.control.process {
+    match kill.control.process() {
         AktorProcess::KeepRunning => return,
         AktorProcess::End => {}
     }
@@ -70,8 +69,8 @@ pub fn watchdog(kill: &AktorKillSwitch) {
 
         watched.groups.push(Watch {
             kill: kill.clone(),
-            guarding: true,
-            reporting: true,
+            active: true,
+            reported: false,
         });
         watched.poked = true;
 
@@ -104,9 +103,8 @@ pub fn watchdog(kill: &AktorKillSwitch) {
         (state.snapshot(), state.deadline)
     };
 
-    let printing = print_report(move || report);
     // If the printer can't start, writing to stderr here could block the kill.
-    if let Ok(mut printed) = printing {
+    if let Ok(mut printed) = print_report(move || report) {
         let remaining = deadline.map_or(Duration::ZERO, |at| {
             at.saturating_duration_since(Instant::now())
         });
@@ -128,33 +126,18 @@ fn watch() {
         let mut next: Option<Instant> = None;
 
         for group in &mut groups {
-            for (active, step) in [
-                (
-                    &mut group.guarding,
-                    guard as fn(&AktorKillSwitch) -> Option<Instant>,
-                ),
-                (&mut group.reporting, report),
-            ] {
-                if !*active {
-                    continue;
-                }
-
-                match step(&group.kill) {
-                    Some(at) => next = Some(next.map_or(at, |next| next.min(at))),
-                    None => *active = false,
-                }
+            if let Some(at) = group.check() {
+                next = Some(next.map_or(at, |next| next.min(at)));
             }
         }
 
         watched = self::watched();
         // Only this thread removes watches. New registrations follow the prefix we scanned.
         for (watch, stepped) in watched.groups.iter_mut().zip(&groups) {
-            watch.guarding = stepped.guarding;
-            watch.reporting = stepped.reporting;
+            watch.active = stepped.active;
+            watch.reported = stepped.reported;
         }
-        watched
-            .groups
-            .retain(|watch| watch.guarding || watch.reporting);
+        watched.groups.retain(|watch| watch.active);
         drop(watched);
         drop(groups);
 
@@ -173,58 +156,53 @@ fn watch() {
     }
 }
 
-fn guard(kill: &AktorKillSwitch) -> Option<Instant> {
-    let control = &kill.control;
-    let state = control.lock();
-
-    if settled(&state) {
-        return None;
-    }
-
-    let deadline = state.watchdog_deadline(control.grace);
-
-    if Instant::now() < deadline {
-        return Some(deadline);
-    }
-
-    drop(state);
-    terminate()
-}
-
 #[derive(Er)]
 struct ShutdownDeadlineReached;
 
-fn report(kill: &AktorKillSwitch) -> Option<Instant> {
-    let reserve = crate::report::reserve(kill.control.grace);
-    let mut state = kill.control.lock();
+impl Watch {
+    fn check(&mut self) -> Option<Instant> {
+        let control = &self.kill.control;
+        let mut state = control.lock();
 
-    if settled(&state) {
-        return None;
-    }
-
-    let deadline = state.watchdog_deadline(kill.control.grace);
-    let reporting_at = deadline.checked_sub(reserve / 8).unwrap_or(deadline);
-
-    if Instant::now() < reporting_at {
-        return Some(reporting_at);
-    }
-
-    let report = state.snapshot();
-    let callback_running = state.callback_running || state.aborting;
-
-    drop(state);
-
-    let _ = print_report(move || {
-        let mut error: ErTree<_> = ShutdownDeadlineReached.into();
-        if callback_running {
-            error = error.er_add("Shutdown callback is still running");
+        if state.finished && !state.callback_running && state.only_left() {
+            self.active = false;
+            return None;
         }
-        if report.failed() {
-            error = error.er_add(crate::report::summary(&report, None));
+
+        let deadline = state.watchdog_deadline(control.grace);
+        let now = Instant::now();
+        if now >= deadline {
+            drop(state);
+            terminate();
         }
-        error.er_report()
-    });
-    None
+        if self.reported {
+            return Some(deadline);
+        }
+
+        let reserve = crate::report::reserve(control.grace);
+        let reporting_at = deadline.checked_sub(reserve / 8).unwrap_or(deadline);
+        if now < reporting_at {
+            return Some(reporting_at);
+        }
+
+        let report = state.snapshot();
+        let callback_running = state.callback_running;
+        drop(state);
+
+        let _ = print_report(move || {
+            let mut error: ErTree<_> = ShutdownDeadlineReached.into();
+            if callback_running {
+                error = error.er_add("Shutdown callback is still running");
+            }
+            if report.failed() {
+                error = error.er_add(crate::report::summary(&report));
+            }
+            crate::report::text(error.er_snapshot())
+        });
+
+        self.reported = true;
+        Some(deadline)
+    }
 }
 
 #[derive(Er)]
@@ -251,11 +229,6 @@ fn print_report<T: core::fmt::Display>(
     Ok(printed)
 }
 
-fn settled(state: &State) -> bool {
-    (state.observer == Observer::RolledBack || (state.finished && !state.callback_running))
-        && state.only_left()
-}
-
 pub async fn exit(kill: &AktorKillSwitch) -> ! {
     crate::report::flush_late(crate::report::reserve(kill.control.grace)).await;
 
@@ -272,14 +245,11 @@ pub fn terminate() -> ! {
         use rustix::process::{Signal, getpid, kill_process};
 
         // Even a stuck abort handler cannot catch SIGKILL.
-        if kill_process(getpid(), Signal::KILL).is_err() {
-            std::process::abort();
-        }
+        let _ = kill_process(getpid(), Signal::KILL);
     }
     std::process::abort();
 }
 
-#[cfg(any(feature = "tokio", feature = "std_thread"))]
 impl OwnerOutcome {
     pub fn after_thread_join(&mut self, kill: &AktorKillSwitch) {
         let actor = kill.actor_id();
@@ -298,6 +268,7 @@ impl OwnerOutcome {
                 retirement @ (OwnerExit::Released
                 | OwnerExit::Terminated
                 | OwnerExit::EndNotStarted
+                | OwnerExit::LeftRunningBeforeEnd
                 | OwnerExit::LeftRunning),
             ) => retirement,
         };

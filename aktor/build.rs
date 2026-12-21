@@ -92,9 +92,7 @@ fn main() -> Result<(), env::VarError> {
     }
 
     // Rust can test a specific cfg value, but only Cargo tells us whether any value was set.
-    if env::var_os("CARGO_CFG_AKTOR_SERVE").is_some()
-        && env::var_os("CARGO_FEATURE_WASM_BROWSER_WORKER_SERVER").is_some()
-    {
+    if env::var_os("CARGO_CFG_AKTOR_SERVE").is_some() && feature("WASM_BROWSER_WORKER_SERVER") {
         println!("cargo::rustc-cfg=aktor_serve_selected");
     }
     Ok(())

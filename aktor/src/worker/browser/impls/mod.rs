@@ -3,8 +3,6 @@ pub mod inner;
 mod reply;
 mod request;
 
-pub use request::{WorkerRequestCast, WorkerRequestSend};
-
 use super::*;
 use crate::dispatch::{OwnedState, ReadState, Transport, WriteState};
 
@@ -38,6 +36,11 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             Ok(()) => Ok(()),
             Err(failure) => Err(failure.startup()),
         }
+    }
+
+    pub(crate) fn home(&self) -> (crate::ActorId, Option<String>) {
+        let name = String::from(&*self.inner.name);
+        (self.inner.group.actor_id(), Some(name))
     }
 
     pub(crate) fn control(&self) -> WorkerControl {
@@ -83,7 +86,7 @@ where
                 .inner
                 .runner
                 .then(|| (self.inner.group.clone(), self.inner.name.clone())),
-            dead: Default::default(),
+            dead: crate::turn::DeadCall::new(operation),
             state: PhantomData,
             operation,
             input: Some(input),
@@ -122,9 +125,23 @@ impl WorkerControl {
     }
 
     pub(crate) async fn retirement(&self) -> OwnerExit {
-        let mut retirement = self.inner.retirement.subscribe();
+        struct Waiting<'a>(Option<&'a Inner>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0
+                    && let End::Waiting(Some(message)) = &*inner.end.borrow()
+                {
+                    inner.record_release(Some(&WireFailure::cleanup(message)));
+                }
+            }
+        }
 
-        match retirement.wait_for(Option::is_some).await {
+        let mut waiting = Waiting(Some(&self.inner));
+        let mut retirement = self.inner.retirement.subscribe();
+        let result = retirement.wait_for(Option::is_some).await;
+        waiting.0 = None;
+
+        match result {
             Ok(status) => status.unwrap_or(OwnerExit::StillRunning),
             Err(_) => {
                 self.inner.group.retirement_publisher_lost();
@@ -154,17 +171,6 @@ impl<S: 'static, W: AktorWorkerContract<State = S>> WriteState<S, W::Role> for &
     type Lease = OwnedState<W::State>;
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
 impl<C: AktorWorkerContract> crate::start_context::Application for AktorWorker<C> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.inner.group.clone()

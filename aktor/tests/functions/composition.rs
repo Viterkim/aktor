@@ -68,7 +68,7 @@ async fn remote() -> ErTest {
     transaction(&db, "actor".into(), true).await.er_test()?;
     assert_eq!(queries::name(&db, 1).await.er_test()?, "actor");
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }

@@ -1,9 +1,9 @@
 use super::super::*;
 
-pub fn channel<S, Clock>(
+pub fn channel<S>(
     capacity: usize,
     #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> crate::message::AktorStateResult<Channel<S, Clock>> {
+) -> crate::message::AktorStateResult<Channel<S>> {
     if capacity == 0 {
         return Err(crate::message::AktorStateError::ZeroCapacity);
     }
@@ -15,22 +15,10 @@ pub fn channel<S, Clock>(
     ))
 }
 
-pub(crate) fn closed_channel<S, Clock>(
-    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> Channel<S, Clock> {
-    let (handle, owner) = build(
-        1,
-        #[cfg(aktor_host_producer)]
-        producer,
-    );
-    owner.inner.finish::<()>(Ok(()));
-    (handle, owner)
-}
-
-fn build<S, Clock>(
+fn build<S>(
     capacity: usize,
     #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> Channel<S, Clock> {
+) -> Channel<S> {
     let inner = Rc::new(Inner {
         queue: RefCell::new(Calls::new(capacity)),
         services: Default::default(),

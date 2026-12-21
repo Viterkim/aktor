@@ -1,65 +1,24 @@
 #[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "embassy",
-    feature = "browser_local"
-))]
-use crate::AktorTimeout;
-#[cfg(any(
     feature = "embassy",
     all(feature = "std_thread", not(target_family = "wasm"))
 ))]
 use alloc::boxed::Box;
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "embassy",
-    feature = "browser_local"
-))]
 use core::time::Duration;
-
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "embassy",
-    feature = "browser_local"
-))]
-pub trait AktorClock {
-    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F>;
-}
 
 #[cfg(feature = "tokio")]
 pub struct Tokio;
-#[cfg(feature = "tokio")]
-impl AktorClock for Tokio {
-    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
-        AktorTimeout::queued(future, duration)
-    }
-}
 
 #[cfg(feature = "embassy")]
 pub struct Embassy;
-#[cfg(feature = "embassy")]
-impl AktorClock for Embassy {
-    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
-        AktorTimeout::local(future, duration)
-    }
-}
 
 #[cfg(aktor_browser_local)]
 pub struct Browser;
-#[cfg(aktor_browser_local)]
-impl AktorClock for Browser {
-    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
-        AktorTimeout::browser(future, duration)
-    }
-}
 
 pub trait AktorGroupClock: 'static {
     type Deadline: Copy + PartialOrd;
     const EXECUTION: crate::AktorExecution = crate::AktorExecution::Local;
 
-    fn deadline(duration: core::time::Duration) -> Self::Deadline;
+    fn deadline(duration: Duration) -> Self::Deadline;
     fn wait(deadline: Self::Deadline) -> crate::message::LocalFuture<'static, ()>;
 }
 
@@ -68,7 +27,7 @@ impl AktorGroupClock for Embassy {
     type Deadline = embassy_time::Instant;
     const EXECUTION: crate::AktorExecution = crate::AktorExecution::EmbassyLocal;
 
-    fn deadline(duration: core::time::Duration) -> Self::Deadline {
+    fn deadline(duration: Duration) -> Self::Deadline {
         crate::timeout::embassy_deadline(embassy_time::Instant::now(), duration)
     }
 
@@ -81,7 +40,7 @@ impl AktorGroupClock for Embassy {
 impl AktorGroupClock for Tokio {
     type Deadline = std::time::Instant;
 
-    fn deadline(duration: core::time::Duration) -> Self::Deadline {
+    fn deadline(duration: Duration) -> Self::Deadline {
         crate::group::shutdown_deadline(tokio::time::Instant::now().into_std(), duration)
     }
 
@@ -97,7 +56,7 @@ impl AktorGroupClock for Browser {
     type Deadline = crate::group::Instant;
     const EXECUTION: crate::AktorExecution = crate::AktorExecution::BrowserLocal;
 
-    fn deadline(duration: core::time::Duration) -> Self::Deadline {
+    fn deadline(duration: Duration) -> Self::Deadline {
         crate::group::shutdown_deadline(crate::group::Instant::now(), duration)
     }
 
@@ -108,12 +67,6 @@ impl AktorGroupClock for Browser {
 
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
 pub struct Std;
-#[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
-impl AktorClock for Std {
-    fn timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
-        AktorTimeout::standard(future, duration)
-    }
-}
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
 impl AktorGroupClock for Std {
     type Deadline = std::time::Instant;

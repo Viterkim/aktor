@@ -1,6 +1,5 @@
 use super::driver::{contain, poll_owners};
 use super::*;
-use crate::report::PanicErr;
 #[cfg(test)]
 use er::*;
 
@@ -157,7 +156,7 @@ fn record_drop<Clock: AktorGroupClock>(
     actor: crate::ActorId,
     name: &str,
     kind: crate::AktorExecution,
-    error: ErTree<PanicErr>,
+    error: Vec<String>,
 ) {
     kill.owner_failure(
         actor,

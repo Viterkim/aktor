@@ -11,49 +11,32 @@ use core::cell::RefCell;
 use kind::BrowserThread;
 use tokio::sync::oneshot;
 
-impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Member
+impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After>
+    Launch<AktorGroup>
     for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
-    Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
+    Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + Send + 'static,
     X: AktorAppError<SM> + 'static,
-    X::Error: Send + 'static,
+    X::Err: Send + 'static,
     End: closures::AktorEndCall<S, EM> + Send + 'static,
-    End::Error: 'static,
+    End::Err: 'static,
 {
     type Inputs = Args;
+    type Given = cross_core::AktorCrossCore<S>;
+    type Err = X::Err;
+    type Shape = <Start as InitShape<X::Err>>::Shape;
+    type Ready = group::SharedReady<Self::Given, X::Err>;
 
-    type Dependency = Self::Handles;
-    type Membership = crate::setup::AktorGroupMember;
-    type Group = AktorGroup;
-    type Error = X::Error;
-    type Handles = cross_core::AktorCrossCore<S>;
-    type Opened = ();
-    type Pending = Self::Handles;
-}
+    actor_fields!(BrowserThread);
 
-impl<S: 'static, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, BrowserThread, End, (EM, SM), Before, After>
-where
-    Before: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<BrowserThread as crate::setup::AktorMode>::Each<S>>,
-    Start: LocalStart<Args, Output = Result<S, X>> + Send + 'static,
-    X: AktorAppError<SM> + 'static,
-    X::Error: Send + 'static,
-    End: closures::AktorEndCall<S, EM> + Send + 'static,
-    End::Error: 'static,
-{
-    actor_fields!();
-
-    fn closed(_: GroupCreation, _name: &str, group: &AktorGroup) -> <Self as Member>::Handles {
-        let (handle, owner) = cross_core::closed_channel(group.killswitch().actor_id());
-        drop(owner);
-        handle
-    }
-
-    fn launch(self, mut context: AktorStartContext<AktorGroup>, inputs: Args) -> AktorLaunch<Self> {
-        let setup = pair_start!(self, inputs, context, local_call, EM, SM);
+    fn launch(
+        self,
+        context: AktorStartContext<AktorGroup>,
+        inputs: Args,
+    ) -> AktorLaunch<AktorGroup, Self> {
+        let setup = pair_start!(self, inputs, local_call, EM, SM);
 
         let name = setup.name;
         let BrowserThread(stuck) = setup.kind;
@@ -98,8 +81,8 @@ where
             }
 
             let mut setup_failed = false;
-            let result = owner
-                .run_prepared(
+            let result = owner_kill
+                .polled(owner.run_prepared(
                     || async {
                         let error = match start().await {
                             Ok(state) => {
@@ -133,33 +116,33 @@ where
                         drop(unsent);
                         Err(cross_core::RunErr::new(primary).er_save("startup", message))
                     },
-                    |state| async {
+                    async |state, wait| {
                         let until = owner_kill.local_cleanup_turn().await?;
-                        let result = crate::group::shutdown::end_within(until, stuck, async {
-                            end.run(state).await
-                        })
-                        .await?;
+                        let end = wait.track(async { end.run(state).await });
+                        let result = crate::group::shutdown::end_within(until, stuck, end).await?;
                         Some(match result {
                             Ok(()) => Ok(()),
                             Err(failure) => {
-                                let error = crate::AktorCleanupError
-                                    .er_save("cleanup", failure.report)
-                                    .er_share();
-                                let primary =
-                                    owner_kill.fail(AktorFailureInput::from_tree(er_new!(
-                                        crate::AktorFailureSource::Actor {
-                                            name: label.clone(),
-                                            id: (),
-                                            kind,
-                                            phase: crate::AktorPhase::End,
-                                        },
-                                        error.clone()
-                                    )));
-                                Err(er_new!(cross_core::RunErr::new(primary), error))
+                                let source = |phase| {
+                                    crate::AktorFailureSource::actor((), &label, kind, phase)
+                                };
+                                let primary = owner_kill.fail(AktorFailureInput::from_tree(
+                                    source(crate::AktorPhase::End)
+                                        .er_save("cleanup", failure.report.clone()),
+                                ));
+
+                                if let Err(panic) = failure.dropped {
+                                    owner_kill.fail(AktorFailureInput::from_tree(
+                                        source(crate::AktorPhase::Drop).er_add(panic),
+                                    ));
+                                }
+
+                                Err(cross_core::RunErr::new(primary)
+                                    .er_save("cleanup", failure.report))
                             }
                         })
                     },
-                )
+                ))
                 .await;
 
             if setup_failed || owner_completion.cleanup_failed() || owner_completion.ran_out() {
@@ -177,7 +160,7 @@ where
 }
 
 type ThreadLaunch<S, E> =
-    Result<group::Launched<AktorGroup, cross_core::AktorCrossCore<S>, E>, StartFailure<E>>;
+    Result<group::SharedReady<cross_core::AktorCrossCore<S>, E>, StartFailure<E>>;
 
 fn watch_thread<S: 'static, E: 'static>(
     mut group: AktorGroup,
@@ -190,7 +173,6 @@ fn watch_thread<S: 'static, E: 'static>(
 ) -> ThreadLaunch<S, E> {
     let kind = AktorExecution::BrowserThread;
     let kill = group.killswitch();
-    let id = kill.actor_id();
     let control = handle.control();
     let startup_failure = Rc::new(RefCell::new(None));
     let monitor_startup = startup_failure.clone();
@@ -221,14 +203,15 @@ fn watch_thread<S: 'static, E: 'static>(
         );
     });
 
-    let (thread, monitor) = match threads::launch(&name, (), body) {
-        Ok((thread, monitor)) => (Rc::new(thread), monitor),
+    let monitor = match threads::launch(&name, (), body) {
+        Ok(monitor) => monitor,
         Err(error) => {
             let error = er_new!(AktorStartReason::WorkerHandshake, error);
             return Err(validation_error(&group, &name, kind, error));
         }
     };
 
+    let thread = Rc::new(monitor.owner());
     let seen = record.clone();
     let phase = control.clone();
     let on_error = thread.on_error(move |error, destruction| {
@@ -268,13 +251,13 @@ fn watch_thread<S: 'static, E: 'static>(
                     return Vec::new();
                 }
 
-                let children = parent.children();
-                if !children.is_empty() {
-                    // The worker stays open for its children, but the actor's end is complete.
+                let draining = parent.draining();
+                if !draining.is_empty() {
+                    // The actor's end is complete. Its worker is waiting for other threads.
                     cleanup.succeed();
                 }
 
-                children
+                draining
             })),
         },
         Box::new(move || {
@@ -345,12 +328,11 @@ fn watch_thread<S: 'static, E: 'static>(
         watching.group_stopped();
     });
 
-    let waiting = handle.clone();
-    let ready: crate::message::LocalFuture<'static, _> = Box::pin(async move {
+    Ok(Box::pin(async move {
         let completed = crate::group::shutdown::wait_rollback(&kill);
         let started = tokio::select! {
             biased;
-            ready = waiting.observe_ready() => Some(ready),
+            ready = handle.observe_ready() => Some(ready),
             _ = completed => None,
         };
 
@@ -380,10 +362,8 @@ fn watch_thread<S: 'static, E: 'static>(
             },
         }
 
-        Ok(())
-    });
-
-    Ok((handle, ready, alloc::vec![id]))
+        Ok(handle)
+    }))
 }
 
 async fn retired(

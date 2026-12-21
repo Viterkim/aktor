@@ -2,7 +2,6 @@ use crate::browser::{clock, result_channel};
 use aktor::*;
 use core::{
     arch::wasm32,
-    pin::pin,
     sync::atomic::{
         AtomicU32, AtomicUsize,
         Ordering::{Acquire, Release, SeqCst},
@@ -10,7 +9,6 @@ use core::{
     time::Duration,
 };
 use er::*;
-use futures_util::future::{Either, select};
 use gloo_timers::future::TimeoutFuture;
 use js_sys::Date;
 use std::sync::Arc;
@@ -144,10 +142,20 @@ pub async fn panic_report() -> Result<(), JsValue> {
 }
 
 #[derive(Er)]
-struct AudioErr {
-    msg: &'static str,
+enum AudioErr {
     #[er(default)]
-    detail: Option<String>,
+    Failed {
+        msg: &'static str,
+        #[er(default)]
+        detail: Option<String>,
+    },
+    PageStall {
+        played_ms: f64,
+        elapsed_ms: f64,
+        pause_ms: u32,
+        empty: usize,
+        silent: usize,
+    },
 }
 async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
     let room = AktorBell::new();
@@ -193,7 +201,6 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
         er_bail!("audio or producer ran main again");
     }
 
-    // Listen after Web Audio has copied the samples out of Wasm.
     let meter = heard.clone();
     let (mut volume, mut newest) = aktor_audio_settings::<Vec<f32>>();
     let (mut levels, mut level) = aktor_slot::<f32>();
@@ -270,7 +277,6 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
                     return;
                 }
 
-                // Split a stereo frame across two pushes, as a packet boundary can.
                 if !captured && input[0] != 0.0 {
                     captured =
                         mic.push(&input[..1]).is_empty() && mic.push(&input[1..2]).is_empty();
@@ -317,7 +323,7 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
     )
     .await;
 
-    player.stop();
+    player.close_now();
     let closed = close(context).await;
     let (result, (), (), (), ()) = er_all!(
         "audio and cleanup",
@@ -397,7 +403,7 @@ async fn check(
             let received = JsFuture::from(receive_canvas(&port));
             ready.send(()).er_val(|_| "page stopped")?;
 
-            let Either::Left((canvas, _)) = select(received, pin!(stop.stopped())).await else {
+            let Some(canvas) = stop.until_stopped(received).await else {
                 return Ok(());
             };
             let canvas = canvas.er_val(|error| ("receive canvas", format!("{error:?}")))?;
@@ -449,18 +455,15 @@ async fn check(
 
     // The device requests blocks in batches. A long pause can hide in the total if it catches up.
     if elapsed - played_ms > 50.0 || pause > 50 || empty != 0 || silent != 0 {
-        er_bail!((
-            "audio during page stall",
-            format!(
-                "{played_ms:.1} of {elapsed:.1} ms, {pause} ms pause, {empty} empty, {silent} silent"
-            )
+        er_bail!(AudioErr::page_stall(
+            played_ms, elapsed, pause, empty, silent
         ));
     }
 
     send_canvas(&channel.port1()).er_val(|error| ("send canvas", format!("{error:?}")))?;
     let advanced = drawing.next_for(Duration::from_secs(2)).await;
 
-    painter.stop();
+    painter.close_now();
     painted.await.er_flat().er("painter")?;
     if advanced != AktorWait::Ready(()) {
         er_bail!("expected two animation frames with increasing timestamps");

@@ -14,7 +14,7 @@ type TestPacket = Packet<(), fn(&mut (), ()), (), ()>;
 
 #[tokio::test]
 async fn admit_during_shutdown() -> ErTest {
-    let (inner, _mailbox) = crate::queue::channel(1).unwrap();
+    let (inner, _mailbox) = crate::queue::channel(1)?;
     let handle = crate::listener::Handle::<()>::new(inner);
     let request = call_async(
         &handle,
@@ -28,7 +28,7 @@ async fn admit_during_shutdown() -> ErTest {
     handle.inner.admission.shutdown();
 
     assert!(matches!(
-        core::pin::pin!(request.send())
+        core::pin::pin!(request)
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop())),
         Poll::Pending
@@ -43,7 +43,7 @@ use crate::queue::latest::SERVICE_GATE;
 async fn latest_without_results() -> ErTest {
     use crate::latest::{SendLatest, Session};
 
-    let (inner, mailbox) = crate::queue::channel(1).unwrap();
+    let (inner, mailbox) = crate::queue::channel(1)?;
     let handle = crate::listener::Handle::<usize>::new(inner);
     let (sender, results) = (&handle).session(
         crate::operation::AktorOperation {
@@ -86,7 +86,7 @@ async fn latest_publication() -> ErTest {
     use crate::latest::{SendLatest, Session};
     use std::{sync::mpsc, time::Duration};
 
-    let (inner, mut mailbox) = crate::queue::channel(1).unwrap();
+    let (inner, mut mailbox) = crate::queue::channel(1)?;
     let handle = crate::listener::Handle::<usize>::new(inner);
     let (sender, results) = (&handle).session(
         crate::operation::AktorOperation {
@@ -233,7 +233,7 @@ fn close_after_wake_panics() {
 
     let error =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| packet.close(true))).unwrap_err();
-    let report = crate::panic::panic_tree(&error).er_report();
+    let report = crate::panic::panic_texts(&error).join("\n");
     assert!(
         report.contains("wake failed") && report.contains("input failed"),
         "{report}"

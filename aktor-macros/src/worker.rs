@@ -494,6 +494,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             #[doc(hidden)]
             pub struct #body_type;
 
+            #[inline]
             pub(super) fn #body<#future_lifetime>(
                 #state_name: #state_reference, #unpack: #input_type
             ) -> impl ::core::future::Future<Output = #output> + #future_lifetime {
@@ -520,7 +521,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                     #function_parameter: ::core::ops::AsyncFnMut(#(#input_types),*) -> #output + ::core::marker::Send + 'static,
                 {
                     #aktor::testing::handler(
-                        export(),
+                        #adapter,
                         [
                             ::core::any::Any::type_id(&#body),
                             ::core::any::Any::type_id(&#latest_call),
@@ -553,7 +554,6 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             #latest_items
 
             #[doc(hidden)]
-            #[derive(::core::default::Default)]
             struct #adapter;
             impl #aktor::dispatch::Export<#wire> for #adapter {
                 const REMOTE: ::core::primitive::bool = #remote;
@@ -565,6 +565,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
                 type Role = #role;
 
                 #aktor::__aktor_body! {
+                    #[inline]
                     fn run<#future_lifetime>(
                         self,
                         #state_name: &#future_lifetime mut #state_type,
@@ -576,6 +577,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
             }
 
             #[doc(hidden)]
+            #[inline]
             pub fn export() -> impl #aktor::dispatch::Export<#wire,
                 State = #state_type,
                 Input = #input_type,

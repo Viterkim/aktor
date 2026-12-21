@@ -20,10 +20,23 @@ struct PropertyError {
 }
 
 impl JsData {
+    fn has_message(&self, stack: &str) -> bool {
+        // Chrome starts with the message. In Firefox a match can just be a function name.
+        let header = |text: &str| {
+            text.strip_prefix(&self.message)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
+        };
+
+        self.message.is_empty()
+            || header(stack)
+            || stack
+                .split_once(": ")
+                .is_some_and(|(name, text)| !name.contains('\n') && header(text))
+    }
+
     fn text(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.stack {
-            // Chrome starts its stack with the message, Firefox doesn't.
-            Some(stack) if stack.contains(&self.message) => f.write_str(stack)?,
+            Some(stack) if self.has_message(stack) => f.write_str(stack)?,
             Some(stack) => write!(f, "{}\n{stack}", self.message)?,
             None => {
                 f.write_str(&self.message)?;
@@ -72,7 +85,7 @@ impl From<JsValue> for JsData {
 
         Self {
             message,
-            stack: property("stack").as_string(),
+            stack: property("stack").as_string().filter(|s| !s.is_empty()),
             file: property("filename").as_string(),
             line: property("lineno").as_f64().map(|n| n as u32),
             column: property("colno").as_f64().map(|n| n as u32),

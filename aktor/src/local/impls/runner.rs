@@ -22,6 +22,10 @@ pub struct AktorInbox<'a, S> {
 }
 impl<S> AktorInbox<'_, S> {
     pub async fn next(&mut self) -> Option<AktorCustomCall<'_, S>> {
+        if self.discarded.get() {
+            return None;
+        }
+
         let _waiting = Waiting::new(self.waiting);
         let message = next(&self.inner, &mut self.wake).await?;
 
@@ -149,9 +153,9 @@ pub async fn serve<S>(mut inbox: AktorInbox<'_, S>) {
 
         #[cfg(aktor_browser_local)]
         if inbox.page {
-            // Even an empty mailbox gets refilled from a microtask, so yield via a timer to give the page a turn.
+            // Even an empty mailbox can refill from a microtask before the browser gets a turn.
             let _waiting = Waiting::new(waiting);
-            crate::timeout::browser_sleep(core::time::Duration::ZERO).await;
+            crate::slot::yield_now().await;
             continue;
         }
 
@@ -184,7 +188,6 @@ async fn next<S>(inner: &Inner<S>, wake: &mut Option<Rc<Waker>>) -> Option<Messa
         waiting.0.set(Some(owner.clone()));
         *wake = Some(owner);
 
-        // Waker callbacks can enqueue work or close the actor.
         try_next(inner)
     })
     .await
@@ -301,7 +304,7 @@ impl<S> Owner<S> {
                     Rc::new(OwnerError::SetupPanic),
                     er_new!(
                         OwnerError::<()>::SetupPanic,
-                        crate::panic::panic_tree(&payload)
+                        crate::panic::panic_texts(&payload)
                     )
                     .into(),
                 );
@@ -714,42 +717,46 @@ impl<S> Owner<S> {
 
         let ending = async {
             let changed = self.inner.jobs.closed.listen();
-            let mut ending = core::pin::pin!(async {
-                let end = async { cleanup(state).await };
+            let mut wait = EndWait::default();
+            let bounded = async {
+                let end = wait.track(async { cleanup(state).await });
                 match &group {
                     Some(signal) => signal.end_within(end).await,
                     None => Some(end.await),
                 }
-            });
+            };
+            let mut started = false;
 
-            #[cfg(feature = "std")]
-            let mut turn = Turn::default();
+            let output = {
+                let mut ending = core::pin::pin!(bounded);
+                poll_fn(|cx| {
+                    self.inner.enter(|| {
+                        changed.register(cx);
+                        let cancelled = self.inner.cancelled.get();
+                        if cancelled && !started {
+                            return Poll::Ready(None);
+                        }
 
-            let output = poll_fn(|cx| {
-                self.inner.enter(|| {
-                    changed.register(cx);
-                    if self.inner.cancelled.get() {
-                        return Poll::Ready(Some(None));
-                    }
+                        started = true;
+                        let output = ending.as_mut().poll(cx);
 
-                    #[cfg(feature = "std")]
-                    return poll_turn(cx, ending.as_mut(), &mut turn, || {
-                        !self.inner.jobs.is_open()
-                    });
-                    #[cfg(not(feature = "std"))]
-                    ending.as_mut().poll(cx).map(Some)
+                        if cancelled && output.is_pending() {
+                            Poll::Ready(None)
+                        } else {
+                            output
+                        }
+                    })
                 })
-            })
-            .await;
-
-            let Some(output) = output else {
-                let failed = OwnerError::CleanupFailure { id: None }
-                    .with_report(String::from(crate::report::DEPENDENCY_STOPPED));
-                return Err(failed);
+                .await
             };
 
             let Some(output) = output else {
-                self.inner.jobs.completion.ran_out.set(true);
+                self.inner.jobs.completion.ran_out.set(started);
+                #[cfg(feature = "std")]
+                if let Some(message) = wait.timeout() {
+                    return Err(OwnerError::CleanupFailure { id: None }.with_report(message));
+                }
+
                 let failed = OwnerError::Cancelled.with_report(String::from(
                     "cleanup was interrupted at its shutdown deadline",
                 ));

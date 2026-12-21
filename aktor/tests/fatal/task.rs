@@ -75,40 +75,48 @@ fn runtime() -> ErTest {
             }
         }
 
-        let started = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "cancelled queue".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: AktorStuck::Kill,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: aktor::AktorStart::Ready(async || 0_u32),
-                end: (),
-            }
-            .capacity(2)
-            .hooks(hooks),
+        let started = aktor_main(AktorMainSetup {
+            start: async |app| {
+                app.start(
+                    AktorNew {
+                        name: "cancelled queue".into(),
+                        kind: AktorKind::TokioTask {
+                            stuck: AktorStuck::Kill,
+                            runtime: tokio::runtime::Handle::current(),
+                        },
+                        start: aktor::AktorStart::Ready(async || 0_u32),
+                        end: (),
+                    }
+                    .capacity(2)
+                    .hooks(hooks),
+                    (),
+                )
+                .await
+            },
             on_close: |_| {},
             grace: aktor::AktorGrace {
                 duration: Duration::from_secs(1),
                 process: aktor::AktorProcess::KeepRunning,
             },
-        });
-        let (started, _) = started.await.er_test()?;
+        })
+        .await
+        .er_test()?;
         let handle = started.clone();
         let group = started;
 
-        drop(pending(&handle, entered.clone()).send().await);
+        drop(pending(&handle, entered.clone()).push());
         entered.notified().await;
 
         if matches!(&*case, "queue" | "wake") {
-            queued(&handle, InputDrop).cast().await;
-            queued(&handle, InputDrop).cast().await;
+            for _ in 0..2 {
+                assert!(support::poll(queued(&handle, InputDrop).into_future()).is_pending());
+            }
         }
 
         ErTest::Ok((handle, group))
     })?;
     let complete = group.wait_until_closed();
-    let mut waiting = Box::pin(pending(&handle, Arc::new(Notify::new())).send());
+    let mut waiting = Box::pin(pending(&handle, Arc::new(Notify::new())).into_future());
 
     if case == "wake" {
         let waker = std::task::Waker::from(Arc::new(QueueWake));
@@ -148,29 +156,36 @@ async fn cancellation() -> ErTest {
 
     let cleaned = Arc::new(Mutex::new(None));
     let saved = cleaned.clone();
-    let actors = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "cancelled task".into(),
-            kind: AktorKind::TokioTask {
-                stuck: AktorStuck::Kill,
-                runtime: tokio::runtime::Handle::current(),
-            },
-            start: aktor::AktorStart::Ready(async || 0_u32),
-            end: async move |state: u32| {
-                *saved.lock().unwrap() = Some(state);
-            },
+    let actors = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "cancelled task".into(),
+                    kind: AktorKind::TokioTask {
+                        stuck: AktorStuck::Kill,
+                        runtime: tokio::runtime::Handle::current(),
+                    },
+                    start: aktor::AktorStart::Ready(async || 0_u32),
+                    end: async move |state: u32| {
+                        *saved.lock().unwrap() = Some(state);
+                    },
+                },
+                (),
+            )
+            .await
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_millis(400),
             process: aktor::AktorProcess::KeepRunning,
         },
-    });
-    let (actors, _) = actors.await.er_test()?;
+    })
+    .await
+    .er_test()?;
 
     let entered = Arc::new(Notify::new());
 
-    drop(pending(&actors, entered.clone()).send().await);
+    drop(pending(&actors, entered.clone()).push());
     entered.notified().await;
 
     let report = actors.close_now().await;

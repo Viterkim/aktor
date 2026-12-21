@@ -48,7 +48,7 @@ impl Completion {
     async fn reported(&self) -> Result<(), (SharedOwnerError, String)> {
         match self.observe().await {
             Ok(()) => Ok(()),
-            Err((error, report)) => Err((error, report.er_report())),
+            Err((error, report)) => Err((error, crate::report::text(report.er_snapshot()))),
         }
     }
 }

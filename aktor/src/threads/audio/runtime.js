@@ -19,6 +19,7 @@ globalThis.TextEncoder ??= class {
 
 const processor = `
 const scope = globalThis[Symbol.for('aktor.audio')] = {};
+const players = new Set();
 let control;
 let wasm;
 let retired = false;
@@ -27,13 +28,20 @@ function stopped() {
     throw new Error('audio worklet already stopped');
 }
 
-function retire() {
+function retire(outcome) {
     retired = true;
-    if (!wasm) return;
+    control.onmessage = null;
+    for (const player of players) player.detach();
 
-    for (const name of Object.keys(wasm)) {
-        if (typeof wasm[name] === 'function') wasm[name] = stopped;
+    if (wasm) {
+        for (const name of Object.keys(wasm)) {
+            if (typeof wasm[name] === 'function') wasm[name] = stopped;
+        }
     }
+
+    control.postMessage(outcome);
+    control.close();
+    control = null;
 }
 
 function failure(error) {
@@ -46,8 +54,7 @@ function failure(error) {
 }
 
 function trap(error, first) {
-    retire();
-    control.postMessage({ type: 'trapped', error: failure(error), first });
+    retire({ type: 'trapped', error: failure(error), first });
 }
 
 function boot({ module, memory, gate }) {
@@ -94,9 +101,7 @@ function supervise(options, port) {
             if (data === 'boot') boot(options);
             if (data === 'close') {
                 bindings.__aktor_audio_close();
-                retire();
-                control.postMessage({ type: 'retired' });
-                control.close();
+                retire({ type: 'retired' });
             }
         } catch (error) {
             trap(error);
@@ -111,7 +116,12 @@ class AktorProcessor extends AudioWorkletProcessor {
             supervise(options, this.port);
             return;
         }
+        if (retired) {
+            this.port.close();
+            return;
+        }
 
+        players.add(this);
         this.id = options.id;
         this.inputs = options.inputs;
         this.outputs = options.outputs;
@@ -122,7 +132,7 @@ class AktorProcessor extends AudioWorkletProcessor {
             if (data === 'start' && !this.samples) this.start();
             if (data === 'stop') this.finish();
         };
-        if (!retired) this.start();
+        this.start();
     }
 
     start() {
@@ -176,7 +186,6 @@ class AktorProcessor extends AudioWorkletProcessor {
     }
 
     finish(error) {
-        this.ended = true;
         try {
             bindings.__aktor_audio_stop(this.id);
         } catch (cleanup) {
@@ -185,7 +194,16 @@ class AktorProcessor extends AudioWorkletProcessor {
         }
 
         this.port.postMessage({ type: 'ended', error });
+        this.detach();
+    }
+
+    detach() {
+        // Firefox can still call process() while an upstream node is playing.
+        this.ended = true;
+        this.samples = null;
+        this.port.onmessage = null;
         this.port.close();
+        players.delete(this);
     }
 }
 
@@ -220,13 +238,15 @@ function moduleError(program, error) {
     };
 }
 
-const contexts = new WeakMap();
+// Two copies of the bindings on a page still share one processor registry per context.
+const engineKey = Symbol.for('aktor.audio.engine');
 
 export async function registerAudio(context, program, module, memory, leader, stackAddress) {
     const url = await program;
 
-    if (!globalThis.isSecureContext || typeof SharedArrayBuffer === 'undefined'
-        || !(memory.buffer instanceof SharedArrayBuffer)) {
+    // WebKitGTK can share memory without having a SharedArrayBuffer global.
+    const allowed = globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== 'undefined';
+    if (!globalThis.isSecureContext || !allowed || memory.buffer.constructor.name !== 'SharedArrayBuffer') {
         throw new Error('Audio worklets require HTTPS or localhost, a shared-memory Wasm build and cross-origin isolation');
     }
     if (!context.audioWorklet) throw new Error('This browser does not support AudioWorklet');
@@ -235,11 +255,11 @@ export async function registerAudio(context, program, module, memory, leader, st
         throw new Error('Missing wasm-bindgen thread exports for audio worklet cleanup');
     }
 
-    let engine = contexts.get(context);
+    let engine = context[engineKey];
     if (!engine) {
         const gate = new Int32Array(memory.buffer, stackAddress, 1);
         engine = new Engine(context, url, module, memory, leader, gate);
-        contexts.set(context, engine);
+        context[engineKey] = engine;
     }
 
     if (engine.memory !== memory || engine.program !== url) {
@@ -259,12 +279,21 @@ class Engine {
 
         // statechange is too late. Chromium can tear down the worklet in close() itself.
         const close = context.close;
-        context.close = () => this.closing ??= this.shutdown().finally(() => close.call(context));
+        const release = () => {
+            delete context[engineKey];
+            this.owner = null;
+            this.memory = null;
+
+            const closing = this.closing;
+            if (context.close === shutdown) context.close = closing ? () => closing : close;
+        };
+        const shutdown = () => this.closing ??= this.shutdown()
+            .finally(() => close.call(context))
+            .finally(release);
+        context.close = shutdown;
+
         this.ready = this.boot(module, memory, leader, gate).catch(error => {
-            if (!this.owner) {
-                context.close = close;
-                contexts.delete(context);
-            }
+            if (!this.owner && !this.closing) release();
             throw error;
         });
     }
@@ -310,6 +339,8 @@ class Engine {
         return new Promise((resolve, reject) => {
             const finish = (error, first) => {
                 this.failure = error;
+                owner.onprocessorerror = null;
+                owner.port.onmessage = null;
                 owner.port.close();
                 for (const node of this.nodes) node.finish(error, first);
                 if (error) reject(error);
@@ -376,11 +407,15 @@ export class AudioControl {
 
         let complete;
         this.done = new Promise(resolve => { complete = resolve; });
+        this.closed = new Promise(resolve => { this.observed = resolve; });
         this.ready = new Promise((resolve, reject) => {
             let started = false;
             this.finish = (error, first) => {
-                if (!engine.nodes.delete(this)) return;
+                engine.nodes.delete(this);
                 this.stopping = true;
+                node.removeEventListener('processorerror', onError);
+                node.port.removeEventListener('message', onMessage);
+                this.finish = null;
 
                 const errors = [];
                 if (first?.id === id) errors.push(first.error);
@@ -394,20 +429,23 @@ export class AudioControl {
                         errors.push(failure);
                     }
                 }
+                this.release = null;
 
                 if (!started) reject(errors);
                 complete(errors.length ? errors : undefined);
             };
 
-            node.addEventListener('processorerror', event => this.finish(processorError(event)));
-            node.port.addEventListener('message', ({ data }) => {
+            const onError = event => this.finish(processorError(event));
+            const onMessage = ({ data }) => {
                 if (data?.type === 'ready') {
                     started = true;
                     resolve();
                 }
                 if (data?.type === 'busy' && !this.stopping) node.port.postMessage('start');
                 if (data?.type === 'ended') this.finish(data.error);
-            });
+            };
+            node.addEventListener('processorerror', onError);
+            node.port.addEventListener('message', onMessage);
             node.port.start();
         });
     }

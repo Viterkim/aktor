@@ -11,7 +11,7 @@ use crate::{
 };
 use core::task::Waker;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,7 +32,7 @@ struct Entries<M> {
     receiving: bool,
     places: usize,
     granted: u128,
-    callers: BTreeMap<u128, Option<Waker>>,
+    callers: VecDeque<(u128, Option<Waker>)>,
     messages: VecDeque<(M, Slot)>,
     services: usize,
     watch: PushWatch,

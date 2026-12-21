@@ -117,7 +117,7 @@ async function checkPreflight() {
         );
     });
 
-    assert.deepEqual(events, [[], [], ['setup', 'end']]);
+    assert.deepEqual(events, [[], ['setup', 'end']]);
 }
 
 async function checkStartup() {
@@ -299,11 +299,8 @@ export async function beforeReload(token) {
 
     const [, missing] = registration.missing.Err;
     const [, signature] = registration.signature.Err;
-    const buildMismatch = /WorkerCause::Build \{ expected: "([0-9a-f]{16})", actual: "([0-9a-f]{16})" \}/;
     for (const report of [missing, signature]) {
-        assert.match(report, buildMismatch);
-        const [, expected, actual] = report.match(buildMismatch);
-        assert.ok(expected !== actual);
+        assert.match(report, /WorkerCause::Build \{ different: "signature" \}/);
     }
     assert.equal(registration.role, 17);
     assert.deepEqual(await call(() => window.setup), { Ok: null });
@@ -388,14 +385,14 @@ export async function beforeReload(token) {
             assert.equal(result.report.split('RespondErr').length - 1, Number(mode === 10));
         }
         if (mode === 6) {
-            assert.match(result.report, buildMismatch);
+            assert.match(result.report, /Build \{ different: "Config, Ready or StartError" \}/);
         }
         if (mode === 7) {
             assert.equal(result.report.includes('cleanup data refused'), false);
         }
         if (mode === 5 || mode === 8) {
             assert.match(result.report, /worker \[saved\]\n +WorkerError \{ cause: WorkerCause::Codec \}( @ [^\n]+)?\n/);
-            assert.match(result.report, /caller: Some\("worker\/src\/group\/page\.rs:\d+:\d+"\)/);
+            assert.match(result.report, /AktorPhase::Call.* @ worker\/src\/group\/page\.rs:\d+:\d+/);
         }
         if (mode === 5) {
             assert.match(result.report, /ReadInputErr @ worker\/src\/group\.rs:\d+:\d+/);
@@ -621,7 +618,7 @@ export async function afterReload() {
     secondTab.close();
 
     const shutdown = await call(async () => {
-        await client.hold_until_close();
+        client.hold_until_close();
 
         while (!client.executing()) {
             await new Promise(resolve => setTimeout(resolve, 1));
@@ -660,23 +657,12 @@ export async function afterReload() {
         await stopClient();
 
         window.client = await Client.open(new URL('./worker.js', location.href).href);
-        const timeout = await holdSqlite(() => client.timed_hold(100));
-        const timed = JSON.parse(await timeout.reply);
-        const retained = JSON.parse(client.outstanding());
-        timeout.release();
-
-        await stopClient();
-
-        window.client = await Client.open(new URL('./worker.js', location.href).href);
-
-        return { admitted, count, timed, retained };
+        return { admitted, count };
     });
 
     assert.equal(bytes.admitted, 1);
     assert.equal(bytes.count[0], 2);
     assert.ok(bytes.count[1] <= 1024);
-    assert.deepEqual(bytes.timed, { Err: 100 });
-    assert.equal(bytes.retained[0], 1);
 
     const dropped = await call(async () => {
         const owner = client.clone_client();
@@ -716,9 +702,6 @@ export async function afterReload() {
         }
     });
 
-    assert.match(mismatch.Err[1], /Version \{ expected: 0, actual: 1/);
-    console.log(
-        'Chromium' +
-            ': admission, latest, exclusive startup, graceful cleanup, group failure and explicit timeout passed.'
-    );
+    assert.match(mismatch.Err[1], /Version \{ expected: 1, actual: 0/);
+    console.log('Chromium passed admission, latest, exclusive startup, graceful cleanup and group failure.');
 }

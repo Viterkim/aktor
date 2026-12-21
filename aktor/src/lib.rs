@@ -10,10 +10,7 @@ mod impls;
 #[cfg(all(
     target_family = "wasm",
     target_os = "unknown",
-    any(
-        feature = "wasm_browser_workers",
-        all(feature = "wasm_threads", target_feature = "atomics")
-    )
+    any(feature = "wasm_browser_workers", aktor_browser_threads)
 ))]
 mod js;
 mod lock;
@@ -29,24 +26,12 @@ pub mod prelude {
     pub use crate::*;
 }
 
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "embassy",
-    feature = "wasm_browser_workers",
-    feature = "browser_local"
-))]
+#[cfg(any(aktor_browser, feature = "embassy", all(test, feature = "tokio")))]
 pub mod timeout;
-#[cfg(any(
-    feature = "tokio",
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "embassy",
-    feature = "wasm_browser_workers",
-    feature = "browser_local"
-))]
-pub use timeout::{AktorTimeout, AktorTimeoutError};
 #[cfg(aktor_browser)]
-pub use timeout::{aktor_browser_frames, aktor_browser_sleep};
+pub use timeout::{
+    AktorThreadState, aktor_browser_frames, aktor_browser_sleep, aktor_browser_yield,
+};
 
 #[cfg(aktor_shared_group)]
 pub mod group;
@@ -55,58 +40,36 @@ pub use group::AktorGroup;
 #[cfg(aktor_shared_group)]
 pub(crate) use group::AktorKillSwitch;
 
-#[path = "call/request.rs"]
-mod request;
 #[cfg(all(feature = "std", any(aktor_main_turn, feature = "local")))]
 #[path = "call/turn.rs"]
 mod turn;
 
 pub mod call;
 pub use call::AktorCall;
-#[cfg(any(
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
+#[cfg(aktor_cross_core)]
 pub mod cross_core;
-#[cfg(any(
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
+#[cfg(aktor_cross_core)]
 pub use cross_core::{
     AktorCrossCore, AktorCrossCoreLatestResults, AktorCrossCoreLatestSender, AktorCrossCoreReply,
     AktorCrossCoreRequest,
 };
-pub mod data;
+#[doc(hidden)]
+#[cfg(feature = "transport")]
+pub mod frame;
+pub use pakke::{self, Pak};
 #[cfg(feature = "embassy")]
 pub mod embassy;
 #[cfg(feature = "embassy")]
 pub use embassy::{AktorEmbassy, AktorEmbassyReply, AktorEmbassyRequest};
 #[cfg(aktor_dedicated)]
 pub mod executor;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
+#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
 pub mod threads;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
+#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
 pub use threads::{
-    AktorBrowserThread, AktorBrowserThreadError, AktorHandOver, AktorThreadBody, AktorThreadError,
-    AktorThreadOwner, AktorThreadStop, aktor_browser_thread,
+    AktorBrowserThread, AktorBrowserThreadError, AktorHandOver, AktorThreadBody, AktorThreadClosed,
+    AktorThreadError, AktorThreadOwner, AktorThreadStop, aktor_browser_thread,
+    aktor_browser_thread_tied,
     audio::{
         AktorAudioWorkletError, AktorAudioWorkletOwner, AktorBrowserAudioWorklet,
         aktor_browser_audio_worklet,
@@ -119,12 +82,15 @@ pub mod slot;
 pub use samples::{AktorSampleRead, AktorSampleReader, AktorSampleWriter, aktor_samples};
 #[cfg(aktor_browser)]
 pub use setup::runner::AktorLatestResults;
+#[cfg(aktor_dedicated)]
+pub use setup::runner::AktorRunnerOf;
 #[cfg(aktor_shared_group)]
 pub use setup::runner::{
-    AktorApp, AktorRunner, AktorRunnerActors, AktorRunnerAnswer, AktorRunnerEnded,
-    AktorRunnerError, AktorRunnerHandle, AktorRunnerOwner, AktorRunnerRequest, AktorRunnerResult,
-    AktorRunnerSending, AktorRunnerSetup, AktorRunnerStarting, aktor_run,
+    AktorApp, AktorRunner, AktorRunnerAnswer, AktorRunnerEnded, AktorRunnerError,
+    AktorRunnerHandle, AktorRunnerRequest,
 };
+#[cfg(any(aktor_dedicated, aktor_browser_local))]
+pub use setup::runner::{AktorRunnerResult, AktorWorkHandle};
 #[cfg(any(aktor_dedicated, aktor_browser_local))]
 pub use setup::{AktorWorkNew, AktorWorkWithEnd};
 pub use slot::{
@@ -134,10 +100,7 @@ pub use slot::{
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod owner_tasks;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 pub use owner_tasks::aktor_spawn_local;
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 pub use owner_tasks::{AktorOwnerTask, aktor_spawn};
@@ -170,20 +133,11 @@ pub use delivery::AktorDeliveryError;
 pub use message::{AktorLatestResults, AktorLatestSender, AktorReply, AktorRequest};
 pub mod operation;
 pub use operation::AktorOperation;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 mod owner;
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod queue;
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    feature = "bevy"
-))]
+#[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod serve;
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub mod setup;
@@ -193,10 +147,15 @@ mod start_context;
 pub mod task;
 #[cfg(feature = "testing")]
 pub mod testing;
-#[cfg(aktor_shared_group)]
-pub use setup::AktorDefinition;
 #[cfg(any(aktor_shared_group, feature = "local"))]
-pub use setup::{AktorActors, AktorClosed, AktorRole, AktorStarting, aktor_start};
+pub use setup::{AktorClosed, AktorMainGiven, AktorMainStarting, AktorRole, aktor_main};
+#[cfg(aktor_shared_group)]
+pub use setup::{
+    AktorDefinition, AktorMainSetup, AktorRunnerGiven, AktorRunnerSetup, AktorRunnerStarting,
+    AktorTryDefinition, aktor_runner,
+};
+#[cfg(feature = "local")]
+pub use setup::{AktorLocalDefinition, AktorLocalMainSetup, AktorLocalTryDefinition};
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
 pub use task::{AktorTask, AktorTaskReply, AktorTaskRequest, AktorTaskState};
 mod waker;
@@ -252,14 +211,8 @@ macro_rules! __aktor_body {
 
 #[cfg(feature = "macros")]
 #[doc(inline)]
-pub use aktor_macros::AktorData;
-#[cfg(feature = "macros")]
-#[doc(inline)]
 pub use aktor_macros::aktor;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 #[doc(inline)]
 pub use owner::Aktor;
 
@@ -268,7 +221,7 @@ pub use owner::Aktor;
     target_family = "wasm",
     target_os = "unknown"
 ))]
-pub use setup::{AktorGroupMember, AktorWorkerNew};
+pub use setup::{AktorWorkerNew, AktorWorkerOpened};
 #[cfg(all(
     feature = "wasm_browser_worker_server",
     target_family = "wasm",

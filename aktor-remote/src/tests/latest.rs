@@ -1,6 +1,6 @@
 use super::*;
-use aktor::data::{DataError, Reader, Writer};
 use er::*;
+use pakke::{PakError, Reader, Writer};
 use tokio::time::{sleep, timeout};
 
 struct Counted {
@@ -8,14 +8,14 @@ struct Counted {
     count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl AktorData for Counted {
-    fn encode_data(&self, writer: &mut Writer) -> Result<(), DataError> {
+impl Pak for Counted {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
         self.count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         writer.write(&self.value)
     }
 
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         Ok(Self {
             value: reader.read()?,
             count: Arc::default(),
@@ -408,7 +408,7 @@ async fn generation(address: Address) -> ErResult<(), GenerationErr> {
     .await
     .er(())?
     .er(())?;
-    assert!(history(&actor).await.contains(&2));
+    assert_eq!(history(&actor).await, [1, 2, 3]);
 
     drop(old);
     connection::finish(replacement, Duration::from_secs(1));
@@ -585,27 +585,36 @@ async fn obsolete() -> ErTest {
         let (client, backend) = proxy_pair(&listener, &target_socket).await.er(())?;
         let (mut incoming, mut replies) = client.into_split();
         let (mut answers, mut requests) = backend.into_split();
-        let reading = async {
+        let reading = async move {
             tokio::io::copy(&mut incoming, &mut requests)
                 .await
                 .er::<ForwardErr>(())?;
             ErOk::<_, ForwardErr>(())
         };
-        let mut writing = async || -> ErResult<(), ForwardErr> {
-            let mut first = true;
+        let writing = async move {
             loop {
-                let answer = wire::read(&mut answers, wire::MAX_FRAME).await.er(())?;
-                if first && matches!(answer, wire::Message::LatestAnswer { .. }) {
-                    first = false;
+                let answer = wire::read(&mut answers, wire::MAX_FRAME)
+                    .await
+                    .er::<ForwardErr>(())?;
+                let held = matches!(answer, wire::Message::LatestAnswer { .. });
+                if held {
                     captured.notify_one();
                     resumed.notified().await;
                 }
                 wire::write(&mut replies, answer, wire::MAX_FRAME)
                     .await
                     .er::<ForwardErr>(())?;
+                if held {
+                    break;
+                }
             }
+
+            tokio::io::copy(&mut answers, &mut replies)
+                .await
+                .er::<ForwardErr>(())?;
+            ErOk::<_, ForwardErr>(())
         };
-        tokio::try_join!(reading, writing())?;
+        tokio::try_join!(reading, writing)?;
         ErOk::<_, ForwardErr>(())
     });
     let client = Client::<State>::new(Address::from(&proxy), client_options()).er_test()?;
@@ -841,10 +850,12 @@ async fn rejected() -> ErTest {
         .await
         .er_test()?;
     let next = Client::<State>::new(Address::from(&socket), client_options()).er_test()?;
-    let reply = timeout(Duration::from_secs(2), read(&next).send())
-        .await
-        .er_test()?
-        .er_test()?;
+    let mut reply = read(&next).into_future();
+    tokio::select! {
+        result = timeout(Duration::from_secs(2), server.pending.notified()) => result.er_test()?,
+        result = &mut reply => panic!("actor still blocked: {result:?}"),
+    }
+
     release.notify_one();
     running.await.er_test()?;
     assert_eq!(reply.await.er_test()?.0, 1);
@@ -852,6 +863,51 @@ async fn rejected() -> ErTest {
     drop((updates, results));
     let (error, _) = er_assert_err!(server.shutdown().await);
     assert_eq!(error.0, vec![ServerFailure::session(Cause::Closed); 2]);
+    actors.close_now().await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_client_keeps_its_place() -> ErTest {
+    use wire::Message;
+
+    let (actors, actor) = actor().await?;
+    let server = Server::listen(
+        Address::Tcp("127.0.0.1:0".parse().er_test()?),
+        &actor,
+        Limits {
+            max_connections: core::num::NonZeroUsize::MIN,
+            ..limits()
+        },
+    )
+    .await
+    .er_test()?;
+    let client = Client::<State>::new(server.address.clone(), client_options()).er_test()?;
+    let mut garbage = client.inner.open().await?.stream;
+
+    let start = Message::Latest {
+        operation: target::NAME.into(),
+        session: None,
+        generation: 1,
+    };
+    wire::write(&mut garbage, start, wire::MAX_FRAME).await?;
+    let Message::LatestReady { session } = wire::read(&mut garbage, wire::MAX_FRAME).await? else {
+        panic!("missing latest acknowledgement")
+    };
+
+    let update = Message::Update {
+        session,
+        revision: 1,
+        input: Vec::new().into(),
+    };
+    wire::write(&mut garbage, update, wire::MAX_FRAME).await?;
+    while wire::read(&mut garbage, wire::MAX_FRAME).await.is_ok() {}
+
+    er_assert_err!(read(&client).await);
+
+    drop(garbage);
+    er_assert_err!(server.shutdown().await);
     actors.close_now().await;
 
     Ok(())

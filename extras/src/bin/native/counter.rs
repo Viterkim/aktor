@@ -23,11 +23,6 @@ pub async fn step(counter: &mut Counter, amount: u64) -> u64 {
     counter.add(amount)
 }
 
-#[aktor]
-pub async fn increment(counter: &mut Counter) {
-    counter.0 += 1;
-}
-
 pub struct Add(pub u64);
 impl Message<Add> for Counter {
     type Reply = u64;

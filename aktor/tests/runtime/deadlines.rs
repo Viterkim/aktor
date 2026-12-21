@@ -12,14 +12,17 @@ async fn deadlines() -> ErTest {
         state.push("accepted");
         state.len()
     })
-    .send()
-    .await;
+    .push();
 
     assert!(timeout(Duration::from_millis(1), &mut reply).await.is_err());
+
+    let mut queued = call(&actor, async |_| ());
+    assert!(poll(&mut queued).is_pending());
+
     assert!(
         timeout(
             Duration::from_millis(1),
-            call(&actor, async |s| s.push("unsent")).send()
+            call(&actor, async |s| s.push("unsent"))
         )
         .await
         .is_err()
@@ -29,32 +32,7 @@ async fn deadlines() -> ErTest {
     assert_eq!(call(&actor, async |s| s.clone()).await, vec!["accepted"]);
     assert_eq!(reply.await, 1);
 
-    assert!(!app.close_now().await.failed());
-
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn shutdown_deadline() -> ErTest {
-    let (actor, group) = thread_actor((), 1).await;
-    let (release, released) = tokio::sync::oneshot::channel();
-    let mut reply = call(&actor, async move |_| released.await.unwrap())
-        .send()
-        .await;
-
-    let started = tokio::time::Instant::now();
-    let mut waiting = Box::pin(reply.timeout(Duration::from_secs(1)));
-    assert!(poll(waiting.as_mut()).is_pending());
-
-    tokio::time::advance(Duration::from_millis(500)).await;
-    group.close_now();
-    er_assert_err!(timeout(Duration::from_secs(1), waiting).await.er_test()?);
-
-    assert_eq!(started.elapsed(), Duration::from_secs(1));
-
-    release.send(()).er_test()?;
-    reply.await;
-    assert!(!group.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }

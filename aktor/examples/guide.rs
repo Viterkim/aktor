@@ -28,29 +28,23 @@ async fn counters(counter: &Aktor<Counter>) {
     let n = add(counter, 2).await;
     assert_eq!(n, 2);
 
-    let reply = add(counter, 3).send().await;
-
-    // do something else
-
-    let n: u32 = reply.await;
-    assert_eq!(n, 5);
-
-    clear(counter).cast().await;
-
-    let reply = add(counter, 3).send().await;
-    let n: u32 = reply.await;
-    assert_eq!(n, 3);
-
-    let mut reply = add(counter, 3).send().await;
-    let n = match reply.timeout(Duration::from_millis(20)).await {
-        Ok(n) => n,
-        Err(_) => reply.await,
-    };
-    assert_eq!(n, 6);
+    let reply = add(counter, 3).push();
 
     let mut local = Counter(0);
     let n: u32 = add(&mut local, 2).await;
     assert_eq!(n, 2);
+
+    let n: u32 = reply.await;
+    assert_eq!(n, 5);
+
+    clear(counter).await;
+
+    let mut reply = add(counter, 3).push();
+    let n = match tokio::time::timeout(Duration::from_millis(20), &mut reply).await {
+        Ok(n) => n,
+        Err(_) => reply.await,
+    };
+    assert_eq!(n, 3);
 }
 
 async fn roles(main: &Aktor<Counter, Main>) {
@@ -79,32 +73,54 @@ pub async fn sqlite_version(database: &Connection) -> rusqlite::Result<String> {
     database.query_row("SELECT sqlite_version()", [], |row| row.get(0))
 }
 
+#[derive(Clone)]
+struct App {
+    counter: Aktor<Counter>,
+    main_counter: Aktor<Counter, Main>,
+    sqlite: Aktor<Connection>,
+}
+
+#[derive(Er)]
+struct BootErr(&'static str);
+async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
+    let counter = AktorNew {
+        name: "counter".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async || Counter(0)),
+        end: (),
+    };
+    let counter = app.start(counter, ()).await;
+
+    let main_counter = AktorRole {
+        role: Main,
+        actor: AktorNew {
+            name: "main counter".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || Counter(6)),
+            end: (),
+        },
+    };
+    let main_counter = app.start(main_counter, ()).await;
+
+    let sqlite = AktorNew {
+        name: "sqlite".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Try(async || open()),
+        end: close,
+    };
+    let sqlite = app.start(sqlite, ()).await.er("sqlite")?;
+
+    Ok(App {
+        counter,
+        main_counter,
+        sqlite,
+    })
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let (app, _) = aktor_start(AktorSetup {
-        actors: (
-            AktorNew {
-                name: "counter".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async || Counter(0)),
-                end: (),
-            },
-            aktor::AktorRole {
-                role: Main,
-                actor: AktorNew {
-                    name: "main counter".into(),
-                    kind: AktorKind::TokioThread(AktorStuck::Kill),
-                    start: AktorStart::Ready(async || Counter(6)),
-                    end: (),
-                },
-            },
-            AktorNew {
-                name: "sqlite".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Try(async || open()),
-                end: close,
-            },
-        ),
+    let app = aktor_main(AktorMainSetup {
+        start: boot,
         on_close: |report| eprintln!("{report}"),
         grace: AktorGrace {
             duration: Duration::from_secs(5),
@@ -119,10 +135,10 @@ async fn main() -> ErMain {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    counters(&app.0).await;
-    roles(&app.1).await;
+    counters(&app.counter).await;
+    roles(&app.main_counter).await;
 
-    let result = sqlite_version(&app.2)
+    let result = sqlite_version(&app.sqlite)
         .await
         .map(|version| println!("sqlite {version}"));
 

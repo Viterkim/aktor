@@ -5,7 +5,7 @@ macro_rules! dispatch {
     ($name:ident, $call:ident, $lease:ident, $($mutable:tt)?) => {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(
-            note = "Check the actor's state type and role. An actor on another thread needs Send + 'static arguments and results. A remote client only takes #[aktor(remote)] functions. Derive AktorData for the arguments and result of a worker call."
+            note = "Check the actor's state type and role. An actor on another thread needs Send + 'static arguments and results. A remote client only takes #[aktor(remote)] functions. Derive Pak for the arguments and result of a worker call."
         )]
         pub trait $name<Mode, S: 'static, I, O: 'static, Role = (), Codec = DataCodec> {
             type Lease: $lease<Target = S>;

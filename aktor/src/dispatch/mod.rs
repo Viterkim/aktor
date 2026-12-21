@@ -32,7 +32,7 @@ pub struct DataCodec;
 pub struct RemoteCodec<C>(core::marker::PhantomData<fn() -> C>);
 
 #[diagnostic::on_unimplemented(
-    note = "Check the actor's state type and role. Derive AktorData for the arguments and result of a worker call."
+    note = "Check the actor's state type and role. Derive Pak for the arguments and result of a worker call."
 )]
 pub trait Transport<S, I, O, Role = (), Codec = DataCodec, Mode = Remote> {
     type Request: core::future::IntoFuture;

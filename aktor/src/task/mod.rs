@@ -15,7 +15,7 @@ pub(crate) use launch::ready;
 pub(crate) use launch::start_sync;
 #[cfg(feature = "bevy")]
 pub(crate) use launch::start_sync_on;
-pub use request::{AktorTaskCast, AktorTaskReply, AktorTaskRequest, AktorTaskSend};
+pub use request::{AktorTaskReply, AktorTaskRequest};
 
 use crate::{
     AktorKillSwitch,

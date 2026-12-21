@@ -17,9 +17,9 @@ pub struct LatestErr {
     pub outcome: AktorDeliveryOutcome,
     pub cause: Cause,
     pub msg: &'static str,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     pub rejection: Option<crate::Rejection>,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     pub failure_id: Option<aktor::FailureId>,
 }
 
@@ -27,7 +27,7 @@ pub struct LatestErr {
 pub struct SessionErr {
     pub cause: Cause,
     pub msg: &'static str,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     pub rejected: Option<Rejected>,
 }
 
@@ -35,7 +35,6 @@ pub struct SessionErr {
 pub struct Rejected {
     outcome: AktorDeliveryOutcome,
     id: Option<aktor::FailureId>,
-    owner_report: bool,
     reason: crate::Rejection,
 }
 
@@ -63,7 +62,7 @@ async fn run<I: Send, O: Send>(
             Ok(Some(active)) => Ok(active),
             Ok(None) => budget(shared, inner.open())
                 .await
-                .er_with(|error| (error.cause(), operation.name))
+                .er_with(|error| (error.cause(), "open latest connection"))
                 .and_then(|opened| {
                     opened.er_with(|error| {
                         (
@@ -72,7 +71,6 @@ async fn run<I: Send, O: Send>(
                             error.rejection.map(|reason| Rejected {
                                 outcome: AktorDeliveryOutcome::NotAdmitted,
                                 id: None,
-                                owner_report: false,
                                 reason,
                             }),
                         )
@@ -100,7 +98,7 @@ async fn run<I: Send, O: Send>(
                 let opening = negotiate(&mut active, inner, operation, &mut session, generation);
                 let opened = budget(shared, opening)
                     .await
-                    .er_with(|error| (error.cause(), operation.name))
+                    .er_with(|error| (error.cause(), "negotiate latest session"))
                     .and_then(|result| {
                         result.er_with(|error| {
                             (error.cause, "negotiate latest session", error.rejected)
@@ -177,7 +175,7 @@ async fn run<I: Send, O: Send>(
 struct NegotiateErr {
     cause: Cause,
     step: &'static str,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     rejected: Option<Rejected>,
 }
 async fn negotiate(
@@ -224,7 +222,6 @@ async fn negotiate(
                         Rejected {
                             outcome: rejected.outcome,
                             id: rejected.failure_id,
-                            owner_report: rejected.owner_report.is_some(),
                             reason: rejected.reason
                         }
                     ),
@@ -279,16 +276,25 @@ async fn budget<I, O, T>(
     future: impl Future<Output = T>,
 ) -> ErResult<T, BudgetErr> {
     tokio::pin!(future);
+    let Update {
+        mut revision,
+        mut deadline,
+        ..
+    } = shared.pending().er(BudgetErr::closed)?;
+    shared.attempt(revision);
 
     loop {
-        let update = shared.pending().er(BudgetErr::closed)?;
-
-        shared.attempt(update.revision);
-
         tokio::select! {
             output = &mut future => return Ok(output),
             _ = shared.changed.notified() => {},
-            _ = sleep_until(update.deadline) => er_bail!(BudgetErr::expired(update.revision)),
+            _ = sleep_until(deadline) => er_bail!(BudgetErr::expired(revision)),
+        }
+
+        let update = shared.pending().er(BudgetErr::closed)?;
+        if update.deadline < deadline {
+            deadline = update.deadline;
+            revision = update.revision;
+            shared.attempt(revision);
         }
     }
 }
@@ -321,13 +327,6 @@ async fn connected<I: Send, O: Send>(
     shared.seen.send_replace(0);
 
     let (result, abandoned): (ErResult<(), SessionErr>, bool) = {
-        #[derive(Er)]
-        struct ReadReplyErr {
-            cause: Cause,
-            step: &'static str,
-            #[er(default)]
-            rejected: Option<Rejected>,
-        }
         let reading = async {
             loop {
                 let reply = inner
@@ -339,7 +338,7 @@ async fn connected<I: Send, O: Send>(
                 match reply {
                     Message::LatestClosed => {
                         shared.finish();
-                        return ErOk::<_, ReadReplyErr>(());
+                        return ErOk::<_, SessionErr>(());
                     }
                     Message::LatestSeen { revision } => acknowledge(shared, revision),
                     Message::LatestAnswer { revision, output } => {
@@ -347,13 +346,11 @@ async fn connected<I: Send, O: Send>(
 
                         let output = match output {
                             Ok(_) if shared.discard_reply(revision) => continue,
-                            Ok(bytes) => decode(&bytes)
-                                .er_fix(aktor::data::DataError::into_parts)
-                                .er((
-                                    AktorDeliveryOutcome::OutcomeUnknown,
-                                    Cause::Codec,
-                                    "decode latest reply",
-                                )),
+                            Ok(bytes) => decode(&bytes).er_fix(pakke::PakError::into_parts).er((
+                                AktorDeliveryOutcome::OutcomeUnknown,
+                                Cause::Codec,
+                                "decode latest reply",
+                            )),
                             Err(failure) => {
                                 let (outcome, cause) = (failure.outcome, failure.cause);
 
@@ -376,13 +373,12 @@ async fn connected<I: Send, O: Send>(
                         let cause = rejected.cause;
 
                         er_bail!(
-                            ReadReplyErr::new(
+                            SessionErr::new(
                                 cause,
                                 "the server dropped the session",
                                 Rejected {
                                     outcome: rejected.outcome,
                                     id: rejected.failure_id,
-                                    owner_report: rejected.owner_report.is_some(),
                                     reason: rejected.reason
                                 }
                             ),
@@ -394,17 +390,12 @@ async fn connected<I: Send, O: Send>(
             }
         };
 
-        #[derive(Er)]
-        struct WriteUpdateErr {
-            cause: Cause,
-            step: &'static str,
-        }
         let writing = async {
             let mut sent = None;
 
             loop {
                 if shared.closing() {
-                    return ErOk::<_, WriteUpdateErr>(());
+                    return ErOk::<_, SessionErr>(());
                 }
 
                 let Some(update) = shared.pending() else {
@@ -412,14 +403,16 @@ async fn connected<I: Send, O: Send>(
                     continue;
                 };
 
-                if let Some(sent) = sent
+                if let Some((sent, deadline)) = sent
                     && (sent == update.revision || *shared.seen.borrow() < sent)
                 {
                     tokio::select! {
                         _ = shared.changed.notified() => continue,
-                        _ = sleep_until(update.deadline) => {
-                            shared.attempt(update.revision);
-                            er_bail!(WriteUpdateErr::new(Cause::Timeout, "remote latest update timed out"));
+                        _ = sleep_until(update.deadline.min(deadline)) => {
+                            if update.deadline < deadline {
+                                shared.attempt(update.revision);
+                            }
+                            er_bail!((Cause::Timeout, "remote latest update timed out"));
                         },
                     }
                 }
@@ -440,7 +433,7 @@ async fn connected<I: Send, O: Send>(
                             er_new!((update.outcome, Cause::Codec, "encode latest input"), error);
 
                         shared.publish(update.revision, Err(error));
-                        return ErOk::<_, WriteUpdateErr>(());
+                        continue;
                     }
                 };
 
@@ -458,7 +451,7 @@ async fn connected<I: Send, O: Send>(
                         );
 
                         shared.publish(update.revision, Err(error));
-                        return ErOk::<_, WriteUpdateErr>(());
+                        continue;
                     }
                 };
                 let bytes = bytes.compress(compress);
@@ -477,32 +470,17 @@ async fn connected<I: Send, O: Send>(
                     pending.update.outcome = AktorDeliveryOutcome::OutcomeUnknown;
                 }
 
-                sent = Some(update.revision);
+                sent = Some((update.revision, update.deadline));
             }
         };
 
         tokio::select! {
-            result = reading => (result.er_with(|error: &ReadReplyErr| (error.cause, "receive latest reply", error.rejected)), false),
-            result = writing => (result.er_with(|error: &WriteUpdateErr| (error.cause, "write latest update")), true),
+            result = reading => (result, false),
+            result = writing => (result, true),
         }
     };
     if abandoned {
         crate::connection::finish(reader.unsplit(writer), inner.options.timeout);
-    } else if let Err(error) = &result
-        && let Some(Rejected {
-            id: Some(id),
-            owner_report: true,
-            ..
-        }) = error.top.rejected
-        && let Some(receipt) = shared.receipt.upgrade()
-    {
-        let stream = reader.unsplit(writer);
-        *receipt.lock() = Some(crate::receipt::confirm(
-            stream,
-            id,
-            limit,
-            inner.options.timeout,
-        ));
     }
     result
 }

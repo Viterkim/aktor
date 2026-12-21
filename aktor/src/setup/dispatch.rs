@@ -1,4 +1,4 @@
-use super::AktorStarted;
+use super::AktorMain;
 use crate::dispatch::{
     CallOutput, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState,
 };
@@ -8,14 +8,14 @@ use core::future::Future;
 
 macro_rules! dispatch {
     ($access:ident, $call:ident, $opaque:ident, [$($mutable:tt)*]) => {
-        impl<'a, G, H, S: 'static, R> $access<S, R, AktorStarted<H, G>> for &'a AktorStarted<H, G>
+        impl<'a, G, H, S: 'static, R> $access<S, R, AktorMain<H, G>> for &'a AktorMain<H, G>
         where
             &'a H: $access<S, R>,
         {
             type Lease = <&'a H as $access<S, R>>::Lease;
         }
 
-        impl<'a, G, I, O: 'static, H, S: 'static, R> $call<S, I, O, R, AktorStarted<H, G>> for &'a AktorStarted<H, G>
+        impl<'a, G, I, O: 'static, H, S: 'static, R> $call<S, I, O, R, AktorMain<H, G>> for &'a AktorMain<H, G>
         where
             &'a H: $call<S, I, O, R>,
         {
@@ -30,7 +30,7 @@ macro_rules! dispatch {
             }
         }
 
-        impl<'a, G, I, H, S: 'static, R> $opaque<S, I, R, AktorStarted<H, G>> for &'a AktorStarted<H, G>
+        impl<'a, G, I, H, S: 'static, R> $opaque<S, I, R, AktorMain<H, G>> for &'a AktorMain<H, G>
         where
             &'a H: $opaque<S, I, R>,
         {
@@ -50,7 +50,7 @@ macro_rules! dispatch {
 dispatch!(ReadState, ReadCall, ReadOpaque, []);
 dispatch!(WriteState, WriteCall, WriteOpaque, [mut]);
 
-impl<'a, G, H, S, I, O, L, R, C> TypedSession<S, I, O, L, R, C> for &'a AktorStarted<H, G>
+impl<'a, G, H, S, I, O, L, R, C> TypedSession<S, I, O, L, R, C> for &'a AktorMain<H, G>
 where
     &'a H: TypedSession<S, I, O, L, R, C>,
 {
@@ -72,7 +72,7 @@ where
 }
 
 impl<'a, H, G, S, I, O, Role, Codec> crate::dispatch::Transport<S, I, O, Role, Codec>
-    for &'a AktorStarted<H, G>
+    for &'a AktorMain<H, G>
 where
     &'a H: crate::dispatch::Transport<S, I, O, Role, Codec>,
 {
@@ -84,7 +84,7 @@ where
 }
 
 impl<'a, H, G, S, I, O, Role, C> crate::latest::WorkerSession<S, I, O, Role, C>
-    for &'a AktorStarted<H, G>
+    for &'a AktorMain<H, G>
 where
     &'a H: crate::latest::WorkerSession<S, I, O, Role, C>,
 {

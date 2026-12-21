@@ -4,8 +4,9 @@ pub use stopping::{NativeStopGuard, NativeStopping};
 
 use crate::AktorFailureInput;
 use crate::lock::{Mutex, lock};
+use crate::panic::{dispose_with, each, panic_texts};
 use crate::queue::{Admission, JobAdmission, JobFrom, JobPermit};
-use crate::report::refused;
+use crate::report::{JobCut, JobStopped};
 use crate::turn::{Turn, poll_turn};
 use crate::types::output::JobFailed;
 use crate::waker;
@@ -28,10 +29,7 @@ use std::{
     thread,
 };
 
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 pub type LocalWork = Pin<Box<dyn Future<Output = ()>>>;
 #[cfg(all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")))]
 pub type SendWork = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -46,10 +44,7 @@ std::thread_local! {
 
 #[derive(Clone)]
 pub(crate) enum Active {
-    #[cfg(all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ))]
+    #[cfg(aktor_dedicated)]
     Local(Arc<Context<LocalWork>>),
     #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
     Send(Arc<Context<SendWork>>),
@@ -66,10 +61,7 @@ pub(crate) trait Work: Future<Output = ()> + Unpin + Sized + 'static {
     fn active(context: Arc<Context<Self>>) -> Active;
     fn context(active: Active) -> Option<Arc<Context<Self>>>;
 }
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 impl Work for LocalWork {
     const STAYS: bool = true;
 
@@ -110,10 +102,7 @@ impl Work for SendWork {
     fn context(active: Active) -> Option<Arc<Context<Self>>> {
         match active {
             Active::Send(context) => Some(context),
-            #[cfg(all(
-                any(feature = "tokio", feature = "std_thread"),
-                not(target_family = "wasm")
-            ))]
+            #[cfg(aktor_dedicated)]
             Active::Local(_) => None,
         }
     }
@@ -149,36 +138,21 @@ impl JobOwner {
     }
 
     fn refused(&self, caller: &'static core::panic::Location<'static>) {
-        self.failed(er_new!(
-            self.source(AktorPhase::Background),
-            crate::report::JobRefused::new(caller)
-        ));
+        let failure = er_new!(self.source(AktorPhase::Background), JobStopped::Refused);
+        self.failed(failure.er_at(caller));
     }
 
-    fn failed_keeping<R>(
-        &self,
-        failure: ErTree<crate::AktorFailureSource<()>>,
-        in_report: impl FnOnce() -> R,
-    ) -> (Delivery, Option<R>) {
-        self.kill.record_keeping(
-            AktorFailureInput::from_tree(failure),
-            self.starting.load(Ordering::Acquire),
-            None,
-            |_| {},
-            in_report,
-        )
-    }
-
-    pub fn unwinding(&self, payload: Box<dyn Any + Send>) {
-        crate::panic::each(payload, |payload, _| {
+    pub fn unwinding(&self, payload: Box<dyn Any + Send>, spawned_at: Option<ErSrcLocation>) {
+        each(payload, |payload, _| {
             let record = |p: &Box<dyn Any + Send>| {
-                self.failed(er_new!(
-                    self.source(AktorPhase::Drop),
-                    crate::panic::panic_tree(p)
-                ));
+                let failure = er_new!(self.source(AktorPhase::Drop), panic_texts(p));
+                self.failed(match spawned_at {
+                    Some(caller) => failure.er_at(caller),
+                    None => failure,
+                });
             };
             record(&payload);
-            crate::panic::dispose_with(payload, record);
+            dispose_with(payload, record);
         });
     }
 }
@@ -206,6 +180,7 @@ pub(crate) struct Shared {
 }
 
 enum JobResult {
+    Refused,
     Running,
     Returned,
     Cutting,
@@ -310,7 +285,7 @@ pub fn aktor_spawn<O, Form>(work: impl Future<Output = O> + Send + 'static, poli
 where
     Form: 'static,
     O: AktorJobOutput<Form> + 'static,
-    O::Error: 'static,
+    O::Err: 'static,
     O::Value: 'static,
 {
     let caller = core::panic::Location::caller();
@@ -341,27 +316,21 @@ pub fn spawn<O, Form: 'static, L>(
     work: impl Future<Output = O> + Send + 'static,
     policy: AktorJob,
     caller: &'static core::panic::Location<'static>,
-    save: impl FnOnce(Result<O::Value, O::Error>) -> L + Send + 'static,
+    save: impl FnOnce(Result<O::Value, O::Err>) -> L + Send + 'static,
     handover: Handover,
 ) where
     O: AktorJobOutput<Form> + 'static,
-    O::Error: 'static,
+    O::Err: 'static,
     O::Value: 'static,
     L: 'static,
 {
     let active = ACTIVE.with(|active| active.borrow().clone());
     match active {
-        #[cfg(all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ))]
+        #[cfg(aktor_dedicated)]
         Some(Active::Local(context)) if POLLING.get() => {
             return context.spawn(work, policy, caller, save, handover);
         }
-        #[cfg(all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ))]
+        #[cfg(aktor_dedicated)]
         Some(Active::Local(_)) => {}
         #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
         Some(Active::Send(context)) => {
@@ -374,16 +343,13 @@ pub fn spawn<O, Form: 'static, L>(
 }
 
 /// Run work that can hold thread local state on a dedicated actor thread.
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 #[track_caller]
 pub fn aktor_spawn_local<O, Form>(work: impl Future<Output = O> + 'static, policy: AktorJob)
 where
     Form: 'static,
     O: AktorJobOutput<Form> + 'static,
-    O::Error: 'static,
+    O::Err: 'static,
     O::Value: 'static,
 {
     spawn_local(
@@ -401,11 +367,11 @@ pub fn spawn_local<O, Form: 'static, L>(
     work: impl Future<Output = O> + 'static,
     policy: AktorJob,
     caller: &'static core::panic::Location<'static>,
-    save: impl FnOnce(Result<O::Value, O::Error>) -> L + 'static,
+    save: impl FnOnce(Result<O::Value, O::Err>) -> L + 'static,
     handover: Handover,
 ) where
     O: AktorJobOutput<Form> + 'static,
-    O::Error: 'static,
+    O::Err: 'static,
     O::Value: 'static,
     L: 'static,
 {
@@ -438,42 +404,19 @@ pub fn aktor_retire() {
 impl Active {
     fn stopping(&self) -> Option<NativeStopping> {
         match self {
-            #[cfg(all(
-                any(feature = "tokio", feature = "std_thread"),
-                not(target_family = "wasm")
-            ))]
+            #[cfg(aktor_dedicated)]
             Self::Local(context) => POLLING.get().then(|| context.stopping()),
             #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
             Self::Send(context) => Some(context.stopping()),
-            #[cfg(not(any(
-                all(
-                    any(feature = "tokio", feature = "std_thread"),
-                    not(target_family = "wasm")
-                ),
-                feature = "bevy"
-            )))]
-            _ => match *self {},
         }
     }
 
     #[cfg(aktor_dedicated)]
     fn retire(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         match self {
-            #[cfg(all(
-                any(feature = "tokio", feature = "std_thread"),
-                not(target_family = "wasm")
-            ))]
             Self::Local(context) => POLLING.get().then(|| context.retire.clone()),
             #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
             Self::Send(context) => Some(context.retire.clone()),
-            #[cfg(not(any(
-                all(
-                    any(feature = "tokio", feature = "std_thread"),
-                    not(target_family = "wasm")
-                ),
-                feature = "bevy"
-            )))]
-            _ => match *self {},
         }
     }
 }
@@ -503,12 +446,12 @@ macro_rules! inside_spawn {
                 work: impl Future<Output = O> $(+ $send)? + 'static,
                 policy: AktorJob,
                 caller: &'static core::panic::Location<'static>,
-                save: impl FnOnce(Result<O::Value, O::Error>) -> L $(+ $send)? + 'static,
+                save: impl FnOnce(Result<O::Value, O::Err>) -> L $(+ $send)? + 'static,
                 handover: Handover,
             )
             where
                 O: AktorJobOutput<Form> + 'static,
-                O::Error: 'static,
+                O::Err: 'static,
                 O::Value: 'static,
                 L: 'static,
             {
@@ -538,10 +481,7 @@ macro_rules! inside_spawn {
         }
     };
 }
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 inside_spawn!(LocalWork);
 #[cfg(all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")))]
 inside_spawn!(SendWork, Send);
@@ -562,18 +502,11 @@ impl Shared {
         }
     }
 
-    fn fail<R>(
-        &self,
-        owner: &JobOwner,
-        cause: ErTree<crate::AktorFailureSource<()>>,
-        in_report: impl FnOnce() -> R,
-    ) -> Option<R> {
-        let (delivery, kept) = owner.failed_keeping(cause, in_report);
+    fn fail(&self, owner: &JobOwner, delivery: Delivery) {
         if let Some(admission) = owner.admission.upgrade() {
             admission.terminal.get_or_init(|| delivery.clone());
         }
         *lock(&self.result) = JobResult::Failed(delivery);
-        kept
     }
 
     pub(crate) fn stop(&self) {
@@ -590,12 +523,8 @@ impl Shared {
             *result = JobResult::Cutting;
         }
 
-        let delivery = owner.failed(er_new!(
-            owner.source(AktorPhase::Background),
-            crate::report::JobCut {
-                spawned_at: self.caller
-            }
-        ));
+        let failure = er_new!(owner.source(AktorPhase::Background), JobCut);
+        let delivery = owner.failed(failure.er_at(self.caller));
         *lock(&self.result) = JobResult::Cut(delivery);
 
         self.aborted.store(true, Ordering::Release);
@@ -611,7 +540,7 @@ impl Shared {
     fn wake_stopped(&self, owner: &JobOwner) {
         for wake in [&self.task, &self.joiner] {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| wake.wake())) {
-                owner.unwinding(payload);
+                owner.unwinding(payload, Some(self.caller));
             }
         }
     }
@@ -623,9 +552,11 @@ impl Shared {
                 *state = JobResult::Returned;
                 true
             }
-            JobResult::Returned | JobResult::Cutting | JobResult::Cut(_) | JobResult::Failed(_) => {
-                false
-            }
+            JobResult::Refused
+            | JobResult::Returned
+            | JobResult::Cutting
+            | JobResult::Cut(_)
+            | JobResult::Failed(_) => false,
         }
     }
 
@@ -638,10 +569,10 @@ impl Shared {
     ) -> impl Future<Output = ()> + use<O, Form, L, F, Save>
     where
         F: Future<Output = O> + 'static,
-        Save: FnOnce(Result<O::Value, O::Error>) -> L,
+        Save: FnOnce(Result<O::Value, O::Err>) -> L,
         O: AktorJobOutput<Form> + 'static,
         O::Value: 'static,
-        O::Error: 'static,
+        O::Err: 'static,
     {
         let job = self.clone();
         let finish = move |value: O| {
@@ -653,27 +584,33 @@ impl Shared {
                 Ok(_) => {}
                 Err((error, report)) => {
                     let failed = JobFailed {
-                        error_type: core::any::type_name::<O::Error>(),
-                        spawned_at: job.caller,
+                        error_type: core::any::type_name::<O::Err>(),
                     };
                     let failure = er_new!(
                         owner.source(AktorPhase::Background),
-                        failed.er_save("job", report)
-                    );
+                        failed.er_save("job", report).er_at(job.caller)
+                    )
+                    .er_at(job.caller);
 
                     match (handover, running) {
                         // For `WithReport` we only save errors that made it into the report.
                         // The return value of `save` has to drop outside the report lock.
                         #[cfg(aktor_dedicated)]
-                        (Handover::WithReport, true) => {
-                            drop(job.fail(&owner, failure, || save(Err(error))));
-                        }
-                        #[cfg(aktor_dedicated)]
-                        (Handover::WithReport, false) => {
-                            drop(owner.failed_keeping(failure, || save(Err(error))));
+                        (Handover::WithReport, running) => {
+                            let (delivery, kept) = owner.kill.record_keeping(
+                                AktorFailureInput::from_tree(failure),
+                                owner.starting.load(Ordering::Acquire),
+                                None,
+                                |_| {},
+                                Some(|| save(Err(error))),
+                            );
+                            if running {
+                                job.fail(&owner, delivery);
+                            }
+                            drop(kept);
                         }
                         (Handover::Receipt, true) => {
-                            job.fail(&owner, failure, || ());
+                            job.fail(&owner, owner.failed(failure));
                             drop(save(Err(error)));
                         }
                         (Handover::Receipt, false) => {
@@ -735,10 +672,14 @@ impl<T, E: 'static> Future for AktorOwnerTask<T, E> {
                 };
                 return Poll::Ready(Err((error, delivery.report())));
             }
-            JobResult::Running | JobResult::Returned if self.is_finished() => {}
+            JobResult::Refused => {
+                drop(result);
+                return Poll::Ready(Err(JobStopped::Refused.report(self.shared.caller)));
+            }
+            JobResult::Returned if self.is_finished() => {}
             JobResult::Running | JobResult::Returned | JobResult::Cutting if abandoned => {
                 drop(result);
-                return Poll::Ready(Err(refused(AktorJobError::Unfinished, self.shared.caller)));
+                return Poll::Ready(Err(JobStopped::Cancelled.report(self.shared.caller)));
             }
             JobResult::Running
             | JobResult::Returned
@@ -750,7 +691,7 @@ impl<T, E: 'static> Future for AktorOwnerTask<T, E> {
         drop(result);
 
         let value = lock(&self.output).value.take();
-        Poll::Ready(value.ok_or_else(|| refused(AktorJobError::Unfinished, self.shared.caller)))
+        Poll::Ready(value.ok_or_else(|| JobStopped::Cancelled.report(self.shared.caller)))
     }
 }
 
@@ -789,18 +730,17 @@ impl<W: Future<Output = ()> + Unpin> Tracked<W> {
                         owner.source(AktorPhase::Background),
                         crate::report::DEPENDENCY_STOPPED
                     );
-                    self.shared.fail(owner, failure, || ());
+                    self.shared
+                        .fail(owner, owner.failed(failure.er_at(self.shared.caller)));
                 }
                 Poll::Ready(())
             }
             Err(payload) => {
-                let panic = crate::panic::panic_tree(&payload);
+                let panic = panic_texts(&payload);
+                let failure = er_new!(owner.source(AktorPhase::Background), panic);
                 let admission = owner.admission.upgrade();
                 let delivery = owner.kill.record_loss(
-                    AktorFailureInput::from_tree(er_new!(
-                        owner.source(AktorPhase::Background),
-                        panic
-                    )),
+                    AktorFailureInput::from_tree(failure.er_at(self.shared.caller)),
                     owner.starting.load(Ordering::Acquire),
                     admission.as_ref().map(|mailbox| &mailbox.lost),
                     |_| {},
@@ -822,7 +762,7 @@ impl<W: Future<Output = ()> + Unpin> Tracked<W> {
 impl<W> Drop for Tracked<W> {
     fn drop(&mut self) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(self.work.take()))) {
-            self.owner.unwinding(payload);
+            self.owner.unwinding(payload, Some(self.shared.caller));
         }
 
         drop(self.permit.take());
@@ -835,7 +775,7 @@ impl<W> Drop for Tracked<W> {
         }
 
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.shared.joiner.wake())) {
-            self.owner.unwinding(payload);
+            self.owner.unwinding(payload, Some(self.shared.caller));
         }
     }
 }
@@ -977,7 +917,7 @@ impl<W: Work> Drop for Spawned<W> {
         let _polling = Polling(POLLING.replace(true));
 
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.context.admission.shutdown())) {
-            self.context.owner.unwinding(payload);
+            self.context.owner.unwinding(payload, None);
         }
         self.collect();
         let running = core::mem::take(&mut self.running);
@@ -994,7 +934,7 @@ impl<W: Work> Drop for Spawned<W> {
                         })
                     }
                     (Some(failure), false) => failure.push(payload),
-                    (_, true) => self.context.owner.unwinding(payload),
+                    (_, true) => self.context.owner.unwinding(payload, None),
                 }
             }
         }

@@ -2,9 +2,8 @@ use super::*;
 use crate::latest::WorkerSession;
 
 macro_rules! session {
-    ($target:ty, $($generics:tt)*) => {
-        impl<'a, S, I, O, Role, Codec, T, $($generics)*> WorkerSession<S, I, O, Role, Codec>
-            for &'a $target
+    ($target:ty) => {
+        impl<'a, S, I, O, Role, Codec, T, H> WorkerSession<S, I, O, Role, Codec> for &'a $target
         where
             H: 'a,
             &'a H: WorkerSession<S, I, O, Role, Codec, Results = T>,

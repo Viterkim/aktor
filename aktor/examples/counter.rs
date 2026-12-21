@@ -9,9 +9,8 @@ async fn add(count: &mut u32, amount: u32) -> u32 {
     *count
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ErMain {
-    let aktor_setup = AktorNew {
+async fn boot(app: &AktorMainStarting) -> Aktor<u32> {
+    let counter = AktorNew {
         name: "counter".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async || 0_u32),
@@ -29,20 +28,26 @@ async fn main() -> ErMain {
         },
     });
 
-    let actors = aktor_start(AktorSetup {
-        actors: aktor_setup,
+    app.start(counter, ()).await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ErMain {
+    let app = aktor_main(AktorMainSetup {
+        start: boot,
         on_close: |_| println!("application cleanup finished"),
-        grace: aktor::AktorGrace {
+        grace: AktorGrace {
             duration: Duration::from_secs(5),
             process: AktorProcess::KeepRunning,
         },
-    });
-    let (actors, _) = actors.await.er(())?;
+    })
+    .await
+    .er(())?;
 
-    println!("reply: {}", add(&actors, 2).await);
-    println!("reply: {}", add(&actors, 3).await);
+    println!("reply: {}", add(&app, 2).await);
+    println!("reply: {}", add(&app, 3).await);
 
-    actors.close_now().await.into_result().er(())?;
+    app.close_now().await.into_result().er(())?;
 
     Ok(())
 }

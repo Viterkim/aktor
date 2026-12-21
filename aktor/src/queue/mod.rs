@@ -6,8 +6,7 @@ pub mod submit;
 
 mod impls;
 
-#[cfg(any(not(target_family = "wasm"), feature = "bevy"))]
-pub use impls::{channel, closed_channel};
+pub use impls::channel;
 
 use crate::group::watch;
 use crate::lock::Mutex;

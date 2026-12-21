@@ -3,7 +3,6 @@
 // Since calls are `IntoFuture` it only says the call isn't a future, until the dispatch redesign
 // can ask for `Send` where the call gets built.
 use aktor::*;
-use core::time::Duration;
 use std::rc::Rc;
 
 #[aktor(crate = aktor)]
@@ -13,22 +12,6 @@ async fn read(_: &mut u32) -> usize {
     *value
 }
 
-async fn queued(kind: AktorKind::TokioTask) {
-    let (actors, _) = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "counter".into(),
-            kind,
-            start: AktorStart::Ready(async || 0_u32),
-            end: (),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
-    })
-    .await
-    .unwrap();
-
-    read(&actors).await;
+async fn queued(counter: &AktorTask<u32>) {
+    read(counter).await;
 }

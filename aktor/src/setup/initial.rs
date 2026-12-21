@@ -2,7 +2,6 @@
 use super::arguments::CallStart;
 use super::arguments::LocalStart;
 use crate::{AktorReady, AktorStartReason};
-#[cfg(feature = "local")]
 use alloc::string::String;
 use core::convert::Infallible;
 use er::*;
@@ -16,6 +15,23 @@ pub struct OpenedInit<F, Args>(pub F, core::marker::PhantomData<fn(Args)>);
 
 pub struct ReadyInit<F>(pub F);
 
+pub struct TryInit<F>(pub F);
+
+/// What `app.start(..).await` gives you. A start that can't fail gives the handle, one that can gives a `Result`.
+pub trait AktorStartShape<E> {
+    type Started<T>;
+
+    fn started<T>(result: Result<T, (E, String)>) -> Self::Started<T>;
+}
+
+pub struct CannotFail;
+
+pub struct CanFail;
+
+pub trait InitShape<E> {
+    type Shape: AktorStartShape<E>;
+}
+
 #[allow(non_snake_case)]
 impl<F> AktorStart<F> {
     /// Return [`AktorReady`] to send a value back to whoever started the actor.
@@ -26,18 +42,18 @@ impl<F> AktorStart<F> {
         OpenedInit(ReadyInit(start), core::marker::PhantomData)
     }
 
-    pub fn TryOpened<Args, S, R, X>(start: F) -> OpenedInit<F, Args>
+    pub fn TryOpened<Args, S, R, X>(start: F) -> OpenedInit<TryInit<F>, Args>
     where
         F: LocalStart<Args, Output = Result<AktorReady<S, R>, X>>,
     {
-        OpenedInit(start, core::marker::PhantomData)
+        OpenedInit(TryInit(start), core::marker::PhantomData)
     }
 
-    pub fn Try<Args>(start: F) -> AktorStart<F, Args>
+    pub fn Try<Args>(start: F) -> AktorStart<TryInit<F>, Args>
     where
         F: LocalStart<Args>,
     {
-        AktorStart(start, core::marker::PhantomData)
+        AktorStart(TryInit(start), core::marker::PhantomData)
     }
 
     pub fn Ready<Args>(start: F) -> AktorStart<ReadyInit<F>, Args>
@@ -68,6 +84,50 @@ impl<F: LocalStart<Args>, Args> LocalStart<Args> for ReadyInit<F> {
 }
 
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
+impl<F: CallStart<Args>, Args> CallStart<Args> for TryInit<F> {
+    type Future = F::Future;
+
+    fn call(self, args: Args) -> Self::Future {
+        self.0.call(args)
+    }
+}
+
+impl<F: LocalStart<Args>, Args> LocalStart<Args> for TryInit<F> {
+    type Output = F::Output;
+
+    fn local_call(self, args: Args) -> impl core::future::Future<Output = Self::Output> {
+        self.0.local_call(args)
+    }
+}
+
+impl AktorStartShape<Infallible> for CannotFail {
+    type Started<T> = T;
+
+    fn started<T>(result: Result<T, (Infallible, String)>) -> T {
+        match result {
+            Ok(value) => value,
+            Err((never, _)) => match never {},
+        }
+    }
+}
+
+impl<E> AktorStartShape<E> for CanFail {
+    type Started<T> = Result<T, (E, String)>;
+
+    fn started<T>(result: Result<T, (E, String)>) -> Self::Started<T> {
+        result
+    }
+}
+
+impl<F> InitShape<Infallible> for ReadyInit<F> {
+    type Shape = CannotFail;
+}
+
+impl<F, E> InitShape<E> for TryInit<F> {
+    type Shape = CanFail;
+}
+
+#[cfg(any(aktor_dedicated, feature = "bevy"))]
 pin_project_lite::pin_project! {
     pub struct ReadyState<F> {
         #[pin]
@@ -85,27 +145,6 @@ impl<F: core::future::Future> core::future::Future for ReadyState<F> {
     ) -> core::task::Poll<Self::Output> {
         self.project().future.poll(cx).map(Ok)
     }
-}
-
-#[derive(Debug)]
-pub enum AktorBranch<
-    A,
-    B = Infallible,
-    C = Infallible,
-    D = Infallible,
-    E = Infallible,
-    F = Infallible,
-    G = Infallible,
-    H = Infallible,
-> {
-    First(A),
-    Second(B),
-    Third(C),
-    Fourth(D),
-    Fifth(E),
-    Sixth(F),
-    Seventh(G),
-    Eighth(H),
 }
 
 impl<E> LaunchError<E> {
@@ -130,7 +169,10 @@ impl<E> LaunchError<E> {
 
         error.er_save("report", report)
     }
+}
 
+#[cfg(any(aktor_dedicated, feature = "bevy"))]
+impl<E> LaunchError<E> {
     pub fn project<T>(
         failure: StartFailure<E>,
         map: impl FnOnce(Option<E>) -> Option<T>,

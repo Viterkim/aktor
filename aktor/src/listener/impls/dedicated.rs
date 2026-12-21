@@ -1,10 +1,9 @@
 use super::super::*;
-use crate::panic::{dispose_with, first_panic, panic_tree};
+use crate::panic::panic_report;
 #[cfg(feature = "tokio")]
 use tokio::task;
 
 impl<T: Send + 'static> OwnerThread<T> {
-    #[cfg(not(target_family = "wasm"))]
     pub fn new(thread: thread::JoinHandle<T>, life: Option<ThreadLife>) -> Self {
         Self {
             thread: Some(thread),
@@ -32,7 +31,6 @@ impl<T> Drop for OwnerThread<T> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl<S: Send + 'static> Dedicated<S> {
     pub fn spawn(
         name: String,
@@ -63,13 +61,13 @@ impl<S: Send + 'static> Dedicated<S> {
 
 #[derive(Er)]
 pub(crate) enum DedicatedJoinError {
-    Panic(ErPanic),
+    Panicked,
     MissingState,
     #[cfg(feature = "tokio")]
     Join,
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+    #[cfg(feature = "std_thread")]
     Reaper,
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+    #[cfg(feature = "std_thread")]
     ReaperGone,
 }
 impl<S> Dedicated<S> {
@@ -83,12 +81,7 @@ impl<S> Dedicated<S> {
         match self.thread.join() {
             Ok(Some(state)) => Ok(state),
             Ok(None) => er_bail!(DedicatedJoinError::MissingState),
-            Err(payload) => {
-                let (panic, mut later) = first_panic(&payload);
-                dispose_with(payload, |payload| later.push(panic_tree(payload)));
-
-                er_bail!(DedicatedJoinError::panic(panic), later)
-            }
+            Err(payload) => er_bail!(DedicatedJoinError::Panicked, panic_report(payload)),
         }
     }
 
@@ -102,12 +95,7 @@ impl<S> Dedicated<S> {
         match task::spawn_blocking(move || self.join()).await {
             Ok(joined) => joined,
             Err(error) => match error.try_into_panic() {
-                Ok(payload) => {
-                    let (panic, mut later) = first_panic(&payload);
-                    dispose_with(payload, |payload| later.push(panic_tree(payload)));
-
-                    er_bail!(DedicatedJoinError::panic(panic), later)
-                }
+                Ok(payload) => er_bail!(DedicatedJoinError::Panicked, panic_report(payload)),
                 Err(error) => er_bail!(DedicatedJoinError::Join, error),
             },
         }

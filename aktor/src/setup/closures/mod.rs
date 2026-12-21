@@ -3,10 +3,13 @@ pub mod thread;
 pub use thread::*;
 
 use super::AktorMode;
-use crate::{AktorCleanupFailure, message::LocalFuture, operation::AktorOperation};
+#[cfg(any(aktor_dedicated, feature = "bevy"))]
+use crate::AktorCleanupFailure;
+use crate::{message::LocalFuture, operation::AktorOperation};
 use alloc::boxed::Box;
 use core::ops::AsyncFnMut;
 
+#[cfg(any(aktor_dedicated, feature = "bevy"))]
 pub type AktorEndFuture =
     core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), AktorCleanupFailure>> + Send>>;
 

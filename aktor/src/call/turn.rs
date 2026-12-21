@@ -1,6 +1,8 @@
-use crate::waker;
+use crate::{AktorOperation, waker};
 use core::{
     cell::RefCell,
+    future::Future,
+    pin::Pin,
     task::{Context, Poll, Waker},
 };
 use std::sync::{Arc, Weak};
@@ -13,9 +15,14 @@ pub enum ReplyStatus {
     Taken,
 }
 
-#[derive(Default)]
+struct Wait {
+    operation: AktorOperation,
+    wake: Waker,
+}
+
 pub struct DeadCall {
-    wake: Option<Arc<Waker>>,
+    operation: AktorOperation,
+    wake: Option<Arc<Wait>>,
     #[cfg(aktor_dedicated)]
     closing: Option<crate::group::CallWait>,
     #[cfg(aktor_browser)]
@@ -33,7 +40,7 @@ enum Closing {
 
 #[derive(Default)]
 pub struct Turn {
-    waits: Vec<Weak<Waker>>,
+    waits: Vec<Weak<Wait>>,
     loss: Loss,
 }
 
@@ -53,17 +60,34 @@ std::thread_local! {
 }
 
 impl DeadCall {
+    pub fn new(operation: AktorOperation) -> Self {
+        Self {
+            operation,
+            wake: None,
+            #[cfg(any(aktor_dedicated, aktor_browser))]
+            closing: Default::default(),
+        }
+    }
+
+    pub fn fresh(&self) -> Self {
+        Self::new(self.operation)
+    }
+
     pub fn pending<T>(&mut self, cx: &Context<'_>) -> Poll<T> {
         if CURRENT.with_borrow(|turn| matches!(turn.loss, Loss::Outside)) {
             self.wake = None;
             return Poll::Pending;
         }
 
-        let slot = self
-            .wake
-            .get_or_insert_with(|| Arc::new(cx.waker().clone()));
-        if !waker::same(slot, cx.waker()) {
-            *slot = Arc::new(cx.waker().clone());
+        let wait = || {
+            Arc::new(Wait {
+                operation: self.operation,
+                wake: cx.waker().clone(),
+            })
+        };
+        let slot = self.wake.get_or_insert_with(wait);
+        if !waker::same(&slot.wake, cx.waker()) {
+            *slot = wait();
         }
         let wake = Arc::downgrade(slot);
 
@@ -88,7 +112,7 @@ impl DeadCall {
 
             if !answering && self.runner_closed(cx, group) {
                 panic!(
-                    "Cannot call {name:?}. Sibling handles only live as long as their runner. Use the handle from aktor_run outside it."
+                    "Cannot call {name:?}. Sibling handles only live as long as their runner. Use the handle you got from start outside it."
                 );
             }
         }
@@ -133,7 +157,49 @@ impl DeadCall {
     }
 }
 
+pub fn end_timeout(operation: AktorOperation) -> String {
+    format!(
+        "end ran out of grace waiting for {} at {} because its dependency closed",
+        operation.name, operation.caller
+    )
+}
+
 impl Turn {
+    pub fn poll_end<F: Future>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut end: Pin<&mut F>,
+    ) -> Poll<F::Output> {
+        let progress = self.poll(|| end.as_mut().poll(cx));
+        if progress.is_ready() || self.waits.is_empty() {
+            return progress;
+        }
+
+        // A timeout can leave a borrowed reply alive. Recheck direct waits without waking nested tasks.
+        let mut recheck = false;
+        self.waits.retain(|entry| {
+            let Some(wait) = entry.upgrade() else {
+                return false;
+            };
+            let direct = waker::same(&wait.wake, cx.waker());
+            recheck |= direct;
+            !direct
+        });
+
+        if recheck {
+            self.poll(|| end.poll(cx))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    pub fn waiting(&self) -> Option<AktorOperation> {
+        self.waits
+            .iter()
+            .find_map(Weak::upgrade)
+            .map(|wait| wait.operation)
+    }
+
     #[inline]
     pub fn poll<T>(&mut self, call: impl FnOnce() -> Poll<T>) -> Poll<T> {
         struct Restore<'a>(&'a mut Turn);
@@ -152,10 +218,7 @@ impl Turn {
 }
 
 #[cfg(any(
-    all(
-        any(feature = "std_thread", feature = "tokio"),
-        not(target_family = "wasm")
-    ),
+    aktor_dedicated,
     feature = "bevy",
     feature = "local",
     all(
@@ -165,9 +228,9 @@ impl Turn {
     )
 ))]
 #[inline]
-pub fn poll_turn<F: core::future::Future>(
+pub fn poll_turn<F: Future>(
     cx: &mut Context<'_>,
-    mut call: core::pin::Pin<&mut F>,
+    mut call: Pin<&mut F>,
     turn: &mut Turn,
     stopping: impl FnOnce() -> bool,
 ) -> Poll<Option<F::Output>> {
@@ -175,8 +238,8 @@ pub fn poll_turn<F: core::future::Future>(
     fn wake_waiters(turn: &mut Turn) {
         // Wake inner wakers so select and FuturesUnordered still poll live branches after a timeout.
         for entry in turn.waits.drain(..) {
-            if let Some(wake) = entry.upgrade() {
-                wake.wake_by_ref();
+            if let Some(wait) = entry.upgrade() {
+                wait.wake.wake_by_ref();
             }
         }
     }

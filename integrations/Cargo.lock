@@ -13,12 +13,11 @@ dependencies = [
 
 [[package]]
 name = "aktor"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "aktor-macros",
  "bevy_platform",
  "bevy_tasks",
- "bytemuck",
  "critical-section",
  "crossbeam-utils",
  "embassy-sync",
@@ -31,6 +30,7 @@ dependencies = [
  "gloo-timers",
  "inventory",
  "js-sys",
+ "pakke",
  "parking_lot",
  "pin-project-lite",
  "portable-atomic",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "aktor-macros"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -78,13 +78,14 @@ dependencies = [
 
 [[package]]
 name = "aktor-remote"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "aktor",
  "er",
  "futures-core",
  "getrandom",
  "lz4_flex",
+ "pakke",
  "parking_lot",
  "rustix",
  "socket2",
@@ -136,19 +137,25 @@ version = "0.0.0"
 dependencies = [
  "aktor",
  "bevy_tasks",
+ "deser",
+ "deser-json",
  "er",
  "futures-util",
  "gloo-timers",
  "js-sys",
  "rusqlite",
- "serde",
- "serde_json",
  "sqlite-wasm-rs",
  "sqlite-wasm-vfs",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
+
+[[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "async-channel"
@@ -419,6 +426,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "deser"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d76d6df21374422dad94c9ee880dcb7b7038fa853d8c98677cc6d17b01866945"
+dependencies = [
+ "deser-core",
+ "deser-derive",
+]
+
+[[package]]
+name = "deser-core"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02f55809b557fd7b0edb219ea51b4368ed8bc03794d4850ffc20c7152139e7b0"
+
+[[package]]
+name = "deser-derive"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b603a9e0a47996eb048e2e3a74cf505c283e94fa9f4bcb6efa9bc7824dd879"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "deser-json"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b2e6b0b2ca4daf985f1de5554bf586290e2eab7f954858cf6a98466e942ba27"
+dependencies = [
+ "deser-core",
+ "itoa",
+ "zmij",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -556,18 +601,18 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "er"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd8e4ac41ba7fe129c6b85d1f17de073def3f23f26065749163a02e0a1d1bef2"
+checksum = "5a425e397ca6324933a97ec9629bb6307c910cec82634ed5360376800c61df54"
 dependencies = [
  "er-macros",
 ]
 
 [[package]]
 name = "er-macros"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a1a54c6fccde737bc63ad57a287b777b63462fe77a5ad4d210b8138fbf8a7cb"
+checksum = "46a72a07462c52935d332e2c8064a74c45a0becdd62d5da8c97fae7f1cd2c9be"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -975,6 +1020,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "pakke"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f072680b7fab98896265cb81b23552e441dc707959c6d9702c6a65573e11780"
+dependencies = [
+ "arrayvec",
+ "bytemuck",
+ "er",
+ "pakke-macros",
+]
+
+[[package]]
+name = "pakke-macros"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d41b3299296c8db2ebcc586940e46b90050d2fec62f9e9a978be72a724568c34"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1200,7 +1269,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]
@@ -1221,19 +1289,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "serde_json"
-version = "1.0.157"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
-dependencies = [
- "itoa",
- "memchr",
- "serde",
- "serde_core",
- "zmij",
 ]
 
 [[package]]

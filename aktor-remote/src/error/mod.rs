@@ -1,11 +1,11 @@
 use crate::AktorDeliveryOutcome;
-use aktor::AktorData;
+use aktor::Pak;
 pub use aktor::message::{RemoteCause as Cause, RemoteRejection as Rejection};
 use er::*;
 
 mod impls;
 
-#[derive(Clone, AktorData)]
+#[derive(Pak)]
 pub struct WireFailure {
     pub failure_id: Option<aktor::FailureId>,
     pub outcome: AktorDeliveryOutcome,

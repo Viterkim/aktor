@@ -1,6 +1,5 @@
 use crate::ActorId;
 use crate::setup::group::AktorSetupGroup;
-use alloc::vec::Vec;
 
 pub struct GroupCreation;
 
@@ -14,40 +13,36 @@ pub enum Observer {
 pub struct AktorStartContext<G: AktorSetupGroup> {
     pub group: G,
     pub caller: &'static core::panic::Location<'static>,
-    pub prerequisites: Vec<ActorId>,
 }
 
 pub trait StartScope {
     fn begin_start(&self, permit: GroupCreation);
     fn commit_start(&mut self) -> bool;
     fn abandon_start(&self, permit: GroupCreation);
-    fn accept_failure(&self) -> crate::AktorShutdownReport;
+    fn accept_failure(&self) -> impl Future<Output = crate::AktorShutdownReport> + 'static;
 }
 
 #[derive(Clone)]
 pub struct Registration<T> {
     pub member: (ActorId, T),
-    pub parents: Vec<(ActorId, T)>,
+    root: Option<T>,
 }
 
 impl<T: Default> Registration<T> {
     pub fn new(id: ActorId) -> Self {
         Self {
             member: (id, T::default()),
-            parents: Vec::new(),
+            root: None,
         }
     }
 
     pub fn push(&mut self, id: ActorId) {
-        let previous = core::mem::replace(&mut self.member, (id, T::default()));
-        self.parents.push(previous);
+        let (_, previous) = core::mem::replace(&mut self.member, (id, T::default()));
+        self.root.get_or_insert(previous);
     }
 
     pub fn receipts(&self) -> impl Iterator<Item = &T> {
-        self.parents
-            .iter()
-            .chain(core::iter::once(&self.member))
-            .map(|(_, slot)| slot)
+        self.root.iter().chain(core::iter::once(&self.member.1))
     }
 }
 

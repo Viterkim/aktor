@@ -2,7 +2,6 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-# Only checks that everything still compiles on the oldest Rust we support, the tests run on the newest.
 export RUSTUP_TOOLCHAIN=1.95.0
 
 # This version hits an incremental ICE on these builds.

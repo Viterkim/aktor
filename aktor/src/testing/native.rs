@@ -1,18 +1,18 @@
 use super::*;
-use crate::setup::{Member, group::Launch};
-use crate::start_context::{AktorStartContext, GroupCreation};
 use crate::{
-    Aktor, AktorGroup, AktorKind, AktorNew, AktorStartReason, AktorStuck,
+    Aktor, AktorExecution, AktorGroup, AktorKind, AktorNew, AktorSetupError, AktorStuck,
     dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState},
     operation::AktorOperation,
-    setup::{AktorThreadFuture, InvalidMember, group::AktorLaunch},
+    setup::group::{AktorLaunch, Launch, SharedReady},
+    start_context::AktorStartContext,
 };
+use alloc::string::String;
 use core::{future::Future, ops::AsyncFnOnce};
 use er::*;
 
 /// Fail the test with the close report if the app closes before your calls finish.
 pub async fn drive<H, F: core::future::IntoFuture>(
-    app: &crate::AktorStarted<H>,
+    app: &crate::AktorMain<H>,
     calls: F,
 ) -> F::Output {
     tokio::select! {
@@ -27,88 +27,44 @@ pub struct Mock<S, Role = ()> {
     state: PhantomData<fn() -> (S, Role)>,
 }
 
-impl<S: 'static, Role: 'static> Member for Preset<S, Role> {
-    type Error = core::convert::Infallible;
+impl<S: 'static, Role: 'static> Launch<AktorGroup> for Preset<S, Role> {
     type Inputs = ();
+    type Given = Mock<S, Role>;
+    type Err = core::convert::Infallible;
+    type Shape = crate::setup::CannotFail;
+    type Ready = SharedReady<Self::Given, Self::Err>;
 
-    type Dependency = Self::Handles;
-    type Membership = crate::setup::AktorGroupMember;
-    type Group = AktorGroup;
-    type Handles = Mock<S, Role>;
-    type Opened = ();
-    type Pending = Self::Handles;
-}
+    #[cfg(feature = "tokio")]
+    const KIND: AktorExecution = AktorExecution::TokioThread;
+    #[cfg(not(feature = "tokio"))]
+    const KIND: AktorExecution = AktorExecution::StdThread;
 
-impl<S: 'static, Role: 'static> Launch for Preset<S, Role> {
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        Ok(())
-    }
-
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        false
-    }
-
-    fn actor_name(&self, _: GroupCreation) -> &str {
+    fn actor_name(&self) -> &str {
         "test handlers"
     }
 
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        pending.clone()
+    fn validate(&self) -> Result<(), AktorSetupError> {
+        Ok(())
     }
 
-    fn opened(
-        _: GroupCreation,
-        handle: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        Ok((handle, ()))
-    }
+    fn launch(
+        self,
+        context: AktorStartContext<AktorGroup>,
+        (): (),
+    ) -> AktorLaunch<AktorGroup, Self> {
+        let ready = launch_handlers(self.into(), context)?;
 
-    fn begin(&self, _: GroupCreation, group: &mut AktorGroup) -> ErResult<(), AktorStartReason> {
-        #[cfg(all(feature = "tokio", feature = "std_thread"))]
-        let started = match tokio::runtime::Handle::try_current() {
-            Ok(_) => group.start(),
-            Err(_) => group.start_standard(),
-        };
-        #[cfg(all(feature = "tokio", not(feature = "std_thread")))]
-        let started = group.start();
-        #[cfg(not(feature = "tokio"))]
-        let started = group.start_standard();
-
-        started.er_with(|error| error.start_reason())
-    }
-
-    fn closed(_: GroupCreation, name: &str, group: &AktorGroup) -> <Self as Member>::Handles {
-        Mock {
-            actor: Aktor::closed_handle(name, group.killswitch()),
-            state: PhantomData,
-        }
-    }
-
-    fn launch(self, context: AktorStartContext<AktorGroup>, (): ()) -> AktorLaunch<Self> {
-        let (actor, ready, owners) = launch_handlers(self.into(), context)?;
-
-        Ok((
-            Mock {
-                actor,
+        Ok(Box::pin(async move {
+            Ok(Mock {
+                actor: ready.await?,
                 state: PhantomData,
-            },
-            ready,
-            owners,
-        ))
+            })
+        }))
     }
 }
 
-type HandlersLaunch = Result<
-    (
-        Aktor<Handlers>,
-        AktorThreadFuture<Result<(), crate::setup::StartFailure>>,
-        Vec<crate::ActorId>,
-    ),
-    crate::setup::StartFailure,
->;
+type HandlersLaunch =
+    Result<SharedReady<Aktor<Handlers>, core::convert::Infallible>, crate::setup::StartFailure>;
 
 fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -> HandlersLaunch {
     #[cfg(all(feature = "tokio", feature = "std_thread"))]
@@ -147,6 +103,10 @@ fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -
 }
 
 impl<S, Role> Mock<S, Role> {
+    pub(crate) fn home(&self) -> (crate::ActorId, Option<String>) {
+        self.actor.handle.inner.admission.home()
+    }
+
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub fn handler_queue(&self) -> crate::listener::Handle<Handlers> {
         self.actor.handle.clone()

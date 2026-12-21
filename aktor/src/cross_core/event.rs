@@ -116,10 +116,7 @@ mod tests {
                 Box::new(request::ReadBody(async |_: &(), ()| {})),
                 (),
             );
-            let core::task::Poll::Ready(Ok(mut reply)) = core::pin::pin!(call.send()).poll(&mut cx)
-            else {
-                panic!("request did not fit");
-            };
+            let mut reply = call.push();
             assert!(Pin::new(&mut reply).poll(&mut cx).is_pending());
             replies.push(reply);
         }

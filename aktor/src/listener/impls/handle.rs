@@ -12,22 +12,8 @@ impl<S, Role> Handle<S, Role> {
         self.inner.sender.capacity()
     }
 
-    fn new_handle(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            role: PhantomData,
-        }
-    }
-
-    #[cfg(all(
-        any(feature = "std_thread", feature = "tokio"),
-        not(target_family = "wasm")
-    ))]
     pub(crate) fn bind_role<R>(self) -> Handle<S, R> {
-        Handle {
-            inner: self.inner,
-            role: PhantomData,
-        }
+        Handle::new(self.inner)
     }
 
     /// Whether the running actor lives in the same app or runner as this one.
@@ -57,7 +43,7 @@ impl<S, Role> Handle<S, Role> {
 
 impl<S, Role> Clone for Handle<S, Role> {
     fn clone(&self) -> Self {
-        self.new_handle()
+        Self::new(self.inner.clone())
     }
 }
 impl<S, Role> core::fmt::Debug for Handle<S, Role> {

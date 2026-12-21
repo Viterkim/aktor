@@ -3,7 +3,7 @@ mod impls;
 pub use impls::{RequestErr, RetryOptionsErr};
 
 use crate::{AktorDeliveryOutcome, Cause, client::Inner};
-use aktor::{AktorOperation, data::frame::Payload, worker::Codec};
+use aktor::{AktorOperation, frame::Payload, worker::Codec};
 use er::*;
 use std::{
     future::Future,
@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AktorRetryOptions {
@@ -25,28 +25,13 @@ pub struct AktorRetryOptions {
 
 type Answer = Pin<Box<dyn Future<Output = ErResult<Payload<'static>, RequestErr>> + Send>>;
 
-struct Execution {
-    answer: Answer,
-    admitted: oneshot::Receiver<()>,
-    detach: Arc<tokio::sync::Notify>,
-    receipt: crate::receipt::Receipt,
-}
-
-/// You can await the call directly or use `.send().await` for a [`Reply`].
 /// With `.retry(..)` a lost reply can mean running the same call twice.
-#[must_use = "await the request or explicitly send it"]
+#[must_use = "await the request"]
 pub struct Request<I, O, C> {
     inner: Arc<Inner>,
     operation: AktorOperation,
-    input: Option<Box<I>>,
+    input: Option<I>,
     options: watch::Sender<AktorRetryOptions>,
-    running: Option<Execution>,
+    running: Option<Answer>,
     codec: PhantomData<fn() -> (C, O)>,
-}
-
-/// Future for the result of a remote call after the server admits it.
-#[must_use = "await the reply to receive the operation's result"]
-pub struct Reply<O> {
-    receipt: crate::receipt::Receipt,
-    answer: Option<tokio::task::JoinHandle<ErResult<O, RequestErr>>>,
 }

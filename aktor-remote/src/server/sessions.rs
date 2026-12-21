@@ -1,6 +1,5 @@
-use crate::{Cause, Rejection};
+use crate::{Cause, Rejection, lock::Mutex};
 use er::*;
-use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
@@ -87,6 +86,7 @@ impl Sessions {
             Some(identity) => {
                 let Some(record) = self.entries.lock().get(&identity).and_then(Weak::upgrade)
                 else {
+                    slot.as_ref().er(ClaimSessionErr::capacity)?;
                     return Ok(Claimed::Expired);
                 };
                 (identity, record)
@@ -116,16 +116,16 @@ impl Sessions {
 
         let (cancel, cancelled) = watch::channel(false);
 
-        {
+        let previous = {
             let mut generation = record.generation.lock();
             if number <= generation.number {
                 er_bail!(ClaimSessionErr::generation(generation.number, number));
             }
 
             generation.number = number;
-            generation.cancel.send_replace(true);
-            generation.cancel = cancel;
-        }
+            std::mem::replace(&mut generation.cancel, cancel)
+        };
+        previous.send_replace(true);
 
         let life = loop {
             let mut running = {
@@ -160,10 +160,12 @@ impl Sessions {
 mod tests {
     use super::*;
 
-    fn running(claimed: Claimed) -> Result<Claim, ErTestFailure> {
+    #[derive(Er)]
+    struct NotRunning;
+    fn running(claimed: Claimed) -> ErResult<Claim, NotRunning> {
         match claimed {
             Claimed::Running(claim) => Ok(claim),
-            Claimed::Replaced | Claimed::Expired => None.er_test(),
+            Claimed::Replaced | Claimed::Expired => er_bail!(()),
         }
     }
 
@@ -177,8 +179,15 @@ mod tests {
         drop(claim);
 
         assert!(sessions.entries.lock().is_empty());
+
+        let mut slot = Some(capacity.try_acquire_owned().er_test()?);
+        er_assert_err!(
+            sessions.claim(Some(session), 2, &mut None).await,
+            ClaimSessionErr::Capacity
+        );
+
         assert!(matches!(
-            sessions.claim(Some(session), 2, &mut None).await?,
+            sessions.claim(Some(session), 2, &mut slot).await?,
             Claimed::Expired
         ));
 

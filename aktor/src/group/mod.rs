@@ -14,6 +14,7 @@ mod impls;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 mod observer;
+mod polling;
 #[cfg(aktor_browser_threads)]
 pub(crate) mod signal;
 
@@ -47,6 +48,8 @@ pub(crate) use tokio::sync::watch;
 
 pub struct AktorGroup {
     stop_on_drop: bool,
+    #[cfg(not(target_family = "wasm"))]
+    process: crate::AktorProcess,
     control: Arc<Control>,
     startup_failure: crate::start_context::Registration<Arc<std::sync::OnceLock<FailureId>>>,
     actors: Owners,
@@ -64,19 +67,23 @@ use std::sync::Arc as DriverRef;
 struct Driver(AktorGroup);
 
 struct Control {
-    stopping: AtomicBool,
+    stopping: std::sync::OnceLock<Instant>,
     state: Mutex<State>,
     changed: watch::Sender<Option<Instant>>,
     completed: watch::Sender<Option<Arc<AktorShutdownReport>>>,
+    late_calls: crate::report::LateCalls,
     #[cfg(aktor_dedicated)]
     callers: calls::Callers,
     grace: Duration,
     #[cfg(not(target_family = "wasm"))]
-    process: crate::AktorProcess,
+    process: std::sync::OnceLock<crate::AktorProcess>,
     application_changed: watch::Sender<()>,
 }
 
 struct State {
+    ended_early: Option<StopCause>,
+    #[cfg(any(aktor_dedicated, aktor_browser_local))]
+    waiting_work: Vec<tokio::sync::oneshot::Sender<()>>,
     runners: Runners,
     parent: Option<Parent>,
     report: crate::Recorder,
@@ -97,6 +104,7 @@ struct State {
     shutdown_hook: Option<ShutdownObserver>,
     owner_report_lost: bool,
     owner_deadlines: std::collections::BTreeMap<crate::ActorId, Option<Instant>>,
+    polling: btree_map::BTreeMap<crate::ActorId, Arc<AtomicBool>>,
     registered: usize,
     #[cfg(not(target_family = "wasm"))]
     running: Vec<(crate::ActorId, crate::AktorStuck)>,

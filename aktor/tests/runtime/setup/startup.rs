@@ -8,23 +8,26 @@ async fn blocked_start() -> ErTest {
             let (enter, entered) = tokio::sync::oneshot::channel();
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let (observed, closing) = tokio::sync::oneshot::channel();
-            let parent = crate::support::runner_app().await;
-            let startup = aktor::aktor_run(
+            let parent = support::runner_app().await;
+            let actor = aktor::AktorNew {
+                name: "blocked start".into(),
+                kind: $kind,
+                start: aktor::AktorStart::Ready(async move || {
+                    enter.send(()).unwrap();
+                    blocked.recv().unwrap();
+                }),
+                end: (),
+            };
+
+            let mut startup = Box::pin(aktor_runner(
                 &parent,
-                aktor::AktorRunnerSetup {
-                    actors: aktor::AktorNew {
-                        name: "blocked start".into(),
-                        kind: $kind,
-                        start: aktor::AktorStart::Ready(async move || {
-                            enter.send(()).unwrap();
-                            blocked.recv().unwrap();
-                        }),
-                        end: (),
-                    },
-                    grace: Duration::from_millis(25),
+                AktorRunnerSetup {
+                    start: async |runner| runner.start(actor, ()).await,
                     on_close: move |report| observed.send(report).unwrap(),
+                    grace: Duration::from_millis(25),
                 },
-            );
+            ));
+            assert!(support::poll(&mut startup).is_pending());
 
             entered.await.unwrap();
             let report = tokio::time::timeout(Duration::from_secs(2), parent.close_now()).await?;
@@ -64,6 +67,8 @@ async fn stopping() -> ErTest {
         release: Arc<Notify>,
         finished: tokio::sync::oneshot::Receiver<AktorShutdownReport>,
     ) {
+        let mut starting = Box::pin(starting);
+        assert!(support::poll(&mut starting).is_pending());
         entered.notified().await;
         drop(starting);
         assert!(
@@ -98,50 +103,46 @@ async fn stopping() -> ErTest {
                 };
 
                 let (closed, finished) = tokio::sync::oneshot::channel();
+                let on_close = move |report| closed.send(report).unwrap();
                 if driven {
-                    cancel(
-                        aktor_start(AktorSetup {
-                            actors: AktorNew {
-                                name: "driven startup".into(),
-                                kind: AktorKind::Local::<local::clock::Tokio>(),
-                                start: aktor::AktorStart::Try(setup),
-                                end: cleanup,
-                            },
-                            on_close: move |report| closed.send(report).unwrap(),
-                            grace: AktorLocalGrace {
-                                duration: Duration::from_secs(5),
-                                spawn: |future| {
-                                    tokio::task::spawn_local(future);
-                                },
-                            },
-                        }),
-                        entered,
-                        release,
-                        finished,
-                    )
-                    .await;
+                    let actor = AktorNew {
+                        name: "driven startup".into(),
+                        kind: AktorKind::Local,
+                        start: aktor::AktorStart::Try(setup),
+                        end: cleanup,
+                    };
+
+                    let starting = aktor_main(AktorLocalMainSetup {
+                        clock: local::clock::Tokio,
+                        spawn: |future| {
+                            tokio::task::spawn_local(future);
+                        },
+                        start: async |app| app.start(actor, ()).await,
+                        on_close,
+                        grace: Duration::from_secs(5),
+                    });
+
+                    cancel(starting, entered, release, finished).await;
                 } else {
-                    cancel(
-                        aktor_start(AktorSetup {
-                            actors: AktorNew {
-                                name: "spawned startup".into(),
-                                kind: AktorKind::TokioLocal {
-                                    executor: &executor,
-                                },
-                                start: aktor::AktorStart::Try(setup),
-                                end: cleanup,
-                            },
-                            on_close: move |report| closed.send(report).unwrap(),
-                            grace: aktor::AktorGrace {
-                                duration: Duration::from_secs(5),
-                                process: aktor::AktorProcess::KeepRunning,
-                            },
-                        }),
-                        entered,
-                        release,
-                        finished,
-                    )
-                    .await;
+                    let actor = AktorNew {
+                        name: "spawned startup".into(),
+                        kind: AktorKind::TokioLocal {
+                            executor: &executor,
+                        },
+                        start: aktor::AktorStart::Try(setup),
+                        end: cleanup,
+                    };
+
+                    let starting = aktor_main(AktorMainSetup {
+                        start: async |app| app.start(actor, ()).await,
+                        on_close,
+                        grace: aktor::AktorGrace {
+                            duration: Duration::from_secs(5),
+                            process: aktor::AktorProcess::KeepRunning,
+                        },
+                    });
+
+                    cancel(starting, entered, release, finished).await;
                 }
 
                 assert_eq!(cleaned.get(), 0);
@@ -157,13 +158,15 @@ async fn stopping() -> ErTest {
 #[tokio::test]
 async fn existing() -> ErTest {
     let (counted, ended) = tokio::sync::oneshot::channel();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "first".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || 17_u32),
-            end: (),
-        },
+    let actor = AktorNew {
+        name: "first".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || 17_u32),
+        end: (),
+    };
+
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| app.start(actor, ()).await,
         on_close: move |_| {
             counted.send(()).unwrap();
         },
@@ -171,25 +174,26 @@ async fn existing() -> ErTest {
             duration: Duration::from_millis(200),
             process: aktor::AktorProcess::KeepRunning,
         },
-    });
-    let (started, _) = started.await.er_test()?;
+    })
+    .await
+    .er_test()?;
     let completion = started.wait_until_closed();
 
-    let (second, _) = aktor::aktor_run(
-        &started,
-        aktor::AktorRunnerSetup {
-            actors: aktor::AktorNew {
-                name: "second".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: aktor::AktorStuck::Leave,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: aktor::AktorStart::Ready(async || 23_u32),
-                end: (),
-            },
-            grace: Duration::from_secs(1),
-            on_close: |_| {},
+    let actor = aktor::AktorNew {
+        name: "second".into(),
+        kind: AktorKind::TokioTask {
+            stuck: aktor::AktorStuck::Leave,
+            runtime: tokio::runtime::Handle::current(),
         },
+        start: aktor::AktorStart::Ready(async || 23_u32),
+        end: (),
+    };
+
+    let second = aktor_runner(
+        &started,
+        runner_setup(Duration::from_secs(1), async |runner| {
+            runner.start(actor, ()).await
+        }),
     )
     .await
     .er_test()?;
@@ -216,21 +220,18 @@ async fn existing_local() -> ErTest {
 
     executor
         .run_until(async {
-            let (group, _) = aktor_start(aktor::AktorSetup {
-                actors: AktorNew {
-                    name: "existing local counter".into(),
-                    kind: AktorKind::Local::<local::clock::Tokio>(),
-                    start: aktor::AktorStart::Ready(async || 17_u32),
-                    end: (),
-                },
-                grace: AktorLocalGrace {
-                    duration: Duration::from_secs(1),
-                    spawn: |future| {
-                        tokio::task::spawn_local(future);
-                    },
-                },
-                on_close: |_| {},
-            })
+            let actor = AktorNew {
+                name: "existing local counter".into(),
+                kind: AktorKind::Local,
+                start: aktor::AktorStart::Ready(async || 17_u32),
+                end: (),
+            };
+
+            let group = aktor_main(local_setup(
+                local::clock::Tokio,
+                Duration::from_secs(1),
+                async |app| app.start(actor, ()).await,
+            ))
             .await
             .er_test()?;
 
@@ -242,42 +243,37 @@ async fn existing_local() -> ErTest {
 
             let cleaned = Rc::new(Cell::new(0));
             let counted = cleaned.clone();
-            let attempt = aktor_start(aktor::AktorSetup {
-                actors: (
-                    AktorNew {
-                        name: "local rollback".into(),
-                        kind: AktorKind::Local::<local::clock::Tokio>(),
-                        start: aktor::AktorStart::Ready(async || ()),
-                        end: async move |_: ()| {
-                            counted.set(counted.get() + 1);
-                            Err(((), String::from("local rollback refused")))
-                        },
-                    },
-                    AktorNew {
-                        name: "local setup failure".into(),
-                        kind: AktorKind::Local::<local::clock::Tokio>(),
-                        start: aktor::AktorStart::Try(async || {
-                            Err::<(), _>(((), String::from("local setup refused")))
-                        }),
-                        end: (),
-                    },
-                ),
-                grace: AktorLocalGrace {
-                    duration: Duration::from_secs(1),
-                    spawn: |future| {
-                        tokio::task::spawn_local(future);
-                    },
+            let local_rollback = AktorNew {
+                name: "local rollback".into(),
+                kind: AktorKind::Local,
+                start: aktor::AktorStart::Ready(async || ()),
+                end: async move |_: ()| {
+                    counted.set(counted.get() + 1);
+                    Err(((), String::from("local rollback refused")))
                 },
-                on_close: |_| {},
-            });
+            };
+            let local_setup_failure = AktorNew {
+                name: "local setup failure".into(),
+                kind: AktorKind::Local,
+                start: aktor::AktorStart::Try(async || {
+                    Err::<(), _>(((), String::from("local setup refused")))
+                }),
+                end: (),
+            };
+
+            let attempt = aktor_main(local_setup(
+                local::clock::Tokio,
+                Duration::from_secs(1),
+                async |app| {
+                    app.start(local_rollback, ()).await;
+                    app.start(local_setup_failure, ()).await
+                },
+            ));
             let (error, error_report) = er_assert_err!(attempt.await);
 
             assert_eq!(error_report.matches("local setup refused").count(), 1);
             assert_eq!(error_report.matches("local rollback refused").count(), 1);
-            assert!(matches!(
-                error,
-                aktor::AktorStartError::Application(AktorBranch::Second(()))
-            ));
+            assert!(matches!(error, AktorStartError::Application(())));
 
             assert_eq!(cleaned.get(), 1);
             ErTest::Ok(())
@@ -297,13 +293,15 @@ async fn origin() -> ErTest {
     for mode in 0..3 {
         let runtime_failure = mode == 2;
         let (send, received) = tokio::sync::oneshot::channel();
-        let actors = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "running counter".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: aktor::AktorStart::Ready(async || 0_u32),
-                end: (),
-            },
+        let actor = AktorNew {
+            name: "running counter".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: aktor::AktorStart::Ready(async || 0_u32),
+            end: (),
+        };
+
+        let actors = aktor_main(AktorMainSetup {
+            start: async |app| app.start(actor, ()).await,
             on_close: move |report| {
                 send.send(report).unwrap();
             },
@@ -311,8 +309,9 @@ async fn origin() -> ErTest {
                 duration: Duration::from_secs(5),
                 process: aktor::AktorProcess::KeepRunning,
             },
-        });
-        let (actors, _) = actors.await.er_test()?;
+        })
+        .await
+        .er_test()?;
 
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -321,30 +320,30 @@ async fn origin() -> ErTest {
 
         let parent = actors.clone();
         let opening = tokio::spawn(async move {
-            let attempt = aktor::aktor_run(
-                &parent,
-                aktor::AktorRunnerSetup {
-                    actors: aktor::AktorNew {
-                        name: "bad settings".into(),
-                        kind: AktorKind::TokioTask {
-                            stuck: aktor::AktorStuck::Leave,
-                            runtime: tokio::runtime::Handle::current(),
-                        },
-                        start: aktor::AktorStart::Try(async move || {
-                            signal.notify_one();
-                            gate.notified().await;
-
-                            if mode == 1 {
-                                panic!("initialization failed");
-                            }
-
-                            Err::<u32, _>(((), String::from("invalid settings")))
-                        }),
-                        end: (),
-                    },
-                    grace: Duration::from_secs(1),
-                    on_close: |_| {},
+            let actor = aktor::AktorNew {
+                name: "bad settings".into(),
+                kind: AktorKind::TokioTask {
+                    stuck: aktor::AktorStuck::Leave,
+                    runtime: tokio::runtime::Handle::current(),
                 },
+                start: aktor::AktorStart::Try(async move || {
+                    signal.notify_one();
+                    gate.notified().await;
+
+                    if mode == 1 {
+                        panic!("initialization failed");
+                    }
+
+                    Err::<u32, _>(((), String::from("invalid settings")))
+                }),
+                end: (),
+            };
+
+            let attempt = aktor_runner(
+                &parent,
+                runner_setup(Duration::from_secs(1), async |runner| {
+                    runner.start(actor, ()).await
+                }),
             );
             let (error, text) = er_assert_err!(attempt.await);
             ErTest::Ok((error, text))
@@ -353,7 +352,7 @@ async fn origin() -> ErTest {
         entered.notified().await;
 
         if runtime_failure {
-            setup(&actors).cast().await;
+            drop(setup(&actors).push());
         } else {
             release.notify_one();
         }
@@ -371,7 +370,7 @@ async fn origin() -> ErTest {
             }
             assert!(futures_util::FutureExt::now_or_never(actors.wait_until_closed()).is_none());
             let parent = actors.close_now().await;
-            assert!(!parent.failed());
+            parent.into_result().er_test()?;
             assert!(report.contains(if mode == 1 {
                 "initialization failed"
             } else {
@@ -393,55 +392,48 @@ async fn overlapping() -> ErTest {
     let beginning_b = entered_b.clone();
     let gate_a = release_a.clone();
     let gate_b = release_b.clone();
-    let (main, _) = aktor_start(AktorSetup {
-        actors: (),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: AktorProcess::KeepRunning,
-        },
-    })
-    .await
-    .er_test()?;
+    let main = aktor_main(main_setup(Duration::from_secs(1), async |_| {}))
+        .await
+        .er_test()?;
 
-    let first = aktor::aktor_run(
-        &main,
-        aktor::AktorRunnerSetup {
-            actors: aktor::AktorNew {
-                name: "database".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: aktor::AktorStuck::Leave,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: aktor::AktorStart::Try(async move || {
-                    beginning_a.notify_one();
-                    gate_a.notified().await;
-                    Err::<(), _>(((), String::from("first initialization refused")))
-                }),
-                end: (),
-            },
-            grace: Duration::from_secs(1),
-            on_close: |_| {},
+    let actor = aktor::AktorNew {
+        name: "database".into(),
+        kind: AktorKind::TokioTask {
+            stuck: aktor::AktorStuck::Leave,
+            runtime: tokio::runtime::Handle::current(),
         },
+        start: aktor::AktorStart::Try(async move || {
+            beginning_a.notify_one();
+            gate_a.notified().await;
+            Err::<(), _>(((), String::from("first initialization refused")))
+        }),
+        end: (),
+    };
+
+    let first = aktor_runner(
+        &main,
+        runner_setup(Duration::from_secs(1), async |runner| {
+            runner.start(actor, ()).await
+        }),
     );
-    let second = aktor::aktor_run(
-        &main,
-        aktor::AktorRunnerSetup {
-            actors: aktor::AktorNew {
-                name: "database".into(),
-                kind: AktorKind::TokioTask {
-                    stuck: aktor::AktorStuck::Leave,
-                    runtime: tokio::runtime::Handle::current(),
-                },
-                start: aktor::AktorStart::Ready(async move || {
-                    beginning_b.notify_one();
-                    gate_b.notified().await;
-                }),
-                end: (),
-            },
-            grace: Duration::from_secs(1),
-            on_close: |_| {},
+    let actor = aktor::AktorNew {
+        name: "database".into(),
+        kind: AktorKind::TokioTask {
+            stuck: aktor::AktorStuck::Leave,
+            runtime: tokio::runtime::Handle::current(),
         },
+        start: aktor::AktorStart::Ready(async move || {
+            beginning_b.notify_one();
+            gate_b.notified().await;
+        }),
+        end: (),
+    };
+
+    let second = aktor_runner(
+        &main,
+        runner_setup(Duration::from_secs(1), async |runner| {
+            runner.start(actor, ()).await
+        }),
     );
     let release = async {
         entered_a.notified().await;
@@ -457,27 +449,22 @@ async fn overlapping() -> ErTest {
     let (failure, text) = er_assert_err!(first);
     assert!(matches!(failure, AktorStartError::Application(_)));
     assert_eq!(text.matches("first initialization refused").count(), 1);
-    let (second, _) = second.er_test()?;
-    assert!(!second.close_now().await.failed());
+    let second = second.er_test()?;
+    second.close_now().await.into_result().er_test()?;
     assert!(futures_util::FutureExt::now_or_never(main.wait_until_closed()).is_none());
-    assert!(!main.close_now().await.failed());
+    main.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn definition_in_spawn() -> ErTest {
-    let setup = crate::support::thread_actor((), 1);
+    let setup = support::thread_actor((), 1);
 
     tokio::spawn(async move {
-        let (app, _) = aktor_start(AktorSetup {
-            actors: setup,
-            on_close: |_| {},
-            grace: AktorGrace {
-                duration: Duration::from_secs(1),
-                process: AktorProcess::KeepRunning,
-            },
-        })
+        let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
+            app.start(setup, ()).await
+        }))
         .await
         .er_test()?;
 
@@ -495,7 +482,9 @@ async fn boxed_runner_start() -> ErTest {
         name.to_owned()
     }
 
-    async fn start(app: &AktorStarted<()>, name: &String, limit: &usize) -> ErTest {
+    #[derive(Er)]
+    struct StartErr;
+    async fn start(app: &AktorMain<()>, name: &String, limit: &usize) -> ErResult<(), StartErr> {
         let path = name.clone();
         let store = AktorNew {
             name: name.clone(),
@@ -514,7 +503,7 @@ async fn boxed_runner_start() -> ErTest {
                 stuck: AktorStuck::Leave,
                 runtime: tokio::runtime::Handle::current(),
             },
-            start: AktorStart::TryOpened(move |store| async move {
+            start: AktorStart::TryOpened(move |store: Aktor<String>| async move {
                 drop(store);
                 Ok::<_, (core::convert::Infallible, String)>(AktorReady {
                     state: (),
@@ -524,25 +513,28 @@ async fn boxed_runner_start() -> ErTest {
             end: (),
         }
         .capacity(capacity);
-        let owner = crate::support::thread_actor((), capacity);
+        let owner = support::thread_actor((), capacity);
 
-        let (runner, _) = aktor_run(
+        let runner = aktor_runner(
             app,
-            AktorRunnerSetup {
-                actors: (store, files, owner),
-                on_close: |_| {},
-                grace: Duration::from_secs(1),
-            },
+            runner_setup(Duration::from_secs(1), async |runner| -> Boot<_> {
+                let store = runner.start(store, ()).await?;
+                runner.start(files, &store).await?;
+                runner.start(owner, ()).await;
+
+                Ok(())
+            }),
         )
         .await
-        .er_test()?;
+        .er(())?;
 
-        runner.close_now().await.into_result().er_test()
+        runner.close_now().await.into_result().er(())
     }
 
-    let app = crate::support::runner_app().await;
+    let app = support::runner_app().await;
     let name = String::from("runner");
-    let running: Pin<Box<dyn Future<Output = ErTest> + Send>> = Box::pin(start(&app, &name, &1));
+    let running: Pin<Box<dyn Future<Output = ErResult<(), StartErr>> + Send>> =
+        Box::pin(start(&app, &name, &1));
     running.await?;
 
     app.close_now().await.into_result().er_test()

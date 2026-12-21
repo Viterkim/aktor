@@ -1,18 +1,16 @@
-#[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+#[cfg(feature = "std_thread")]
 pub(crate) mod shared;
 
 mod impls;
 
-pub use impls::block_on;
-#[cfg(not(target_family = "wasm"))]
-pub use impls::sleep_until;
 #[cfg(test)]
 pub use impls::{FAIL_SPAWN, FAIL_SPAWN_AFTER, check_spawn};
+pub use impls::{block_on, sleep_until};
 
 pub(crate) enum Driver {
     #[cfg(feature = "tokio")]
     Tokio(tokio::runtime::Runtime),
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+    #[cfg(feature = "std_thread")]
     Std,
 }
 
@@ -20,6 +18,6 @@ pub(crate) enum Driver {
 pub(crate) enum Spawner {
     #[cfg(feature = "tokio")]
     Tokio(tokio::runtime::Handle),
-    #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+    #[cfg(feature = "std_thread")]
     Std,
 }

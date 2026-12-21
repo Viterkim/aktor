@@ -1,8 +1,14 @@
 #[cfg(any(aktor_dedicated, feature = "bevy"))]
 mod impls;
 
-use crate::report::PanicErr;
-use alloc::{boxed::Box, vec::Vec};
+#[cfg(feature = "local")]
+use crate::local::panic::Reported;
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::{
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::{Context, Poll},
+};
 use er::*;
 use std::panic::{self, AssertUnwindSafe};
 
@@ -13,31 +19,23 @@ pub struct Failure {
     pub later: Vec<Payload>,
 }
 
-pub fn panic_tree(payload: &Payload) -> ErTree<PanicErr> {
-    let (panic, later) = first_panic(payload);
-
-    ErTree {
-        top: PanicErr(panic),
-        src_location: None,
-        sub: Vec::new(),
-    }
-    .er_add(later)
-}
-
-pub fn first_panic(payload: &Payload) -> (ErPanic, Vec<ErTree<PanicErr>>) {
+pub fn panic_texts(payload: &Payload) -> Vec<String> {
     match payload.downcast_ref::<Failure>() {
         Some(failure) => {
-            let (panic, mut later) = first_panic(&failure.payload);
-            later.extend(failure.later.iter().map(panic_tree));
-            (panic, later)
+            let mut texts = panic_texts(&failure.payload);
+            texts.extend(failure.later.iter().flat_map(panic_texts));
+            texts
         }
-        None => (ErPanic::from(&**payload), Vec::new()),
+        None => alloc::vec![payload.er_panic_text()],
     }
 }
 
-#[cfg(feature = "std")]
 pub(crate) fn keep_during<T, R>(value: T, action: impl FnOnce() -> R) -> (T, R) {
-    match panic::catch_unwind(AssertUnwindSafe(action)) {
+    keep_result(value, panic::catch_unwind(AssertUnwindSafe(action)))
+}
+
+fn keep_result<T, R>(value: T, result: std::thread::Result<R>) -> (T, R) {
+    match result {
         Ok(result) => (value, result),
         Err(payload) => {
             if let Err(secondary) = panic::catch_unwind(AssertUnwindSafe(|| drop(value))) {
@@ -49,6 +47,24 @@ pub(crate) fn keep_during<T, R>(value: T, action: impl FnOnce() -> R) -> (T, R) 
             panic::resume_unwind(payload);
         }
     }
+}
+
+pub fn poll_caught<F: Future>(
+    future: Pin<&mut F>,
+    cx: &mut Context<'_>,
+) -> Poll<std::thread::Result<F::Output>> {
+    match panic::catch_unwind(AssertUnwindSafe(|| future.poll(cx))) {
+        Ok(poll) => poll.map(Ok),
+        Err(payload) => Poll::Ready(Err(payload)),
+    }
+}
+
+pub async fn run_cleanup<F: Future>(future: F) -> F::Output {
+    let mut future = Box::pin(future);
+    let result = poll_fn(|cx| poll_caught(future.as_mut(), cx)).await;
+
+    let (future, output) = keep_result(future, result);
+    keep_during(output, || drop(future)).0
 }
 
 #[cfg(aktor_shared_group)]
@@ -74,6 +90,12 @@ pub fn dispose_secondary(payload: Payload) {
 // Drop one payload at a time so two panicking destructors in a Failure can't abort.
 pub fn dispose_with(payload: Payload, mut report: impl FnMut(&Payload)) {
     fn dispose(payload: Payload, report: &mut dyn FnMut(&Payload)) {
+        #[cfg(feature = "local")]
+        let payload = match payload.downcast::<Reported>() {
+            Ok(reported) => return dispose(reported.0, report),
+            Err(payload) => payload,
+        };
+
         match payload.downcast::<Failure>() {
             Ok(failure) => {
                 let Failure { payload, later } = *failure;
@@ -95,14 +117,16 @@ pub fn dispose_with(payload: Payload, mut report: impl FnMut(&Payload)) {
     dispose(payload, &mut report);
 }
 
-pub fn drop_error<T>(value: T) -> ErResult<(), PanicErr> {
+pub fn drop_error<T>(value: T) -> Result<(), Vec<String>> {
     let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(value))) else {
         return Ok(());
     };
 
-    let tree = panic_tree(&payload);
-    let mut later = Vec::new();
-    dispose_with(payload, |secondary| later.push(panic_tree(secondary)));
+    Err(panic_report(payload))
+}
 
-    Err(tree.er_add(later))
+pub fn panic_report(payload: Payload) -> Vec<String> {
+    let mut texts = panic_texts(&payload);
+    dispose_with(payload, |secondary| texts.extend(panic_texts(secondary)));
+    texts
 }
