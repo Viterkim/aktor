@@ -1,31 +1,7 @@
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-mod browser;
-#[cfg(any(
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
-mod cross_core;
 mod impls;
-#[cfg(feature = "local")]
-mod local;
-#[cfg(aktor_dedicated)]
-mod native;
 #[cfg(feature = "remote")]
 mod retry;
-#[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-mod task;
 
-#[cfg(feature = "remote")]
-pub use crate::request::RetryRequest;
-pub use crate::request::{CastRequest, PushRequest, SendRequest, TimeoutRequest};
 #[cfg(feature = "remote")]
 pub use retry::Retried;
 
@@ -45,10 +21,23 @@ macro_rules! __aktor_remote {
 }
 
 use crate::{latest::Factory, operation::AktorOperation};
-use core::future::IntoFuture;
+use core::future::{Future, IntoFuture};
+
+pub trait PushRequest: Future {
+    type Reply: Future<Output = Self::Output>;
+
+    fn push(self) -> Self::Reply;
+}
+
+#[cfg(feature = "remote")]
+pub trait RetryRequest: Sized {
+    type Options;
+
+    fn retry(self, options: Self::Options) -> Self;
+}
 
 /// You can use `.into_future()` to pin or poll the call from an `#[aktor]` function yourself.
-#[must_use = "await the call, send or push it, or make a latest session"]
+#[must_use = "await the call, push it, or make a latest session"]
 pub struct AktorCall<T, I, R, L = ()> {
     target: T,
     input: I,

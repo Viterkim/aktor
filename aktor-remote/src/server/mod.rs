@@ -40,10 +40,10 @@ use tokio::{
 pub struct ServerOptions<OnClientError: Fn(String)> {
     pub max_frame: usize,
     pub max_connections: core::num::NonZeroUsize,
-    /// Time limit for handshakes, frames already started, reply writes and delivery confirmations.
+    /// Time limit for handshakes, frames already started and reply writes.
     /// Quiet connections stay open.
     pub io_timeout: Duration,
-    /// You'll see client errors here, like garbage, a wrong version or a cast that couldn't run.
+    /// You'll see client errors here, like garbage or a wrong version.
     /// Socket errors go in the app's report.
     pub on_client_error: OnClientError,
 }
@@ -69,11 +69,6 @@ struct SocketPath {
     device: u64,
     inode: u64,
     _lock: File,
-}
-
-#[derive(Er)]
-struct UnknownOperationErr {
-    operation: String,
 }
 
 fn preview(value: &str) -> Cow<'_, str> {

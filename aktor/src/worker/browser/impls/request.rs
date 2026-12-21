@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::request::PushRequest;
+use crate::call::PushRequest;
 use core::{
     mem,
     pin::Pin,
@@ -69,7 +69,6 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
     fn submit(
         &mut self,
         permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
-        wants_reply: bool,
     ) -> ErResult<(), AdmitErr> {
         let inner = self
             .sender
@@ -85,39 +84,35 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
             .set(id.checked_add(1).er(AdmitErr::id_exhausted)?);
 
         let input = self.encoded.take().er(AdmitErr::no_input)?;
-        let answer = wants_reply.then(|| {
-            let (answer, response) = oneshot::channel();
-            let decoder = self.decoder;
-            let answer: Answer = Box::new(move |output, record| {
-                if answer.is_closed() {
-                    return output.err().map(record);
+        let (answer, response) = oneshot::channel();
+        let decoder = self.decoder;
+        let answer: Answer = Box::new(move |output, record| {
+            if answer.is_closed() {
+                return output.err().map(record);
+            }
+
+            match output.and_then(|bytes| decoder(&bytes)) {
+                Ok(value) => {
+                    drop(answer.send(value));
+                    None
                 }
+                Err(error) => Some(record(error)),
+            }
+        });
 
-                match output.and_then(|bytes| decoder(&bytes)) {
-                    Ok(value) => {
-                        let _ = answer.send(value);
-                        None
-                    }
-                    Err(error) => Some(record(error)),
-                }
-            });
-
-            self.reply = Some(AktorWorkerReply {
-                response: Some((id, response)),
-                inner: Rc::downgrade(inner),
-                runner: self.runner.take(),
-                status: crate::turn::ReplyStatus::Waiting,
-                dead: mem::take(&mut self.dead),
-            });
-
-            answer
+        self.reply = Some(AktorWorkerReply {
+            response: Some((id, response)),
+            inner: Rc::downgrade(inner),
+            runner: self.runner.take(),
+            status: crate::turn::ReplyStatus::Waiting,
+            dead: mem::replace(&mut self.dead, crate::turn::DeadCall::new(self.operation)),
         });
 
         inner.outstanding.borrow_mut().insert(
             id,
             Work {
                 operation: self.operation,
-                answer,
+                answer: Some(answer),
                 input: Some(Incoming::Call {
                     id,
                     operation: self.operation.name.into(),
@@ -139,12 +134,12 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
         self.dead.pending_in_group(cx, runner)
     }
 
-    fn poll_checked(&mut self, cx: &mut Context<'_>, wants_reply: bool) -> Poll<()> {
+    fn poll_checked(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if self.stopped {
             return self.lost(cx);
         }
 
-        match ready!(self.poll_submit(cx, wants_reply)) {
+        match ready!(self.poll_submit(cx)) {
             Ok(()) => {
                 self.sender = None;
                 Poll::Ready(())
@@ -174,11 +169,7 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
         self.admission = None;
     }
 
-    fn poll_submit(
-        &mut self,
-        cx: &mut Context<'_>,
-        wants_reply: bool,
-    ) -> Poll<Result<(), WireFailure>> {
+    fn poll_submit(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), WireFailure>> {
         if let Some(reply) = &self.reply {
             if reply.status == crate::turn::ReplyStatus::Taken {
                 crate::message::consumed();
@@ -196,6 +187,9 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
                 .as_ref()
                 .is_some_and(|(group, _)| self.dead.runner_closed(cx, group))
         {
+            if self.input.is_some() {
+                sender.group.late_call(&sender.name, self.operation);
+            }
             return Poll::Ready(Err(WireFailure::new(WorkerCause::Closed)));
         }
 
@@ -205,6 +199,14 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
                 Ok(size) => size,
                 Err(error) => return Poll::Ready(Err(WireFailure::from_tree(error))),
             };
+
+            let ready = matches!(*inner.ready.borrow(), Some(Ok(())));
+            if ready
+                && let Ok(count) = inner.count.clone().try_acquire_owned()
+                && let Ok(bytes) = inner.bytes.clone().try_acquire_many_owned(size as u32)
+            {
+                return self.admit((count, bytes));
+            }
 
             self.admission = Some(Box::pin(inner.reserve(size)));
         }
@@ -216,13 +218,7 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
         match admission.as_mut().poll(cx) {
             Poll::Ready(Ok(permits)) => {
                 self.admission = None;
-                let submitted = self
-                    .submit(Some(permits), wants_reply)
-                    .er_with(AdmitErr::worker_error);
-                Poll::Ready(match submitted {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(WireFailure::from_tree(error)),
-                })
+                self.admit(permits)
             }
             Poll::Ready(Err(error)) => {
                 self.admission = None;
@@ -232,12 +228,15 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
         }
     }
 
-    pub fn timeout(self, duration: core::time::Duration) -> crate::AktorTimeout<Self> {
-        crate::AktorTimeout::browser(self, duration)
-    }
-
-    pub fn send(self) -> WorkerRequestSend<S, I, O, Role> {
-        WorkerRequestSend(self)
+    fn admit(
+        &mut self,
+        permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    ) -> Poll<Result<(), WireFailure>> {
+        let submitted = self.submit(Some(permits)).er_with(AdmitErr::worker_error);
+        Poll::Ready(match submitted {
+            Ok(()) => Ok(()),
+            Err(error) => Err(WireFailure::from_tree(error)),
+        })
     }
 
     pub fn push(mut self) -> AktorWorkerReply<O> {
@@ -249,10 +248,12 @@ impl<S, I, O: 'static, Role> AktorWorkerRequest<S, I, O, Role> {
             .sender
             .as_ref()
             .unwrap_or_else(|| crate::message::consumed());
-        if !inner.closed.get() {
+        if inner.closed.get() {
+            inner.group.late_call(&inner.name, self.operation);
+        } else {
             let result = self
                 .encode(inner.options.max_outstanding_bytes)
-                .and_then(|_| self.submit(None, true).er_with(AdmitErr::worker_error));
+                .and_then(|_| self.submit(None).er_with(AdmitErr::worker_error));
 
             match result {
                 Ok(()) => {
@@ -288,49 +289,11 @@ impl<S, I, O: 'static, Role> Future for AktorWorkerRequest<S, I, O, Role> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        ready!(this.poll_checked(cx, true));
+        ready!(this.poll_checked(cx));
 
         match this.reply.as_mut() {
             Some(reply) => Pin::new(reply).poll(cx),
             None => Poll::Pending,
         }
-    }
-}
-impl<S, I, Role> AktorWorkerRequest<S, I, (), Role> {
-    pub fn cast(self) -> WorkerRequestCast<S, I, Role> {
-        WorkerRequestCast(self)
-    }
-}
-
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct WorkerRequestSend<S, I, O, Role = ()>(AktorWorkerRequest<S, I, O, Role>);
-impl<S, I, O, Role> Unpin for WorkerRequestSend<S, I, O, Role> {}
-impl<S, I, O: 'static, Role> Future for WorkerRequestSend<S, I, O, Role> {
-    type Output = AktorWorkerReply<O>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let request = &mut self.get_mut().0;
-        ready!(request.poll_checked(cx, true));
-
-        let reply = request
-            .reply
-            .take()
-            .unwrap_or_else(|| crate::message::consumed());
-        Poll::Ready(reply)
-    }
-}
-
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct WorkerRequestCast<S, I, Role = ()>(AktorWorkerRequest<S, I, (), Role>);
-impl<S, I, Role> Unpin for WorkerRequestCast<S, I, Role> {}
-impl<S, I, Role> Future for WorkerRequestCast<S, I, Role> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let request = &mut self.get_mut().0;
-        ready!(request.poll_checked(cx, false));
-
-        drop(request.reply.take());
-        Poll::Ready(())
     }
 }

@@ -97,12 +97,27 @@ async fn unix(path: &Path, permissions: u32) -> ErResult<Bound, BindUnixErr> {
     }
 
     let metadata = std::fs::symlink_metadata(path).er(e("read the socket"))?;
-    let socket = SocketPath {
+    let mut socket = SocketPath {
         path: Some(path.into()),
         device: metadata.dev(),
         inode: metadata.ino(),
         _lock: lock,
     };
+
+    let listener = match listen(listener, path, permissions) {
+        Ok(listener) => listener,
+        Err(error) => er_bail!(error, [socket.remove()]),
+    };
+
+    Ok(Bound {
+        listener: Listener::Unix(listener),
+        address: Address::Unix(path.to_owned()),
+        socket: Some(socket),
+    })
+}
+
+fn listen(listener: Socket, path: &Path, permissions: u32) -> ErResult<UnixListener, BindUnixErr> {
+    let e = |msg| (path, msg);
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions))
         .er(e("set socket permissions"))?;
@@ -111,11 +126,5 @@ async fn unix(path: &Path, permissions: u32) -> ErResult<Bound, BindUnixErr> {
         .er(e("make it nonblocking"))?;
     listener.listen(1024).er(e("listen"))?;
 
-    let listener = UnixListener::from_std(listener.into()).er(e("hand it to tokio"))?;
-
-    Ok(Bound {
-        listener: Listener::Unix(listener),
-        address: Address::Unix(path.to_owned()),
-        socket: Some(socket),
-    })
+    UnixListener::from_std(listener.into()).er(e("hand it to tokio"))
 }

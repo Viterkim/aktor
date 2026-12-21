@@ -11,11 +11,11 @@ publish = false
 
 [workspace.dependencies]
 aktor = { path = "../aktor", default-features = false }
-er = { version = "0.12", default-features = false }
+er = { version = "0.13", default-features = false }
 tokio = "1.54"
 bevy_tasks = { version = "0.20", features = ["multi_threaded"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+deser = { version = "0.10", default-features = false, features = ["derive"] }
+deser-json = { version = "0.10", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 rusqlite = "0.44"
 embassy-time = "0.5"

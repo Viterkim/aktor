@@ -23,19 +23,11 @@ pub fn channel<M: Send + 'static>(
     Ok(build(capacity))
 }
 
-pub fn closed_channel<M: Send + 'static>() -> (Arc<HandleInner<M>>, Mailbox<M>) {
-    build(1)
-}
-
 fn build<M: Send + 'static>(capacity: usize) -> (Arc<HandleInner<M>>, Mailbox<M>) {
     let (sender, receiver, admission) = mailbox::channel(capacity);
     let (finished, waiting) = watch::channel(
         false,
-        #[cfg(all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        ))]
+        #[cfg(aktor_browser_threads)]
         {
             let admission = Arc::downgrade(&admission);
             Box::new(move |payload| {
@@ -44,7 +36,7 @@ fn build<M: Send + 'static>(capacity: usize) -> (Arc<HandleInner<M>>, Mailbox<M>
                 {
                     let failure = er_new!(
                         owner.source(AktorPhase::Drop),
-                        crate::panic::panic_tree(payload)
+                        crate::panic::panic_texts(payload)
                     );
                     owner.kill.fail(AktorFailureInput::from_tree(failure));
                 }
@@ -78,10 +70,10 @@ impl<M> HandleInner<M> {
         work: impl Future<Output = O> + Send + 'static,
         policy: AktorJob,
         from: JobFrom,
-    ) -> AktorOwnerTask<O::Value, O::Error>
+    ) -> AktorOwnerTask<O::Value, O::Err>
     where
         O: AktorJobOutput<Form> + 'static,
-        O::Error: Send + 'static,
+        O::Err: Send + 'static,
         O::Value: Send + 'static,
     {
         External::spawn(&self.jobs, &self.admission, work, policy, from)
@@ -124,13 +116,18 @@ impl Admission {
     }
 
     #[cfg(aktor_dedicated)]
-    pub fn actor(&self) -> Option<&Actor> {
-        self.actor.get()
+    pub fn home(&self) -> (crate::ActorId, Option<String>) {
+        let actor = self
+            .actor
+            .get()
+            .unwrap_or_else(|| crate::message::consumed());
+        (actor.group.actor_id(), Some(actor.name.clone()))
     }
 
     #[cfg(aktor_dedicated)]
     pub fn runner(&self) -> Option<(&crate::AktorKillSwitch, &str)> {
-        self.actor()
+        self.actor
+            .get()
             .filter(|actor| actor.runner)
             .map(|actor| (&actor.group, actor.name.as_str()))
     }
@@ -372,7 +369,6 @@ mod tests {
         operation::{AktorOperation, hooks::CallHooks},
         serve::Mail,
     };
-    use futures_util::FutureExt;
     use std::{
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         task::{Context, Wake, Waker},
@@ -387,7 +383,7 @@ mod tests {
             if !self.called.swap(true, Ordering::SeqCst) {
                 assert!(!self.handle.inner.admission.state.is_locked());
 
-                call_async(
+                let call = call_async(
                     &self.handle,
                     AktorOperation {
                         name: "test",
@@ -395,17 +391,15 @@ mod tests {
                     },
                     async |state, ()| *state += 1,
                     (),
-                )
-                .cast()
-                .now_or_never()
-                .unwrap();
+                );
+                drop(call.push());
             }
         }
     }
 
     #[tokio::test]
     async fn reentrant_wake() -> ErTest {
-        let (inner, mut mailbox) = channel(2).unwrap();
+        let (inner, mut mailbox) = channel(2)?;
         let handle = Handle::<usize>::new(inner);
         let waker = Waker::from(Arc::new(ReenterAdmission {
             handle: handle.clone(),
@@ -420,7 +414,7 @@ mod tests {
                 .is_pending()
         );
 
-        call_async(
+        let call = call_async(
             &handle,
             AktorOperation {
                 name: "test",
@@ -428,9 +422,8 @@ mod tests {
             },
             async |state, ()| *state += 1,
             (),
-        )
-        .cast()
-        .await;
+        );
+        drop(call.push());
         drop(receiver);
 
         let mut state: Box<dyn core::any::Any> = Box::new(0_usize);

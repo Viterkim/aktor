@@ -68,7 +68,7 @@ async fn incomplete() -> ErTest {
         operation: "echo".into(),
         input: payload.as_slice().into(),
     };
-    let encoded = aktor::data::encode(&message).er_test()?;
+    let encoded = pakke::encode(&message).er_test()?;
     let mut expected = (encoded.len() as u32).to_be_bytes().to_vec();
     expected.extend_from_slice(&encoded);
     let frame = wire::Frame::encode(message, wire::MAX_FRAME)?;
@@ -95,7 +95,7 @@ async fn incomplete() -> ErTest {
 
 #[tokio::test]
 async fn trailing_bytes() -> ErTest {
-    let mut bytes = wire::encode(&wire::Message::Admitted { id: 1 }, wire::MAX_FRAME)?;
+    let mut bytes = wire::encode(&wire::Message::LatestSeen { revision: 1 }, wire::MAX_FRAME)?;
     bytes.push(0);
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend(bytes);

@@ -1,13 +1,7 @@
 mod impls;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 mod native;
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 pub use native::{Mock, drive};
 
 use crate::{dispatch::Export, message::LocalFuture};

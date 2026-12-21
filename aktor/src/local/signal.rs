@@ -1,4 +1,6 @@
 use crate::AktorFailureInput;
+#[cfg(all(feature = "std", not(aktor_host_producer)))]
+use crate::AktorOperation;
 use alloc::boxed::Box;
 use core::{task::Poll, time::Duration};
 
@@ -135,6 +137,8 @@ pub async fn within<F: Future>(
 }
 
 pub(crate) trait LocalStop {
+    #[cfg(all(feature = "std", not(aktor_host_producer)))]
+    fn late_call(&self, name: &str, operation: AktorOperation);
     #[cfg(all(
         not(feature = "embassy"),
         not(aktor_shared_group),
@@ -154,6 +158,11 @@ pub(crate) trait LocalStop {
     fn record_failure(&self, failure: AktorFailureInput, startup: bool) -> crate::Delivery;
 }
 impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKillSwitch<Clock> {
+    #[cfg(all(feature = "std", not(aktor_host_producer)))]
+    fn late_call(&self, name: &str, operation: AktorOperation) {
+        self.late_call(name, operation);
+    }
+
     #[cfg(all(
         not(feature = "embassy"),
         not(aktor_shared_group),

@@ -15,7 +15,6 @@ mod wire;
 ))]
 pub use browser::{
     AktorLatestResults, AktorWorker, AktorWorkerLatestSender, AktorWorkerReply, AktorWorkerRequest,
-    WorkerRequestCast, WorkerRequestSend,
 };
 #[cfg(all(
     feature = "wasm_browser_worker_server",
@@ -42,9 +41,9 @@ pub use wire::Codec;
 ))]
 use er::*;
 
-pub const VERSION: u32 = 0;
+pub const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, aktor_macros::AktorData)]
+#[derive(Debug, Clone, pakke::Pak)]
 pub struct AktorWorkerOptions {
     /// Queued and running calls. `push()` and `latest()` don't count towards either limit.
     pub max_outstanding_calls: usize,
@@ -77,7 +76,7 @@ use wire::WireFailure;
     target_family = "wasm",
     target_os = "unknown"
 ))]
-#[derive(aktor_macros::AktorData)]
+#[derive(pakke::Pak)]
 enum Incoming<P = Vec<u8>> {
     Call {
         id: u64,
@@ -99,7 +98,7 @@ enum Incoming<P = Vec<u8>> {
     target_family = "wasm",
     target_os = "unknown"
 ))]
-#[derive(Clone, Copy, PartialEq, aktor_macros::AktorData)]
+#[derive(Clone, Copy, PartialEq, pakke::Pak)]
 enum ScriptExit {
     Running,
     Aborted,
@@ -110,16 +109,46 @@ enum ScriptExit {
     target_family = "wasm",
     target_os = "unknown"
 ))]
-#[derive(Clone, aktor_macros::AktorData)]
+#[derive(Clone, pakke::Pak)]
+struct WorkerBuild {
+    contract: u64,
+    operations: Vec<(String, u64)>,
+}
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+impl WorkerBuild {
+    // The worker can have functions of its own, the page only needs the ones it can call.
+    fn supports(&self, page: &Self) -> Result<(), WorkerCause> {
+        if self.contract != page.contract {
+            return Err(WorkerCause::build("Config, Ready or StartError"));
+        }
+
+        for operation in &page.operations {
+            if self.operations.binary_search(operation).is_err() {
+                return Err(WorkerCause::build(&operation.0));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
+#[derive(Clone, pakke::Pak)]
 enum Outgoing<P = Vec<u8>> {
     Configure {
         version: u32,
-        build: String,
+        build: WorkerBuild,
     },
     Ready {
         payload: P,
-        version: u32,
-        build: String,
     },
     SetupFailed(WireFailure),
     Started {
@@ -147,6 +176,7 @@ enum Outgoing<P = Vec<u8>> {
         id: u64,
     },
     IntervalCut,
+    EndWaiting(Option<String>),
 }
 
 #[cfg(any(
@@ -154,7 +184,7 @@ enum Outgoing<P = Vec<u8>> {
     all(feature = "remote", unix, not(target_family = "wasm")),
     all(target_family = "wasm", feature = "wasm_browser_worker_server")
 ))]
-use crate::data::frame::Payload;
+use crate::frame::Payload;
 
 #[cfg(any(
     test,

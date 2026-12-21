@@ -58,7 +58,6 @@ impl<T> Exchange<T> {
     }
 
     pub fn empty_after_close(&self) -> bool {
-        // Only the reader is left, so the last value can go straight back.
         let last = self.middle.take();
         let empty = last.as_deref().is_none_or(|entry| !entry.unread);
         self.middle.store(last);

@@ -31,11 +31,11 @@ impl WireFailure {
         Self::from_tree(ErTree::from(WorkerError::new(cause)))
     }
 
+    #[cfg(feature = "wasm_browser_worker_server")]
     pub fn setup(source: impl Into<String>) -> Self {
         Self::from_tree(WorkerError::new(WorkerCause::Setup).er_save("report", source.into()))
     }
 
-    #[cfg(feature = "wasm_browser_worker_server")]
     pub fn cleanup(source: impl Into<String>) -> Self {
         Self::from_tree(WorkerError::new(WorkerCause::Cleanup).er_save("report", source.into()))
     }

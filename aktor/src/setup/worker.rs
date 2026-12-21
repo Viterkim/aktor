@@ -18,11 +18,21 @@ pub struct AktorWorkerNew<C: AktorWorkerContract> {
     pub options: AktorWorkerOptions,
 }
 
+pub struct AktorWorkerOpened<C: AktorWorkerContract>(pub AktorWorkerNew<C>);
+
+#[diagnostic::on_unimplemented(
+    message = "this worker opens with a `{Self}`",
+    label = "start `worker.opened()` to get `(worker, ready)`"
+)]
+pub trait AktorWorkerNoReady {}
+impl AktorWorkerNoReady for () {}
+
 fn launch_worker<C: AktorWorkerContract>(
     setup: AktorWorkerNew<C>,
     context: AktorStartContext<AktorGroup>,
 ) -> Result<AktorWorker<C>, StartFailure<C::StartError>> {
     let kill = context.group.killswitch();
+    let caller = context.caller;
     let worker = AktorWorker::configured(
         &setup.program,
         setup.options,
@@ -42,8 +52,8 @@ fn launch_worker<C: AktorWorkerContract>(
                 kind,
                 AktorPhase::Worker(AktorWorkerPhase::Setup),
             );
-            let id =
-                kill.observe_failure(AktorFailureInput::from_tree(source.er_add(error.clone())));
+            let failure = source.er_add(error.clone()).er_at(caller);
+            let id = kill.observe_failure(AktorFailureInput::from_tree(failure));
             kill.stop_startup(id);
 
             let mut start = LaunchError::new(AktorStartReason::WorkerHandshake);

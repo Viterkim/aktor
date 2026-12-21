@@ -2,7 +2,7 @@ use super::*;
 use crate::AktorFailureInput;
 #[cfg(not(target_family = "wasm"))]
 use crate::AktorProcess;
-use crate::panic::{dispose_with, each, panic_tree};
+use crate::panic::{dispose_with, each, panic_texts};
 use er::*;
 use futures_util::FutureExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -63,8 +63,8 @@ fn unfinished_runners(kill: &AktorKillSwitch, report: AktorShutdownReport) {
 impl crate::OwnerExit {
     fn settled(self) -> bool {
         match self {
-            Self::Released | Self::Terminated => true,
-            Self::StillRunning | Self::LeftRunning | Self::EndNotStarted => false,
+            Self::Released | Self::Terminated | Self::EndNotStarted => true,
+            Self::StillRunning | Self::LeftRunning | Self::LeftRunningBeforeEnd => false,
         }
     }
 }
@@ -116,7 +116,7 @@ impl AktorGroup {
         ));
 
         #[cfg(not(target_family = "wasm"))]
-        let deadline = match kill.control.process {
+        let deadline = match kill.control.process() {
             AktorProcess::End => hard_deadline,
             AktorProcess::KeepRunning => deadline,
         };
@@ -153,11 +153,11 @@ impl AktorGroup {
                     Some(result) => Some(result),
                     None => {
                         #[cfg(aktor_browser_threads)]
-                        if entry.leave_children(&kill) {
+                        if entry.leave_threads(&kill) {
                             continue;
                         }
 
-                        kill.control.lock().report.past_grace(id);
+                        kill.control.lock().past_grace(id);
                         if until < cutoff && entry.cut(&kill, until, cutoff) {
                             kill.control
                                 .lock()
@@ -215,7 +215,8 @@ impl AktorGroup {
             entry.cut(&kill, cutoff, cutoff);
         }
 
-        let mut left_running = false;
+        let mut publisher_lost = false;
+        let mut unsettled = Vec::new();
         if let Some((entry, mut unconfirmed)) = current {
             let id = entry.id;
             if let Some(result) = bounded(deadline, settled(&mut unconfirmed, entry.outcome)).await
@@ -223,33 +224,30 @@ impl AktorGroup {
                 if let Some(actor) = kill.control.lock().report.actor_mut(id) {
                     actor.owner_outcome(result);
                 }
+            } else if unconfirmed {
+                publisher_lost = true;
             } else {
-                left_running = true;
-                if !unconfirmed {
-                    kill.control
-                        .lock()
-                        .report
-                        .set_exit(id, crate::OwnerExit::LeftRunning);
-                }
+                unsettled.push(id);
             }
         }
 
         for entry in entries.into_iter().rev() {
-            left_running |= match bounded(deadline, entry.outcome).await {
-                Some(Some(outcome)) => match outcome.retirement {
-                    crate::OwnerExit::Released
-                    | crate::OwnerExit::Terminated
-                    | crate::OwnerExit::EndNotStarted => false,
-                    crate::OwnerExit::StillRunning | crate::OwnerExit::LeftRunning => true,
-                },
-                Some(None) | None => true,
-            };
+            if let Some(Some(outcome)) = bounded(deadline, entry.outcome).await
+                && outcome.retirement.settled()
+            {
+                continue;
+            }
+
+            unsettled.push(entry.id);
         }
 
-        if left_running {
+        if publisher_lost || !unsettled.is_empty() {
+            let mut state = kill.control.lock();
+            state.left_running(&unsettled, publisher_lost);
+
             #[cfg(not(target_family = "wasm"))]
-            match kill.control.process {
-                AktorProcess::End => kill.control.lock().aborting = true,
+            match kill.control.process() {
+                AktorProcess::End => state.aborting = true,
                 AktorProcess::KeepRunning => {}
             }
         }
@@ -276,7 +274,7 @@ async fn settled(
 
 impl Entry {
     #[cfg(aktor_browser_threads)]
-    fn leave_children(&mut self, kill: &AktorKillSwitch) -> bool {
+    fn leave_threads(&mut self, kill: &AktorKillSwitch) -> bool {
         let Some(release) = self.release_parent.take() else {
             return false;
         };
@@ -289,13 +287,13 @@ impl Entry {
         let mut state = kill.control.lock();
         state.report.set_exit(self.id, crate::OwnerExit::Released);
         for name in names {
-            let child = state.report.attempt(
+            let thread = state.report.attempt(
                 crate::ActorId::next(),
                 &name,
                 crate::AktorExecution::BrowserThread,
                 crate::InitState::Unknown,
             );
-            child.owner = Some(crate::AktorOwnerOutcome {
+            thread.owner = Some(crate::AktorOwnerOutcome {
                 retirement: crate::OwnerExit::LeftRunning,
                 ran_past_grace: true,
             });
@@ -348,7 +346,7 @@ impl AktorKillSwitch {
         super::native::poke(self);
 
         let mut changed = self.control.application_changed.subscribe();
-        while self.control.lock().observer == Observer::RolledBack {
+        while self.control.lock().observer != Observer::Shutdown {
             if changed.changed().await.is_err() {
                 self.control.lock().report.publication_lost();
                 break;
@@ -359,7 +357,7 @@ impl AktorKillSwitch {
     pub(super) fn driver_panicked(&self, payload: Box<dyn core::any::Any + Send>) {
         self.fail(AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::GroupDriver,
-            panic_tree(&payload)
+            panic_texts(&payload)
         )));
         drop_panic(payload, self, crate::AktorFailureSource::GroupDriver);
     }
@@ -428,7 +426,7 @@ pub(crate) fn contain_drop(
     catch_panics(
         || drop(value),
         |payload| {
-            let detail = panic_tree(payload).er_share();
+            let detail = panic_texts(payload);
             failures.push(source.clone().er_add(detail.clone()));
             let failure = AktorFailureInput::from_tree(er_new!(source.clone(), detail));
             kill.fail(failure);
@@ -445,7 +443,7 @@ pub(crate) fn drop_panic(
     dispose_with(payload, |nested| {
         kill.fail(AktorFailureInput::from_tree(er_new!(
             source.clone(),
-            panic_tree(nested)
+            panic_texts(nested)
         )));
     });
 }
@@ -466,7 +464,7 @@ pub(crate) fn contain_with(
     catch_panics(action, |payload| {
         kill.fail(AktorFailureInput::from_tree(er_new!(
             source(),
-            panic_tree(payload)
+            panic_texts(payload)
         )));
     });
 }
@@ -524,7 +522,6 @@ mod tests {
                 },
             )
             .await;
-            assert!(remaining.get().is_zero());
             assert!(
                 elapsed >= duration && elapsed.saturating_sub(duration) < Duration::from_millis(1)
             );
@@ -561,6 +558,38 @@ mod tests {
         let outcome = settled(&mut unconfirmed, core::future::ready(Some(writer)));
         assert!(outcome.now_or_never().is_none());
         assert!(unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn workers_missed_cleanup() -> ErTest {
+        let mut group = AktorGroup::with_grace(Duration::ZERO);
+        group.start().er_test()?;
+
+        for name in ["earlier", "later"] {
+            group.track_member();
+            group
+                .register_owner(
+                    OwnerRegistration {
+                        name: name.into(),
+                        kind: crate::AktorExecution::BrowserWebWorker,
+                        stuck: crate::AktorStuck::Leave,
+                    },
+                    Box::new(|| {}),
+                    Box::new(|_| {}),
+                    None,
+                    Box::pin(core::future::pending()),
+                )
+                .er_test()?;
+        }
+
+        let kill = group.killswitch();
+        kill.stop_with(StopCause::Requested);
+        let report = kill.wait_until_closed().await.to_string();
+        for name in ["earlier", "later"] {
+            assert!(report.contains(&format!("Shutdown did not start cleanup for {name}")));
+            assert!(report.contains(&format!("Worker left running at shutdown for {name}")));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -639,7 +668,7 @@ impl AktorKillSwitch {
             {
                 let state = self.control.lock();
                 if let Some(deadline) = state.owner_deadlines.get(&self.actor_id()) {
-                    return *deadline;
+                    return deadline.filter(|until| !forced && Instant::now() < *until);
                 }
                 if state.finished || forced {
                     return None;
@@ -670,11 +699,7 @@ impl AktorKillSwitch {
             not(target_family = "wasm")
         ),
         aktor_browser_local,
-        all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        ),
+        aktor_browser_threads,
     ))]
     pub(crate) async fn local_cleanup_turn(&self) -> Option<Instant> {
         let mut changed = self.control.application_changed.subscribe();
@@ -701,14 +726,7 @@ impl AktorKillSwitch {
     }
 }
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    feature = "bevy",
-    aktor_browser_local
-))]
+#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
 pub async fn end_within<F: Future>(
     until: Instant,
     stuck: crate::AktorStuck,

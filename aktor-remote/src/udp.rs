@@ -4,25 +4,23 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Poll},
+    sync::Arc,
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Notify, Semaphore},
+    runtime::Handle,
+    sync::Semaphore,
+    time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use utp::{SocketOpts, UtpSocketUdp, UtpStream};
 
 const ACKED: Duration = Duration::from_secs(5);
-
-const SETTLE: Duration = Duration::from_secs(1);
-
 const FIN: Duration = Duration::from_secs(1);
+const RELEASE: Duration = Duration::from_millis(50);
+const RECEIVE_WINDOW: usize = 1024 * 1024;
 
 pub struct Socket {
     pub socket: Arc<UtpSocketUdp>,
@@ -33,8 +31,7 @@ pub struct Socket {
 // Closing streams still need the socket to retransmit replies and ack the peer's FIN.
 struct Life {
     cancel: CancellationToken,
-    unacked: AtomicUsize,
-    acked: Notify,
+    runtime: Handle,
 }
 impl Drop for Life {
     fn drop(&mut self) {
@@ -42,33 +39,12 @@ impl Drop for Life {
             return;
         }
 
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                // The last stream's FIN still needs the client socket after its handle is gone.
-                let cancel = self.cancel.clone().drop_guard();
-                runtime.spawn(async move {
-                    tokio::time::sleep(FIN).await;
-                    drop(cancel);
-                });
-            }
-            Err(_) => self.cancel.cancel(),
-        }
-    }
-}
-
-// Tracks closing streams so dropping the close task still decrements the count.
-struct Unacked(Arc<Life>);
-impl Unacked {
-    fn new(life: &Arc<Life>) -> Self {
-        life.unacked.fetch_add(1, Ordering::AcqRel);
-        Self(life.clone())
-    }
-}
-impl Drop for Unacked {
-    fn drop(&mut self) {
-        if self.0.unacked.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.acked.notify_waiters();
-        }
+        // The last stream's FIN still needs the client socket after its handle is gone.
+        let cancel = self.cancel.clone().drop_guard();
+        self.runtime.spawn(async move {
+            sleep(FIN).await;
+            drop(cancel);
+        });
     }
 }
 
@@ -78,28 +54,35 @@ pub struct Stream {
 }
 
 #[derive(Er)]
-pub struct BindUdpErr;
+pub enum BindUdpErr {
+    Runtime,
+    Capacity { capacity: usize },
+    Bind,
+}
 impl Socket {
     pub async fn bind(address: SocketAddr, capacity: usize) -> ErResult<Self, BindUdpErr> {
+        // uTP multiplies these itself and overflows on 32 bit.
+        capacity
+            .checked_mul(RECEIVE_WINDOW * 10 / 8)
+            .er(|| BindUdpErr::capacity(capacity))?;
+
+        let runtime = Handle::try_current().er(BindUdpErr::runtime)?;
         let options = SocketOpts {
             disable_nagle: true,
             max_live_vsocks: NonZeroUsize::new(capacity),
+            vsock_rx_bufsize_bytes: NonZeroUsize::new(RECEIVE_WINDOW),
             ..Default::default()
         };
         let cancel = options.cancellation_token.clone();
         let socket = UtpSocketUdp::new_udp_with_opts(address, options, Default::default())
             .await
-            .er(())?;
+            .er(BindUdpErr::bind)?;
 
         Ok(Self {
             socket,
             // uTP tracks four handshakes per peer. Each client socket has one peer.
             connecting: Semaphore::new(4),
-            life: Arc::new(Life {
-                cancel,
-                unacked: AtomicUsize::new(0),
-                acked: Notify::new(),
-            }),
+            life: Arc::new(Life { cancel, runtime }),
         })
     }
 }
@@ -132,31 +115,34 @@ impl Socket {
     }
 
     pub async fn settle(&self, within: Duration) {
-        let settled = async {
-            loop {
-                let acked = self.life.acked.notified();
+        let deadline = Instant::now() + FIN.min(within / 2);
 
-                tokio::pin!(acked);
-                acked.as_mut().enable();
+        // The listener and the uTP dispatcher always hold one each.
+        while Arc::strong_count(&self.socket) > 2 && Instant::now() < deadline {
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
 
-                if self.life.unacked.load(Ordering::Acquire) == 0 {
-                    return;
-                }
+#[derive(Er)]
+pub struct CloseUdpErr;
+impl Socket {
+    pub async fn close(self, within: Duration) -> ErResult<(), CloseUdpErr> {
+        self.life.cancel.cancel();
 
-                acked.await;
+        let released = async {
+            while Arc::strong_count(&self.socket) > 1 {
+                sleep(Duration::from_millis(1)).await;
             }
         };
 
-        let _settled = tokio::time::timeout(within.min(SETTLE), settled).await;
-    }
-
-    pub async fn close(self) {
-        self.life.cancel.cancel();
-
-        // uTP's cancelled dispatcher and its streams each own the bound socket until polled.
-        while Arc::strong_count(&self.socket) > 1 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        if timeout(within.max(RELEASE), released).await.is_err()
+            && Arc::strong_count(&self.socket) > 1
+        {
+            er_bail!(());
         }
+
+        Ok(())
     }
 }
 impl Drop for Stream {
@@ -165,15 +151,12 @@ impl Drop for Stream {
             return;
         };
 
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let unacked = Unacked::new(&self.life);
-        runtime.spawn(async move {
+        let life = self.life.clone();
+        self.life.runtime.spawn(async move {
             let _ = tokio::time::timeout(ACKED, stream.flush()).await;
 
             drop(stream);
-            drop(unacked);
+            drop(life);
         });
     }
 }
@@ -190,7 +173,7 @@ impl AsyncRead for Stream {
     ) -> Poll<io::Result<()>> {
         match &mut self.get_mut().inner {
             Some(stream) => Pin::new(stream).poll_read(cx, buffer),
-            None => Poll::Ready(Err(closed())),
+            None => Poll::Ready(Ok(())),
         }
     }
 }
@@ -231,9 +214,15 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().inner {
-            Some(stream) => Pin::new(stream).poll_shutdown(cx),
-            None => Poll::Ready(Err(closed())),
+        let inner = &mut self.get_mut().inner;
+
+        if let Some(stream) = inner {
+            ready!(Pin::new(stream).poll_flush(cx))?;
+
+            // An idle stream only sends its FIN once it's dropped.
+            inner.take();
         }
+
+        Poll::Ready(Ok(()))
     }
 }

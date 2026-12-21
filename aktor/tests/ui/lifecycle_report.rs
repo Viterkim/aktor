@@ -1,7 +1,7 @@
 use aktor::*;
 use std::io::Error;
 
-fn database() -> impl AktorDefinition<Aktor<Result<u32, Error>>, Error> {
+fn database() -> impl AktorTryDefinition<Aktor<Result<u32, Error>>, Error> {
     AktorNew {
         name: "database".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),

@@ -1,14 +1,18 @@
 #[cfg(feature = "local")]
-use crate::{local::clock::AktorGroupClock, message::LocalFuture};
+use crate::message::LocalFuture;
 #[cfg(feature = "local")]
 use alloc::rc::Rc;
-#[cfg(feature = "local")]
+#[cfg(all(
+    feature = "wasm_browser_workers",
+    target_family = "wasm",
+    target_os = "unknown"
+))]
 use core::marker::PhantomData;
 
 mod impls;
 pub use crate::types::execution::AktorExecution;
 #[cfg(feature = "local")]
-pub use impls::*;
+pub(crate) use impls::spawner;
 
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 mod tokio {
@@ -46,15 +50,10 @@ use er::*;
 pub(crate) struct SpawnErr;
 
 #[cfg(feature = "local")]
-pub struct Local<Clock: AktorGroupClock> {
-    clock: PhantomData<fn() -> Clock>,
-}
+pub struct Local;
 
 #[cfg(feature = "local")]
-pub struct Custom<Clock: AktorGroupClock, Runner> {
-    pub runner: Runner,
-    clock: PhantomData<fn() -> Clock>,
-}
+pub struct Custom<Runner>(pub Runner);
 
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
 #[derive(Clone, Copy, Debug)]
@@ -96,11 +95,6 @@ pub trait AktorMode {
     const MAX_CAPACITY: usize = usize::MAX;
 }
 
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
+#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
 #[derive(Clone, Copy, Debug)]
 pub struct BrowserThread(pub crate::AktorStuck);

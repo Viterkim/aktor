@@ -1,5 +1,3 @@
-#![cfg(feature = "macros")]
-
 use aktor::*;
 
 mod calls;
@@ -14,14 +12,13 @@ mod outputs;
 mod presets;
 mod signatures;
 
-fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
-    actors: Actors,
-) -> (Actors::Handles, AktorStarted<Actors::Handles>)
+fn start<Start, S, Form>(start: Start) -> (S::Value, AktorMain<S::Value>)
 where
-    Actors::Handles: Clone,
+    Start: AsyncFnOnce(&AktorMainStarting) -> S,
+    S: AktorJobOutput<Form, Value: Clone>,
 {
-    let started = aktor_start(AktorSetup {
-        actors,
+    let started = aktor_main(AktorMainSetup {
+        start,
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: std::time::Duration::from_secs(5),
@@ -29,33 +26,40 @@ where
         },
     });
 
-    {
-        let (app, _) = aktor::executor::block_on(started).unwrap();
-        let actors = Actors::Handles::clone(&app);
-        (actors, app)
-    }
+    let app = aktor::executor::block_on(started).unwrap();
+    (S::Value::clone(&app), app)
 }
 
-fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorStarted<Aktor<S>>) {
-    start(AktorNew {
+fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorMain<Aktor<S>>) {
+    let actor = AktorNew {
         name: "test".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async move || state),
         end: (),
-    })
+    };
+
+    start(async |app| app.start(actor, ()).await)
 }
 
 #[tokio::test]
 async fn startup_context() {
     for capacity in [0, 1] {
-        let start = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "broken database".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Try(async || Err::<(), _>(((), String::from("failed to open")))),
-                end: (),
-            }
-            .capacity(capacity),
+        let start = aktor_main(AktorMainSetup {
+            start: async |app| {
+                app.start(
+                    AktorNew {
+                        name: "broken database".into(),
+                        kind: AktorKind::TokioThread(AktorStuck::Kill),
+                        start: AktorStart::Try(async || {
+                            Err::<(), _>(((), String::from("failed to open")))
+                        }),
+                        end: (),
+                    }
+                    .capacity(capacity),
+                    (),
+                )
+                .await
+            },
             grace: AktorGrace {
                 duration: core::time::Duration::from_secs(1),
                 process: AktorProcess::KeepRunning,

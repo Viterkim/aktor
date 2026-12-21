@@ -55,10 +55,7 @@ impl Handlers {
         }
     }
 
-    #[cfg(all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ))]
+    #[cfg(aktor_dedicated)]
     pub(super) async fn run_local(&mut self, body: TypeId, input: Value) -> Option<Value> {
         let entry = self
             .entries

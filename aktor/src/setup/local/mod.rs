@@ -4,7 +4,7 @@ mod impls;
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 mod tokio_local;
 
-pub use impls::{closed_local_handle, launch_local, readiness};
+pub use impls::{launch_local, readiness};
 
 use crate::{AktorKillSwitch, OwnerOutcome};
 use tokio::sync::oneshot;

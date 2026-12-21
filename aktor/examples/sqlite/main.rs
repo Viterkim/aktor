@@ -48,15 +48,22 @@ fn close_database(db: Connection) -> std::result::Result<(), (CloseErr, String)>
     }
 }
 
+#[derive(Er)]
+struct BootErr;
+async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
+    let database = AktorNew {
+        name: "sqlite".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Try(async || open_database()),
+        end: close_database,
+    };
+    app.start(database, ()).await.er(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let (app, _) = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "sqlite".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Try(async || open_database()),
-            end: close_database,
-        },
+    let app = aktor_main(AktorMainSetup {
+        start: boot,
         on_close: |report| eprintln!("{report}"),
         grace: AktorGrace {
             duration: Duration::from_secs(5),
@@ -106,12 +113,10 @@ async fn run(database: &Aktor<Connection>) -> ErResult<(), RunErr> {
         owner
     );
 
-    // The missing cat rolls back the new owner and Bingo's move.
-    assert!(
-        adopt::household(database, "Haandboldfuglen", vec![bingo, CatId(-1)])
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        adopt::household(database, "Haandboldfuglen", vec![bingo, CatId(-1)]).await,
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
     assert_eq!(get::owners::count(database).await.er(())?, 1);
     assert_eq!(
         get::cats::by_id(database, bingo).await.er(())?.owner,

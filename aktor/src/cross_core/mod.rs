@@ -8,17 +8,11 @@ mod latest;
 mod request;
 
 pub(crate) use impls::RunErr;
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_feature = "atomics"
-))]
+#[cfg(aktor_browser_threads)]
 pub(crate) use impls::browser_channel;
 #[cfg(any(feature = "embassy_cross_core", test))]
 pub(crate) use impls::channel;
-pub(crate) use impls::closed_channel;
 pub use latest::{AktorCrossCoreLatestResults, AktorCrossCoreLatestSender};
-pub use request::{RequestCast, RequestSend};
 
 #[cfg(aktor_browser_threads)]
 use crate::lock::Mutex;
@@ -81,15 +75,14 @@ pub struct Completion {
     status: Arc<Status>,
 }
 
-#[must_use = "await the request, push it, send it or cast it"]
+#[must_use = "await the request or push it"]
 pub struct AktorCrossCoreRequest<'a, S, I, O, Role = ()> {
     inner: &'a Inner<S>,
     role: PhantomData<fn() -> Role>,
     operation: AktorOperation,
     pending: Option<Box<request::Call<S, I, O>>>,
-    reply: Option<AktorCrossCoreReply<O>>,
+    reply: AktorCrossCoreReply<O>,
     changed: Option<Listener>,
-    submitted: bool,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
@@ -115,11 +108,7 @@ struct Queue<S> {
     handles: usize,
     grace: Option<core::time::Duration>,
     stuck: Option<crate::report::Stuck>,
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
+    #[cfg(aktor_browser_threads)]
     thread: Option<(String, crate::AktorKillSwitch)>,
     ordinary: Calls<Message<S>>,
     services: VecDeque<Message<S>>,
@@ -146,15 +135,13 @@ struct State {
     init: crate::InitState,
     cleanup_completed: bool,
     group_stopped: bool,
-    closing: bool,
-    finishing: bool,
     ready: Option<Result<(), OwnerFailure>>,
     completed: Option<Result<(), OwnerFailure>>,
     diagnostics: Vec<OwnerFailure>,
     #[cfg(feature = "std")]
     pending_drops: Option<Vec<OwnerFailure>>,
     #[cfg(feature = "std")]
-    saved: Option<OwnerFailure>,
+    saved: Vec<OwnerFailure>,
     #[cfg(feature = "std")]
     phase: Option<Activity>,
     cleanup_failed: bool,

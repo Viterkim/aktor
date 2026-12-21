@@ -113,16 +113,11 @@ fn teardown() -> ErTest {
             let executor = tokio::task::LocalSet::new();
             let started = executor
                 .run_until(async {
-                    aktor_start(AktorSetup {
-                        actors: setup,
-                        grace: AktorLocalGrace {
-                            duration: Duration::from_secs(5),
-                            spawn: |future| {
-                                tokio::task::spawn_local(future);
-                            },
-                        },
-                        on_close: |_| {},
-                    })
+                    aktor_main(local_setup(
+                        local::clock::Embassy,
+                        Duration::from_secs(5),
+                        async |app| app.start(setup, ()).await,
+                    ))
                     .await
                 })
                 .await;
@@ -133,14 +128,11 @@ fn teardown() -> ErTest {
                 return ErTest::Ok(());
             }
 
-            let (app, _) = started.er_test()?;
+            let app = started.er_test()?;
             let report = if mode.ends_with("queue") {
-                crash(&app).cast().await.er_test()?;
+                drop(crash(&app).push());
                 for _ in 0..2 {
-                    task_discard(&app, Broken(count.clone()))
-                        .cast()
-                        .await
-                        .er_test()?;
+                    drop(task_discard(&app, Broken(count.clone())).push());
                 }
 
                 let report = executor.run_until(app.wait_until_closed()).await;
@@ -202,15 +194,10 @@ fn teardown() -> ErTest {
                 intervals,
             });
 
-            let actors = aktor_start(AktorSetup {
-                actors: setup,
-                on_close: |_| {},
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_secs(5),
-                    process: aktor::AktorProcess::KeepRunning,
-                },
-            });
-            let (actors, _) = actors.await.unwrap();
+            let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
+                app.start(setup, ()).await
+            }));
+            let actors = actors.await.unwrap();
             let latest = if mode == "task latest before" {
                 Some(task_discard(&actors, Broken(count.clone())).latest())
             } else {
@@ -218,16 +205,16 @@ fn teardown() -> ErTest {
             };
 
             if mode == "task before" {
-                task_discard(&actors, Broken(count.clone())).cast().await;
+                drop(task_discard(&actors, Broken(count.clone())).push());
             } else if mode.ends_with("queue") {
                 let (entered, entering) = tokio::sync::oneshot::channel();
                 let (release, released) = tokio::sync::oneshot::channel();
 
-                task_crash(&actors, entered, released).cast().await;
+                drop(task_crash(&actors, entered, released).push());
                 entering.await.unwrap();
 
                 for _ in 0..2 {
-                    task_discard(&actors, Broken(count.clone())).cast().await;
+                    drop(task_discard(&actors, Broken(count.clone())).push());
                 }
 
                 release.send(()).unwrap();

@@ -1,11 +1,14 @@
+#[cfg(all(aktor_dedicated, any(aktor_shared_group, feature = "local")))]
+use crate::below;
 #[cfg(any(aktor_shared_group, feature = "local"))]
-use crate::{AktorFailureSource, AktorSetupError, types::Recorded};
-use alloc::string::String;
-#[cfg(any(aktor_shared_group, feature = "local", feature = "transport"))]
+use crate::{AktorFailure, AktorFailureSource, AktorSetupError};
+#[cfg(any(aktor_shared_group, feature = "local"))]
+use alloc::{string::String, vec::Vec};
+#[cfg(any(aktor_shared_group, feature = "local"))]
 use er::*;
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
-#[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
+#[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorStartReason {
     Init,
@@ -20,14 +23,7 @@ pub enum AktorStartReason {
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
-pub struct AktorFailureInput {
-    pub(crate) source: AktorFailureSource<()>,
-    pub(crate) cause: Recorded,
-}
-
-#[cfg(any(aktor_shared_group, feature = "local"))]
-#[derive(Er)]
-pub struct PanicErr(pub ErPanic);
+pub struct AktorFailureInput(pub(crate) ErTree<AktorFailureSource<()>>);
 
 #[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
 pub use pushes::{PushWatch, Stuck, piled_up};
@@ -166,13 +162,70 @@ mod pushes {
     }
 }
 
-pub fn failure_report(failure: &crate::AktorFailure) -> String {
-    let cause = failure.delivery.failure();
-    match cause {
-        #[cfg(any(aktor_shared_group, feature = "local"))]
-        Recorded::Group(_) => failure.report(),
-        #[cfg(any(feature = "local", not(aktor_shared_group)))]
-        _ => cause.below(failure.source.clone()).er_report(),
+#[cfg(all(aktor_stopping, not(aktor_host_producer)))]
+pub use calls::LateCalls;
+
+#[cfg(all(aktor_stopping, not(aktor_host_producer)))]
+mod calls {
+    #[cfg(aktor_browser)]
+    use crate::group::Instant;
+    use crate::{
+        AktorOperation,
+        lock::{Mutex, lock},
+    };
+    use core::panic::Location;
+    use std::collections::BTreeSet;
+    #[cfg(not(aktor_browser))]
+    use std::{io::Write, time::Instant};
+
+    #[derive(Default)]
+    struct State {
+        closed: Option<Instant>,
+        warned: BTreeSet<&'static Location<'static>>,
+    }
+
+    #[derive(Default)]
+    pub struct LateCalls(Mutex<State>);
+    impl LateCalls {
+        pub fn finish(&self) {
+            let now = Instant::now();
+            lock(&self.0).closed.get_or_insert(now);
+        }
+
+        pub fn warn(&self, name: &str, operation: AktorOperation) {
+            let mut state = lock(&self.0);
+            let Some(closed) = state.closed else {
+                return;
+            };
+            let caller = operation.caller;
+            if !state.warned.insert(caller) {
+                return;
+            }
+            drop(state);
+
+            let seconds = Instant::now().saturating_duration_since(closed).as_secs();
+            let function = operation
+                .name
+                .rsplit_once("::")
+                .map_or(operation.name, |(_, name)| name);
+            let message = format!(
+                "{name} is closed. {function} was called {seconds} s after that and will wait forever ({}:{})",
+                caller.file(),
+                caller.line()
+            );
+
+            #[cfg(not(aktor_browser))]
+            drop(writeln!(std::io::stderr(), "{message}"));
+            #[cfg(aktor_browser)]
+            console_warn(&message);
+        }
+    }
+
+    #[cfg(aktor_browser)]
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console, js_name = warn)]
+        fn console_warn(message: &str);
     }
 }
 
@@ -260,7 +313,7 @@ mod late {
             print_dropped(&DROPPED, &UNSTARTED, io::stderr());
             match queue.recv_timeout(Duration::from_secs(60)) {
                 Ok(failure) => {
-                    let report = super::failure_report(&failure);
+                    let report = failure.report();
                     if writeln!(io::stderr(), "{report}").is_err() {
                         DROPPED.fetch_add(1, Ordering::Relaxed);
                     }
@@ -287,7 +340,7 @@ mod late {
         }
 
         let mut errors = core::mem::take(&mut *unstarted.lock());
-        errors.retain(|error| writeln!(output, "{}", error.er_report()).is_err());
+        errors.retain(|error| writeln!(output, "{}", super::text(error.er_snapshot())).is_err());
         if !errors.is_empty() {
             unstarted.lock().extend(errors);
         }
@@ -341,8 +394,8 @@ pub fn report_late_panic(
     phase: crate::AktorPhase,
     payload: &Box<dyn core::any::Any + Send>,
 ) {
-    let panic = crate::panic::panic_tree(payload);
-    let text = match owner {
+    let panic = crate::panic::panic_texts(payload);
+    let report = match owner {
         Some((name, kind)) => {
             let source = AktorFailureSource::Actor {
                 id: (),
@@ -350,16 +403,16 @@ pub fn report_late_panic(
                 kind: *kind,
                 phase,
             };
-            er_new!(source, panic).er_report()
+            text(er_new!(source, panic).er_snapshot())
         }
-        None => er_new!(phase, panic).er_report(),
+        None => text(er_new!(phase, panic).er_snapshot()),
     };
 
     let heading = "Aktor: panic after the actor finished";
     #[cfg(not(all(aktor_shared_group, target_family = "wasm")))]
     {
         use std::io::Write;
-        drop(writeln!(std::io::stderr(), "{heading}\n{text}"));
+        drop(writeln!(std::io::stderr(), "{heading}\n{report}"));
     }
     #[cfg(all(aktor_shared_group, target_family = "wasm"))]
     {
@@ -369,7 +422,7 @@ pub fn report_late_panic(
             fn console_error(message: &str);
         }
 
-        console_error(&alloc::format!("{heading}\n{text}"));
+        console_error(&alloc::format!("{heading}\n{report}"));
     }
 }
 
@@ -380,7 +433,7 @@ pub use late::flush as flush_late;
 pub fn report_before_kill(failure: &crate::AktorFailure) {
     use std::io::Write;
 
-    drop(writeln!(std::io::stderr(), "{}", failure_report(failure)));
+    drop(writeln!(std::io::stderr(), "{}", failure.report()));
 }
 
 #[cfg(all(any(aktor_shared_group, feature = "local"), feature = "std"))]
@@ -391,7 +444,7 @@ pub fn report_after_callback(failure: &crate::AktorFailure) {
     #[cfg(all(target_family = "wasm", not(aktor_shared_group)))]
     {
         use std::io::Write;
-        drop(writeln!(std::io::stderr(), "{}", failure_report(failure)));
+        drop(writeln!(std::io::stderr(), "{}", failure.report()));
     }
     #[cfg(all(aktor_shared_group, target_family = "wasm"))]
     {
@@ -401,48 +454,51 @@ pub fn report_after_callback(failure: &crate::AktorFailure) {
             fn console_error(message: &str);
         }
 
-        console_error(&failure_report(failure));
+        console_error(&failure.report());
     }
 }
 
-#[cfg(feature = "transport")]
-#[track_caller]
-pub fn codec_error(error: crate::data::DataError) -> ErTree<crate::data::DataError> {
-    let (error, report) = error.into_parts();
-    error.er_save("codec", (!report.is_empty()).then_some(report))
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub fn in_aktor(file: &str) -> bool {
+    let src = file!().len() - "report.rs".len();
+
+    file.starts_with(&file!()[..src])
+}
+
+// Nobody can do anything with a line inside aktor, so those stay out of the text.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub fn text(mut report: ErSnapshot) -> String {
+    fn hide_lines(report: &mut ErSnapshot) {
+        for row in &mut report.rows {
+            match row {
+                ErSnapshotRow::Error(entry) => {
+                    entry.src_location.take_if(|line| in_aktor(&line.file));
+                }
+                ErSnapshotRow::Saved { saved, .. } => {
+                    if let ErSavedKind::Snapshot(report) = &mut saved.kind {
+                        hide_lines(report);
+                    }
+                }
+            }
+        }
+    }
+
+    hide_lines(&mut report);
+    report.er_report()
 }
 
 #[cfg(all(any(aktor_shared_group, feature = "local"), target_has_atomic = "ptr"))]
 pub(crate) type Stored<E> = ErSharedTree<E>;
-// Thumbv6m needs portable atomics to share the error tree across cores.
 #[cfg(all(
     any(aktor_shared_group, feature = "local"),
     not(target_has_atomic = "ptr")
 ))]
 pub(crate) type Stored<E> = portable_atomic_util::Arc<ErTree<E>>;
 
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    )
-))]
+#[cfg(any(feature = "local", aktor_dedicated))]
 pub const SHUTDOWN_CUT: &str = "shutdown interrupted admitted work";
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    feature = "bevy",
-    feature = "local",
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
+#[cfg(aktor_stopping)]
 pub const DEPENDENCY_STOPPED: &str = "call stopped because its dependency closed";
 
 #[cfg(feature = "local")]
@@ -451,30 +507,25 @@ pub const DISCARDED_CALL: &str = "runner dropped a call without running it";
 #[cfg(feature = "local")]
 pub const STOPPED_BEFORE_DRAINING: &str = "runner stopped before draining its calls";
 
-#[cfg(any(
-    feature = "local",
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    )
-))]
+#[cfg(any(feature = "local", aktor_dedicated))]
 #[derive(Er)]
-pub(crate) struct JobCut {
-    pub spawned_at: &'static core::panic::Location<'static>,
-}
+pub(crate) struct JobCut;
 
 #[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
 #[derive(Er)]
-pub(crate) struct JobRefused {
-    pub spawned_at: &'static core::panic::Location<'static>,
+pub(crate) enum JobStopped {
+    Refused,
+    Cancelled,
 }
-
 #[cfg(any(aktor_dedicated, feature = "bevy", feature = "local"))]
-pub fn refused<E: 'static>(
-    error: crate::AktorJobError<E>,
-    spawned_at: &'static core::panic::Location<'static>,
-) -> (crate::AktorJobError<E>, String) {
-    er_new!(error, JobRefused { spawned_at }).er_split()
+impl JobStopped {
+    pub fn report<E: 'static>(
+        self,
+        spawned_at: &'static core::panic::Location<'static>,
+    ) -> (crate::AktorJobError<E>, String) {
+        let failure = er_new!(self).er_at(spawned_at);
+        (crate::AktorJobError::Unfinished, failure.er_report())
+    }
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -499,23 +550,99 @@ pub fn shutdown_budget(grace: core::time::Duration, owners: u32) -> core::time::
 pub const LOST_REPORT: &str = "Shutdown failed because its final report was unavailable";
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
-pub fn summary(
-    shutdown: &crate::AktorShutdownReport,
-    skip: Option<crate::FailureId>,
-) -> ErResult<(), Shutdown> {
+pub fn application_error(report: crate::AktorShutdownReport, text: String) -> String {
+    let mut problems: alloc::vec::Vec<_> = report
+        .problems()
+        .filter(|problem| !included(&text, problem))
+        .collect();
+
+    let heading = problems.first().and_then(|first| first.strip_prefix(&text));
+    if !text.is_empty()
+        && !heading.is_some_and(|rest| rest.starts_with(" @ ") || rest.starts_with('\n'))
+    {
+        problems.insert(0, text);
+    }
+    problems.join("\n")
+}
+
+// The app often closes with an error we already have, like a job's that came back out.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub fn failure_reports(failures: &[AktorFailure]) -> impl Iterator<Item = String> {
+    let reports: Vec<_> = failures.iter().map(AktorFailure::report).collect();
+    let from_app: Vec<_> = failures
+        .iter()
+        .map(|failure| matches!(failure.source, AktorFailureSource::AppFailed { .. }))
+        .collect();
+
+    let mut again = alloc::vec![false; reports.len()];
+    for app in (0..reports.len()).filter(|&app| from_app[app]) {
+        // "oops" is also the start of "oops\nmore", so take the longest.
+        let copy = (0..reports.len())
+            .filter(|&index| !from_app[index] && !again[index])
+            .filter(|&index| included(&reports[app], &reports[index]))
+            .max_by_key(|&index| reports[index].len());
+        if let Some(copy) = copy {
+            again[copy] = true;
+        }
+    }
+
+    reports
+        .into_iter()
+        .zip(again)
+        .filter_map(|(report, again)| (!again).then_some(report))
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+fn included(report: &str, problem: &str) -> bool {
+    let mut lines = problem.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+
+    let mut printed = report.lines();
+    while let Some(line) = printed.next() {
+        if let Some(indent) = line.strip_suffix(first)
+            && indent.bytes().all(|byte| matches!(byte, b' ' | b'|'))
+        {
+            let mut rest = printed.clone();
+            // er doesn't indent an empty line.
+            let same = |line: &str| {
+                rest.next().is_some_and(|next| {
+                    next.strip_prefix(indent) == Some(line)
+                        || line.is_empty() && next.trim_matches([' ', '|']).is_empty()
+                })
+            };
+
+            if lines.clone().all(same) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Er)]
+struct NotUpErr {
+    msg: &'static str,
+}
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub fn startup(report: crate::AktorShutdownReport) -> String {
+    let problems: alloc::vec::Vec<_> = report.problems().collect();
+    if problems.is_empty() {
+        return text(er_new!(NotUpErr::new("it was closed during startup")).er_snapshot());
+    }
+
+    problems.join("\n")
+}
+
+#[cfg(all(aktor_dedicated, any(aktor_shared_group, feature = "local")))]
+pub fn summary(shutdown: &crate::AktorShutdownReport) -> ErResult<(), Shutdown> {
     let mut report: ErTree<_> = Shutdown.into();
 
     for failure in &shutdown.failures {
-        if Some(failure.id) == skip {
-            continue;
-        }
-
-        report = match failure.delivery.failure() {
-            #[cfg(target_has_atomic = "ptr")]
-            Recorded::Group(tree) => report.er_add(tree.clone()),
-            #[cfg(any(feature = "local", not(target_has_atomic = "ptr")))]
-            cause => report.er_add(cause.below(failure.source.clone())),
-        };
+        report = below(report, failure.delivery.failure());
     }
 
     for actor in &shutdown.actors {

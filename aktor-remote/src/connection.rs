@@ -1,10 +1,12 @@
 use er::*;
+use socket2::{SockRef, TcpKeepalive};
 use std::{
     fmt, io,
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader, ReadBuf},
@@ -36,6 +38,26 @@ pub enum Stream {
 }
 
 pub type BufferedStream = BufReader<Stream>;
+
+pub fn configure(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(15));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "illumos",
+    ))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+
+    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
 
 pub enum Listener {
     Unix(UnixListener),
@@ -76,22 +98,25 @@ impl From<SocketAddr> for Address {
 }
 
 pub fn finish(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     budget: std::time::Duration,
 ) {
-    use tokio::io::AsyncWriteExt;
-
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    // A half close cancels the request while the peer can still finish its last write.
+
     runtime.spawn(async move {
-        let close = async {
-            stream.shutdown().await?;
-            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await
-        };
+        let close = drain(stream);
         let _ = tokio::time::timeout(budget, close).await;
     });
+}
+
+pub async fn drain(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
+    // A half close cancels the request while the peer can still finish its last write.
+    stream.shutdown().await?;
+    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await
 }
 
 impl Stream {
@@ -165,7 +190,7 @@ impl Listener {
                     .accept()
                     .await
                     .er_with(|error| self.accept_error(error))?;
-                stream.set_nodelay(true).er(AcceptStreamErr::retry)?;
+                configure(&stream).er(AcceptStreamErr::retry)?;
 
                 Ok(Stream::Tcp(stream))
             }

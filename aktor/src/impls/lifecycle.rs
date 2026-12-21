@@ -3,10 +3,14 @@ use crate::AktorExecution;
 #[cfg(feature = "local")]
 use crate::AktorPhase;
 #[cfg(any(aktor_shared_group, feature = "local"))]
-use crate::{AktorFailure, AktorFailureInput, AktorFailureSource};
+use crate::{
+    AktorFailure, AktorFailureInput, AktorFailureSource,
+    report::{Stored, failure_reports, in_aktor},
+};
 use crate::{AktorShutdownAsync, AktorShutdownOutput, AktorShutdownReport, AktorShutdownSync};
 use alloc::string::String;
 use core::{
+    convert::Infallible,
     fmt,
     future::{Future, Ready, ready},
 };
@@ -18,32 +22,18 @@ use {
     alloc::vec::Vec,
 };
 
-#[cfg(any(aktor_shared_group, feature = "local"))]
-impl fmt::Display for AktorExecution {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::TokioThread => "TokioThread",
-            Self::TokioTask => "TokioTask",
-            Self::TokioLocal => "TokioLocal",
-            Self::StdThread => "StdThread",
-            Self::Local => "Local",
-            Self::BrowserLocal => "BrowserLocal",
-            Self::BrowserThread => "BrowserThread",
-            Self::BrowserWebWorker => "BrowserWebWorker",
-            Self::EmbassyLocal => "EmbassyLocal",
-            Self::EmbassyCrossCore => "EmbassyCrossCore",
-            Self::BevyLocal => "BevyLocal",
-            Self::BevyTask => "BevyTask",
-            Self::Custom => "Custom",
-        })
-    }
-}
-
 impl AktorShutdownOutput<AktorShutdownSync> for () {
     type Future = Ready<()>;
 
     fn into_shutdown(self) -> Self::Future {
         ready(())
+    }
+}
+impl AktorShutdownOutput<AktorShutdownSync> for Infallible {
+    type Future = Ready<()>;
+
+    fn into_shutdown(self) -> Self::Future {
+        match self {}
     }
 }
 impl<F: Future<Output = ()>> AktorShutdownOutput<AktorShutdownAsync> for F {
@@ -54,8 +44,7 @@ impl<F: Future<Output = ()>> AktorShutdownOutput<AktorShutdownAsync> for F {
     }
 }
 
-#[cfg(any(aktor_shared_group, feature = "local"))]
-impl AktorFailure {
+impl crate::AktorFailure {
     pub fn report(&self) -> String {
         self.delivery.report()
     }
@@ -64,9 +53,31 @@ impl AktorFailure {
 #[cfg(any(aktor_shared_group, feature = "local"))]
 impl AktorFailureInput {
     pub(crate) fn from_tree(cause: ErTree<AktorFailureSource<()>>) -> Self {
-        Self {
-            source: cause.top.clone(),
-            cause: crate::types::Recorded::Group(cause.into()),
+        Self(cause)
+    }
+
+    fn with_caller(self, started: Option<ErSrcLocation>) -> Self {
+        let caller = match &self.0.top {
+            #[cfg(feature = "std")]
+            AktorFailureSource::Actor {
+                phase:
+                    crate::AktorPhase::Call {
+                        caller: Some(caller),
+                        ..
+                    },
+                ..
+            } if !in_aktor(caller.file()) => Some(*caller),
+            AktorFailureSource::Actor { .. } | AktorFailureSource::ShutdownCallback
+                if self.0.src_location.is_none_or(|line| in_aktor(line.file())) =>
+            {
+                started
+            }
+            _ => None,
+        };
+
+        match caller {
+            Some(caller) => Self(self.0.er_at(caller)),
+            None => self,
         }
     }
 }
@@ -106,16 +117,13 @@ impl AktorOutcome {
             ran_past_grace: self.ran_past_grace() || outcome.ran_past_grace,
         });
     }
-}
 
-#[cfg(any(aktor_shared_group, feature = "local"))]
-impl AktorOutcome {
     fn incomplete_cleanup(&self) -> Option<&'static str> {
         match self.retirement()? {
             OwnerExit::Terminated if self.init == crate::InitState::Ready => {
                 Some("Cleanup was interrupted")
             }
-            OwnerExit::LeftRunning => Some(match self.kind {
+            OwnerExit::LeftRunning | OwnerExit::LeftRunningBeforeEnd => Some(match self.kind {
                 AktorExecution::TokioThread
                 | AktorExecution::StdThread
                 | AktorExecution::BrowserThread => "Thread left running at shutdown",
@@ -152,6 +160,7 @@ impl ActorId {
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[cfg(not(aktor_host_producer))]
 impl Default for crate::Recorder {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -159,9 +168,12 @@ impl Default for crate::Recorder {
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 impl crate::Recorder {
+    #[track_caller]
     pub fn new(#[cfg(aktor_host_producer)] producer: core::num::NonZeroU128) -> Self {
+        let root = ActorId::next();
+
         Self {
-            root: ActorId::next(),
+            root,
             #[cfg(aktor_host_producer)]
             producer,
             #[cfg(aktor_shared_group)]
@@ -169,6 +181,7 @@ impl crate::Recorder {
             stop_cause: None,
             failures: Vec::new(),
             actors: Vec::new(),
+            started_at: alloc::vec![(root, core::panic::Location::caller())],
         }
     }
 
@@ -210,14 +223,7 @@ impl crate::Recorder {
         use crate::StopCause::*;
 
         match self.stop_cause? {
-            #[cfg(any(
-                all(
-                    any(feature = "tokio", feature = "std_thread"),
-                    not(target_family = "wasm")
-                ),
-                feature = "bevy",
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
             Retired(id) => self
                 .actors
                 .iter()
@@ -227,17 +233,8 @@ impl crate::Recorder {
         }
     }
 
-    #[cfg(feature = "local")]
     pub(crate) fn failure(&self, id: FailureId) -> Option<&AktorFailure> {
         self.failures.iter().find(|failure| failure.id == id)
-    }
-
-    pub fn ready(&self, ids: &[ActorId]) -> bool {
-        ids.iter().all(|id| {
-            self.actors
-                .iter()
-                .any(|actor| actor.id == *id && actor.init == crate::InitState::Ready)
-        })
     }
 
     pub(crate) fn actor_mut(&mut self, id: ActorId) -> Option<&mut AktorOutcome> {
@@ -288,10 +285,18 @@ impl crate::Recorder {
             #[cfg(aktor_host_producer)]
             self.producer,
         );
-        let AktorFailureInput {
-            source,
-            cause: recorded,
-        } = failure;
+        let started_by = match failure.0.top {
+            AktorFailureSource::ShutdownCallback => self.root,
+            AktorFailureSource::Actor { .. }
+            | AktorFailureSource::AppFailed { .. }
+            | AktorFailureSource::GroupDriver => actor,
+            #[cfg(any(aktor_dedicated, feature = "bevy"))]
+            AktorFailureSource::ApplicationTask => actor,
+        };
+        let started = self.started_at.iter().find(|(id, _)| *id == started_by);
+        let failure = failure.with_caller(started.map(|(_, line)| *line));
+        let source = failure.0.top.clone();
+        let recorded: Stored<_> = failure.0.into();
         let source = match source {
             AktorFailureSource::Actor {
                 name, kind, phase, ..
@@ -348,6 +353,36 @@ impl AktorShutdownReport {
     }
 }
 
+impl AktorShutdownReport {
+    pub(crate) fn problems(&self) -> impl Iterator<Item = String> {
+        #[cfg(not(any(aktor_shared_group, feature = "local")))]
+        let failures = self.failures.iter().map(crate::AktorFailure::report);
+
+        #[cfg(any(aktor_shared_group, feature = "local"))]
+        let failures =
+            failure_reports(&self.failures).chain(self.actors.iter().flat_map(|actor| {
+                let late = actor
+                    .ran_past_grace()
+                    .then(|| alloc::format!("{} exceeded its shutdown grace", actor.name));
+                let missed = (actor.retirement() == Some(OwnerExit::LeftRunningBeforeEnd))
+                    .then(|| alloc::format!("Shutdown did not start cleanup for {}", actor.name));
+                let cleanup = actor.incomplete_cleanup().map(|problem| {
+                    let unseen =
+                        if actor.retirement() == Some(OwnerExit::LeftRunning) || missed.is_some() {
+                            ". Its outcome is unobserved"
+                        } else {
+                            ""
+                        };
+                    alloc::format!("{problem} for {}{unseen}", actor.name)
+                });
+
+                [late, missed, cleanup].into_iter().flatten()
+            }));
+
+        failures
+    }
+}
+
 impl fmt::Debug for AktorShutdownReport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, formatter)
@@ -365,21 +400,8 @@ impl fmt::Display for AktorShutdownReport {
         if let Some(name) = &self.ended {
             write!(f, " after {name} ended")?;
         }
-        for failure in &self.failures {
-            let report = crate::report::failure_report(failure);
-            write!(f, "\n{report}")?;
-        }
-        #[cfg(any(aktor_shared_group, feature = "local"))]
-        for actor in &self.actors {
-            if actor.ran_past_grace() {
-                write!(f, "\n{} exceeded its shutdown grace", actor.name)?;
-            }
-            if let Some(problem) = actor.incomplete_cleanup() {
-                write!(f, "\n{problem} for {}", actor.name)?;
-                if actor.retirement() == Some(OwnerExit::LeftRunning) {
-                    f.write_str(". Its outcome is unobserved")?;
-                }
-            }
+        for problem in self.problems() {
+            write!(f, "\n{problem}")?;
         }
         Ok(())
     }

@@ -15,13 +15,13 @@ use std::{
 fn capacity() -> ErTest {
     let max = tokio::sync::Semaphore::MAX_PERMITS;
 
-    assert!(matches!(
+    er_assert_err!(
         queue::channel::<()>(max + 1),
-        Err(crate::message::AktorStateError::CapacityTooLarge)
-    ));
+        crate::message::AktorStateError::CapacityTooLarge
+    );
 
     for capacity in [1, max] {
-        assert!(queue::channel::<()>(capacity).is_ok());
+        queue::channel::<()>(capacity)?;
     }
 
     Ok(())
@@ -41,7 +41,7 @@ impl Wake for LatestWake {
 
 #[tokio::test]
 async fn latest_wake() -> ErTest {
-    let (inner, mut mailbox) = queue::channel(1).unwrap();
+    let (inner, mut mailbox) = queue::channel(1)?;
     let handle = Handle::<usize>::new(inner);
     let (sender, mut output) = (&handle).session(
         crate::operation::AktorOperation {

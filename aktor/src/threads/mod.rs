@@ -11,7 +11,9 @@ use alloc::{boxed::Box, collections::BTreeMap, rc::Rc};
 use core::{
     cell::RefCell,
     convert::Infallible,
+    future::poll_fn,
     marker::PhantomData,
+    pin::pin,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
 };
 use er::*;
@@ -29,8 +31,8 @@ where
     pub name: String,
     pub hand_over: H,
     pub body: AktorThreadBody<E, H>,
-    /// You get one callback on the thread where you started the worker, even after `stop()` or dropping the owner.
-    /// An `Err` from `aktor_browser_thread` means no callback.
+    /// You get one callback where you started the worker, even after `close_now()` or dropping the owner.
+    /// An `Err` from either start call means no callback.
     /// You get the first failure right away and any later ones go to the console.
     /// Don't keep the owner alive through this closure or the thread may never stop.
     pub on_result: F,
@@ -59,12 +61,18 @@ pub(crate) struct Sleeper {
     armed: AtomicBool,
 }
 
-#[must_use = "dropping the owner asks the thread to stop"]
+#[must_use = "dropping the owner asks the thread to stop. In an EventLoop worker you can use `aktor_browser_thread_tied` instead"]
 pub struct AktorThreadOwner {
-    child: Rc<Child>,
+    thread: Rc<ThreadControl>,
 }
 
-struct Child {
+/// Dropping this wait doesn't cancel the close. Use `js_sys::Promise::from(closed)` to wait in JS.
+pub struct AktorThreadClosed {
+    promise: js_sys::Promise,
+    wait: Option<JsFuture>,
+}
+
+struct ThreadControl {
     worker: Thread,
     job: u32,
     stop: AktorThreadStop,
@@ -91,7 +99,7 @@ pub(crate) struct Outcome<E> {
 }
 
 pub(crate) struct Monitor<E> {
-    child: Rc<Child>,
+    thread: Rc<ThreadControl>,
     stop: Closure<dyn Fn() -> bool>,
     failure: Arc<lock::Mutex<Option<(E, String)>>>,
 }
@@ -137,8 +145,20 @@ pub(crate) fn supervise_group(
     runtime::register_group(&stop);
 
     spawn_local(async move {
-        closing.await;
-        runtime::group_closed(&stop);
+        let mut closing = pin!(closing);
+
+        poll_fn(|cx| {
+            runtime::enter_group(&stop);
+            let closed = closing.as_mut().poll(cx);
+
+            if closed.is_pending() {
+                runtime::leave_group(&stop);
+            }
+            closed
+        })
+        .await;
+
+        runtime::group_closed();
     });
 }
 
@@ -178,21 +198,34 @@ where
     H: AktorHandOver,
     F: FnOnce(Result<(), (AktorThreadError<E>, String)>) + 'static,
 {
-    let AktorBrowserThread {
-        name,
-        hand_over,
-        body,
-        on_result,
-    } = setup;
-    let (handle, monitor) = launch(&name, hand_over, body)?;
+    let monitor = launch(&setup.name, setup.hand_over, setup.body)?;
+    let owner = monitor.owner();
+    monitor.watch(setup.name, setup.on_result);
+    Ok(owner)
+}
 
-    spawn_local(async move {
-        let outcome = monitor.outcome().await;
-        on_result(outcome.into_result(name));
-        monitor.retire().await;
-    });
+/// Start a thread without an owner inside an aktor `EventLoop` worker.
+/// When the worker's body ends it asks the thread to stop and waits for it.
+/// Use [`aktor_browser_thread`] if you need to stop it earlier.
+#[track_caller]
+pub fn aktor_browser_thread_tied<E, H, F>(
+    setup: AktorBrowserThread<E, H, F>,
+) -> Result<(), (AktorBrowserThreadError, String)>
+where
+    E: Send + 'static,
+    H: AktorHandOver,
+    F: FnOnce(Result<(), (AktorThreadError<E>, String)>) + 'static,
+{
+    if ACTIVE.with_borrow(Option::is_none) {
+        er_bail!(
+            AktorBrowserThreadError::new(setup.name, browser_program()),
+            "aktor_browser_thread_tied only works while an aktor EventLoop worker's body runs. Use aktor_browser_thread on the page."
+        );
+    }
 
-    Ok(handle)
+    let monitor = launch(&setup.name, setup.hand_over, setup.body)?;
+    monitor.watch(setup.name, setup.on_result);
+    Ok(())
 }
 
 #[track_caller]
@@ -200,13 +233,13 @@ pub(crate) fn launch<E, H: AktorHandOver>(
     name: &str,
     hand_over: H,
     body: AktorThreadBody<E, H>,
-) -> Result<(AktorThreadOwner, Monitor<E>), (AktorBrowserThreadError, String)> {
+) -> Result<Monitor<E>, (AktorBrowserThreadError, String)> {
     let program = browser_program();
 
     if blocking() {
         er_bail!(
             AktorBrowserThreadError::new(name, program),
-            "Blocking can't receive a worker's startup errors. Use EventLoop to start a child."
+            "Blocking can't receive a worker's startup errors. Use EventLoop to start another thread."
         );
     }
 
@@ -233,18 +266,16 @@ pub(crate) fn launch<E, H: AktorHandOver>(
         }
     };
 
-    let child = Rc::new(Child { worker, job, stop });
-    let stopping = child.clone();
+    let thread = Rc::new(ThreadControl { worker, job, stop });
+    let stopping = thread.clone();
     let stop = Closure::<dyn Fn() -> bool>::new(move || stopping.stop());
-    runtime::supervise(&child.worker, &stop);
+    runtime::supervise(&thread.worker, &stop);
 
-    let monitor = Monitor {
-        child: child.clone(),
+    Ok(Monitor {
+        thread,
         stop,
         failure: body.failure,
-    };
-
-    Ok((AktorThreadOwner { child }, monitor))
+    })
 }
 
 fn insert(job: Job) -> u32 {

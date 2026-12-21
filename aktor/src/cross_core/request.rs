@@ -1,11 +1,10 @@
 use super::*;
-use crate::{AktorTimeout, message::consumed, request::PushRequest};
+use crate::{call::PushRequest, message::consumed};
 use core::{
     future::Future,
     ops::AsyncFnOnce,
     pin::Pin,
     task::{Context, Poll, ready},
-    time::Duration,
 };
 
 pub trait Body<S, I, O> {
@@ -119,53 +118,42 @@ impl<'a, S, I, O, Role> AktorCrossCoreRequest<'a, S, I, O, Role> {
         body: Box<dyn Body<S, I, O> + Send>,
         input: I,
     ) -> Self {
+        let answer = Arc::new(Answer {
+            status: handle.inner.status.clone(),
+            result: Mutex::new(RefCell::new(AnswerState::Waiting(None))),
+        });
+
         Self {
             inner: &handle.inner,
             role: PhantomData,
             operation,
             pending: Some(Box::new(Call {
                 pending: Some((input, body)),
-                answer: None,
+                answer: Some(answer.clone()),
             })),
             changed: None,
-            reply: None,
-            submitted: false,
+            reply: AktorCrossCoreReply {
+                answer,
+                closed: None,
+                taken: false,
+            },
         }
     }
 }
 impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role>
     AktorCrossCoreRequest<'a, S, I, O, Role>
 {
-    fn prepare_reply(&mut self) {
-        if self.reply.is_some() {
-            return;
-        }
-
-        let call = self.pending.as_mut().unwrap_or_else(|| consumed());
-        let answer = Arc::new(Answer {
-            status: self.inner.status.clone(),
-            result: Mutex::new(RefCell::new(AnswerState::Waiting(None))),
-        });
-        call.answer = Some(answer.clone());
-        self.reply = Some(AktorCrossCoreReply {
-            answer,
-            closed: None,
-            taken: false,
-        });
-    }
-
     fn refused(&self) -> (crate::delivery::AktorDeliveryError, String) {
-        self.inner
+        let refused = self
+            .inner
             .status
             .state
-            .lock(|state| crate::Delivery::reported(state.borrow().refused.as_ref()))
+            .lock(|state| state.borrow().refused.clone());
+        crate::Delivery::reported(refused.as_ref())
     }
 
     fn poll_admit(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
-        if self.reply.as_ref().is_some_and(|reply| reply.taken) {
-            consumed();
-        }
-        if self.submitted {
+        if self.pending.is_none() {
             return Poll::Ready(true);
         }
 
@@ -199,25 +187,19 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role>
             (Poll::Ready(true), queue.owner.take())
         });
 
-        self.submitted = ready!(admitted);
+        let admitted = ready!(admitted);
         if let Some(wake) = wake {
             self.inner.status.wake_one(wake);
         }
         self.changed = None;
-        Poll::Ready(self.submitted)
-    }
-
-    pub fn send(self) -> RequestSend<'a, S, I, O, Role> {
-        RequestSend(Some(self))
+        Poll::Ready(admitted)
     }
 
     pub fn push(mut self) -> AktorCrossCoreReply<O> {
-        if self.reply.is_some() {
+        if self.changed.is_some() || self.reply.taken {
             consumed();
         }
 
-        self.prepare_reply();
-        let reply = self.reply.take().unwrap_or_else(|| consumed());
         let message = Message {
             operation: self.operation,
             job: self.pending.take().unwrap_or_else(|| consumed()),
@@ -232,15 +214,11 @@ impl<'a, S: 'static, I: Send + 'static, O: Send + 'static, Role>
                     .status
                     .state
                     .lock(|state| state.borrow().refused.clone());
-                reply.answer.finish(Err(refused));
+                self.reply.answer.finish(Err(refused));
             }
         }
 
-        reply
-    }
-
-    pub fn timeout(self, duration: Duration) -> AktorTimeout<Self> {
-        clock_timeout(self, duration)
+        self.reply
     }
 }
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> PushRequest
@@ -259,67 +237,15 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.prepare_reply();
+        if this.reply.taken {
+            consumed();
+        }
+
         if !ready!(this.poll_admit(cx)) {
+            this.reply.taken = true;
             return Poll::Ready(Err(this.refused()));
         }
-        Pin::new(this.reply.as_mut().unwrap_or_else(|| consumed())).poll(cx)
-    }
-}
-impl<'a, S: 'static, I: Send + 'static, Role> AktorCrossCoreRequest<'a, S, I, (), Role> {
-    pub fn cast(self) -> RequestCast<'a, S, I, Role> {
-        RequestCast(Some(self))
-    }
-}
-
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct RequestSend<'a, S, I, O, Role = ()>(Option<AktorCrossCoreRequest<'a, S, I, O, Role>>);
-impl<S, I, O, Role> Unpin for RequestSend<'_, S, I, O, Role> {}
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> Future
-    for RequestSend<'_, S, I, O, Role>
-{
-    type Output = Result<
-        AktorCrossCoreReply<O>,
-        (crate::delivery::AktorDeliveryError, alloc::string::String),
-    >;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let Some(request) = &mut this.0 else {
-            consumed();
-        };
-
-        request.prepare_reply();
-        let admitted = ready!(request.poll_admit(cx));
-        let Some(request) = this.0.take() else {
-            consumed();
-        };
-
-        if admitted {
-            Poll::Ready(Ok(request.reply.unwrap_or_else(|| consumed())))
-        } else {
-            Poll::Ready(Err(request.refused()))
-        }
-    }
-}
-
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct RequestCast<'a, S, I, Role = ()>(Option<AktorCrossCoreRequest<'a, S, I, (), Role>>);
-impl<S, I, Role> Unpin for RequestCast<'_, S, I, Role> {}
-impl<S: 'static, I: Send + 'static, Role> Future for RequestCast<'_, S, I, Role> {
-    type Output = Result<(), (crate::delivery::AktorDeliveryError, alloc::string::String)>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let request = &mut self.get_mut().0;
-        let pending = request.as_mut().unwrap_or_else(|| consumed());
-        let admitted = ready!(pending.poll_admit(cx));
-        let result = if admitted {
-            Ok(())
-        } else {
-            Err(pending.refused())
-        };
-        request.take();
-        Poll::Ready(result)
+        Pin::new(&mut this.reply).poll(cx)
     }
 }
 
@@ -360,10 +286,6 @@ impl<O> AktorCrossCoreReply<O> {
             Err(outcome) => Err(crate::Delivery::reported(outcome.as_ref())),
         })
     }
-
-    pub fn timeout(&mut self, duration: Duration) -> AktorTimeout<&mut Self> {
-        clock_timeout(self, duration)
-    }
 }
 impl<O> Future for AktorCrossCoreReply<O> {
     type Output = Result<O, (crate::delivery::AktorDeliveryError, alloc::string::String)>;
@@ -394,25 +316,6 @@ impl<O> Drop for AktorCrossCoreReply<O> {
             .lock(|result| core::mem::replace(&mut *result.borrow_mut(), AnswerState::Abandoned));
 
         drop(previous);
-    }
-}
-
-fn clock_timeout<F>(future: F, duration: Duration) -> AktorTimeout<F> {
-    #[cfg(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    ))]
-    {
-        AktorTimeout::browser(future, duration)
-    }
-    #[cfg(not(all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )))]
-    {
-        AktorTimeout::local(future, duration)
     }
 }
 

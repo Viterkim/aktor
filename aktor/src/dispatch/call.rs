@@ -38,6 +38,7 @@ where
 {
     type Output = O;
 
+    #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
         self.project().future.poll(cx).map(|(_, output)| output)
     }

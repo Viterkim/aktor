@@ -2,7 +2,6 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-# Found on disk, so a new workspace gets formatted without anybody adding it here.
 workspaces=$(find . -name Cargo.toml -not -path '*/target/*' -not -path './.git/*' -exec grep -l '^\[workspace\]' {} +)
 [[ -n $workspaces ]]
 for manifest in $workspaces; do

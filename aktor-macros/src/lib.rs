@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
-mod data;
 mod generate;
 mod input;
 mod names;
@@ -21,19 +20,6 @@ pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {
     let function = parse_macro_input!(item as input::Function);
 
     match generate::expand(options, function) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
-}
-
-/// Use `#[derive(AktorData)]` on types you send to or from a browser worker or over `aktor-remote`.
-///
-/// You can use `#[aktor(skip)]` and `#[aktor(max_len = N)]` on fields, `#[aktor(bound = "...")]` and `#[aktor(crate = path)]` on the type.
-#[proc_macro_derive(AktorData, attributes(aktor))]
-pub fn data(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-
-    match data::expand(input) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }

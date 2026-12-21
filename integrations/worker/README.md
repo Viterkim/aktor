@@ -2,7 +2,7 @@
 
 You can run SQLite in a Web Worker so it doesn't block the UI thread, using the same `#[aktor]` functions as native code.
 
-Keep the contract next to the database state so the page and worker share it. Derive `AktorData` on the types you send across.
+Keep the contract next to the database state so the page and worker share it, and derive `Pak` on the config, ready payload and errors that cross the worker boundary.
 
 ```rust
 use aktor::*;
@@ -21,7 +21,7 @@ impl AktorWorkerContract for MainDb {
 Use `type Role = ();` for plain `#[aktor]` functions, or a role type when two workers share a state type.
 
 ```rust
-#[derive(Er, AktorData)]
+#[derive(Er, Pak)]
 struct SaveErr {
     key: String,
 }
@@ -39,32 +39,51 @@ With `#[aktor(worker)]` you only compile the call on the page. You still need th
 
 ## On the page
 
-Enable `wasm_browser_workers` and start the worker with its contract and config.
+Enable `wasm_browser_workers` on the page. Before `start` runs, the page checks that the worker supports its contract and calls. The worker can have extra functions.
 
 ```rust
-let (db, opened) = aktor_start(AktorSetup {
-    actors: AktorWorkerNew::<MainDb> {
+struct App {
+    db: AktorWorker<MainDb>,
+    opened: Opened,
+}
+
+#[derive(Er)]
+struct BootErr(&'static str);
+
+async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
+    let db = AktorWorkerNew::<MainDb> {
         name: "database".into(),
         program: "/worker.js".into(),
         stuck: AktorStuck::Kill,
-        config,
+        config: OpenConfig { file: "main.sqlite".into() },
         options: AktorWorkerOptions {
             max_outstanding_calls: 32,
             max_outstanding_bytes: 4 * 1024 * 1024,
         },
-    },
+    };
+    let (db, opened) = app.start(db.opened(), ()).await.er("open the database")?;
+
+    Ok(App { db, opened })
+}
+
+let app = aktor_main(AktorMainSetup {
+    start: boot,
     on_close: |report| log(report),
     grace: Duration::from_secs(5),
 }).await.er(())?;
 
-save(&db, "volume".into(), "0.7".into()).await.er(())?;
+save(&app.db, "volume".into(), "0.7".into()).await.er(())?;
 ```
 
-You get the typed `SaveErr` and its report back on the page. With `.er(())?` you keep both. Use `AktorMsg` instead of `&'static str` for text in those errors since you need to own it on the page.
+`/worker.js` is [a few lines of your own](web/worker.js) that load the worker's Wasm and start it, the file from `wasm-bindgen` doesn't do that by itself.
+
+The worker sends back the typed `SaveErr` and its report. When the page calls `.er(())?`, er keeps both.
+
+Text in those errors has to be owned too, so er's usual `msg: &'static str` won't derive `Pak`. Use `aktor::AktorMsg` there, it's a `Cow<'static, str>` that `.er("Save the record")` fills like before.
 
 ## In the worker
 
-Enable `wasm_browser_worker_server` and open SQLite in `start`. The connection stays in the worker and you get `ready` back as `opened` on the page (match `AktorStartError::Application(error)` for `OpenErr` on failure).
+Enable `wasm_browser_worker_server` and open SQLite in `start`. The connection stays in the worker and you get `ready` back as `opened` in `boot`. On failure `app.start` gives you the `OpenErr` and its report.
 
 ```rust
 aktor_serve::<MainDb>(|config| {
@@ -80,13 +99,13 @@ aktor_serve::<MainDb>(|config| {
 .await.er(())?;
 ```
 
-With `type Ready = ();` you can use `AktorStart::Try` and just return the state. Mismatched builds fail before `start` runs.
+With `type Ready = ();` you can use `AktorStart::Try` and just return the state. On the page you then leave out `.opened()` and get just the worker, `let db = app.start(db, ()).await.er("open the database")?;`.
 
 ## Shutdown
 
-You can start optional workers with `aktor_run(&db, setup)` so an archive indexer can go down while the database stays up.
+You can start optional workers with `aktor_runner(&app, setup)` so an archive indexer can go down while the database stays up.
 
-With `db.close_now().await` you stop live runners first, then main actors in reverse order. At each worker's `grace`, `AktorStuck::Kill` terminates it and `AktorStuck::Leave` waits up to the group deadline.
+With `app.close_now().await` you stop live runners first, then main actors in reverse order. At each worker's `grace`, `AktorStuck::Kill` terminates it and `AktorStuck::Leave` waits up to the group deadline.
 
 Closing the tab can kill every worker without running `end`, so save edits when they're made.
 

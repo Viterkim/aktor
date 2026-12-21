@@ -12,10 +12,7 @@ use crate::message::LocalFuture;
     all(target_family = "wasm", feature = "wasm_browser_worker_server")
 ))]
 use core::any::Any;
-use core::{
-    any::{TypeId, type_name},
-    marker::PhantomData,
-};
+use core::{any::TypeId, marker::PhantomData};
 #[cfg(test)]
 use er::*;
 
@@ -44,10 +41,8 @@ pub struct Registered {
     name: &'static str,
     state: TypeId,
     role: TypeId,
-    input: &'static str,
-    output: &'static str,
     codec: &'static str,
-    wire_shape: fn(&mut crate::data::WireShape),
+    shape_hash: fn() -> u64,
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     remote: bool,
     #[cfg(any(
@@ -68,14 +63,21 @@ impl Registered {
     }
 
     fn signature(&self) -> String {
-        let mut shape = crate::data::WireShape::default();
-        (self.wire_shape)(&mut shape);
-
-        format!(
-            "{}: {} -> {} {:016x}{}",
-            self.name, self.input, self.output, shape.hash, self.codec,
-        )
+        format!("{}: {:016x}{}", self.name, (self.shape_hash)(), self.codec)
     }
+}
+
+fn hash(parts: &[&str]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+
+    for part in parts {
+        for byte in part.bytes().chain([0xff]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    hash
 }
 
 #[cfg(any(
@@ -96,7 +98,7 @@ pub fn execute<'a>(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, aktor_macros::AktorData)]
+#[derive(Debug, Clone, PartialEq, Eq, pakke::Pak)]
 pub struct Operations(pub Vec<String>);
 impl Operations {
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
@@ -269,27 +271,39 @@ impl Registry {
     }
 
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    pub fn signatures(&self) -> impl Iterator<Item = (String, &'static str)> {
+        self.0.iter().map(|op| (op.signature(), op.name))
+    }
+
+    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
     pub fn operations(&self) -> Operations {
-        let mut operations: Vec<_> = self.0.iter().map(Registered::signature).collect();
+        let mut operations: Vec<_> = self.signatures().map(|(signature, _)| signature).collect();
 
         operations.sort_unstable();
         Operations(operations)
     }
 
-    #[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
-    pub fn worker_build<C: crate::AktorWorkerContract>(&self) -> String {
-        let mut shape = crate::data::WireShape::default();
-        shape.ty::<C::Config>();
-        shape.ty::<C::Ready>();
-        shape.ty::<C::StartError>();
+    #[cfg(all(
+        feature = "wasm_browser_workers",
+        target_family = "wasm",
+        target_os = "unknown"
+    ))]
+    pub(super) fn worker_build<C: crate::AktorWorkerContract>(&self) -> super::WorkerBuild {
+        let contract = hash(&[
+            &pakke::shape::<C::Config>(),
+            &pakke::shape::<C::Ready>(),
+            &pakke::shape::<C::StartError>(),
+        ]);
 
-        for operation in &self.0 {
-            shape.name(operation.name);
-            shape.name(operation.codec);
-            (operation.wire_shape)(&mut shape);
+        let operations = self
+            .0
+            .iter()
+            .map(|operation| (operation.name.into(), (operation.shape_hash)()));
+
+        super::WorkerBuild {
+            contract,
+            operations: operations.collect(),
         }
-
-        format!("{:016x}", shape.hash)
     }
 
     #[cfg(any(test, all(feature = "remote", unix, not(target_family = "wasm"))))]
@@ -336,12 +350,14 @@ where
             name: self.name,
             state: TypeId::of::<E::State>(),
             role: TypeId::of::<E::Role>(),
-            input: type_name::<E::Input>(),
-            output: type_name::<E::Output>(),
             codec: <C as Codec<E::Input>>::NAME,
-            wire_shape: |shape| {
-                <C as Codec<E::Input>>::wire_shape(shape);
-                <C as Codec<E::Output>>::wire_shape(shape);
+            shape_hash: || {
+                hash(&[
+                    <C as Codec<E::Input>>::NAME,
+                    &<C as Codec<E::Input>>::shape(),
+                    <C as Codec<E::Output>>::NAME,
+                    &<C as Codec<E::Output>>::shape(),
+                ])
             },
             #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
             remote: E::REMOTE,
@@ -496,6 +512,12 @@ macro_rules! __aktor_register {
         $crate::__aktor_register_worker!($export, $function, $name, $codec, $serve);
     };
     ($export:ty, $function:ident, $name:expr, $codec:ty, $serve:meta) => {
+        impl ::core::default::Default for $export {
+            fn default() -> Self {
+                Self
+            }
+        }
+
         const _: () = {
             fn registration() -> ::core::option::Option<$crate::worker::Registered> {
                 use $crate::worker::Register as _;
@@ -559,10 +581,8 @@ mod tests {
             name: "same operation",
             state: TypeId::of::<State>(),
             role: TypeId::of::<Role>(),
-            input: "()",
-            output: "()",
             codec: "",
-            wire_shape: |shape| shape.ty::<()>(),
+            shape_hash: || 0,
             #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
             remote: false,
             run: Ok(run),

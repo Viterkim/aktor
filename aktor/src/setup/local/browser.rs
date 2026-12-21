@@ -1,66 +1,39 @@
-use super::{closed_local_handle, launch_local};
+use super::{launch_local, readiness};
 use crate::setup::arguments::LocalStart;
-use crate::setup::{AktorAppError, Member, group::Launch};
-use crate::start_context::GroupCreation;
+use crate::setup::{AktorAppError, InitShape, group::Launch};
 use crate::timeout::browser_sleep;
 use crate::{
-    AktorConfigured, AktorStart,
-    local::{self, AktorLocal},
-    setup::{AktorLaunch, AktorStartContext, InvalidMember, kind::BrowserLocal},
+    AktorConfigured, AktorExecution, AktorSetupError, AktorStart,
+    local::AktorLocal,
+    setup::{AktorLaunch, AktorStartContext, kind::BrowserLocal},
 };
 
-impl<S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Member
+impl<S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch<crate::AktorGroup>
     for AktorConfigured<S, AktorStart<Start, Args>, BrowserLocal, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<BrowserLocal as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<BrowserLocal as crate::setup::AktorMode>::Each<S>>,
     S: 'static,
-    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
+    Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
     X: AktorAppError<SM> + 'static,
-    X::Error: 'static,
+    X::Err: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: 'static,
+    End::Err: 'static,
 {
     type Inputs = Args;
+    type Given = AktorLocal<S>;
+    type Err = X::Err;
+    type Shape = <Start as InitShape<X::Err>>::Shape;
+    type Ready = crate::local::LocalReady<Self::Given, X::Err>;
 
-    type Dependency = Self::Handles;
-    type Membership = crate::setup::AktorGroupMember;
-    type Group = crate::AktorGroup;
-    type Error = X::Error;
-    type Handles = AktorLocal<S, (), local::clock::Browser>;
-    type Opened = ();
-    type Pending = Self::Handles;
-}
-
-impl<S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, BrowserLocal, End, (EM, SM), Before, After>
-where
-    Before: crate::setup::closures::EachHook<<BrowserLocal as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<BrowserLocal as crate::setup::AktorMode>::Each<S>>,
-    S: 'static,
-    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: AktorAppError<SM> + 'static,
-    X::Error: 'static,
-    End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: 'static,
-{
-    actor_fields!();
-
-    fn closed(
-        _: GroupCreation,
-        name: &str,
-        group: &crate::AktorGroup,
-    ) -> <Self as Member>::Handles {
-        closed_local_handle(name, group, crate::AktorExecution::BrowserLocal)
-    }
+    actor_fields!(BrowserLocal);
 
     fn launch(
         self,
-        mut context: AktorStartContext<crate::AktorGroup>,
+        context: AktorStartContext<crate::AktorGroup>,
         inputs: Args,
-    ) -> AktorLaunch<Self> {
-        let id = context.group.killswitch().actor_id();
-        let this = pair_start!(self, inputs, context, local_call, EM, SM);
+    ) -> AktorLaunch<crate::AktorGroup, Self> {
+        let this = pair_start!(self, inputs, local_call, EM, SM);
 
         let completion = crate::group::shutdown::wait_rollback(&context.group.killswitch());
         let (handle, ready) = launch_local(
@@ -69,10 +42,6 @@ where
             wasm_bindgen_futures::spawn_local,
             |duration| Box::pin(browser_sleep(duration)),
         )?;
-        Ok((
-            handle,
-            Box::pin(super::readiness(ready, completion)),
-            alloc::vec![id],
-        ))
+        Ok(readiness(handle, ready, completion))
     }
 }

@@ -10,9 +10,10 @@ publish = false
 resolver = "3"
 
 [dependencies]
+deser-json = { version = "0.10", default-features = false }
+deser-value = "0.10"
 getrandom = { version = "0.4", features = ["std"] }
 process-wrap = { version = "11", default-features = false, features = ["std", "process-group", "job-object"] }
-serde_json = "1"
 tempfile = "3"
 tungstenite = "0.30"
 wasmi = { version = "2", default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
@@ -21,7 +22,7 @@ wasmi = { version = "2", default-features = false, features = ["stable", "std", 
 libc = "0.2"
 
 [dev-dependencies]
-er = "0.12"
+er = "0.13"
 
 [lints.rust]
 unsafe_code = "deny"

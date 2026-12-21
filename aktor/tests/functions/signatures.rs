@@ -167,14 +167,14 @@ async fn signatures() -> ErTest {
     assert_eq!(state_borrows::length(&state).await, 3);
     assert_eq!(state_borrows::append(&mut state).await, 4);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     let (handle, app) = thread_actor(state);
 
     assert_eq!(state_borrows::length(&handle).await, 4);
     assert_eq!(state_borrows::append(&handle).await, 5);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -312,7 +312,7 @@ async fn names() -> ErTest {
 
     assert_eq!(shadowed::length(&handle, [0; shadowed::NAME]).await, 4);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -341,12 +341,13 @@ async fn inputs() -> ErTest {
         text
     );
 
-    let (handle, app) = start(AktorNew {
+    let actor = AktorNew {
         name: "inputs".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async || std::rc::Rc::new(0)),
         end: (),
-    });
+    };
+    let (handle, app) = start(async |app| app.start(actor, ()).await);
 
     let (sender, mut results) = by_name(&handle, String::from("search")).latest();
 
@@ -360,12 +361,12 @@ async fn inputs() -> ErTest {
     drop(sender);
     drop(results);
 
-    let reply = by_name(&handle, text).send().await;
+    let reply = by_name(&handle, text).push();
 
     drop(handle);
     assert_eq!(tokio::spawn(reply).await.er_test()?, "name");
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -386,16 +387,17 @@ async fn state() -> ErTest {
 
     assert_eq!(state_length(&text).await, 11);
 
-    let (handle, app) = start(AktorNew {
+    let actor = AktorNew {
         name: "state".into(),
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: aktor::AktorStart::Ready(async || std::rc::Rc::<str>::from("BingoManden")),
         end: (),
-    });
+    };
+    let (handle, app) = start(async |app| app.start(actor, ()).await);
 
     assert_eq!(state_length::<std::rc::Rc<str>, _, _>(&handle).await, 11);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -416,7 +418,7 @@ async fn anonymous() -> ErTest {
 
     assert_eq!(length(&handle, Cow::Owned(text)).await, 15);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -540,7 +542,7 @@ async fn latest_names() -> ErTest {
     drop(results);
     drop(handle);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }

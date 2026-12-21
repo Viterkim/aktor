@@ -1,9 +1,6 @@
 use super::*;
-use crate::{
-    panic::{dispose_with, panic_tree},
-    report::PanicErr,
-};
-use core::{future::poll_fn, pin::Pin, task::Poll};
+use crate::panic::{dispose_with, panic_texts, poll_caught};
+use core::{future::poll_fn, pin::Pin};
 use std::{
     any::Any,
     panic::{self, AssertUnwindSafe},
@@ -21,14 +18,7 @@ struct During {
 #[cfg(all(test, aktor_cross_core))]
 pub(crate) async fn original<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
-    let result =
-        poll_fn(
-            |cx| match panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-                Ok(poll) => poll.map(Ok),
-                Err(payload) => Poll::Ready(Err(payload)),
-            },
-        )
-        .await;
+    let result = poll_fn(|cx| poll_caught(future.as_mut(), cx)).await;
 
     match result {
         Ok(result) => result,
@@ -52,14 +42,14 @@ impl<S> Inner<S> {
         phase: crate::AktorPhase,
         future: F,
         primary: &mut Option<Box<dyn Any + Send>>,
-    ) -> Result<F::Output, ErTree<PanicErr>> {
+    ) -> Result<F::Output, Vec<String>> {
         match self
             .capture_result(|| phase.clone(), Box::pin(future))
             .await
         {
             Ok(value) => Ok(value),
             Err(Reported(payload, _)) => {
-                let error = panic_tree(&payload);
+                let error = panic_texts(&payload);
 
                 if primary.is_none() {
                     *primary = Some(payload);
@@ -143,7 +133,7 @@ impl<S> Inner<S> {
             return Some(
                 self.jobs
                     .completion
-                    .record_cause(er_new!(phase, panic_tree(payload)))
+                    .record_cause(er_new!(phase, panic_texts(payload)))
                     .0,
             );
         }
@@ -156,26 +146,19 @@ impl jobs::Jobs {
     pub(super) fn save_panic(&self, phase: crate::AktorPhase, payload: &Payload) {
         if self.completion.group.borrow().is_some() {
             self.completion
-                .record_cause(er_new!(phase, panic_tree(payload)));
+                .record_cause(er_new!(phase, panic_texts(payload)));
             return;
         }
         let diagnostic = er_new!(
             OwnerError::<()>::Runner,
-            During::new(phase).er_add(panic_tree(payload))
+            During::new(phase).er_add(panic_texts(payload))
         )
         .into();
         self.completion.diagnostics.borrow_mut().push(diagnostic);
     }
 }
 
-#[cfg(any(
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
+#[cfg(aktor_cross_core)]
 pub async fn catch<F: Future>(
     future: F,
     report: impl Fn(bool, &Box<dyn Any + Send>),
@@ -190,13 +173,7 @@ pub(crate) async fn catch_pinned<F: Future + Unpin>(
     mut future: F,
     mut report: impl FnMut(bool, &Payload, bool),
 ) -> Result<F::Output, Payload> {
-    let result = poll_fn(|cx| {
-        match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut future).poll(cx))) {
-            Ok(result) => result.map(Ok),
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
-    })
-    .await;
+    let result = poll_fn(|cx| poll_caught(Pin::new(&mut future), cx)).await;
 
     if let Err(payload) = &result {
         report(false, payload, false);

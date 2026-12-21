@@ -1,11 +1,5 @@
 use super::*;
-use crate::{
-    AktorTimeout,
-    call::{SendRequest, TimeoutRequest},
-    message::RequestSend,
-};
 use alloc::boxed::Box;
-use core::time::Duration;
 
 trait Prepared<S, I, O, Role> {
     fn request(
@@ -82,23 +76,5 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> IntoFuture
 
     fn into_future(self) -> Self::IntoFuture {
         self.pending.request(self.handle, self.operation)
-    }
-}
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> SendRequest
-    for Queued<'_, S, I, O, Role>
-{
-    type Send = RequestSend<S, O>;
-
-    fn send(self) -> Self::Send {
-        self.into_future().send()
-    }
-}
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> TimeoutRequest
-    for Queued<'_, S, I, O, Role>
-{
-    type Timed = AktorTimeout<AktorRequest<S, O>>;
-
-    fn timeout(self, duration: Duration) -> Self::Timed {
-        self.into_future().timeout(duration)
     }
 }

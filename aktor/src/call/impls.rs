@@ -43,28 +43,6 @@ impl<T, I, R, L> AktorCall<T, I, R, L> {
         self.into_future().push()
     }
 
-    /// Wait for queue admission and keep the reply for later.
-    pub fn send(self) -> R::Send
-    where
-        R: SendRequest,
-    {
-        self.into_request().send()
-    }
-
-    pub fn cast(self) -> R::Cast
-    where
-        R: CastRequest,
-    {
-        self.into_request().cast()
-    }
-
-    pub fn timeout(self, duration: core::time::Duration) -> R::Timed
-    where
-        R: TimeoutRequest,
-    {
-        self.into_request().timeout(duration)
-    }
-
     #[cfg(feature = "remote")]
     pub fn retry(self, options: R::Options) -> Retried<T, I, R, L>
     where

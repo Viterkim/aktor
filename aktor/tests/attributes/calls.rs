@@ -1,4 +1,4 @@
-use aktor::{Aktor, AktorKind, AktorNew, AktorSetup, AktorStuck, aktor, aktor_start};
+use aktor::{Aktor, AktorKind, AktorMainSetup, AktorNew, AktorStuck, aktor, aktor_main};
 use er::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -58,16 +58,22 @@ async fn hold(_: &mut u32, gate: std::sync::mpsc::Receiver<()>) {
 
 async fn counter() -> (
     Aktor<u32>,
-    aktor::AktorStarted<Aktor<u32>>,
+    aktor::AktorMain<Aktor<u32>>,
     std::sync::mpsc::Sender<()>,
 ) {
     let (release, gate) = std::sync::mpsc::channel();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "attribute probe".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || 0),
-            end: (),
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "attribute probe".into(),
+                    kind: AktorKind::TokioThread(AktorStuck::Kill),
+                    start: aktor::AktorStart::Ready(async || 0_u32),
+                    end: (),
+                },
+                (),
+            )
+            .await
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -76,9 +82,9 @@ async fn counter() -> (
         },
     });
 
-    let (app, _) = started.await.unwrap();
+    let app = started.await.unwrap();
     let handle = (*app).clone();
-    hold(&handle, gate).cast().await;
+    drop(hold(&handle, gate).push());
 
     (handle, app, release)
 }
@@ -93,12 +99,12 @@ fn composition() -> ErTest {
                 assert_eq!(VISITS.swap(0, Ordering::Relaxed), 1, "direct {}", stringify!($function));
 
                 let (handle, group, release) = counter().await;
-                let reply = $function(&handle $(, $input)?).send().await;
+                let reply = $function(&handle $(, $input)?).push();
                 assert_eq!(VISITS.load(Ordering::Relaxed), 0, "hook ran on submission");
                 release.send(()).unwrap();
                 assert_eq!(reply.await, 1);
                 assert_eq!(VISITS.swap(0, Ordering::Relaxed), 1, "queued {}", stringify!($function));
-                assert!(!group.close_now().await.failed());
+                group.close_now().await.into_result().er_test()?;
             };
         }
 
@@ -106,11 +112,11 @@ fn composition() -> ErTest {
             assert_eq!(old(&mut 0).await, 1);
 
             let (handle, group, release) = counter().await;
-            let reply = old_generic(&handle, ()).send().await;
+            let reply = old_generic(&handle, ()).push();
 
             release.send(()).er_test()?;
             assert_eq!(reply.await, 1);
-            assert!(!group.close_now().await.failed());
+            group.close_now().await.into_result().er_test()?;
         }
 
         check!(outer);

@@ -1,7 +1,7 @@
 use super::super::*;
 use super::Completion;
 use crate::AktorFailureInput;
-use crate::panic::panic_tree;
+use crate::panic::panic_texts;
 use crate::setup::intervals::{LocalInterval, LocalIntervals};
 use crate::{
     AktorStuck, OwnerOutcome,
@@ -40,29 +40,17 @@ impl Drop for Completion {
     }
 }
 
-pub fn closed_local_handle<S: 'static, Clock: 'static>(
-    name: &str,
-    group: &crate::AktorGroup,
-    kind: crate::AktorExecution,
-) -> AktorLocal<S, (), Clock> {
-    let (handle, owner) = local::closed_channel::<S, Clock>();
-    let handle = handle.manage_on(name.into(), kind, group.killswitch());
-    drop(owner);
-    handle
-}
-
 type LocalReady<E> = oneshot::Receiver<Result<(), StartFailure<E>>>;
-type LocalLaunch<S, Clock, E> = Result<(AktorLocal<S, (), Clock>, LocalReady<E>), StartFailure<E>>;
+type LocalLaunch<S, E> = Result<(AktorLocal<S>, LocalReady<E>), StartFailure<E>>;
 
-pub fn launch_local<S, Start, Kind, Clock, End, CM, E>(
+pub fn launch_local<S, Start, Kind, End, CM, E>(
     setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<crate::AktorGroup>,
     spawn: impl Fn(LocalFuture<'static, ()>),
     sleep: fn(Duration) -> LocalFuture<'static, ()>,
-) -> LocalLaunch<S, Clock, E>
+) -> LocalLaunch<S, E>
 where
     S: 'static,
-    Clock: local::clock::AktorGroupClock,
     Kind: crate::setup::kind::AktorMode<
             Each<S> = dyn FnMut(&mut S, AktorOperation),
             Interval<S> = dyn AktorIntervalLogic<S>,
@@ -70,7 +58,7 @@ where
     Start: AsyncFnOnce() -> Result<S, (E, String)> + 'static,
     E: 'static,
     End: AktorEndCall<S, CM> + 'static,
-    End::Error: 'static,
+    End::Err: 'static,
 {
     let AktorConfigured {
         name,
@@ -90,7 +78,7 @@ where
         scheduled: intervals,
         retained,
     } = LocalIntervals::new(intervals);
-    let (handle, mut owner) = local::channel::<S, Clock>(capacity).er(|| {
+    let (handle, mut owner) = local::channel::<S>(capacity).er(|| {
         LaunchError::new(AktorStartReason::InvalidSetup(
             crate::AktorSetupError::InvalidCapacity(capacity),
         ))
@@ -104,7 +92,7 @@ where
 
     #[cfg(aktor_browser_local)]
     {
-        owner.page = Clock::EXECUTION == crate::AktorExecution::BrowserLocal;
+        owner.page = true;
     }
 
     let kill = context.group.killswitch();
@@ -139,7 +127,7 @@ where
             }),
             None,
             Box::pin(async move {
-                outcome.await.unwrap_or_else(|_| {
+                outcome.await.unwrap_or_else(|error| {
                     observer.retirement_publisher_lost();
                     observer.fail(AktorFailureInput::from_tree(er_new!(
                         crate::AktorFailureSource::Actor {
@@ -148,7 +136,7 @@ where
                             kind: Kind::EXECUTION,
                             phase: crate::AktorPhase::Join,
                         },
-                        er_new!(LocalOwnerErr::ObserverGone)
+                        error.er(LocalOwnerErr::observer_gone)
                     )));
                     OwnerOutcome {
                         retirement: crate::OwnerExit::StillRunning,
@@ -181,13 +169,14 @@ where
         },
     );
     let startup_kill = kill.clone();
+    let polling = kill.clone();
     let startup_name = completion.name.clone();
 
     let mailbox = handle.clone();
     spawn(Box::pin(async move {
         let _mailbox = mailbox;
         let retained = _mailbox.owner_completion();
-        let mut driver = Box::pin(
+        let driver = Box::pin(
             AssertUnwindSafe(owner.run_prepared(
                 async move || {
                     let result = match start().await {
@@ -212,6 +201,7 @@ where
             ))
             .catch_unwind(),
         );
+        let mut driver = Box::pin(polling.polled(driver));
 
         let mut report = OwnerOutcome {
             retirement: crate::OwnerExit::StillRunning,
@@ -219,43 +209,32 @@ where
             ran_past_grace: false,
         };
 
+        let source =
+            |phase| crate::AktorFailureSource::actor((), &completion.name, Kind::EXECUTION, phase);
+        let dropped = || source(crate::AktorPhase::Drop);
+
         let mut closed = closed.fuse();
         let mut forced = forced.fuse();
         let result = loop {
             tokio::select! {
                 biased;
-                result = &mut driver => {
-                    break Some(result);
-                },
-                Ok(()) = &mut closed => control.shutdown(),
                 Ok(()) = &mut forced => {
                     control.cancel_calls();
                     break (&mut driver).now_or_never();
                 },
+                Ok(()) = &mut closed => control.shutdown(),
+                result = &mut driver => break Some(result),
             }
         };
+
         if let Some(Err(payload)) = result {
             if !payload.is::<local::panic::Reported>() {
                 completion.kill.fail(AktorFailureInput::from_tree(er_new!(
-                    crate::AktorFailureSource::Actor {
-                        id: (),
-                        name: completion.name.clone(),
-                        kind: Kind::EXECUTION,
-                        phase: crate::AktorPhase::Runner,
-                    },
-                    panic_tree(&payload)
+                    source(crate::AktorPhase::Runner),
+                    panic_texts(&payload)
                 )));
             }
-            drop_panic(
-                payload,
-                &completion.kill,
-                crate::AktorFailureSource::Actor {
-                    id: (),
-                    name: completion.name.clone(),
-                    kind: Kind::EXECUTION,
-                    phase: crate::AktorPhase::Drop,
-                },
-            );
+            drop_panic(payload, &completion.kill, dropped());
         }
 
         report.ran_past_grace = retained.ran_past_grace();
@@ -265,16 +244,7 @@ where
             crate::OwnerExit::Terminated
         };
         report.init = retained.init();
-        contain_drop(
-            driver,
-            &completion.kill,
-            crate::AktorFailureSource::Actor {
-                id: (),
-                name: completion.name.clone(),
-                kind: Kind::EXECUTION,
-                phase: crate::AktorPhase::Drop,
-            },
-        );
+        contain_drop(driver, &completion.kill, dropped());
         drop(control);
 
         let sender = receipt.borrow_mut().take();
@@ -308,26 +278,29 @@ where
     Ok((handle, initialized))
 }
 
-pub async fn readiness<E: 'static>(
+pub fn readiness<S: 'static, E: 'static>(
+    handle: AktorLocal<S>,
     mut initialized: LocalReady<E>,
-    completion: impl Future<Output = crate::AktorShutdownReport>,
-) -> Result<(), StartFailure<E>> {
-    let stopped = || LaunchError::new(AktorStartReason::Stopping);
-    tokio::select! {
-        biased;
-        result = &mut initialized => result.er(stopped)?,
-        _ = completion => initialized.try_recv().er(stopped)?,
-    }
+    completion: impl Future<Output = crate::AktorShutdownReport> + 'static,
+) -> local::LocalReady<AktorLocal<S>, E> {
+    Box::pin(async move {
+        let mut completion = core::pin::pin!(completion);
+        let stopped = || LaunchError::new(AktorStartReason::Stopping);
+        let started = tokio::select! {
+            biased;
+            result = &mut initialized => result.er(stopped)?,
+            _ = &mut completion => initialized.try_recv().er(stopped)?,
+        };
+
+        started.map(|()| handle)
+    })
 }
 
-fn schedule<S: 'static, Clock: 'static>(
+fn schedule<S: 'static>(
     interval: LocalInterval<S>,
-    handle: local::WeakHandle<S, (), Clock>,
+    handle: local::WeakHandle<S>,
     sleep: fn(Duration) -> LocalFuture<'static, ()>,
 ) -> LocalFuture<'static, ()> {
-    let every = interval.every;
-    let callback = interval.callback;
-
     Box::pin(async move {
         let Some(starting) = handle.upgrade() else {
             return;
@@ -343,35 +316,17 @@ fn schedule<S: 'static, Clock: 'static>(
             tokio::select! {
                 biased;
                 _ = handle.wait_closing() => break,
-                _ = sleep(every) => {},
+                _ = sleep(interval.every) => {},
             }
 
             let Some(strong) = handle.upgrade() else {
                 break;
             };
-            let callback = callback.clone();
-            let operation = AktorOperation::INTERVAL;
-            let request = local::AktorLocalRequest::new(
-                &strong,
-                operation,
-                async move |state: &mut S, ()| {
-                    let Some(callback) = callback.upgrade() else {
-                        return;
-                    };
-                    let work = callback.borrow_mut().take();
-
-                    if let Some(mut work) = work {
-                        work.run(state).await;
-                        *callback.borrow_mut() = Some(work);
-                    }
-                },
-                (),
-            );
 
             tokio::select! {
                 biased;
                 _ = strong.wait_closing() => break,
-                admitted = request.run_interval() => {
+                admitted = interval.tick(&strong) => {
                     if !admitted { break; }
                 },
             }

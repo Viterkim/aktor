@@ -12,12 +12,12 @@ extern "C" {
 const threadWorker = `
 URL.revokeObjectURL(import.meta.url);
 
-const scope = self[Symbol.for('aktor.thread')] = { children: new Set(), groups: new Set() };
+const scope = self[Symbol.for('aktor.thread')] = { threads: new Set(), groups: new Set() };
 let bindings;
-let exports;
 let job;
 let stopping = false;
-let initializing = false;
+let startCalled = false;
+let ready = false;
 let retired = false;
 let destroy;
 let stackGate;
@@ -43,6 +43,7 @@ function exception(value) {
 
     const message = value?.message || (typeof value === 'string' ? value : null);
     return {
+        loading: !ready && !(value instanceof WebAssembly.RuntimeError),
         message: message || 'The worker failed without an error message.',
         stack: value?.stack,
         filename: value?.filename ?? value?.fileName,
@@ -51,16 +52,13 @@ function exception(value) {
     };
 }
 
-class BindingError extends Error {}
-
 async function initialize(data) {
     // An entry can start init() without awaiting it. wasm-bindgen then
     // returns that same promise to us, even after import() has finished.
     const { Instance, instantiate, instantiateStreaming } = WebAssembly;
-    let threadDestroy;
 
     function earlyInit() {
-        throw new BindingError('The module tried to start Wasm on its own in a worker.');
+        throw new Error('The module tried to start Wasm on its own in a worker.');
     }
 
     try {
@@ -73,15 +71,19 @@ async function initialize(data) {
 
             const instance = await instantiate(module, imports);
             const guarded = { ...instance.exports };
-            threadDestroy = guarded.__wbindgen_thread_destroy;
+            const threadDestroy = guarded.__wbindgen_thread_destroy;
 
             for (const [name, value] of Object.entries(guarded)) {
                 if (typeof value !== 'function') continue;
 
                 guarded[name] = (...args) => {
                     if (retired) throw new Error('browser thread already stopped');
-                    if (name === '__wbindgen_start') return withTempStack(() => value(...args));
-                    return value(...args);
+                    if (name !== '__wbindgen_start') return value(...args);
+
+                    startCalled = true;
+                    const result = withTempStack(() => value(...args));
+                    destroy = threadDestroy;
+                    return result;
                 };
             }
 
@@ -93,17 +95,16 @@ async function initialize(data) {
         if (stopping) return;
         for (const name of ['default', '__aktor_thread_start', '__aktor_thread_cancel']) {
             if (typeof bindings[name] !== 'function') {
-                throw new BindingError('Worker module is missing ' + name + '.');
+                throw new Error('Worker module is missing ' + name + '.');
             }
         }
 
-        initializing = true;
-        exports = await bindings.default({ module_or_path: data.module, memory: data.memory });
-        if (exports?.memory !== data.memory || !threadDestroy) {
-            throw new BindingError('Browser thread did not import the shared memory.');
+        const wasm = await bindings.default({ module_or_path: data.module, memory: data.memory });
+        if (wasm?.memory !== data.memory || !destroy) {
+            throw new Error('Browser thread did not import the shared memory.');
         }
 
-        destroy = threadDestroy;
+        ready = true;
     } finally {
         WebAssembly.Instance = Instance;
         WebAssembly.instantiate = instantiate;
@@ -113,15 +114,30 @@ async function initialize(data) {
 
 async function finish(outcome, orderly = true) {
     if (retired) return;
-    if (!orderly) scope.trapped = true;
+
+    if (!orderly) {
+        if (!scope.trapped) {
+            scope.trapped = true;
+
+            // A panic in on_result skips observedThread. We still have to wait for each worker to exit.
+            for (const thread of scope.threads) {
+                thread.ended.then(() => {
+                    if (scope.threads.delete(thread)) scope.changed();
+                });
+            }
+        }
+
+        scope.changed?.();
+    }
+
     if (scope.closing) {
         if (outcome.error) self.postMessage({ type: 'aktor-thread-outcome', outcome });
         return;
     }
     scope.closing = true;
 
-    // Closing a worker can kill its children even in the middle of a shared lock.
-    if (scope.children.size || scope.groups.size) {
+    // Closing this worker can kill a nested worker while it holds a shared lock.
+    if (scope.threads.size || scope.groups.size) {
         if (outcome.error || outcome.failed) {
             self.postMessage({ type: 'aktor-thread-outcome', outcome });
             outcome = {};
@@ -129,17 +145,17 @@ async function finish(outcome, orderly = true) {
 
         const drained = new Promise(resolve => {
             scope.changed = () => {
-                if (!scope.children.size && !scope.groups.size) return resolve();
+                if (!scope.threads.size && !scope.groups.size) return resolve();
 
-                const children = [...scope.children].flatMap(child =>
-                    child.children.length ? child.children : [child.name]
+                const draining = [...scope.threads].flatMap(thread =>
+                    thread.draining.length ? thread.draining : [thread.name]
                 );
-                self.postMessage({ type: 'aktor-thread-draining', children });
+                self.postMessage({ type: 'aktor-thread-draining', draining });
             };
         });
         scope.changed();
         for (const stop of scope.groups) stop();
-        for (const child of scope.children) child.stop();
+        for (const thread of scope.threads) thread.stop();
         await drained;
     }
 
@@ -149,7 +165,7 @@ async function finish(outcome, orderly = true) {
 
     try {
         if (orderly && destroy) withTempStack(destroy);
-        outcome.retired = orderly && (!initializing || !!destroy);
+        outcome.retired = orderly && (!startCalled || !!destroy);
     } catch (error) {
         outcome.destruction = exception(error);
     }
@@ -181,9 +197,9 @@ self.onmessage = async ({ data }) => {
     if (data.cancel) {
         stopping = true;
 
-        if (exports) {
+        if (ready) {
             bindings.__aktor_thread_cancel(job);
-        } else if (!initializing) {
+        } else {
             finish({ done: true });
         }
 
@@ -217,7 +233,7 @@ self.onmessage = async ({ data }) => {
         outcome.failed = await bindings.__aktor_thread_start(job, data.handOver);
     } catch (error) {
         orderly = !(error instanceof WebAssembly.RuntimeError);
-        outcome = { error: exception(error), bindingError: !initializing || error instanceof BindingError };
+        outcome = { error: exception(error) };
     } finally {
         finish(outcome, orderly);
     }
@@ -245,6 +261,30 @@ function programError(program, error) {
     };
 }
 
+function workerFile(program, { filename, stack }) {
+    if (typeof filename === 'string' && filename && filename !== program && !filename.startsWith('blob:')) {
+        return filename;
+    }
+
+    if (typeof stack !== 'string') return;
+
+    // Chrome only gives us the file in the stack. The blob URL belongs to our worker script.
+    for (const [, file] of stack.matchAll(/(?:^|[\s(@])(\w+:\/\/\S+?):\d+(?::\d+)?\)?$/gm)) {
+        if (file !== program) return file;
+    }
+}
+
+function workerError(program, error) {
+    const file = workerFile(program, error);
+    return {
+        ...error,
+        message: 'Could not load ' + program + ' in the worker. ' + error.message
+            + (file ? ' (' + file + ')' : '')
+            + '\nEvery worker loads every wasm-bindgen snippet. Check for window or document at the top level. '
+            + 'https://github.com/Viterkim/aktor/blob/main/integrations/threads/README.md#build',
+    };
+}
+
 function programUrl(program, base) {
     try {
         return new URL(program, base).href;
@@ -253,18 +293,19 @@ function programUrl(program, base) {
     }
 }
 
-async function checkProgram(program, required) {
+async function checkProgram(program, required, ended) {
     let timer;
     try {
         // The template string looks pointless. With a plain variable Vite's dev server
         // adds its page client to this file, and that dies in the AudioWorklet.
         const loading = import(/* webpackIgnore: true */ /* @vite-ignore */ `${program}`);
+        const pending = [loading];
+        if (ended) pending.push(ended);
 
         // Only the page's own module can be awaiting this thread at the
         // top level. An explicit URL may still need its first download.
-        const bindings = globalThis.aktorProgram != null ? await loading : await Promise.race([
-            loading,
-            new Promise((_, reject) => {
+        if (globalThis.aktorProgram == null) {
+            pending.push(new Promise((_, reject) => {
                 // One 5 second timeout also fires right after a closed laptop wakes up.
                 // However long the page stood still, it only costs us one tick here.
                 let ticks = 0;
@@ -274,8 +315,12 @@ async function checkProgram(program, required) {
                         'Still waiting for the module to load. Is the app awaiting startup at the top level?'
                     ));
                 }, 100);
-            }),
-        ]);
+            }));
+        }
+
+        const bindings = await Promise.race(pending);
+        if (!bindings) return;
+
         for (const name of required) {
             if (typeof bindings[name] !== 'function') {
                 throw new Error('Missing export ' + name + '. This may be the bundled app entry point.');
@@ -296,7 +341,9 @@ export async function audioProgram(program) {
 }
 
 export function openThread(name, program, module, memory, stackAddress, job, handOver) {
-    if (typeof SharedArrayBuffer === 'undefined' || !(memory.buffer instanceof SharedArrayBuffer)) {
+    // WebKitGTK can share memory without having a SharedArrayBuffer global.
+    const allowed = globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== 'undefined';
+    if (!allowed || memory.buffer.constructor.name !== 'SharedArrayBuffer') {
         throw new Error('Browser threads require a shared-memory Wasm build and cross-origin isolation');
     }
 
@@ -320,11 +367,14 @@ export function openThread(name, program, module, memory, stackAddress, job, han
         const stackGate = new Int32Array(memory.buffer, stackAddress, 1);
         worker.postMessage({ program, base, module, memory, stackGate, job, handOver }, handOver);
     } catch (error) {
-        worker.postMessage({ cancel: true });
+        // The worker never received our memory, so it can't hold a shared lock.
+        worker.terminate();
+        URL.revokeObjectURL(url);
         throw error;
     }
 
-    const thread = { worker, name, retired: false, children: [] };
+    const thread = { worker, name, retired: false, draining: [] };
+    thread.ended = new Promise(resolve => { thread.end = resolve; });
     thread.closed = new Promise(resolve => { thread.close = resolve; });
     thread.finished = new Promise((resolve, reject) => {
         let published = false;
@@ -333,7 +383,7 @@ export function openThread(name, program, module, memory, stackAddress, job, han
         // A nested worker inherits the program the page already checked.
         const checked = parent ? Promise.resolve() : checkProgram(program, [
             'default', '__aktor_thread_start', '__aktor_thread_cancel',
-        ]);
+        ], thread.ended);
         checked.then(
             () => { if (!published) worker.postMessage({ checked: true }); },
             error => {
@@ -347,14 +397,24 @@ export function openThread(name, program, module, memory, stackAddress, job, han
         }
 
         function publish(outcome) {
+            const error = outcome.error?.loading ? workerError(program, outcome.error) : outcome.error;
+
             if (published) {
-                if (outcome.error) lateError(outcome.error);
+                if (error) lateError(error);
                 return;
             }
 
             published = true;
             if (outcome.done) resolve();
-            else reject(outcome.bindingError ? programError(program, outcome.error) : outcome.error);
+            else reject(error);
+        }
+
+        function end() {
+            worker.onmessage = null;
+            worker.onerror = null;
+            thread.onError = null;
+            thread.worker = null;
+            thread.end();
         }
 
         worker.onerror = event => {
@@ -377,11 +437,9 @@ export function openThread(name, program, module, memory, stackAddress, job, han
                 return;
             }
 
-            worker.onerror = null;
-            thread.onError = null;
             if (!started) worker.postMessage({ cancel: true });
             publish({ error });
-            thread.close();
+            end();
         };
         worker.onmessage = ({ data }) => {
             if (data?.type === 'aktor-thread-started') {
@@ -389,7 +447,7 @@ export function openThread(name, program, module, memory, stackAddress, job, han
                 return;
             }
             if (data?.type === 'aktor-thread-draining') {
-                thread.children = data.children;
+                thread.draining = data.draining;
                 parent?.changed?.();
                 return;
             }
@@ -401,7 +459,7 @@ export function openThread(name, program, module, memory, stackAddress, job, han
 
             const { outcome } = data;
             thread.retired = outcome.retired === true;
-            thread.children = [];
+            thread.draining = [];
             if (thread.taken && outcome.destruction) {
                 lateError(outcome.destruction, true);
             } else {
@@ -409,9 +467,7 @@ export function openThread(name, program, module, memory, stackAddress, job, han
             }
             publish(outcome);
 
-            worker.onerror = null;
-            thread.onError = null;
-            thread.close();
+            end();
         };
     });
 
@@ -420,7 +476,7 @@ export function openThread(name, program, module, memory, stackAddress, job, han
 
 export function superviseThread(thread, stop) {
     thread.stop = stop;
-    globalThis[Symbol.for('aktor.thread')]?.children.add(thread);
+    globalThis[Symbol.for('aktor.thread')]?.threads.add(thread);
 }
 
 export function observedThread(thread) {
@@ -428,7 +484,7 @@ export function observedThread(thread) {
     const parent = globalThis[Symbol.for('aktor.thread')];
     if (!parent) return;
 
-    parent.children.delete(thread);
+    parent.threads.delete(thread);
     parent.changed?.();
 }
 
@@ -440,20 +496,26 @@ export function registerGroup(stop) {
     if (parent.closing) stop();
 }
 
-export function groupClosed(stop) {
-    const parent = globalThis[Symbol.for('aktor.thread')];
-    if (!parent) return;
+export function enterGroup(stop) {
+    globalThis[Symbol.for('aktor.thread')]?.groups.delete(stop);
+}
 
-    parent.groups.delete(stop);
-    parent.changed?.();
+export function leaveGroup(stop) {
+    globalThis[Symbol.for('aktor.thread')]?.groups.add(stop);
+}
+
+export function groupClosed() {
+    globalThis[Symbol.for('aktor.thread')]?.changed?.();
 }
 
 export function onThreadError(thread, onError) { thread.onError = onError; }
 
 export function lateThreadError(thread, error) { console.error(thread.name, error); }
 
-export function takeDestructionError(thread) {
+export function takeThreadOutcome(thread) {
     thread.taken = true;
+
+    thread.close(thread.ended);
     return thread.destruction;
 }
 
@@ -465,13 +527,15 @@ export function finishThread(thread) {
     return thread.finished;
 }
 
+export function endedThread(thread) { return thread.ended; }
+
 export function closedThread(thread) { return thread.closed; }
 
-export function threadChildren(thread) { return thread.children; }
+export function threadDraining(thread) { return thread.draining; }
 
 export function cancelThread(thread) {
     // Let Rust drop its work on its own thread. terminate() can strand shared locks.
-    thread.worker.postMessage({ cancel: true });
+    thread.worker?.postMessage({ cancel: true });
 }
 "#)]
 extern "C" {
@@ -506,8 +570,14 @@ extern "C" {
     #[wasm_bindgen(js_name = registerGroup)]
     pub fn register_group(stop: &Closure<dyn Fn()>);
 
+    #[wasm_bindgen(js_name = enterGroup)]
+    pub fn enter_group(stop: &Closure<dyn Fn()>);
+
+    #[wasm_bindgen(js_name = leaveGroup)]
+    pub fn leave_group(stop: &Closure<dyn Fn()>);
+
     #[wasm_bindgen(js_name = groupClosed)]
-    pub fn group_closed(stop: &Closure<dyn Fn()>);
+    pub fn group_closed();
 
     #[wasm_bindgen(js_name = onThreadError)]
     pub fn on_error(thread: &Thread, callback: &Closure<dyn FnMut(JsValue, bool) -> bool>);
@@ -515,8 +585,8 @@ extern "C" {
     #[wasm_bindgen(js_name = lateThreadError)]
     pub fn late_error(thread: &Thread, report: &str);
 
-    #[wasm_bindgen(js_name = takeDestructionError)]
-    pub fn destruction(thread: &Thread) -> JsValue;
+    #[wasm_bindgen(js_name = takeThreadOutcome)]
+    pub fn take_outcome(thread: &Thread) -> JsValue;
 
     #[wasm_bindgen(js_name = threadRetired)]
     pub fn retired(thread: &Thread) -> bool;
@@ -524,11 +594,14 @@ extern "C" {
     #[wasm_bindgen(js_name = finishThread)]
     pub fn finished(thread: &Thread) -> js_sys::Promise;
 
+    #[wasm_bindgen(js_name = endedThread)]
+    pub fn ended(thread: &Thread) -> js_sys::Promise;
+
     #[wasm_bindgen(js_name = closedThread)]
     pub fn closed(thread: &Thread) -> js_sys::Promise;
 
-    #[wasm_bindgen(js_name = threadChildren)]
-    pub fn children(thread: &Thread) -> js_sys::Array;
+    #[wasm_bindgen(js_name = threadDraining)]
+    pub fn draining(thread: &Thread) -> js_sys::Array;
 
     #[wasm_bindgen(js_name = cancelThread)]
     pub fn cancel(thread: &Thread);

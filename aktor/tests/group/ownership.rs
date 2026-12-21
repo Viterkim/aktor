@@ -4,20 +4,13 @@ use er::*;
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn value() -> ErTest {
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "counter".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async move || 7usize),
-            end: |_| Err::<(), _>(((), String::from("application cleanup error"))),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "counter".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async move || 7usize),
+        end: |_| Err::<(), _>(((), String::from("application cleanup error"))),
+    })
+    .await;
     let completed = started.wait_until_closed();
     let closing = started.wait_until_closed();
 
@@ -70,15 +63,15 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
             start: aktor::AktorStart::Ready(async || ()),
             end: (),
         };
-        let (blocked, _) = aktor_start(AktorSetup {
-            actors: actor(),
+        let blocked = aktor_main(AktorMainSetup {
+            start: async |app| app.start(actor(), ()).await,
             grace: grace(Duration::from_millis(80)),
             on_close: |_| {},
         })
         .await
         .er_test()?;
-        let (other, _) = aktor_start(AktorSetup {
-            actors: actor(),
+        let other = aktor_main(AktorMainSetup {
+            start: async |app| app.start(actor(), ()).await,
             grace: grace(Duration::from_secs(5)),
             on_close: |_| {},
         })
@@ -118,22 +111,15 @@ async fn blocked_owner_leaves_other_groups_running() -> ErTest {
 async fn drop_group() -> ErTest {
     let cleaned = Arc::new(AtomicBool::new(false));
     let cleanup = cleaned.clone();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "owned actor".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || ()),
-            end: move |_| {
-                cleanup.store(true, Ordering::SeqCst);
-            },
+    let started = start(AktorNew {
+        name: "owned actor".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || ()),
+        end: move |_| {
+            cleanup.store(true, Ordering::SeqCst);
         },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    })
+    .await;
     let closing = started.wait_until_closed();
     let (release, gate) = tokio::sync::oneshot::channel();
     started.spawn(
@@ -162,24 +148,16 @@ async fn drop_group() -> ErTest {
 async fn closed_actor_refuses_jobs() -> ErTest {
     let (ending, entered) = tokio::sync::oneshot::channel();
     let (release, wait) = tokio::sync::oneshot::channel();
-    let (actors, _) = aktor::aktor_start(aktor::AktorSetup {
-        actors: AktorNew {
-            name: "closed jobs".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || ()),
-            end: async move |()| {
-                ending.send(()).unwrap();
-                wait.await.unwrap();
-            },
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
+    let actors = start(AktorNew {
+        name: "closed jobs".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || ()),
+        end: async move |()| {
+            ending.send(()).unwrap();
+            wait.await.unwrap();
         },
     })
-    .await
-    .er_test()?;
+    .await;
 
     let closing = actors.close_now();
     entered.await.er_test()?;
@@ -187,7 +165,7 @@ async fn closed_actor_refuses_jobs() -> ErTest {
         actors.spawn(async {}, aktor::AktorJob::FinishBeforeEnd),
     );
     release.send(()).er_test()?;
-    assert!(!closing.await.failed());
+    closing.await.into_result().er_test()?;
 
     let after_end = actors.spawn(async {}, aktor::AktorJob::DropAtStop).await;
     for result in [during_end.er_test()?, after_end] {
@@ -218,8 +196,8 @@ async fn late_runner_callback() -> ErTest {
     };
 
     let panics = case == "panic";
-    let (app, _) = aktor_start(AktorSetup {
-        actors: (),
+    let app = aktor_main(AktorMainSetup {
+        start: async |_| {},
         on_close: |_| {},
         grace: aktor::AktorGrace {
             duration: Duration::from_secs(1),
@@ -229,10 +207,10 @@ async fn late_runner_callback() -> ErTest {
     .await
     .er_test()?;
 
-    let (runner, _) = aktor::aktor_run(
+    let runner = aktor::aktor_runner(
         &app,
         aktor::AktorRunnerSetup {
-            actors: (),
+            start: async |_| {},
             grace: Duration::from_millis(150),
             on_close: async move |_| {
                 if panics {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::prelude::*;
 
-#[derive(Clone, AktorData)]
+#[derive(Clone, Pak)]
 struct Config {
     initial: u32,
     fail_start: bool,
@@ -50,7 +50,7 @@ async fn inspect(counter: &Counter) -> (u32, usize, usize) {
     (counter.value.get(), counter.before, counter.after)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, AktorData)]
+#[derive(Debug, Clone, PartialEq, Eq, Pak)]
 struct Buffer {
     data: Vec<u8>,
 }
@@ -60,14 +60,14 @@ async fn echo(_: &Counter, buffer: Buffer) -> Buffer {
     buffer
 }
 
-#[derive(AktorData, Debug, Clone, PartialEq, Eq)]
+#[derive(Pak, Debug, Clone, PartialEq, Eq)]
 struct DataBuffer {
     data: Vec<u8>,
-    #[aktor(skip)]
+    #[pak(skip)]
     cache: String,
 }
 
-#[derive(AktorData, Clone, PartialEq)]
+#[derive(Pak, Clone, PartialEq)]
 struct Packed {
     flags: Vec<bool>,
     values: Vec<f64>,
@@ -107,7 +107,7 @@ async fn wait(counter: &mut Counter, millis: u32) -> u32 {
     counter.value.get()
 }
 
-#[derive(Er, AktorData)]
+#[derive(Er, Pak)]
 enum CounterErr {
     SetupErr { count: u32 },
     CloseErr { count: u32 },

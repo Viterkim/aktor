@@ -1,12 +1,5 @@
 use super::super::*;
 
-#[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
-    feature = "bevy"
-))]
 impl crate::serve::Mail for Message {
     type State = Box<dyn Any>;
 
@@ -38,7 +31,13 @@ impl Drop for Message {
         } else if let Err(secondary) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.job.close(self.reply)))
         {
-            crate::panic::dispose_secondary(secondary);
+            if let Some(active) = crate::owner_tasks::native_stopping() {
+                active
+                    .owner
+                    .unwinding(secondary, Some(self.operation.caller));
+            } else {
+                crate::panic::dispose_secondary(secondary);
+            }
         }
     }
 }

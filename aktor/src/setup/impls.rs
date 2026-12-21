@@ -73,141 +73,40 @@ impl<S: 'static, Kind: AktorMode> AktorHooks<S, Kind> {
     };
 }
 
-pub fn validate_fields<'a, S: 'static, K: AktorMode>(
-    name: &'a str,
+pub fn validate_fields<S: 'static, K: AktorMode>(
     capacity: usize,
     intervals: &[AktorInterval<S, K>],
-) -> Result<(), InvalidMember<'a>> {
-    let invalid = |error| InvalidMember {
-        name,
-        kind: K::EXECUTION,
-        error,
-    };
+) -> Result<(), AktorSetupError> {
     if capacity == 0 || capacity > K::MAX_CAPACITY {
-        return Err(invalid(AktorSetupError::InvalidCapacity(capacity)));
+        return Err(AktorSetupError::InvalidCapacity(capacity));
     }
 
     if intervals.iter().any(|interval| interval.every.is_zero()) {
-        return Err(invalid(AktorSetupError::ZeroInterval));
+        return Err(AktorSetupError::ZeroInterval);
     }
 
     Ok(())
 }
 
-impl<H: Clone, G: AktorSetupGroup> Clone for AktorStarted<H, G> {
+impl<T: Clone, G: AktorSetupGroup> Clone for AktorMain<T, G> {
     fn clone(&self) -> Self {
         Self {
-            handles: self.handles.clone(),
+            value: self.value.clone(),
             group: self.group.clone_app(),
         }
     }
 }
 
-impl<H, G> core::ops::Deref for AktorStarted<H, G> {
-    type Target = H;
+impl<T, G> core::ops::Deref for AktorMain<T, G> {
+    type Target = T;
 
-    fn deref(&self) -> &H {
-        &self.handles
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
-
-impl<H, G: AktorSetupGroup, E, O, P> Unpin for StartReceipt<H, G, E, O, P> {}
-impl<H, G: AktorSetupGroup, E, O, P> StartReceipt<H, G, E, O, P> {
-    fn rollback(&mut self, error: StartFailure<E>) {
-        G::stop(&self.group.killswitch(GroupCreation));
-        let completion = self.group.wait_rollback();
-        self.stage = StartStage::Rollback(error, completion);
-    }
-}
-
-impl<H, G: AktorSetupGroup, E, O, P> Drop for StartReceipt<H, G, E, O, P> {
-    fn drop(&mut self) {
-        match self.stage {
-            StartStage::Starting(..) | StartStage::Rollback(..) | StartStage::Polling => {
-                self.group.abandon_start(GroupCreation);
-                G::stop(&self.group.killswitch(GroupCreation));
-            }
-            StartStage::Done => {}
-        }
-    }
-}
-
-impl<H, G: AktorSetupGroup, E, O, P> Future for StartReceipt<H, G, E, O, P> {
-    type Output = Result<(AktorStarted<H, G>, O), (AktorStartError<E>, String)>;
-
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        poll_launch(&mut self, cx).map(|result| {
-            result.map(|(actors, opened)| {
-                let registration = self.group.registration();
-                let group = core::mem::replace(&mut self.group, registration);
-                (
-                    AktorStarted {
-                        handles: actors,
-                        group,
-                    },
-                    opened,
-                )
-            })
-        })
-    }
-}
-
-type Launched<H, O, E> = Result<(H, O), (AktorStartError<E>, String)>;
-
-pub fn poll_launch<H, G: AktorSetupGroup, E, O, P>(
-    receipt: &mut StartReceipt<H, G, E, O, P>,
-    cx: &mut core::task::Context<'_>,
-) -> core::task::Poll<Launched<H, O, E>> {
-    use core::task::Poll;
-
-    loop {
-        match core::mem::replace(&mut receipt.stage, StartStage::Polling) {
-            StartStage::Starting(actors, mut ready) => match Pin::new(&mut ready).poll(cx) {
-                Poll::Pending => {
-                    receipt.stage = StartStage::Starting(actors, ready);
-                    return Poll::Pending;
-                }
-                Poll::Ready(result) => {
-                    match result.and_then(|()| (receipt.commit)(&mut receipt.group, actors)) {
-                        Ok(opened) => {
-                            receipt.stage = StartStage::Done;
-                            return Poll::Ready(Ok(opened));
-                        }
-                        Err(error) => receipt.rollback(error),
-                    }
-                }
-            },
-
-            StartStage::Rollback(error, mut report) => match Pin::new(&mut report).poll(cx) {
-                Poll::Pending => {
-                    receipt.stage = StartStage::Rollback(error, report);
-                    return Poll::Pending;
-                }
-                Poll::Ready(_) => {
-                    let report = receipt.group.accept_failure();
-                    receipt.stage = StartStage::Done;
-                    return Poll::Ready(Err(receipt::failed(error, report)));
-                }
-            },
-
-            stage @ (StartStage::Done | StartStage::Polling) => {
-                receipt.stage = stage;
-                panic!("startup future polled after completion");
-            }
-        }
-    }
-}
-
-impl<Group: AktorSetupGroup> Clone for AktorStartContext<Group> {
-    fn clone(&self) -> Self {
-        Self {
-            group: self.group.registration(),
-            prerequisites: self.prerequisites.clone(),
-            caller: self.caller,
-        }
+impl<T, G> core::ops::DerefMut for AktorMain<T, G> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
     }
 }
 
@@ -244,7 +143,7 @@ impl<F: Future + Unpin> Future for Exclusive<F> {
     }
 }
 
-impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
+impl<T, G: AktorSetupGroup> AktorMain<T, G> {
     /// Closing starts as soon as you call this. With `AktorProcess::End` the process exits after `on_close`, so the future never resolves.
     pub fn close_now(&self) -> AktorClosed<G> {
         G::stop(&self.group.killswitch(GroupCreation));
@@ -257,28 +156,30 @@ impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
         must_use = "await the report to see errors that arrive after on_close"
     )]
     #[track_caller]
-    pub fn close_with<T, E: AktorAppError<Form>, Form>(
+    pub fn close_with<O, E: AktorAppError<Form>, Form>(
         &self,
-        result: Result<T, E>,
+        result: Result<O, E>,
     ) -> AktorClosed<G> {
         let error = match result {
             Ok(_) => return self.close_now(),
             Err(error) => error,
         };
         let source = crate::AktorFailureSource::AppFailed {
-            error_type: core::any::type_name::<E::Error>(),
+            error_type: core::any::type_name::<E::Err>(),
         };
 
         #[cfg(feature = "std")]
         let failure = {
-            use crate::panic::{dispose_with, drop_error, panic_tree};
+            use crate::panic::{dispose_with, drop_error, panic_texts};
             use std::panic::{AssertUnwindSafe, catch_unwind};
 
             match catch_unwind(AssertUnwindSafe(|| error.into_report())) {
-                Ok((error, report)) => source.er_save("error", report).er_add(drop_error(error)),
+                Ok((error, report)) => source
+                    .er_save("error", report)
+                    .er_add(drop_error(error).err().unwrap_or_default()),
                 Err(payload) => {
-                    let mut panics = alloc::vec![panic_tree(&payload)];
-                    dispose_with(payload, |nested| panics.push(panic_tree(nested)));
+                    let mut panics = panic_texts(&payload);
+                    dispose_with(payload, |nested| panics.extend(panic_texts(nested)));
                     source.er_add(panics)
                 }
             }
@@ -299,147 +200,7 @@ impl<H, G: AktorSetupGroup> AktorStarted<H, G> {
     }
 }
 
-/// Await this to get the handles and any opened values.
-pub fn aktor_start<T, Path>(setup: T) -> AktorStarting<T::Actors>
-where
-    T: AktorMainSetup<Path>,
-{
-    setup.launch_group(GroupCreation)
-}
-
-pub trait AktorMainSetup<M> {
-    type Actors: Member;
-
-    fn launch_group(self, token: GroupCreation) -> AktorStarting<Self::Actors>;
-}
-
-impl<S, F, O, M, Path, Grace, Form> AktorMainSetup<(M, Path, Form)> for AktorSetup<S, F, O, Grace>
-where
-    S: AktorActors<Path>,
-    S::Group: shutdown::AktorShutdown<F, O, M> + group::Create<Grace, Form>,
-    F: FnOnce(crate::AktorShutdownReport) -> O + 'static,
-{
-    type Actors = S;
-
-    fn launch_group(self, token: GroupCreation) -> AktorStarting<S> {
-        let group = group::Create::create(
-            token,
-            #[cfg(aktor_host_producer)]
-            self.producer,
-            self.grace,
-        );
-
-        start_group::<Path, _, _, _, _>(group, self.actors, self.on_close, |_| true)
-    }
-}
-
 #[track_caller]
-pub fn start_group<Path, Setups, Shutdown, ShutdownOutput, ShutdownMode>(
-    mut group: Setups::Group,
-    actors: Setups,
-    shutdown: Shutdown,
-    register: impl FnOnce(&Setups::Group) -> bool,
-) -> AktorStarting<Setups>
-where
-    Setups: Member<Inputs = ()> + Launch<Path>,
-    Setups::Group: shutdown::AktorShutdown<Shutdown, ShutdownOutput, ShutdownMode>,
-    Shutdown: FnOnce(crate::AktorShutdownReport) -> ShutdownOutput + 'static,
-{
-    let caller = core::panic::Location::caller();
-    group.begin_start(GroupCreation);
-    let kill = group.killswitch(GroupCreation);
-    let name = String::from(actors.actor_name(GroupCreation));
-    let launched = (|| {
-        shutdown::AktorShutdown::on_shutdown(&group, shutdown)
-            .er_with(|error| LaunchError::new(error.start_reason()))?;
-        if let Err(cause) = Setups::begin(&actors, GroupCreation, &mut group) {
-            let reason = cause.top;
-            let id = Setups::Group::startup_id(&kill).unwrap_or_else(|| {
-                let source = crate::AktorFailureSource::GroupDriver;
-                Setups::Group::fail_startup(
-                    &kill,
-                    AktorFailureInput::from_tree(source.er_save("startup", cause.er_snapshot())),
-                )
-            });
-            let mut failure = LaunchError::new(reason);
-            failure.failure_id = Some(id);
-            return Err(er_new!(failure, cause));
-        }
-        if !register(&group) {
-            return Err(er_new!(LaunchError::new(AktorStartReason::Stopping)));
-        }
-        validate::<Path, _>(&actors, &group)?;
-        Setups::launch(
-            actors,
-            AktorStartContext {
-                group: group.registration(),
-                prerequisites: Vec::new(),
-                caller,
-            },
-            (),
-        )
-    })();
-
-    starting::<Path, Setups>(group, launched, name)
-}
-
-pub fn validate<Path, S: Launch<Path>>(
-    setup: &S,
-    group: &S::Group,
-) -> Result<(), StartFailure<S::Error>> {
-    if let Err(invalid) = setup.validate(GroupCreation) {
-        let reason = AktorStartReason::InvalidSetup(invalid.error);
-        return Err(validation_error(
-            group,
-            invalid.name,
-            invalid.kind,
-            er_new!(reason),
-        ));
-    }
-    Ok(())
-}
-
-pub fn starting<Path, S: Launch<Path>>(
-    group: S::Group,
-    launched: AktorLaunch<S>,
-    name: String,
-) -> AktorStarting<S> {
-    let kill = group.killswitch(GroupCreation);
-    let stage = match launched {
-        Ok((handles, ready, _)) => {
-            StartStage::Starting(handles, S::Group::observe_ready(ready, kill, name))
-        }
-        Err(mut error) => {
-            group::identify::<S::Group, _>(&kill, name, &mut error);
-
-            S::Group::stop(&kill);
-            let completion = group.wait_rollback();
-            StartStage::Rollback(error, completion)
-        }
-    };
-
-    StartReceipt {
-        group,
-        stage,
-        commit: commit::<Path, S>,
-    }
-}
-
-fn commit<Path, S: Launch<Path>>(
-    group: &mut S::Group,
-    pending: S::Pending,
-) -> group::OpenResult<S> {
-    let opened = S::opened(GroupCreation, pending)?;
-    if group.commit_start() {
-        return Ok(opened);
-    }
-
-    #[cfg(feature = "std")]
-    S::discard_opened(group, opened);
-
-    er_bail!(LaunchError::new(AktorStartReason::Stopping))
-}
-
 pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
     group: &Group,
     actor: &str,
@@ -454,7 +215,13 @@ pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
         kind,
         phase: crate::AktorPhase::Start,
     };
+    #[cfg(target_has_atomic = "ptr")]
+    let cause = cause.er_share();
+    #[cfg(target_has_atomic = "ptr")]
+    let evidence = source.er_add(cause.clone());
+    #[cfg(not(target_has_atomic = "ptr"))]
     let evidence = source.er_save("startup", cause.er_snapshot());
+
     failure.failure_id = Some(Group::fail_startup(
         &group.killswitch(GroupCreation),
         AktorFailureInput::from_tree(evidence),
@@ -463,7 +230,7 @@ pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
 }
 
 #[cfg(aktor_shared_group)]
-impl<A> crate::start_context::Application for AktorStarted<A, crate::AktorGroup> {
+impl<T> crate::start_context::Application for AktorMain<T> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.group.killswitch()
     }
@@ -478,12 +245,12 @@ mod tests {
         let check = validate_fields::<(), AktorKind::TokioThread>;
 
         for capacity in [0, usize::MAX] {
-            let invalid = check("db", capacity, &[]).unwrap_err();
-            assert_eq!(invalid.error, AktorSetupError::InvalidCapacity(capacity));
+            let invalid = check(capacity, &[]).unwrap_err();
+            assert_eq!(invalid, AktorSetupError::InvalidCapacity(capacity));
         }
 
         let interval = AktorInterval::new(Duration::ZERO, async |_: &mut ()| {});
-        let invalid = check("db", 1, &[interval]).unwrap_err();
-        assert_eq!(invalid.error, AktorSetupError::ZeroInterval);
+        let invalid = check(1, &[interval]).unwrap_err();
+        assert_eq!(invalid, AktorSetupError::ZeroInterval);
     }
 }

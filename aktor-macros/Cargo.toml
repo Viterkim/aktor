@@ -9,7 +9,7 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Macros for aktor"
 keywords = ["actor", "async", "proc-macro", "tokio"]
-categories = ["asynchronous", "development-tools::procedural-macro-helpers"]
+categories = ["asynchronous", "concurrency"]
 
 [lib]
 proc-macro = true

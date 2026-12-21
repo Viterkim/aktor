@@ -9,7 +9,7 @@ use core::future::poll_fn;
     all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
     aktor_browser_local
 ))]
-impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
+impl<S, Role, Member: Copy> AktorLocal<S, Role, Member> {
     pub(crate) async fn wait_closing(&self) {
         let changed = self.inner.jobs.closed.listen();
 
@@ -30,14 +30,14 @@ impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
         name: alloc::string::String,
         kind: crate::AktorExecution,
         kill: crate::AktorKillSwitch,
-    ) -> AktorLocal<S, Role, Clock> {
+    ) -> AktorLocal<S, Role> {
         let id = kill.actor_id();
         self.inner.jobs.completion.runner.set(kill.is_runner());
         self.inner.set_group(name, kind, StopSignal::Native(kill));
         self.with_membership(id)
     }
 
-    pub(crate) fn downgrade(&self) -> WeakHandle<S, Role, Clock, Member> {
+    pub(crate) fn downgrade(&self) -> WeakHandle<S, Role, Member> {
         WeakHandle {
             inner: Rc::downgrade(&self.inner),
             result: Rc::downgrade(&self.result),
@@ -46,7 +46,7 @@ impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
         }
     }
 }
-impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
+impl<S, Role, Member: Copy> AktorLocal<S, Role, Member> {
     pub(crate) async fn observe_ready(&self) -> Result<(), (SharedOwnerError, ErSnapshot)> {
         self.owner_completion().observe_startup().await
     }
@@ -58,7 +58,7 @@ impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
         }
     }
 
-    pub(crate) fn bind_role<NewRole>(self) -> AktorLocal<S, NewRole, Clock, Member> {
+    pub(crate) fn bind_role<NewRole>(self) -> AktorLocal<S, NewRole, Member> {
         self.inner.handles.set(self.inner.handles.get() + 1);
 
         AktorLocal {
@@ -69,11 +69,14 @@ impl<S, Role, Clock, Member: Copy> AktorLocal<S, Role, Clock, Member> {
         }
     }
 }
-impl<S, Role, Clock> AktorLocal<S, Role, Clock, ()> {
-    pub(crate) fn completion(&self) -> Completion {
-        self.owner_completion()
+impl<S, Role> AktorLocal<S, Role> {
+    pub(crate) fn home(&self) -> (crate::ActorId, Option<String>) {
+        let group = self.inner.jobs.completion.group.borrow();
+        let name = group.as_ref().map(|(name, ..)| String::from(&**name));
+        (self.membership, name)
     }
-
+}
+impl<S, Role> AktorLocal<S, Role, ()> {
     pub(crate) fn cancel_calls(&self) {
         self.inner.cancelled.set(true);
         self.inner.jobs.wake(&self.inner.jobs.closed);
@@ -81,16 +84,16 @@ impl<S, Role, Clock> AktorLocal<S, Role, Clock, ()> {
 
     pub(crate) fn shutdown(&self) -> Completion {
         self.inner.close();
-        self.completion()
+        self.owner_completion()
     }
 }
 
-impl<S, Role, Clock, Member: Copy> Clone for AktorLocal<S, Role, Clock, Member> {
+impl<S, Role, Member: Copy> Clone for AktorLocal<S, Role, Member> {
     fn clone(&self) -> Self {
         self.with_membership(self.membership)
     }
 }
-impl<S, Role, Clock, Member> Drop for AktorLocal<S, Role, Clock, Member> {
+impl<S, Role, Member> Drop for AktorLocal<S, Role, Member> {
     fn drop(&mut self) {
         let handles = self.inner.handles.get() - 1;
 
@@ -106,7 +109,7 @@ impl<S, Role, Clock, Member> Drop for AktorLocal<S, Role, Clock, Member> {
     all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
     aktor_browser_local
 ))]
-impl<S, Role, Clock, Member: Copy> WeakHandle<S, Role, Clock, Member> {
+impl<S, Role, Member: Copy> WeakHandle<S, Role, Member> {
     pub(crate) async fn wait_closing(&self) {
         let Some(inner) = self.inner.upgrade() else {
             return;
@@ -138,7 +141,7 @@ impl<S, Role, Clock, Member: Copy> WeakHandle<S, Role, Clock, Member> {
         }
     }
 
-    pub(crate) fn upgrade(&self) -> Option<AktorLocal<S, Role, Clock, Member>> {
+    pub(crate) fn upgrade(&self) -> Option<AktorLocal<S, Role, Member>> {
         let inner = self.inner.upgrade()?;
 
         if !inner.jobs.is_open() {
@@ -159,7 +162,7 @@ impl<S, Role, Clock, Member: Copy> WeakHandle<S, Role, Clock, Member> {
     all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
     aktor_browser_local
 ))]
-impl<S, Role, Clock, Member: Copy> Clone for WeakHandle<S, Role, Clock, Member> {
+impl<S, Role, Member: Copy> Clone for WeakHandle<S, Role, Member> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),

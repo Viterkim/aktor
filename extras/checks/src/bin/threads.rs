@@ -41,6 +41,6 @@ fn main() -> Result<()> {
         return Err(format!("shared worker errors: {:?}", browser.errors).into());
     }
 
-    println!("Chromium: {result}");
+    println!("Chromium: {}", deser_json::to_string(&result)?);
     Ok(())
 }

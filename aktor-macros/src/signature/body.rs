@@ -122,7 +122,7 @@ pub fn implementation(
         impl #operation::#name {
             #(#attributes)*
             // The last lint doesn't exist in older versions of Clippy.
-            #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
+            #[allow(unused_braces, unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)]
             #[doc(hidden)]
             pub #implementation #body
         }

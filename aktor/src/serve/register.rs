@@ -106,7 +106,6 @@ fn register_owner(
     let closing = handle.clone();
     let cancelled = handle;
 
-    // A caller's waker can panic halfway through shutdown, so we catch each panic separately.
     group
         .register_owner(
             crate::group::shutdown::OwnerRegistration {
@@ -252,9 +251,16 @@ impl Join {
             }
         }
 
-        if outcome.retirement == OwnerExit::StillRunning {
-            self.released.closed().await;
-            outcome.retirement = OwnerExit::Terminated;
+        match outcome.retirement {
+            OwnerExit::StillRunning => {
+                self.released.closed().await;
+                outcome.retirement = OwnerExit::Terminated;
+            }
+            OwnerExit::EndNotStarted => self.released.closed().await,
+            OwnerExit::Released
+            | OwnerExit::LeftRunning
+            | OwnerExit::LeftRunningBeforeEnd
+            | OwnerExit::Terminated => {}
         }
 
         outcome

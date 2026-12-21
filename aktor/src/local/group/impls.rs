@@ -1,17 +1,13 @@
 use super::driver::poll_owners;
 use super::*;
-use crate::setup::{
-    AktorBranch, LaunchError, StartFailure,
-    group::{AktorSetupGroup, Create, both, observed},
-    kind::spawner,
-};
+use crate::setup::{group::AktorSetupGroup, kind::LocalSpawner, run_cleanup};
 #[cfg(any(test, feature = "embassy_cross_core"))]
 use crate::types::group::RegisterOwnerErr;
 use crate::types::group::{ClaimListenerErr, RegisterShutdownErr, RegistrationErr};
-use crate::{AktorExecution, AktorJobOutput, AktorLocalGrace, AktorStartReason};
+use crate::{AktorExecution, AktorStartReason, below};
 
 #[cfg(feature = "std")]
-use crate::panic::panic_tree;
+use crate::panic::panic_texts;
 use crate::{AktorGroupError, OwnerExit};
 
 impl<Clock: AktorGroupClock> Control<Clock> {
@@ -22,6 +18,8 @@ impl<Clock: AktorGroupClock> Control<Clock> {
     pub(super) fn publish(&self) -> &AktorShutdownReport {
         let report = self.freeze();
 
+        #[cfg(all(feature = "std", not(aktor_host_producer)))]
+        self.late_calls.finish();
         self.published.set(true);
         self.wake();
         report
@@ -30,7 +28,7 @@ impl<Clock: AktorGroupClock> Control<Clock> {
     pub fn wake(&self) {
         #[cfg(feature = "std")]
         self.changed.notify(|payload| {
-            let failure = er_new!(crate::AktorFailureSource::GroupDriver, panic_tree(payload));
+            let failure = er_new!(crate::AktorFailureSource::GroupDriver, panic_texts(payload));
 
             self.record_failure(self.root, AktorFailureInput::from_tree(failure));
         });
@@ -103,6 +101,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         Ok(())
     }
 
+    #[track_caller]
     pub(crate) fn with_grace(
         grace: Duration,
         #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
@@ -113,7 +112,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         );
         let root = report.root;
         Self {
-            stop_on_drop: true,
+            stop_on_drop: false,
             spawner: None,
             rejected: None,
             startup_failure: crate::start_context::Registration::new(root),
@@ -132,6 +131,8 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
                 owners_count: Cell::new(0),
                 frozen: Default::default(),
                 published: Cell::new(false),
+                #[cfg(all(feature = "std", not(aktor_host_producer)))]
+                late_calls: Default::default(),
                 changed: Event::default(),
                 report: RefCell::new(report),
             }),
@@ -139,14 +140,34 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         }
     }
 
+    #[track_caller]
+    pub(crate) fn spawned_by(
+        grace: Duration,
+        spawner: LocalSpawner,
+        #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
+    ) -> Self {
+        let mut group = Self::with_grace(
+            grace,
+            #[cfg(aktor_host_producer)]
+            producer,
+        );
+
+        group.spawner = Some(spawner);
+        group
+    }
+
     #[cfg(aktor_host_producer)]
     pub(crate) fn producer(&self) -> core::num::NonZeroU128 {
         self.control.report.borrow().producer
     }
 
+    #[track_caller]
     pub(crate) fn track_member(&mut self) -> crate::ActorId {
         let id = crate::ActorId::next();
         self.startup_failure.push(id);
+
+        let line = core::panic::Location::caller();
+        self.control.report.borrow_mut().started_at.push((id, line));
         id
     }
 
@@ -191,6 +212,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         let rejected = self.rejected.clone();
 
         Box::pin(async move {
+            let _waiter = Waiter(&control);
             let changed = control.changed.listen();
             poll_fn(|cx| {
                 changed.register(cx);
@@ -255,7 +277,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         }
 
         *self.control.shutdown_hook.borrow_mut() = Some(Box::new(move |report| {
-            Box::pin(async move { hook(report).into_shutdown().await })
+            Box::pin(async move { run_cleanup(hook(report).into_shutdown()).await })
         }));
         Ok(())
     }
@@ -269,25 +291,12 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         super::driver::contain(
             || drop(value),
             |error| {
-                errors.push(source.clone().er_save("drop", error.er_snapshot()));
+                errors.push(source.clone().er_add(error.clone()));
                 let failure = AktorFailureInput::from_tree(er_new!(source.clone(), error));
                 self.killswitch().fail(failure);
             },
         );
         errors
-    }
-
-    pub(crate) fn closed_handle<S: 'static>(&self, name: &str) -> AktorLocal<S, (), Clock> {
-        let (handle, owner) = closed_channel::<S, Clock>(
-            #[cfg(aktor_host_producer)]
-            self.producer(),
-        );
-
-        owner
-            .inner
-            .set_group(name, crate::AktorExecution::Local, self.killswitch().into());
-        drop(owner);
-        handle.with_membership(self.startup_failure.member.0)
     }
 
     pub(crate) fn spawn_with_custom<
@@ -307,7 +316,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
         end: impl AsyncFnOnce(S) -> CleanupOutput + 'static,
         hooks: hooks::CallHooks<S>,
         runner: Runner,
-    ) -> Result<AktorLocal<S, (), Clock>, AktorStateError>
+    ) -> Result<AktorLocal<S>, AktorStateError>
     where
         SetupOutput: crate::local::impls::runner::LocalSetupOutput<S, E>,
         CleanupOutput: crate::local::impls::runner::LocalCleanupOutput<E>,
@@ -325,7 +334,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
             return Err(AktorStateError::NotStarted);
         }
 
-        let (handle, mut owner) = crate::local::channel::<S, Clock>(
+        let (handle, mut owner) = crate::local::channel::<S>(
             capacity,
             #[cfg(aktor_host_producer)]
             self.producer(),
@@ -453,7 +462,7 @@ impl<Clock: AktorGroupClock> crate::start_context::StartScope for AktorGroup<Clo
         true
     }
 
-    fn accept_failure(&self) -> AktorShutdownReport {
+    fn accept_failure(&self) -> impl Future<Output = AktorShutdownReport> + 'static {
         let hook = self.control.shutdown_hook.borrow_mut().take();
         driver::contain(
             || drop(hook),
@@ -465,14 +474,14 @@ impl<Clock: AktorGroupClock> crate::start_context::StartScope for AktorGroup<Clo
             },
         );
 
-        let report = self.control.freeze();
+        self.control.freeze();
         self.abandon_start(crate::start_context::GroupCreation);
 
         if self.rejected.is_some() {
             self.control.publish();
         }
 
-        report.clone()
+        self.wait_until_closed()
     }
 
     fn abandon_start(&self, _: crate::start_context::GroupCreation) {
@@ -488,6 +497,11 @@ impl<Clock: AktorGroupClock> crate::start_context::StartScope for AktorGroup<Clo
 }
 
 impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
+    #[cfg(all(feature = "std", not(aktor_host_producer)))]
+    pub fn late_call(&self, name: &str, operation: AktorOperation) {
+        self.control.late_calls.warn(name, operation);
+    }
+
     pub fn grace(&self) -> Duration {
         self.control.grace
     }
@@ -511,9 +525,6 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
     pub(crate) fn init_evidence(&self, init: crate::InitState) {
         if let Some(attempt) = self.control.report.borrow_mut().actor_mut(self.actor_id()) {
             attempt.init = attempt.init.observed(init);
-        }
-        if init == crate::InitState::Ready {
-            self.control.wake();
         }
     }
 
@@ -587,6 +598,13 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         })
     }
 
+    pub(crate) fn start_failed_it(&self) -> bool {
+        matches!(
+            self.control.report.borrow().stop_cause,
+            Some(StopCause::StartupFailure(_))
+        )
+    }
+
     #[cfg(aktor_cross_core)]
     pub(crate) fn delivery(&self, id: FailureId) -> Option<crate::Delivery> {
         self.control
@@ -606,7 +624,7 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         let failure = report.failure(id)?;
         let mut error = crate::LaunchError::new(crate::AktorStartReason::Stopping);
         error.failure_id = Some(id);
-        Some(error.er_save("startup", failure.delivery.failure().snapshot()))
+        Some(below(error, failure.delivery.failure()))
     }
 
     pub(crate) fn startup_id(&self) -> Option<FailureId> {
@@ -682,25 +700,13 @@ enum WaitFor {
     Rollback,
 }
 
-impl<Clock, Spawn, O, Form> Create<AktorLocalGrace<Spawn>, Form> for AktorGroup<Clock>
-where
-    Clock: AktorGroupClock,
-    Spawn: Fn(LocalFuture<'static, ()>) -> O + 'static,
-    O: AktorJobOutput<Form, Value = ()>,
-{
-    fn create(
-        _: crate::start_context::GroupCreation,
-        #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-        grace: AktorLocalGrace<Spawn>,
-    ) -> Self {
-        let mut group = Self::with_grace(
-            grace.duration,
-            #[cfg(aktor_host_producer)]
-            producer,
-        );
-
-        group.spawner = Some(spawner(grace.spawn));
-        group
+// Only the last one to poll on_close gets its wake. When they give up, somebody else has to poll it.
+struct Waiter<'a, Clock: AktorGroupClock>(&'a Control<Clock>);
+impl<Clock: AktorGroupClock> Drop for Waiter<'_, Clock> {
+    fn drop(&mut self) {
+        if self.0.stopping.get() && !self.0.published.get() {
+            self.0.wake();
+        }
     }
 }
 
@@ -710,11 +716,9 @@ impl<Clock: crate::local::clock::AktorGroupClock> AktorSetupGroup
     type AktorKillSwitch = crate::local::AktorKillSwitch<Clock>;
     type Completion = LocalFuture<'static, AktorShutdownReport>;
 
-    type Ready<E: 'static> = LocalFuture<'static, Result<(), StartFailure<E>>>;
+    type Ready<T: 'static> = LocalFuture<'static, T>;
 
-    type Grace = AktorLocalGrace;
-
-    fn start_driver(&mut self, _: bool) -> ErResult<(), AktorStartReason> {
+    fn start_driver(&mut self) -> ErResult<(), AktorStartReason> {
         let driver = self.listen().er_with(|err| err.start_reason())?;
         let spawn = self.spawner.as_ref().er(AktorStartReason::not_started)?;
         let retained = Rc::new(RefCell::new(Some(driver)));
@@ -761,22 +765,6 @@ impl<Clock: crate::local::clock::AktorGroupClock> AktorSetupGroup
         self.track_member();
     }
 
-    fn observe_ready<E: 'static>(
-        ready: Self::Ready<E>,
-        kill: Self::AktorKillSwitch,
-        name: String,
-    ) -> Self::Ready<E> {
-        Box::pin(observed::<Self, E>(ready, kill, name))
-    }
-
-    fn failed_ready<E: 'static>(failure: StartFailure) -> Self::Ready<E> {
-        Box::pin(async move {
-            Err(LaunchError::project(failure, |init| {
-                init.map(|never| match never {})
-            }))
-        })
-    }
-
     fn validate_attempt(&self, name: &str, kind: AktorExecution) {
         self.killswitch().validate_attempt(name, kind);
     }
@@ -785,8 +773,27 @@ impl<Clock: crate::local::clock::AktorGroupClock> AktorSetupGroup
         kill.startup_id()
     }
 
-    fn source_is_failure(kill: &Self::AktorKillSwitch) -> bool {
-        kill.has_startup_failure()
+    fn start_failed_it(kill: &Self::AktorKillSwitch) -> bool {
+        kill.start_failed_it()
+    }
+
+    fn failure_text(kill: &Self::AktorKillSwitch, id: FailureId) -> Option<String> {
+        let failure = kill.control.report.borrow().failure(id).cloned()?;
+        Some(failure.report())
+    }
+
+    fn is_stopping(kill: &Self::AktorKillSwitch) -> bool {
+        kill.is_stopping()
+    }
+
+    fn wait_stopping(kill: &Self::AktorKillSwitch) -> Self::Ready<()> {
+        let kill = kill.clone();
+        Box::pin(async move { kill.wait_stopping().await })
+    }
+
+    fn has_actor(kill: &Self::AktorKillSwitch, id: crate::ActorId) -> bool {
+        let report = kill.control.report.borrow();
+        report.actors.iter().any(|actor| actor.id == id)
     }
 
     fn killswitch(&self, _: crate::start_context::GroupCreation) -> Self::AktorKillSwitch {
@@ -831,52 +838,5 @@ impl<Clock: crate::local::clock::AktorGroupClock> AktorSetupGroup
         failure: crate::AktorFailureInput,
     ) -> crate::FailureId {
         kill.fail_startup(failure)
-    }
-
-    fn pair<A: 'static, B: 'static>(
-        first: Self::Ready<A>,
-        second: Self::Ready<B>,
-        first_kill: Self::AktorKillSwitch,
-        second_kill: Self::AktorKillSwitch,
-    ) -> Self::Ready<AktorBranch<A, B>> {
-        Box::pin(both(
-            first,
-            second,
-            move || Self::source_is_failure(&first_kill),
-            move || Self::source_is_failure(&second_kill),
-        ))
-    }
-
-    fn map_ready<A: 'static, B: 'static>(
-        ready: Self::Ready<A>,
-        map: impl FnOnce(A) -> B + Send + 'static,
-    ) -> Self::Ready<B> {
-        Box::pin(async move {
-            match ready.await {
-                Ok(()) => Ok(()),
-                Err(error) => Err(LaunchError::project(error, |init| init.map(map))),
-            }
-        })
-    }
-}
-
-impl<Clock: AktorGroupClock> crate::start_context::AktorStartContext<AktorGroup<Clock>> {
-    pub fn wait_prerequisites(&mut self) -> impl Future<Output = ()> + 'static + use<Clock> {
-        let ids = core::mem::take(&mut self.prerequisites);
-        let control = (!ids.is_empty()).then(|| self.group.control.clone());
-        async move {
-            let Some(control) = control else { return };
-
-            let changed = control.changed.listen();
-            core::future::poll_fn(|cx| {
-                changed.register(cx);
-                if !control.stopping.get() && control.report.borrow().ready(&ids) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await
-        }
     }
 }

@@ -11,18 +11,33 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Er)]
+struct ReadLineErr;
+
+#[derive(Er)]
+struct ResumeErr;
+
+#[derive(Er)]
+struct FinishErr;
+
 struct Process {
     child: Child,
     lines: Receiver<io::Result<String>>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = self.child.kill() {
+            eprintln!("kill remote process: {error}");
+            return;
+        }
+
+        if let Err(error) = self.child.wait() {
+            eprintln!("wait for remote process: {error}");
+        }
     }
 }
 impl Process {
-    fn start(binary: &str, socket: &Path) -> ErTest<Self> {
+    fn start(binary: &str, socket: &Path) -> io::Result<Self> {
         let (reader, writer) = io::pipe()?;
         let (send, lines) = mpsc::channel();
         let child = Command::new(binary)
@@ -44,17 +59,16 @@ impl Process {
         Ok(process)
     }
 
-    fn line(&self) -> ErTest<String> {
-        Ok(self.lines.recv_timeout(TIMEOUT)??)
+    fn line(&self) -> ErResult<String, ReadLineErr> {
+        self.lines.recv_timeout(TIMEOUT).er_flat().er(())
     }
 
-    fn resume(&mut self) -> ErTest {
-        let input = self.child.stdin.as_mut().er_test()?;
-        input.write_all(b"continue\n")?;
-        Ok(())
+    fn resume(&mut self) -> ErResult<(), ResumeErr> {
+        let input = self.child.stdin.as_mut().er(())?;
+        input.write_all(b"continue\n").er(())
     }
 
-    fn wait(&mut self) -> ErTest<ExitStatus> {
+    fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.child.stdin.take());
         let deadline = Instant::now() + TIMEOUT;
 
@@ -66,12 +80,15 @@ impl Process {
             thread::sleep(Duration::from_millis(5));
         }
 
-        Err("remote process timed out".into())
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "remote process timed out",
+        ))
     }
 
-    fn finish(mut self) -> ErTest<String> {
-        let status = self.wait()?;
-        let lines = self.lines.iter().collect::<io::Result<Vec<_>>>()?;
+    fn finish(mut self) -> ErResult<String, FinishErr> {
+        let status = self.wait().er(())?;
+        let lines = self.lines.iter().collect::<io::Result<Vec<_>>>().er(())?;
         let output = lines.join("\n");
 
         assert!(status.success(), "{status}\n{output}");

@@ -17,21 +17,13 @@ count = ["dep:allocation-counter"]
 aktor = { path = "../aktor", features = ["tokio", "local", "std_thread", "transport"] }
 aktor-checks = { path = "checks" }
 aktor-remote = { path = "../aktor-remote" }
-er = "0.12"
+er = "0.13"
 actify = "0.9"
 allocation-counter = { version = "0.8", optional = true }
 kameo = { version = "0.22", default-features = false, features = ["macros"] }
 rustix = { version = "1.1", features = ["thread", "time"] }
 tempfile = "3"
 tokio = { version = "1.54", features = ["rt", "macros", "sync"] }
-
-bincode = "2"
-bitcode = "0.6"
-musli = { version = "0.2", features = ["storage"] }
-postcard = { version = "1.2", default-features = false, features = ["use-std"] }
-rkyv = "0.8"
-serde = { version = "1", features = ["derive"] }
-wincode = { version = "0.6", features = ["derive"] }
 
 [lints.rust]
 unsafe_code = "deny"

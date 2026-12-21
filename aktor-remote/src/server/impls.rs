@@ -1,7 +1,12 @@
 use super::*;
 use crate::connection::AcceptStreamErr;
-use tokio::io::AsyncBufReadExt;
+use std::{collections::HashSet, panic::Location};
 
+#[diagnostic::on_unimplemented(
+    message = "aktor-remote can't serve `{Self}`",
+    label = "this actor doesn't have its own thread",
+    note = "start the actor you serve with `AktorKind::TokioThread` or `AktorKind::StdThread`, only the socket can be a `TokioTask`. `StdThread` needs the `std_thread` feature"
+)]
 pub trait Endpoint {
     type State: 'static;
     type Role: 'static;
@@ -12,7 +17,7 @@ pub trait Endpoint {
     const RUN: service::Run<Self::Queue>;
 }
 
-impl<H: Endpoint> Endpoint for aktor::AktorStarted<H> {
+impl<H: Endpoint> Endpoint for aktor::AktorMain<H> {
     type State = H::State;
     type Role = H::Role;
     type Queue = H::Queue;
@@ -62,10 +67,21 @@ pub struct ListenError {
 ///
 /// Call it in the `start` of an actor that comes after the one it serves. Closing then stops the
 /// clients first, and the actor is still there to answer the calls that already got in.
-pub async fn listen<A: Endpoint>(
+#[track_caller]
+pub fn listen<A: Endpoint>(
     address: ListenAddress,
     actor: &A,
     options: ServerOptions<impl Fn(String) + Send + Sync + 'static>,
+) -> impl Future<Output = Result<Address, (ListenError, String)>> {
+    // The client's line is in another process, so reports show this one.
+    serve(address, actor, options, Location::caller())
+}
+
+async fn serve<A: Endpoint>(
+    address: ListenAddress,
+    actor: &A,
+    options: ServerOptions<impl Fn(String) + Send + Sync + 'static>,
+    caller: &'static Location<'static>,
 ) -> Result<Address, (ListenError, String)> {
     let (Some(budget), Ok(_)) = (
         aktor::listener::stop_budget(),
@@ -87,7 +103,7 @@ pub async fn listen<A: Endpoint>(
         max_connections,
         io_timeout,
     };
-    let listening = open(address, actor, limits).await?;
+    let listening = open(address, actor, limits, caller).await?;
     let failures = Failures::new(move |error| on_client_error(error.er_report()));
     let address = listening.address.clone();
     let beside_me = listening.handle.beside_me();
@@ -114,13 +130,15 @@ pub async fn open<A: Endpoint>(
     address: ListenAddress,
     actor: &A,
     options: Limits,
+    caller: &'static Location<'static>,
 ) -> Result<Listening<A::Queue, A::QueueRole>, (ListenError, String)> {
     let registry =
         Registry::for_remote::<A::State, A::Role>().er(|| ListenError::new(Cause::Protocol))?;
     let service = Service {
-        operations: registry.operations(),
+        operations: registry.signatures().collect(),
         registry,
         run: A::RUN,
+        caller,
         #[cfg(test)]
         pending: Arc::new(tokio::sync::Notify::new()),
         #[cfg(test)]
@@ -217,11 +235,11 @@ impl<S: 'static, Role: 'static> Listening<S, Role> {
 }
 
 #[derive(Er)]
-struct RemoveSocketErr {
+pub struct RemoveSocketErr {
     path: PathBuf,
 }
 impl SocketPath {
-    fn remove(&mut self) -> ErResult<(), RemoveSocketErr> {
+    pub fn remove(&mut self) -> ErResult<(), RemoveSocketErr> {
         let Some(path) = self.path.take() else {
             return Ok(());
         };
@@ -254,12 +272,6 @@ async fn drive<S: 'static, Role: 'static>(
     let mut closing = core::pin::pin!(closing);
     let (stop, stopping) = watch::channel(false);
     let mut clients = JoinSet::new();
-    let (cut, deadline) = watch::channel(false);
-    let casts = Casts {
-        readers: Default::default(),
-        observers: Default::default(),
-        deadline,
-    };
     let capacity = Arc::new(tokio::sync::Semaphore::new(options.max_connections.get()));
     let sessions = Arc::new(super::sessions::Sessions::default());
     {
@@ -299,10 +311,9 @@ async fn drive<S: 'static, Role: 'static>(
                     let sessions = sessions.clone();
                     let capacity = capacity.clone();
                     let errors = errors.clone();
-                    let casts = casts.clone();
 
                     clients.spawn(async move {
-                        let served = session(stream, handle, registry, options, stopping, sessions, capacity, (errors.clone(), casts));
+                        let served = session(stream, handle, registry, options, stopping, sessions, capacity, errors.clone());
 
                         if let Err(error) = served.await {
                             errors.record(er_new!(ServerFailure::session(error.top.cause), error));
@@ -326,6 +337,7 @@ async fn drive<S: 'static, Role: 'static>(
 
     stop.send_replace(true);
 
+    #[cfg(feature = "udp")]
     let stopped = tokio::time::Instant::now();
 
     let drain = async {
@@ -346,38 +358,18 @@ async fn drive<S: 'static, Role: 'static>(
         }
     }
 
-    let mut observers = std::mem::take(&mut *casts.observers.lock());
-    let drain = async {
-        while let Some(joined) = observers.join_next().await {
-            cast_result(joined, &errors);
-        }
-    };
-    let casts_cut = timeout(budget.saturating_sub(stopped.elapsed()), drain)
-        .await
-        .is_err();
-
-    if casts_cut {
-        cut.send_replace(true);
-        while let Some(joined) = observers.join_next().await {
-            cast_result(joined, &errors);
-        }
-    }
-
-    casts
-        .readers
-        .finish(budget.saturating_sub(stopped.elapsed()))
-        .await;
-
     #[cfg(feature = "udp")]
     if let Some(socket) = udp {
         // The last replies may still need the socket for acknowledgements and retransmission.
-        if !sessions_cut && !casts_cut {
+        if !sessions_cut {
             socket
                 .settle(budget.saturating_sub(stopped.elapsed()))
                 .await;
         }
 
-        socket.close().await;
+        if let Err(error) = socket.close(budget.saturating_sub(stopped.elapsed())).await {
+            errors.record(er_new!(ServerFailure::listener(Cause::Timeout), error));
+        }
     }
 }
 
@@ -420,19 +412,6 @@ fn session_lost(error: tokio::task::JoinError, errors: &Failures) {
     errors.record(er_new!(failure, error));
 }
 
-#[derive(Clone)]
-struct Casts {
-    readers: crate::receipt::Readers,
-    observers: Arc<parking_lot::Mutex<JoinSet<()>>>,
-    deadline: watch::Receiver<bool>,
-}
-
-fn cast_result(joined: Result<(), tokio::task::JoinError>, errors: &Failures) {
-    if let Err(error) = joined {
-        errors.record(er_new!(ServerFailure::listener(Cause::Closed), error));
-    }
-}
-
 #[derive(Er)]
 pub enum HandshakeErr {
     ProtocolMismatch { remote: u32, expected: u32 },
@@ -454,27 +433,6 @@ impl HandshakeErr {
     }
 }
 
-struct SentAnswer {
-    id: u64,
-    operation: &'static str,
-    failure: Option<WireFailure>,
-}
-impl SentAnswer {
-    fn detached(self, errors: &Failures) {
-        if let Some(failure) = self.failure {
-            errors.record(er_new!(
-                ServerFailure::cast(
-                    self.operation,
-                    failure.outcome,
-                    failure.cause,
-                    failure.failure_id
-                ),
-                failure.received()
-            ));
-        }
-    }
-}
-
 #[derive(Er)]
 pub struct ServeErr {
     pub cause: Cause,
@@ -489,7 +447,7 @@ async fn session<S: 'static, Role: 'static>(
     mut stopping: watch::Receiver<bool>,
     sessions: Arc<super::sessions::Sessions>,
     capacity: Arc<tokio::sync::Semaphore>,
-    (errors, casts): (Failures, Casts),
+    errors: Failures,
 ) -> ErResult<(), ServeErr> {
     if *stopping.borrow() {
         return Ok(());
@@ -507,6 +465,7 @@ async fn session<S: 'static, Role: 'static>(
     };
 
     let mut output_limit = options.max_frame;
+    let mut advertised = HashSet::new();
     let mismatch = match hello {
         Message::Hello {
             version,
@@ -522,11 +481,13 @@ async fn session<S: 'static, Role: 'static>(
                     expected: wire::VERSION,
                 })
             } else {
-                operations
-                    .0
-                    .iter()
-                    .find(|operation| registry.operations.0.binary_search(operation).is_err())
-                    .map(|operation| HandshakeErr::unsupported_operation(preview(operation)))
+                operations.0.iter().find_map(|signature| {
+                    let Some(&name) = registry.operations.get(signature) else {
+                        return Some(HandshakeErr::unsupported_operation(preview(signature)));
+                    };
+                    advertised.insert(name);
+                    None
+                })
             }
         }
         _ => Some(HandshakeErr::NotHello),
@@ -548,20 +509,19 @@ async fn session<S: 'static, Role: 'static>(
             .er_with(|err| (err.cause, "send negotiation rejection"));
     }
 
-    write_response(
+    reply(
         &mut stream,
         Message::Ready {
             max_frame: options.max_frame as u32,
         },
         output_limit,
-        options.io_timeout,
+        &options,
     )
     .await
     .er_with(|err| (err.cause, "write handshake response"))?;
 
     let mut slot = capacity.clone().try_acquire_owned().ok();
     let compress = stream.get_ref().compresses();
-    let mut last_answer: Option<SentAnswer> = None;
 
     loop {
         if *stopping.borrow() {
@@ -569,34 +529,65 @@ async fn session<S: 'static, Role: 'static>(
         }
 
         let Some(message) = (tokio::select! {
+            biased;
             _ = stopping.changed() => return Ok(()),
             message = next_frame(&frames, &mut stream, &options, slot.is_some()) => message.er_with(|err| (err.cause, "read next frame"))?,
         }) else {
             return Ok(());
         };
 
-        if let Some(answer) = last_answer.take()
-            && matches!(message, Message::Detach { id } if id == answer.id)
-        {
-            let id = answer.id;
-            answer.detached(&errors);
-            reply(&mut stream, Message::Detach { id }, output_limit, &options)
-                .await
-                .er_with(|err| (err.cause, "acknowledge cast conversion"))?;
-            return Ok(());
-        }
-
         if slot.is_none() {
             slot = capacity.clone().try_acquire_owned().ok();
         }
 
+        let (operation, id) = match &message {
+            Message::Call { operation, id, .. } => (operation.as_ref(), Some(*id)),
+            Message::Latest { operation, .. } => (operation.as_str(), None),
+            _ => er_bail!(ServeErr::new(Cause::Protocol, "expected remote call")),
+        };
+
+        let at_capacity = id.is_some() && slot.is_none();
+        let name = match advertised.get(operation) {
+            Some(&name) if !at_capacity => name,
+            _ => {
+                let (cause, reason) = if at_capacity {
+                    (Cause::Closed, Rejection::ConnectionLimit)
+                } else if registry.resolve(operation).is_some() {
+                    (Cause::Protocol, Rejection::UnadvertisedOperation)
+                } else {
+                    (Cause::Protocol, Rejection::UnknownOperation)
+                };
+                let error = er_new!(RejectedOperation::new(preview(operation), reason));
+                let mut failure =
+                    WireFailure::rejected(AktorDeliveryOutcome::NotAdmitted, cause, reason);
+                if reason == Rejection::UnadvertisedOperation {
+                    failure.owner_report = Some(error.er_report());
+                }
+                errors.record(er_new!(ServerFailure::session(cause), error));
+
+                let response = match id {
+                    Some(id) => Message::Answer {
+                        id,
+                        output: Err(failure),
+                    },
+                    None => Message::Reject(failure),
+                };
+                let (bytes, _) = answer::encode(response, output_limit, &errors)
+                    .er((Cause::Codec, "encode operation rejection"))?;
+                return wire::write_reply(&mut stream, &bytes, options.io_timeout)
+                    .await
+                    .er_with(|err| (err.cause, "send operation rejection"));
+            }
+        };
+
         if let Message::Latest {
-            operation,
             session,
             generation,
+            ..
         } = message
         {
             let claim = tokio::select! {
+                biased;
                 _ = stopping.changed() => return Ok(()),
                 claim = sessions.claim(session, generation, &mut slot) => claim,
             };
@@ -627,10 +618,6 @@ async fn session<S: 'static, Role: 'static>(
                         .await
                         .er_with(|err| (err.cause, "reply to request"))?;
 
-                    if slot.is_none() {
-                        return Ok(());
-                    }
-
                     continue;
                 }
             };
@@ -639,8 +626,7 @@ async fn session<S: 'static, Role: 'static>(
             let cancelled = registry.cancelled.clone();
 
             let latest = super::latest::Latest {
-                readers: casts.readers.clone(),
-                operation,
+                operation: name,
                 session: claim.session,
                 frames,
                 errors,
@@ -651,65 +637,22 @@ async fn session<S: 'static, Role: 'static>(
                 result = super::latest::serve(stream, handle, registry, latest, options, output_limit, stopping) => result.er_with(|err| (err.cause, "serve latest session")),
             };
 
+            drop(claim);
+
             #[cfg(test)]
             cancelled.notify_one();
 
             return result;
         }
 
-        let (id, operation, input, cast) = match message {
-            Message::Call {
-                id,
-                operation,
-                input,
-            } => (id, operation, input, false),
-            Message::Cast {
-                id,
-                operation,
-                input,
-            } => (id, operation, input, true),
-            _ => {
-                er_bail!(ServeErr::new(Cause::Protocol, "expected remote call"));
-            }
+        let Message::Call {
+            id,
+            operation,
+            input,
+        } = message
+        else {
+            er_bail!(ServeErr::new(Cause::Protocol, "expected remote call"));
         };
-
-        let registered = match (slot.is_some(), registry.resolve(&operation)) {
-            (true, Some(registered)) => registered,
-            (available, _) => {
-                let failure = if available {
-                    WireFailure::rejected(
-                        AktorDeliveryOutcome::NotAdmitted,
-                        Cause::Protocol,
-                        Rejection::UnknownOperation,
-                    )
-                } else {
-                    WireFailure::rejected(
-                        AktorDeliveryOutcome::NotAdmitted,
-                        Cause::Closed,
-                        Rejection::ConnectionLimit,
-                    )
-                };
-                let kind = if cast {
-                    ServerFailure::cast(preview(&operation), failure.outcome, failure.cause, None)
-                } else {
-                    ServerFailure::session(failure.cause)
-                };
-                errors.record(er_new!(
-                    kind,
-                    RejectedOperation::new(preview(&operation), failure.reason)
-                ));
-
-                let answer = Message::Answer {
-                    id,
-                    output: Err(failure),
-                };
-                reply(&mut stream, answer, output_limit, &options)
-                    .await
-                    .er_with(|err| (err.cause, "reply to request"))?;
-                return Ok(());
-            }
-        };
-        let name = registered.name();
 
         #[cfg(test)]
         registry.pending.notify_one();
@@ -721,7 +664,7 @@ async fn session<S: 'static, Role: 'static>(
             &handle,
             AktorOperation {
                 name,
-                caller: std::panic::Location::caller(),
+                caller: registry.caller,
             },
             async move |state: &mut S, ()| {
                 registry
@@ -737,77 +680,24 @@ async fn session<S: 'static, Role: 'static>(
                 #[cfg(test)]
                 cancelled.notify_one();
 
-                if cast {
-                    let failure = match result {
-                        Ok(()) => er_new!(ServerFailure::cast(name, AktorDeliveryOutcome::NotAdmitted, Cause::Connection, None)),
-                        Err(error) => error.er_with(|err| ServerFailure::cast(name, AktorDeliveryOutcome::NotAdmitted, err.cause, None)),
-                    };
-                    errors.record(failure);
-                    return Ok(());
-                }
                 return result.er_with(|err| (err.cause, "wait for admission"));
             },
-            reply = request.forward() => reply,
             _ = stopping.changed() => Err((er_new!(aktor::message::RemoteDeliveryError { outcome: AktorDeliveryOutcome::NotAdmitted, cause: aktor::message::RemoteDeliveryCause::Local }).er_split(), None)),
+            reply = request.forward() => reply,
         };
 
         let output = match admitted {
-            Ok(admitted) => {
-                let acknowledgement = Message::Admitted { id };
-
-                if cast {
-                    observe_cast(&casts, &errors, name, admitted.forward());
-                    reply(&mut stream, acknowledgement, output_limit, &options)
-                        .await
-                        .er_with(|err| (err.cause, "reply to request"))?;
-                    continue;
+            Ok(admitted) => tokio::select! {
+                biased;
+                result = disconnected(&mut stream) => {
+                    return result.er_with(|err| (err.cause, "wait for reply"));
                 }
-
-                reply(&mut stream, acknowledgement, output_limit, &options)
-                    .await
-                    .er_with(|err| (err.cause, "reply to request"))?;
-                let mut answer = Box::pin(admitted.forward());
-                tokio::select! {
-                    biased;
-                    incoming = stream.fill_buf() => {
-                        if incoming.er((Cause::Connection, "wait for reply"))?.is_empty() {
-                            return Ok(());
-                        }
-                        let message = frames.read_idle(&mut stream, options.max_frame, options.io_timeout)
-                            .await.er_with(|err| (err.cause, "read cast conversion"))?;
-                        match message {
-                            Some(Message::Detach { id: detached }) if detached == id => {
-                                observe_cast(&casts, &errors, name, answer);
-                                reply(&mut stream, Message::Detach { id }, output_limit, &options)
-                                    .await
-                                    .er_with(|err| (err.cause, "acknowledge cast conversion"))?;
-                                return Ok(());
-                            }
-                            None => return Ok(()),
-                            _ => er_bail!(ServeErr::new(Cause::Protocol, "expected cast conversion")),
-                        }
-                    }
-                    output = &mut answer => match output {
-                        Ok(output) => service::answer(output, &errors),
-                        Err(error) => Err(WireFailure::closed(error, Rejection::ActorClosed)),
-                    },
-                }
-            }
-            Err(error) => {
-                let failure = WireFailure::closed(error, Rejection::AdmissionRefused);
-                if cast {
-                    errors.record(er_new!(
-                        ServerFailure::cast(
-                            name,
-                            failure.outcome,
-                            failure.cause,
-                            failure.failure_id
-                        ),
-                        failure.clone().received()
-                    ));
-                }
-                Err(failure)
-            }
+                output = admitted.forward() => match output {
+                    Ok(output) => service::answer(output, &errors),
+                    Err(error) => Err(WireFailure::closed(error, Rejection::ActorClosed)),
+                },
+            },
+            Err(error) => Err(WireFailure::closed(error, Rejection::AdmissionRefused)),
         };
 
         let answer = Message::Answer {
@@ -822,29 +712,12 @@ async fn session<S: 'static, Role: 'static>(
             .await
             .er_with(|err| (err.cause, "send answer"))?;
 
-        let receipt = failure.as_ref().and_then(WireFailure::receipt);
-        let close = failure
-            .as_ref()
-            .is_some_and(|failure| matches!(failure.cause, Cause::Closed | Cause::Protocol));
-        let answer = SentAnswer {
-            id,
-            operation: name,
-            failure,
-        };
-        if receipt.is_some() || close {
-            casts.readers.spawn(options.io_timeout, async move {
-                if let Err(error) =
-                    crate::receipt::listen(stream, receipt, id, options.max_frame, || {
-                        answer.detached(&errors)
-                    })
-                    .await
-                {
-                    errors.record(er_new!(ServerFailure::session(error.top.cause), error));
-                }
-            });
-            return Ok(());
+        if let Some(failure) = failure {
+            match failure.cause {
+                Cause::Closed | Cause::Protocol => return Ok(()),
+                Cause::Connection | Cause::Timeout | Cause::Codec => {}
+            }
         }
-        last_answer = Some(answer);
     }
 }
 
@@ -876,43 +749,12 @@ struct RejectedOperation {
     reason: Rejection,
 }
 
-fn observe_cast(
-    casts: &Casts,
-    errors: &Failures,
-    name: &'static str,
-    answer: impl Future<
-        Output = Result<ErResult<Vec<u8>, service::DispatchErr>, aktor::message::ForwardError>,
-    > + Send
-    + 'static,
-) {
-    let mut observers = casts.observers.lock();
-    while let Some(joined) = observers.try_join_next() {
-        cast_result(joined, errors);
-    }
-
-    let errors = errors.clone();
-    let mut deadline = casts.deadline.clone();
-    observers.spawn(async move {
-        let failure = tokio::select! {
-            biased;
-            result = answer => match result {
-                Ok(Ok(_)) => return,
-                Ok(Err(error)) => er_new!(ServerFailure::cast(name, error.top.outcome, error.top.cause, None), error),
-                Err((error, id)) => er_new!(ServerFailure::cast(name, error.0.outcome, Cause::Closed, id), error),
-            },
-            _ = deadline.changed() => er_new!(ServerFailure::cast(name, AktorDeliveryOutcome::OutcomeUnknown, Cause::Timeout, None)),
-        };
-
-        errors.record(failure);
-    });
-}
-
 #[derive(Er)]
-struct ReplyErr {
-    cause: Cause,
+pub struct ReplyErr {
+    pub cause: Cause,
 }
-async fn reply(
-    stream: &mut BufferedStream,
+pub async fn reply<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
     message: Message<'_>,
     limit: usize,
     options: &Limits,
@@ -922,23 +764,6 @@ async fn reply(
     wire::write_reply(stream, &bytes, options.io_timeout)
         .await
         .er_with(|err| err.cause)
-}
-
-#[derive(Er)]
-struct WriteResponseErr {
-    cause: Cause,
-}
-async fn write_response(
-    stream: &mut BufferedStream,
-    message: Message<'_>,
-    limit: usize,
-    duration: Duration,
-) -> ErResult<(), WriteResponseErr> {
-    let written = timeout(duration, wire::write(stream, message, limit))
-        .await
-        .er(Cause::Timeout)?;
-
-    written.er_with(|err| err.cause)
 }
 
 #[derive(Er)]

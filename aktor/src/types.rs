@@ -1,18 +1,7 @@
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) mod group;
 pub mod output;
-#[cfg(any(
-    aktor_dedicated,
-    feature = "bevy",
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
-pub(crate) use output::AktorCleanupError;
-#[cfg(any(aktor_shared_group, feature = "local"))]
+#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_threads))]
 pub(crate) use output::AktorCleanupFailure;
 pub use output::AktorJobOutput;
 pub use output::AktorShutdownOutput;
@@ -23,6 +12,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use er::*;
+use pakke::{Pak, PakError, Reader, Writer};
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+use crate::report::Stored;
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) use internal::{ActorId, AktorGroupError};
@@ -47,7 +40,7 @@ mod internal {
     }
 }
 
-#[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
+#[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorSetupError {
     InvalidCapacity(usize),
@@ -88,9 +81,9 @@ pub(crate) use execution::AktorExecution;
 pub trait AktorWorkerContract: 'static {
     type State: 'static;
     type Role: 'static;
-    type Config: AktorData + 'static;
-    type Ready: AktorData + 'static;
-    type StartError: AktorData + 'static;
+    type Config: Pak + 'static;
+    type Ready: Pak + 'static;
+    type StartError: Pak + 'static;
 }
 
 #[derive(Clone, Er)]
@@ -127,6 +120,7 @@ pub(crate) struct Recorder {
     pub stop_cause: Option<StopCause>,
     pub failures: Vec<AktorFailure>,
     pub actors: Vec<AktorOutcome>,
+    pub started_at: Vec<(ActorId, er::ErSrcLocation)>,
 }
 
 mod failure_id {
@@ -142,22 +136,23 @@ pub use failure_id::FailureId;
 #[cfg(not(feature = "remote"))]
 pub(crate) use failure_id::FailureId;
 
-impl crate::data::AktorData for FailureId {
+impl Pak for FailureId {
     const MEMORY: usize = 0;
 
-    fn encode_data(&self, writer: &mut crate::data::Writer) -> Result<(), crate::data::DataError> {
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
         writer.write(&self.producer)?;
         writer.write(&self.counter.get())
     }
 
-    fn decode_data(reader: &mut crate::data::Reader<'_>) -> Result<Self, crate::data::DataError> {
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         let producer = reader.read()?;
         if producer == [0; 16] {
-            return Err(crate::data::DataReason::ZeroFailureId.into());
+            return Err(PakError::new("zero failure id"));
         }
+
         core::num::NonZeroU64::new(reader.read()?)
             .map(|counter| Self { producer, counter })
-            .ok_or_else(|| crate::data::DataReason::ZeroFailureId.into())
+            .ok_or_else(|| PakError::new("zero failure id"))
     }
 }
 
@@ -225,10 +220,10 @@ impl FailureId {
     }
 }
 
-/// When you get `Unfinished` from `handle.spawn(..).await`, check the close report for a panic or a job cut short at shutdown.
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorJobError<E = Infallible> {
     Application(#[er(fmt_skip)] E),
+    /// It panicked or got cut short, the report beside it says which.
     Unfinished,
 }
 
@@ -236,14 +231,7 @@ pub enum AktorJobError<E = Infallible> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopCause {
     Requested,
-    #[cfg(any(
-        all(
-            any(feature = "tokio", feature = "std_thread"),
-            not(target_family = "wasm")
-        ),
-        feature = "bevy",
-        aktor_browser_local
-    ))]
+    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
     Retired(ActorId),
     Failure(FailureId),
     StartupFailure(FailureId),
@@ -253,107 +241,66 @@ pub(crate) enum StopCause {
 #[er(no_new)]
 pub(crate) struct Delivery(
     pub(crate) FailureId,
-    #[er(fmt_skip)] portable_atomic_util::Arc<Recorded>,
+    #[er(fmt_skip)] portable_atomic_util::Arc<dyn Recorded>,
 );
 
-#[cfg_attr(not(any(aktor_shared_group, feature = "local")), derive(Clone, Copy))]
-pub(crate) enum Recorded {
-    #[cfg(any(aktor_shared_group, feature = "local"))]
-    Group(crate::report::Stored<AktorFailureSource<()>>),
-    #[cfg(feature = "local")]
-    Owner(crate::report::Stored<AktorPhase>),
-    #[cfg(feature = "local")]
-    Local(crate::report::Stored<crate::local::OwnerError>),
-    #[cfg(any(
-        feature = "embassy_cross_core",
-        all(
-            feature = "wasm_threads",
-            target_family = "wasm",
-            target_feature = "atomics"
-        )
+pub(crate) trait Recorded: Send + Sync {
+    fn report(&self) -> alloc::string::String;
+
+    #[cfg(all(
+        any(feature = "local", aktor_dedicated),
+        not(target_has_atomic = "ptr")
     ))]
-    CrossCore(crate::report::Stored<crate::cross_core::RunErr>),
+    fn snapshot(&self) -> ErSnapshot;
+
+    #[cfg(all(any(feature = "local", aktor_dedicated), target_has_atomic = "ptr"))]
+    fn branch(&self) -> ErBranch;
+}
+#[cfg(any(aktor_shared_group, feature = "local"))]
+impl<E: core::error::Error + Send + Sync + 'static> Recorded for Stored<E> {
+    fn report(&self) -> alloc::string::String {
+        crate::report::text(self.er_snapshot())
+    }
+
+    #[cfg(all(
+        any(feature = "local", aktor_dedicated),
+        not(target_has_atomic = "ptr")
+    ))]
+    fn snapshot(&self) -> ErSnapshot {
+        self.er_snapshot()
+    }
+
+    #[cfg(all(any(feature = "local", aktor_dedicated), target_has_atomic = "ptr"))]
+    fn branch(&self) -> ErBranch {
+        self.into_er_branch()
+    }
 }
 
-impl Recorded {
-    #[cfg(feature = "local")]
-    pub fn owner(error: ErTree<AktorPhase>) -> Self {
-        Self::Owner(error.into())
-    }
-
-    #[cfg(any(aktor_shared_group, feature = "local"))]
-    pub fn report(&self) -> String {
-        self.snapshot().er_report()
-    }
-
-    #[cfg(any(aktor_shared_group, feature = "local"))]
-    pub fn snapshot(&self) -> ErSnapshot {
-        match self {
-            #[cfg(any(aktor_shared_group, feature = "local"))]
-            Recorded::Group(error) => error.er_snapshot(),
-            #[cfg(feature = "local")]
-            Recorded::Owner(error) => error.er_snapshot(),
-            #[cfg(feature = "local")]
-            Recorded::Local(error) => error.er_snapshot(),
-            #[cfg(any(
-                feature = "embassy_cross_core",
-                all(
-                    feature = "wasm_threads",
-                    target_family = "wasm",
-                    target_feature = "atomics"
-                )
-            ))]
-            Recorded::CrossCore(error) => error.er_snapshot(),
-        }
-    }
-
-    pub(crate) fn below<E: core::error::Error + Send + Sync + 'static>(
-        &self,
-        parent: E,
-    ) -> ErTree<E> {
-        #[cfg(not(any(aktor_shared_group, feature = "local")))]
-        match (*self, parent) {}
-
-        #[cfg(all(
-            any(aktor_shared_group, feature = "local"),
-            not(target_has_atomic = "ptr")
-        ))]
-        return parent.er_save("report", self.snapshot());
-
-        #[cfg(all(any(aktor_shared_group, feature = "local"), target_has_atomic = "ptr"))]
-        match self {
-            #[cfg(any(aktor_shared_group, feature = "local"))]
-            Self::Group(error) => parent.er_add(error.clone()),
-            #[cfg(feature = "local")]
-            Self::Owner(error) => parent.er_add(error.clone()),
-            #[cfg(feature = "local")]
-            Self::Local(error) => parent.er_add(error.clone()),
-            #[cfg(any(
-                feature = "embassy_cross_core",
-                all(
-                    feature = "wasm_threads",
-                    target_family = "wasm",
-                    target_feature = "atomics"
-                )
-            ))]
-            Self::CrossCore(error) => parent.er_add(error.clone()),
-        }
-    }
+#[cfg(any(feature = "local", aktor_dedicated))]
+pub(crate) fn below<E: core::error::Error + 'static>(
+    parent: impl Into<ErTree<E>>,
+    failure: &dyn Recorded,
+) -> ErTree<E> {
+    #[cfg(target_has_atomic = "ptr")]
+    return parent.into().er_add(failure.branch());
+    #[cfg(not(target_has_atomic = "ptr"))]
+    return parent.into().er_save("report", failure.snapshot());
 }
 
 impl Delivery {
     #[cfg(any(aktor_shared_group, feature = "local"))]
-    pub(crate) fn new(id: FailureId, failure: Recorded) -> Self {
-        Self(id, portable_atomic_util::Arc::new(failure))
+    pub(crate) fn new(id: FailureId, failure: impl Recorded + 'static) -> Self {
+        let failure: alloc::boxed::Box<dyn Recorded> = alloc::boxed::Box::new(failure);
+        Self(id, failure.into())
     }
 
-    #[cfg(any(aktor_shared_group, feature = "local"))]
-    pub(crate) fn report(&self) -> String {
+    pub(crate) fn report(&self) -> alloc::string::String {
         self.1.report()
     }
 
-    pub(crate) fn failure(&self) -> &Recorded {
-        &self.1
+    #[cfg(any(feature = "local", aktor_dedicated))]
+    pub(crate) fn failure(&self) -> &dyn Recorded {
+        &*self.1
     }
 
     #[cfg(aktor_cross_core)]
@@ -364,7 +311,10 @@ impl Delivery {
             Some(receipt) => (crate::delivery::AktorDeliveryError, receipt.report()),
             None => (
                 crate::delivery::AktorDeliveryError,
-                er_new!(crate::delivery::AktorDeliveryError).er_report(),
+                crate::report::text(
+                    er_new!(crate::delivery::AktorDeliveryError, "The actor is closed")
+                        .er_snapshot(),
+                ),
             ),
         }
     }
@@ -414,7 +364,8 @@ pub(crate) enum AktorPhase {
     #[cfg(feature = "std")]
     Call {
         name: alloc::borrow::Cow<'static, str>,
-        caller: Option<alloc::borrow::Cow<'static, str>>,
+        #[er(fmt_skip)]
+        caller: Option<&'static core::panic::Location<'static>>,
     },
     #[cfg(feature = "std")]
     Interval,
@@ -460,6 +411,7 @@ pub(crate) enum OwnerExit {
     Terminated,
     StillRunning,
     LeftRunning,
+    LeftRunningBeforeEnd,
     EndNotStarted,
 }
 
@@ -497,15 +449,14 @@ pub(crate) struct AktorOwnerOutcome {
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 mod prepared {
-    use super::AktorShutdownReport;
-    use crate::setup::{AktorMode, Member, group::AktorSetupGroup};
+    use crate::setup::AktorMode;
     use alloc::{boxed::Box, string::String, vec::Vec};
     use core::time::Duration;
 
     pub(crate) use crate::setup::LaunchError;
-    pub use crate::setup::{AktorBranch, AktorKind, AktorStart, AktorStartError};
+    pub use crate::setup::{AktorKind, AktorStart, AktorStartError};
 
-    /// `state` stays with the actor, and you get `ready` back from `aktor_start` or `aktor_run`.
+    /// `state` stays with the actor, and you get `ready` next to its handle when you start it.
     pub struct AktorReady<S, R> {
         pub state: S,
         pub ready: R,
@@ -548,42 +499,16 @@ mod prepared {
         pub(crate) capacity: usize,
     }
 
-    #[cfg(all(
-        any(feature = "std_thread", feature = "tokio"),
-        not(target_family = "wasm")
-    ))]
+    #[cfg(aktor_dedicated)]
     #[derive(Clone, Copy, Debug)]
     pub struct AktorGrace {
         pub duration: Duration,
         pub process: crate::AktorProcess,
     }
 
-    #[cfg(feature = "local")]
-    pub struct AktorLocalGrace<Spawn = fn(crate::message::LocalFuture<'static, ()>)> {
-        pub duration: Duration,
-        pub spawn: Spawn,
-    }
-
-    pub struct AktorSetup<
-        Setups: Member<Inputs = ()>,
-        Shutdown,
-        ShutdownOutput = (),
-        Grace = <<Setups as Member>::Group as AktorSetupGroup>::Grace,
-    >
-    where
-        Shutdown: FnOnce(AktorShutdownReport) -> ShutdownOutput,
-    {
-        #[cfg(aktor_host_producer)]
-        pub producer: core::num::NonZeroU128,
-        pub actors: Setups,
-        pub on_close: Shutdown,
-        /// How long each actor gets to finish calls, jobs and `end`.
-        pub grace: Grace,
-    }
-
-    pub use crate::setup::AktorStarted;
+    pub use crate::setup::AktorMain;
 }
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub use prepared::*;
 
-pub use crate::data::{AktorData, AktorMsg};
+pub type AktorMsg = alloc::borrow::Cow<'static, str>;

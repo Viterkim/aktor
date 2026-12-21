@@ -9,17 +9,12 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
-fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
-    actors: Actors,
-) -> AktorStarting<Actors> {
-    aktor_start(AktorSetup {
-        actors,
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    })
+fn start<S: 'static>(
+    actor: impl AktorDefinition<Aktor<S>>,
+) -> impl Future<Output = Result<AktorMain<Aktor<S>>, (AktorStartError<Infallible>, String)>> {
+    aktor_main(main_setup(Duration::from_secs(5), async |app| {
+        app.start(actor, ()).await
+    }))
 }
 
 #[test]
@@ -69,21 +64,14 @@ async fn serve(wake: &mut Arc<Wake>) {
 async fn woken_from_outside() -> ErTest {
     let wake = Arc::new(Wake::default());
     let state = wake.clone();
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "speaker".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async move || state),
-            end: (),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "speaker".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async move || state),
+        end: (),
+    })
+    .await
+    .er_test()?;
 
     serve(&started).await;
     tokio::time::timeout(Duration::from_secs(5), wake.registered.notified()).await?;
@@ -100,17 +88,17 @@ async fn woken_from_outside() -> ErTest {
     tokio::time::timeout(Duration::from_secs(5), wake.ran.notified()).await?;
     assert!(wake.inline.load(Ordering::SeqCst));
 
-    assert!(!started.close_now().await.failed());
+    started.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
 
 struct ThreadSelfRef {
-    own: Option<AktorStarted<Aktor<ThreadSelfRef>>>,
+    own: Option<AktorMain<Aktor<ThreadSelfRef>>>,
 }
 
 #[aktor]
-async fn thread_store_self(state: &mut ThreadSelfRef, handle: AktorStarted<Aktor<ThreadSelfRef>>) {
+async fn thread_store_self(state: &mut ThreadSelfRef, handle: AktorMain<Aktor<ThreadSelfRef>>) {
     state.own = Some(handle);
 }
 
@@ -120,12 +108,17 @@ async fn thread_self_retain(_state: &mut ThreadSelfRef) {}
 #[aktor]
 async fn thread_spawn_self_caller(
     _state: &mut ThreadSelfRef,
-    handle: AktorStarted<Aktor<ThreadSelfRef>>,
+    handle: AktorMain<Aktor<ThreadSelfRef>>,
 ) {
     aktor_spawn(
         async move {
             aktor_stopping().stopped().await;
-            assert!(thread_self_retain(&handle).send().now_or_never().is_none());
+            assert!(
+                thread_self_retain(&handle)
+                    .into_future()
+                    .now_or_never()
+                    .is_none()
+            );
         },
         aktor::AktorJob::FinishBeforeEnd,
     );
@@ -133,23 +126,26 @@ async fn thread_spawn_self_caller(
 
 #[tokio::test]
 async fn end_self_call_is_refused() -> ErTest {
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "thread self call".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || ThreadSelfRef { own: None }),
-            end: async |state: ThreadSelfRef| {
-                let handle = state.own.unwrap();
-                assert!(thread_self_retain(&handle).send().now_or_never().is_none());
-            },
+    let actor = AktorNew {
+        name: "thread self call".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || ThreadSelfRef { own: None }),
+        end: async |state: ThreadSelfRef| {
+            let handle = state.own.unwrap();
+            assert!(
+                thread_self_retain(&handle)
+                    .into_future()
+                    .now_or_never()
+                    .is_none()
+            );
         },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(10),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    };
+
+    let started = aktor_main(main_setup(Duration::from_secs(10), async |app| {
+        app.start(actor, ()).await
+    }))
+    .await
+    .er_test()?;
 
     thread_store_self(&started, started.clone()).await;
 
@@ -164,20 +160,14 @@ async fn end_self_call_is_refused() -> ErTest {
 
 #[tokio::test]
 async fn joined_self_call_is_refused() -> ErTest {
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "bodies".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: aktor::AktorStart::Ready(async || ThreadSelfRef { own: None }),
-            end: (),
-        },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = start(AktorNew {
+        name: "bodies".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: aktor::AktorStart::Ready(async || ThreadSelfRef { own: None }),
+        end: (),
+    })
+    .await
+    .er_test()?;
 
     thread_spawn_self_caller(&started, started.clone()).await;
 
@@ -193,7 +183,7 @@ async fn close_waits_for_spawned() -> ErTest {
     let (external, mut external_done) = tokio::sync::oneshot::channel();
     let (ended, end_saw) = tokio::sync::oneshot::channel();
 
-    let (started, _) = start(AktorNew {
+    let started = start(AktorNew {
         name: "video".into(),
         kind: AktorKind::TokioThread(AktorStuck::Leave),
         start: aktor::AktorStart::Ready(async move || {
@@ -237,18 +227,20 @@ async fn save_draft(db: &mut rusqlite::Connection) {
         .unwrap();
 }
 
+#[derive(Er)]
+struct CountDraftsErr;
 #[aktor]
-async fn draft_count(db: &rusqlite::Connection) -> ErResult<i64, DraftErr> {
+async fn draft_count(db: &rusqlite::Connection) -> ErResult<i64, CountDraftsErr> {
     db.query_row("SELECT COUNT(*) FROM drafts", [], |row| row.get(0))
         .er(())
 }
 
 #[derive(Er)]
-struct DraftErr;
+struct StartWriterErr;
 async fn start_writer(
     db: Aktor<rusqlite::Connection>,
-) -> ErResult<Aktor<rusqlite::Connection>, DraftErr> {
-    assert_eq!(draft_count(&db).await?, 0);
+) -> ErResult<Aktor<rusqlite::Connection>, StartWriterErr> {
+    assert_eq!(draft_count(&db).await.er(())?, 0);
     Ok(db)
 }
 
@@ -256,36 +248,39 @@ async fn start_writer(
 async fn leave_end() -> ErTest {
     let (checkpoint, saved) = tokio::sync::oneshot::channel();
 
-    let (app, _) = aktor_start(AktorSetup {
-        actors: (
-            AktorNew {
-                name: "database".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async || {
-                    let db = rusqlite::Connection::open_in_memory().unwrap();
-                    db.execute("CREATE TABLE drafts (value TEXT)", []).unwrap();
-                    db
-                }),
-                end: move |db: rusqlite::Connection| {
-                    let value: String = db
-                        .query_row("SELECT value FROM drafts", [], |row| row.get(0))
-                        .unwrap();
-                    checkpoint.send(value).unwrap()
-                },
-            },
-            AktorNew {
-                name: "writer".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Leave),
-                start: AktorStart::Try(start_writer),
-                end: async |db: Aktor<rusqlite::Connection>| save_draft(&db).await,
-            },
-        ),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
+    let database = AktorNew {
+        name: "database".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Ready(async || {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute("CREATE TABLE drafts (value TEXT)", []).unwrap();
+            db
+        }),
+        end: move |db: rusqlite::Connection| {
+            let value: String = db
+                .query_row("SELECT value FROM drafts", [], |row| row.get(0))
+                .unwrap();
+            checkpoint.send(value).unwrap()
         },
-    })
+    };
+    let writer = AktorNew {
+        name: "writer".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        start: AktorStart::Try(start_writer),
+        end: async |db: Aktor<rusqlite::Connection>| save_draft(&db).await,
+    };
+
+    #[derive(Er)]
+    struct BootErr;
+    let app = aktor_main(main_setup(
+        Duration::from_secs(5),
+        async |app| -> ErResult<(), BootErr> {
+            let database = app.start(database, ()).await;
+            app.start(writer, &database).await.er(())?;
+
+            Ok(())
+        },
+    ))
     .await
     .er_test()?;
 
@@ -325,7 +320,7 @@ async fn independent_job_panics() -> ErTest {
     });
 
     let report = match group.await {
-        Ok((app, _)) => app.wait_until_closed().await.to_string(),
+        Ok(app) => app.wait_until_closed().await.to_string(),
         Err((_, text)) => text,
     };
     assert_eq!(report.matches("job failed").count(), 3, "{report}");
@@ -353,8 +348,8 @@ async fn drop_stops() -> ErTest {
         end: (),
     });
 
-    let (started, _) = started.await.er_test()?;
-    assert!(!started.close_now().await.failed());
+    let started = started.await.er_test()?;
+    started.close_now().await.into_result().er_test()?;
 
     saw_stop.await.er_test()?;
 
@@ -414,17 +409,15 @@ async fn jobs_at_grace() -> ErTest {
             start: AktorStart::Ready(async || ()),
             end: (),
         };
-        let group = aktor_start(AktorSetup {
-            actors: (database, files),
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_millis(200),
-                process: AktorProcess::KeepRunning,
-            },
-        });
-        let (group, _) = group.await.er_test()?;
+
+        let group = aktor_main(main_setup(Duration::from_millis(200), async |app| {
+            app.start(database, ()).await;
+            app.start(files, ()).await
+        }))
+        .await
+        .er_test()?;
         let (entered, running) = tokio::sync::oneshot::channel();
-        let job = group.1.spawn(
+        let job = group.spawn(
             async move {
                 entered.send(()).unwrap();
                 core::future::pending::<()>().await
@@ -450,40 +443,40 @@ async fn blocking_loop_wake() -> ErTest {
     let (removed, unregistered) = tokio::sync::oneshot::channel();
     let (done, observations) = tokio::sync::oneshot::channel();
     let parent = crate::support::runner_app().await;
-    let group = aktor_run(
-        &parent,
-        aktor::AktorRunnerSetup {
-            actors: aktor::AktorWorkNew {
-                name: "device".into(),
-                kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
-                work: async move || {
-                    let stopping = aktor_stopping();
-                    let (wake, wait) = std::sync::mpsc::channel();
-                    let guard = stopping.on_stop(move || removed.send(()).unwrap());
-                    drop(guard);
+    let actor = aktor::AktorWorkNew {
+        name: "device".into(),
+        kind: AktorKind::TokioThread(aktor::AktorStuck::Leave),
+        work: async move || {
+            let stopping = aktor_stopping();
+            let (wake, wait) = std::sync::mpsc::channel();
+            let guard = stopping.on_stop(move || removed.send(()).unwrap());
+            drop(guard);
 
-                    let observed = stopping.clone();
-                    let _guard = stopping.on_stop(move || {
-                        wake.send((observed.is_stopping(), std::thread::current().id()))
-                            .unwrap();
-                        panic!("device wake");
-                    });
-                    entered.send(()).unwrap();
-                    let (stopped, waking) = wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let observed = stopping.clone();
+            let _guard = stopping.on_stop(move || {
+                wake.send((observed.is_stopping(), std::thread::current().id()))
+                    .unwrap();
+                panic!("device wake");
+            });
+            entered.send(()).unwrap();
+            let (stopped, waking) = wait.recv_timeout(Duration::from_secs(5)).unwrap();
 
-                    let owner = std::thread::current().id();
-                    let (late, ran) = std::sync::mpsc::channel();
-                    let _late =
-                        stopping.on_stop(move || late.send(std::thread::current().id()).unwrap());
-                    done.send((stopped, waking, owner, ran.try_recv())).unwrap();
-                },
-                job: AktorJob::DropAtStop,
-            },
-            grace: Duration::from_secs(5),
-            on_close: |_| {},
+            let owner = std::thread::current().id();
+            let (late, ran) = std::sync::mpsc::channel();
+            let _late = stopping.on_stop(move || late.send(std::thread::current().id()).unwrap());
+            done.send((stopped, waking, owner, ran.try_recv())).unwrap();
         },
-    );
-    let (group, _) = group.await.er_test()?;
+        job: AktorJob::DropAtStop,
+    };
+
+    let group = aktor_runner(
+        &parent,
+        runner_setup(Duration::from_secs(5), async |runner| {
+            runner.start(actor, ()).await
+        }),
+    )
+    .await
+    .er_test()?;
     waiting.await.er_test()?;
     let report = group.close_now().await;
     let (stopped, waking, owner, late) =
@@ -506,15 +499,11 @@ async fn blocking_loop_wake() -> ErTest {
 async fn blocked_job_cut() -> ErTest {
     let (release, waiting) = std::sync::mpsc::channel::<()>();
     let (entered, running) = tokio::sync::oneshot::channel();
-    let started = aktor_start(AktorSetup {
-        actors: support::thread_actor((), 1),
-        grace: aktor::AktorGrace {
-            duration: Duration::from_millis(40),
-            process: AktorProcess::KeepRunning,
-        },
-        on_close: |_| {},
-    });
-    let (started, _) = started.await.er_test()?;
+    let started = aktor_main(main_setup(Duration::from_millis(40), async |app| {
+        app.start(support::thread_actor((), 1), ()).await
+    }))
+    .await
+    .er_test()?;
     let receipt = (*started).spawn(
         async move {
             entered.send(()).unwrap();
@@ -555,11 +544,11 @@ async fn drop_job_during_call() -> ErTest {
     let (actor, group) = thread_actor((), 1).await;
     let (ready, running) = tokio::sync::oneshot::channel();
 
-    let reply = wait_for_refresh(&actor, ready).send().await;
+    let reply = wait_for_refresh(&actor, ready).push();
     running.await.er_test()?;
     let stop = group.close_now();
     reply.await;
-    assert!(!stop.await.failed());
+    stop.await.into_result().er_test()?;
 
     Ok(())
 }

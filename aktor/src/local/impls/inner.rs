@@ -1,6 +1,7 @@
 use super::super::*;
 #[cfg(feature = "std")]
 use crate::local::panic::{capture_each, discard, wake_each};
+use crate::{Recorded, below, report::Stored};
 
 impl<S> Inner<S> {
     pub fn has_work(&self) -> bool {
@@ -88,7 +89,6 @@ impl<S> Inner<S> {
             );
 
             if let Some(payload) = primary {
-                // Drop impls notify too, a second panic while unwinding would abort.
                 if std::thread::panicking() {
                     self.jobs.save_panic(crate::AktorPhase::Drop, &payload);
                     self.dispose_panic(payload);
@@ -191,12 +191,7 @@ impl<S> Inner<S> {
             }
         };
 
-        Some(
-            self.jobs
-                .completion
-                .record(phase, crate::types::Recorded::Local(report.clone()))
-                .0,
-        )
+        Some(self.jobs.completion.record(phase, report.clone()).0)
     }
 
     pub fn discard_queued(&self) {
@@ -393,24 +388,16 @@ impl Completed {
         };
 
         let startup = self.ready.borrow().is_none();
-        let source = crate::AktorFailureSource::Actor {
-            name: name.as_ref().into(),
-            kind,
-            phase: error.top.clone(),
-            id: (),
-        };
-        let failure = crate::AktorFailureInput {
-            source,
-            cause: crate::types::Recorded::owner(error),
-        };
-        kill.record_keeping(failure, startup, None, |_| {}, in_report)
+        let failure = Self::actor_failure(&name, kind, error);
+        kill.record_keeping(failure, startup, None, |_| {}, Some(in_report))
     }
 
     pub fn refused(&self, caller: &'static core::panic::Location<'static>) {
-        self.record_background(er_new!(
+        let failure = er_new!(
             crate::AktorPhase::Background,
-            crate::report::JobRefused::new(caller)
-        ));
+            crate::report::JobStopped::Refused
+        );
+        self.record_background(failure.er_at(caller));
     }
 
     pub fn record_background(&self, error: ErTree<crate::AktorPhase>) -> crate::Delivery {
@@ -424,14 +411,36 @@ impl Completed {
             #[cfg(aktor_host_producer)]
             self.producer,
         );
-        crate::Delivery::new(id, crate::types::Recorded::Local(failure))
+        crate::Delivery::new(id, failure)
     }
 
     pub fn record_cause(&self, error: ErTree<crate::AktorPhase>) -> crate::Delivery {
-        self.record(error.top.clone(), crate::types::Recorded::owner(error))
+        let group = self.group.borrow().clone();
+        if let Some((name, kind, group)) = group {
+            let startup = self.ready.borrow().is_none();
+            return group.record(Self::actor_failure(&name, kind, error), startup);
+        }
+
+        let id = crate::FailureId::next(
+            #[cfg(aktor_host_producer)]
+            self.producer,
+        );
+        crate::Delivery::new(id, Stored::from(error))
     }
 
-    fn record(&self, phase: crate::AktorPhase, cause: crate::types::Recorded) -> crate::Delivery {
+    fn actor_failure(
+        name: &str,
+        kind: crate::AktorExecution,
+        error: ErTree<crate::AktorPhase>,
+    ) -> crate::AktorFailureInput {
+        crate::AktorFailureInput::from_tree(ErTree {
+            top: crate::AktorFailureSource::actor((), name, kind, error.top),
+            src_location: error.src_location,
+            sub: error.sub,
+        })
+    }
+
+    fn record(&self, phase: crate::AktorPhase, cause: impl Recorded + 'static) -> crate::Delivery {
         let Some((name, kind, group)) = self.group.borrow().clone() else {
             let id = crate::FailureId::next(
                 #[cfg(aktor_host_producer)]
@@ -447,7 +456,7 @@ impl Completed {
             phase,
             id: (),
         };
-        let failure = crate::AktorFailureInput { source, cause };
+        let failure = crate::AktorFailureInput::from_tree(below(source, &cause));
         group.record(failure, startup)
     }
 }

@@ -1,23 +1,23 @@
 use super::*;
 use crate::group::page;
 use aktor::{
-    data::{DataError, Reader, Writer},
     dispatch::DataCodec,
     latest::{SendLatest, Session},
+    pakke::{PakError, Reader, Writer},
 };
 use futures_util::FutureExt;
 
 struct RejectedInput(bool);
-impl AktorData for RejectedInput {
-    fn encode_data(&self, _: &mut Writer) -> Result<(), DataError> {
+impl Pak for RejectedInput {
+    fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
         if self.0 {
             Ok(())
         } else {
-            Err(DataError::new("invalid input"))
+            Err(PakError::new("invalid input"))
         }
     }
 
-    fn decode_data(_: &mut Reader<'_>) -> Result<Self, DataError> {
+    fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         Ok(Self(true))
     }
 }
@@ -41,15 +41,6 @@ async fn remote_preflight(program: &str) -> ErResult<bool, RemotePreflightErr> {
         type StartError = CounterErr;
     }
 
-    struct WrongState;
-    impl AktorWorkerContract for WrongState {
-        type State = u32;
-        type Role = ();
-        type Config = Config;
-        type Ready = u32;
-        type StartError = CounterErr;
-    }
-
     #[derive(Er)]
     pub enum RejectedErr {
         Passed,
@@ -61,13 +52,9 @@ async fn remote_preflight(program: &str) -> ErResult<bool, RemotePreflightErr> {
         options: AktorWorkerOptions,
         diagnostic: &str,
     ) -> ErResult<(), RejectedErr> {
-        let client = aktor_start(AktorSetup {
-            actors: crate::worker_setup::<C>("preflight", program, config, options),
-            grace: Duration::from_secs(1),
-            on_close: |_| {},
-        });
+        let preflight = crate::worker_setup::<C>("preflight", program, config, options);
 
-        match client.await {
+        match crate::open_worker(preflight, Duration::from_secs(1), |_| {}).await {
             Err((_, report)) if report.contains(diagnostic) => Ok(()),
             Err((_, report)) => {
                 let error = RejectedErr::missing_diagnostic(diagnostic);
@@ -84,28 +71,27 @@ async fn remote_preflight(program: &str) -> ErResult<bool, RemotePreflightErr> {
         setup_delay: 0,
     };
 
-    let build = "WorkerCause::Build { expected:";
+    let build = "WorkerCause::Build { different:";
     rejected::<WrongConfig>(program, config.initial, crate::options(), build)
         .await
         .er("wrong config")?;
 
-    rejected::<WrongState>(program, config.clone(), crate::options(), build)
+    let group = crate::open_worker(setup(program, config), Duration::from_secs(1), |_| {})
         .await
-        .er("wrong state")?;
-
-    let (group, _) = aktor_start(AktorSetup {
-        actors: setup(program, config),
-        grace: std::time::Duration::from_secs(1),
-        on_close: |_| {},
-    })
-    .await
-    .er("start counter")?;
+        .er("start counter")?;
     let client = group.clone();
 
     assert_eq!(add(&client, 1).await, Ok(8));
     group.close_now().await.into_result().er("close counter")?;
     Ok(true)
 }
+
+const NORMAL: Config = Config {
+    initial: 0,
+    fail_start: false,
+    fail_end: false,
+    setup_delay: 0,
+};
 
 fn setup(program: &str, config: Config) -> AktorWorkerNew<Counter> {
     AktorWorkerNew {
@@ -127,37 +113,48 @@ pub struct RemoteSetupErr {
     pub msg: &'static str,
 }
 async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
-    let spawned = aktor::aktor_start(aktor::AktorSetup {
-        actors: (
-            setup(
-                program,
-                Config {
-                    initial: 17,
-                    fail_start: false,
-                    fail_end: false,
-                    setup_delay: 0,
-                },
-            ),
-            setup(
-                program,
-                Config {
-                    initial: 23,
-                    fail_start: false,
-                    fail_end: false,
-                    setup_delay: 0,
-                },
-            ),
-        ),
-        grace: std::time::Duration::from_secs(5),
+    struct Counters {
+        small: AktorWorker<Counter>,
+        big: AktorWorker<Counter>,
+        opened: (u32, u32),
+    }
+
+    let group = aktor_main(AktorMainSetup {
+        start: async |app| -> ErResult<_, RemoteSetupErr> {
+            let small = Config {
+                initial: 17,
+                ..NORMAL
+            };
+            let (small, opened_small) = app
+                .start(setup(program, small).opened(), ())
+                .await
+                .er("start small")?;
+
+            let big = Config {
+                initial: 23,
+                ..NORMAL
+            };
+            let (big, opened_big) = app
+                .start(setup(program, big).opened(), ())
+                .await
+                .er("start big")?;
+
+            Ok(Counters {
+                small,
+                big,
+                opened: (opened_small, opened_big),
+            })
+        },
+        grace: Duration::from_secs(5),
         on_close: |_| {},
-    });
-    let (group, opened) = spawned.await.er("start counters")?;
+    })
+    .await
+    .er("start counters")?;
 
     assert!(futures_util::FutureExt::now_or_never(group.wait_until_closed()).is_none());
-    assert_eq!(opened, (17, 23));
-    let handles = &*group;
-    assert_eq!(add(&handles.0, 3).await, Ok(20));
-    assert_eq!(add(&handles.1, 4).await, Ok(27));
+    assert_eq!(group.opened, (17, 23));
+    assert_eq!(add(&group.small, 3).await, Ok(20));
+    assert_eq!(add(&group.big, 4).await, Ok(27));
 
     let report = group.close_now().await;
 
@@ -168,20 +165,9 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
         report.to_string()
     );
 
-    let terminated = aktor_start(AktorSetup {
-        actors: setup(
-            program,
-            Config {
-                initial: 0,
-                fail_start: false,
-                fail_end: false,
-                setup_delay: 0,
-            },
-        ),
-        on_close: |_| {},
-        grace: Duration::from_secs(5),
-    });
-    let (terminated, _) = terminated.await.er("start terminated counter")?;
+    let terminated = crate::open_worker(setup(program, NORMAL), Duration::from_secs(5), |_| {})
+        .await
+        .er("start terminated counter")?;
     page::fail_transport();
     let report = terminated.wait_until_closed().await;
 
@@ -190,22 +176,13 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
     for latest in [false, true] {
         for remote in [false, true] {
             for fail_end in [false, true] {
-                let rejected = aktor_start(AktorSetup {
-                    actors: setup(
-                        program,
-                        Config {
-                            initial: 0,
-                            fail_start: false,
-                            fail_end,
-                            setup_delay: 0,
-                        },
-                    ),
-                    on_close: |_| {},
-                    grace: Duration::from_secs(5),
-                });
-                let (rejected, _) = rejected.await.er("start rejected counter")?;
-                let mut running = wait(&*rejected, 20).send().await;
-                let mut queued = add(&*rejected, 3).send().await;
+                let config = Config { fail_end, ..NORMAL };
+                let rejected = setup(program, config);
+                let rejected = crate::open_worker(rejected, Duration::from_secs(5), |_| {})
+                    .await
+                    .er("start rejected counter")?;
+                let mut running = wait(&*rejected, 20).push();
+                let mut queued = add(&*rejected, 3).push();
                 let request = async {
                     if latest {
                         let (sender, mut output) = <&AktorWorker<Counter> as Session<
@@ -253,30 +230,19 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
         }
     }
 
-    let actors = aktor_start(AktorSetup {
-        actors: setup(
-            program,
-            Config {
-                initial: 2,
-                fail_start: false,
-                fail_end: false,
-                setup_delay: 0,
-            },
-        ),
-        on_close: |_| {},
-        grace: Duration::from_millis(300),
-    });
-    let (actors, _) = actors.await.er("start counter")?;
+    let config = Config {
+        initial: 2,
+        ..NORMAL
+    };
+    let actors = crate::open_worker(setup(program, config), Duration::from_millis(300), |_| {})
+        .await
+        .er("start counter")?;
 
     if add(&actors, 3).await != Ok(5) || add(&actors, 0).await != Err(false) {
         er_bail!("remote calls changed their domain results");
     }
 
-    let timed = wait(&actors, 20).timeout(Duration::from_millis(1)).await;
-
-    if !matches!(timed, Err(AktorTimeoutError { .. })) {
-        er_bail!("remote timeout did not expire after admission");
-    }
+    drop(wait(&actors, 20).push());
 
     page::wait_for_worker_event("interval")
         .await
@@ -330,7 +296,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
         expected.clone()
     );
 
-    let reply = echo_data(&actors, input.clone()).send().await;
+    let reply = echo_data(&actors, input.clone()).push();
     assert_eq!(reply.await, Ok(expected.clone()));
 
     let (data_sender, mut data_results) = echo_data(&actors, input).latest();
@@ -408,20 +374,14 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
 
     drop(input);
 
-    let actors = aktor_start(AktorSetup {
-        actors: setup(
-            program,
-            Config {
-                initial: 0,
-                fail_start: false,
-                fail_end: true,
-                setup_delay: 0,
-            },
-        ),
-        on_close: |_| {},
-        grace: Duration::from_millis(300),
-    });
-    let (actors, _) = actors.await.er("start failing cleanup counter")?;
+    let fail_end = Config {
+        fail_end: true,
+        ..NORMAL
+    };
+    let failing = setup(program, fail_end.clone());
+    let actors = crate::open_worker(failing, Duration::from_millis(300), |_| {})
+        .await
+        .er("start failing cleanup counter")?;
 
     let completion = actors.wait_until_closed();
     let (input, mut output) = add::latest(&actors);
@@ -442,27 +402,18 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
     assert_eq!(report.to_string().matches("CloseErr").count(), 1);
 
     let (closed, received) = tokio::sync::oneshot::channel();
-    let attempt = aktor_start(AktorSetup {
-        actors: (
-            setup(
-                program,
-                Config {
-                    initial: 0,
-                    fail_start: false,
-                    fail_end: true,
-                    setup_delay: 0,
-                },
-            ),
-            setup(
-                program,
-                Config {
-                    initial: 0,
-                    fail_start: true,
-                    fail_end: false,
-                    setup_delay: 0,
-                },
-            ),
-        ),
+    let attempt = aktor_main(AktorMainSetup {
+        start: async |app| -> Result<(), (CounterErr, String)> {
+            app.start(setup(program, fail_end).opened(), ()).await?;
+
+            let fail_start = Config {
+                fail_start: true,
+                ..NORMAL
+            };
+            app.start(setup(program, fail_start).opened(), ()).await?;
+
+            Ok(())
+        },
         on_close: move |report| closed.send(report).unwrap(),
         grace: Duration::from_millis(300),
     });
@@ -470,7 +421,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
 
     if !matches!(
         failed.0,
-        aktor::AktorStartError::Application(AktorBranch::Second(CounterErr::SetupErr { count: 0 }))
+        AktorStartError::Application(CounterErr::SetupErr { count: 0 })
     ) {
         er_bail!("the second worker's startup error was lost");
     }
@@ -480,19 +431,17 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
     assert!(received.await.is_err());
 
     let (closed, received) = tokio::sync::oneshot::channel();
-    let starting = aktor_start(AktorSetup {
-        actors: setup(
-            program,
-            Config {
-                initial: 17,
-                fail_start: true,
-                fail_end: false,
-                setup_delay: 1,
-            },
-        ),
-        on_close: move |report| closed.send(report).unwrap(),
-        grace: Duration::from_millis(300),
-    });
+    let config = Config {
+        initial: 17,
+        fail_start: true,
+        setup_delay: 1,
+        ..NORMAL
+    };
+    let starting = page::begin(crate::open_worker(
+        setup(program, config),
+        Duration::from_millis(300),
+        move |report| closed.send(report).unwrap(),
+    ));
     page::wait_for_worker_event("failing init")
         .await
         .er("wait for failing init")?;
@@ -503,19 +452,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
 
     let legacy = program.replace("setup_worker.js", "setup_legacy_worker.js");
 
-    let attempt = aktor_start(AktorSetup {
-        actors: setup(
-            &legacy,
-            Config {
-                initial: 2,
-                fail_start: false,
-                fail_end: false,
-                setup_delay: 0,
-            },
-        ),
-        on_close: |_| {},
-        grace: Duration::from_millis(300),
-    });
+    let attempt = crate::open_worker(setup(&legacy, NORMAL), Duration::from_millis(300), |_| {});
     match attempt.await {
         Err((_, report)) if report.contains("WorkerCause::Protocol") => {}
         Err(error) => er_bail!("legacy worker refused for another reason", error),
@@ -535,44 +472,26 @@ pub struct RemoteCancelErr {
     pub msg: &'static str,
 }
 async fn remote_cancel(program: &str) -> ErResult<bool, RemoteCancelErr> {
+    let slow = Config {
+        setup_delay: 10_000,
+        ..NORMAL
+    };
+    let grace = Duration::from_millis(300);
+
     let (done, report) = tokio::sync::oneshot::channel();
-    let started = aktor::aktor_start(aktor::AktorSetup {
-        actors: setup(
-            program,
-            Config {
-                initial: 0,
-                fail_start: false,
-                fail_end: false,
-                setup_delay: 10_000,
-            },
-        ),
-        grace: Duration::from_millis(300),
-        on_close: move |r| done.send(r).unwrap(),
-    });
+    let worker = setup(program, slow.clone());
+    let started = page::begin(crate::open_worker(worker, grace, move |r| {
+        done.send(r).unwrap()
+    }));
 
-    let mut ready = Box::pin(started);
-
-    if ready.as_mut().now_or_never().is_some() {
-        er_bail!("remote setup finished before its delay");
-    }
-
-    drop(ready);
+    drop(started);
     assert!(!report.await.unwrap().failed());
 
     let (closed, finished) = tokio::sync::oneshot::channel();
-    let started = aktor_start(AktorSetup {
-        actors: setup(
-            program,
-            Config {
-                initial: 0,
-                fail_start: false,
-                fail_end: false,
-                setup_delay: 10_000,
-            },
-        ),
-        on_close: move |report| closed.send(report).unwrap(),
-        grace: Duration::from_millis(300),
-    });
+    let worker = setup(program, slow);
+    let started = page::begin(crate::open_worker(worker, grace, move |report| {
+        closed.send(report).unwrap()
+    }));
 
     page::wait_for_worker_event("configured")
         .await

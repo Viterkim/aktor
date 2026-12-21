@@ -1,35 +1,16 @@
 use super::*;
 use crate::AktorFailureInput;
-use crate::{group::shutdown::catch_panics, message::consumed, queue, serve::Mail};
+use crate::{group::shutdown::catch_panics, message::consumed, serve::Mail};
 use core::ops::{Deref, DerefMut};
 use er::*;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 impl<S, Role> AktorTask<S, Role> {
-    pub(crate) fn closed_handle(#[cfg(aktor_dedicated)] name: &str, kill: AktorKillSwitch) -> Self
-    where
-        S: 'static,
-    {
-        let (inner, mailbox) = queue::closed_channel();
-
+    pub(crate) fn home(&self) -> (crate::ActorId, Option<String>) {
         #[cfg(aktor_dedicated)]
-        inner.admission.manage(kill.clone(), name);
-        inner.admission.shutdown();
-        drop(mailbox);
-
-        Self {
-            inner,
-            kill,
-            role: PhantomData,
-        }
-    }
-
-    fn new_handle(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            kill: self.kill.clone(),
-            role: PhantomData,
-        }
+        return self.inner.admission.home();
+        #[cfg(not(aktor_dedicated))]
+        (self.kill.actor_id(), None)
     }
 
     pub(crate) fn bind_role<NewRole>(self) -> AktorTask<S, NewRole> {
@@ -45,10 +26,10 @@ impl<S, Role> AktorTask<S, Role> {
         &self,
         work: impl Future<Output = O> + Send + 'static,
         policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, O::Error>
+    ) -> crate::AktorOwnerTask<O::Value, O::Err>
     where
         O: crate::AktorJobOutput<Form> + 'static,
-        O::Error: Send + 'static,
+        O::Err: Send + 'static,
         O::Value: Send + 'static,
     {
         self.inner
@@ -57,7 +38,11 @@ impl<S, Role> AktorTask<S, Role> {
 }
 impl<S, Role> Clone for AktorTask<S, Role> {
     fn clone(&self) -> Self {
-        self.new_handle()
+        Self {
+            inner: self.inner.clone(),
+            kill: self.kill.clone(),
+            role: PhantomData,
+        }
     }
 }
 
@@ -93,22 +78,24 @@ impl<S> Drop for ReturnSlot<S> {
 
         catch_panics(
             || drop(slot),
-            |payload| {
-                let owner = &self.job_owner;
-                let admission = owner.admission.upgrade();
-                let failure = er_new!(
-                    owner.source(crate::AktorPhase::Drop),
-                    crate::panic::panic_tree(payload)
-                );
-                owner.kill.record_loss(
-                    AktorFailureInput::from_tree(failure),
-                    false,
-                    admission.as_ref().map(|mailbox| &mailbox.lost),
-                    |_| {},
-                );
-            },
+            |payload| drop_failed(&self.job_owner, payload),
         );
     }
+}
+
+#[cold]
+fn drop_failed(owner: &JobOwner, payload: &Box<dyn Any + Send>) {
+    let admission = owner.admission.upgrade();
+    let failure = er_new!(
+        owner.source(crate::AktorPhase::Drop),
+        crate::panic::panic_texts(payload)
+    );
+    owner.kill.record_loss(
+        AktorFailureInput::from_tree(failure),
+        false,
+        admission.as_ref().map(|mailbox| &mailbox.lost),
+        |_| {},
+    );
 }
 
 impl<S> Slot<S> {
@@ -199,7 +186,6 @@ impl<J: Job> Run for J {
 impl<S> Leased<S> {
     #[inline(never)]
     fn take(&mut self, cx: &Context<'_>, first: &mut bool) -> Poll<Option<AktorTaskState<S>>> {
-        // Once the job starts, it can hold the lease across any number of polls.
         if !*first {
             return Poll::Ready(None);
         }
@@ -278,10 +264,8 @@ fn finish<S: 'static, O>(
 }
 
 #[inline(never)]
-fn reply<O>(sender: Option<oneshot::Sender<O>>, output: O) {
-    if let Some(sender) = sender {
-        let _ = sender.send(output);
-    }
+fn reply<O>(sender: oneshot::Sender<O>, output: O) {
+    drop(sender.send(output));
 }
 
 impl<S, I, O, Fut> Job for Call<S, I, O, Fut>
@@ -311,7 +295,7 @@ where
 
         let (state, output) = core::task::ready!(this.state.poll(cx, owner, hooks, operation));
 
-        reply(this.reply.take(), output);
+        reply(this.reply.take().unwrap_or_else(|| consumed()), output);
 
         Poll::Ready(state)
     }
@@ -357,10 +341,7 @@ impl<S: Send + 'static> Job for IntervalJob<S> {
 }
 
 #[cfg(any(
-    all(
-        any(feature = "tokio", feature = "std_thread"),
-        not(target_family = "wasm")
-    ),
+    aktor_dedicated,
     all(
         feature = "wasm_browser_workers",
         target_family = "wasm",
@@ -386,7 +367,7 @@ impl TaskOwner {
         {
             self.kill.fail(AktorFailureInput::from_tree(er_new!(
                 self.source(crate::AktorPhase::Join),
-                crate::panic::panic_tree(&payload)
+                crate::panic::panic_texts(&payload)
             )));
             crate::group::shutdown::drop_panic(
                 payload,

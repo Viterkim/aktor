@@ -7,7 +7,7 @@ use crate::{
     message::{LocalFuture, Message, consumed},
     operation::hooks::CallHooks,
     owner_tasks::{JobOwner, LocalWork},
-    panic::panic_tree,
+    panic::panic_texts,
     serve::{self, Interval, Registered, Serve, Served, Started},
 };
 use core::{any::Any, future::Future, ops::AsyncFnOnce};
@@ -157,7 +157,10 @@ where
 }
 
 fn run(driver: &Driver, actor: Serve<Message, ThreadStart, ThreadEnd>) {
-    driver.block_on(serve::serve::<Message, LocalWork, _, _, _>(actor));
+    let kill = actor.job_owner.kill.clone();
+    let serving = serve::serve::<Message, LocalWork, _, _, _>(actor);
+
+    driver.block_on(kill.polled(serving));
 }
 
 fn prepare(
@@ -218,7 +221,7 @@ fn observe(
             Err(payload) => {
                 observer.kill.fail(AktorFailureInput::from_tree(er_new!(
                     observer.source(AktorPhase::Join),
-                    panic_tree(&payload)
+                    panic_texts(&payload)
                 )));
                 drop_panic(payload, &observer.kill, observer.source(AktorPhase::Drop));
             }

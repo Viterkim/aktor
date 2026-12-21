@@ -1,83 +1,79 @@
 use super::*;
 
-/// When two earlier actors have the same handle type, you can give them roles to tell them apart in `start`.
+/// When two actors have the same state type, you can give them roles so you can't mix up their calls.
 pub struct AktorRole<A, R> {
     pub actor: A,
     pub role: R,
 }
 
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't have a role",
+    label = "a role decides which functions you can call, and there's nothing to call here"
+)]
 pub trait Bind<R> {
     type Handle;
     fn bind(self) -> Self::Handle;
 }
 
-impl<A: Member, R> Member for AktorRole<A, R>
+impl<G: AktorSetupGroup, A: Launch<G>, R> Launch<G> for AktorRole<A, R>
 where
-    A::Handles: Bind<R>,
-    A::Dependency: Bind<R>,
+    A::Given: Bind<R, Handle: 'static>,
 {
     type Inputs = A::Inputs;
+    type Given = <A::Given as Bind<R>>::Handle;
+    type Err = A::Err;
+    type Shape = A::Shape;
+    type Ready = BoundReady<A::Ready, R>;
 
-    type Dependency = <A::Dependency as Bind<R>>::Handle;
-    type Membership = A::Membership;
-    type Group = A::Group;
-    type Error = A::Error;
-    type Handles = <A::Handles as Bind<R>>::Handle;
-    type Opened = A::Opened;
-    type Pending = A::Pending;
-}
+    const KIND: AktorExecution = A::KIND;
 
-impl<Path, A: Launch<Path>, R> Launch<Path> for AktorRole<A, R>
-where
-    A::Handles: Bind<R>,
-    A::Dependency: Bind<R>,
-{
-    fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-        self.actor.validate(GroupCreation)
+    fn actor_name(&self) -> &str {
+        self.actor.actor_name()
     }
 
-    fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-        self.actor.needs_tokio_group(GroupCreation)
+    fn validate(&self) -> Result<(), AktorSetupError> {
+        self.actor.validate()
     }
 
-    fn actor_name(&self, _: GroupCreation) -> &str {
-        self.actor.actor_name(GroupCreation)
-    }
-
-    fn dependency(
-        _: GroupCreation,
-        pending: &<Self as Member>::Pending,
-    ) -> <Self as Member>::Dependency {
-        A::dependency(GroupCreation, pending).bind()
-    }
-
-    fn opened(
-        _: GroupCreation,
-        pending: <Self as Member>::Pending,
-    ) -> crate::setup::group::OpenResult<Self> {
-        let (handle, value) = A::opened(GroupCreation, pending)?;
-        Ok((handle.bind(), value))
-    }
-
-    fn begin(&self, _: GroupCreation, group: &mut A::Group) -> ErResult<(), AktorStartReason> {
-        A::begin(&self.actor, GroupCreation, group)
-    }
-
-    fn closed(_: GroupCreation, name: &str, group: &A::Group) -> <Self as Member>::Pending {
-        A::closed(GroupCreation, name, group)
-    }
-
-    fn launch(self, context: AktorStartContext<A::Group>, inputs: A::Inputs) -> AktorLaunch<Self> {
-        let (handle, ready, owners) = A::launch(self.actor, context, inputs)?;
+    fn launch(self, context: AktorStartContext<G>, inputs: A::Inputs) -> AktorLaunch<G, Self> {
+        let ready = self.actor.launch(context, inputs)?;
         drop(self.role);
-        Ok((handle, ready, owners))
+
+        Ok(BoundReady(ready, core::marker::PhantomData))
     }
 }
 
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
+pub struct BoundReady<F, R>(F, core::marker::PhantomData<fn() -> R>);
+impl<F, H, E, R> Future for BoundReady<F, R>
+where
+    F: Future<Output = Result<H, E>> + Unpin,
+    H: Bind<R>,
+{
+    type Output = Result<H::Handle, E>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|started| started.map(Bind::bind))
+    }
+}
+
+#[cfg(any(
+    aktor_dedicated,
+    all(feature = "wasm_browser_workers", target_family = "wasm")
 ))]
+impl<H: Bind<R>, Ready, R> Bind<R> for (H, Ready) {
+    type Handle = (H::Handle, Ready);
+
+    fn bind(self) -> Self::Handle {
+        (self.0.bind(), self.1)
+    }
+}
+
+#[cfg(aktor_dedicated)]
 impl<S: 'static, R> Bind<R> for crate::Aktor<S> {
     type Handle = crate::Aktor<S, R>;
 
@@ -96,22 +92,15 @@ impl<S: 'static, R> Bind<R> for crate::AktorTask<S> {
 }
 
 #[cfg(feature = "local")]
-impl<S, Clock, R> Bind<R> for crate::local::AktorLocal<S, (), Clock> {
-    type Handle = crate::local::AktorLocal<S, R, Clock>;
+impl<S, R> Bind<R> for crate::local::AktorLocal<S> {
+    type Handle = crate::local::AktorLocal<S, R>;
 
     fn bind(self) -> Self::Handle {
         self.bind_role()
     }
 }
 
-#[cfg(any(
-    feature = "embassy_cross_core",
-    all(
-        feature = "wasm_threads",
-        target_family = "wasm",
-        target_feature = "atomics"
-    )
-))]
+#[cfg(aktor_cross_core)]
 impl<S, R> Bind<R> for crate::cross_core::AktorCrossCore<S> {
     type Handle = crate::cross_core::AktorCrossCore<S, R>;
 

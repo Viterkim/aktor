@@ -47,19 +47,19 @@ impl ReadyFailure {
         }
     }
 
-    pub fn startup<E: AktorData + 'static>(self) -> crate::setup::StartFailure<E> {
+    pub fn startup<E: Pak + 'static>(self) -> crate::setup::StartFailure<E> {
         let mut start = crate::setup::LaunchError::new(self.reason);
         start.failure_id = self.error.failure_id;
 
         if self.evidence != crate::InitState::NeverEntered
             && let Some(bytes) = self.error.error.data
         {
-            match crate::data::decode_value(&bytes) {
+            match pakke::decode_value(&bytes) {
                 Ok(data) => start.init = Some(data),
                 Err(codec) => {
                     let error = WorkerError::<()>::new(WorkerCause::Codec)
                         .er_save("received worker failure", self.error.report)
-                        .er_add(crate::report::codec_error(codec));
+                        .er_add(crate::worker::wire::codec_tree(codec));
                     return er_new!(start, error);
                 }
             }

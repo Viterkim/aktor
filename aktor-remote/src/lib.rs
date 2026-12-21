@@ -7,7 +7,6 @@ mod connection;
 mod error;
 mod latest;
 mod packet;
-mod receipt;
 mod request;
 mod server;
 #[cfg(feature = "udp")]
@@ -22,7 +21,8 @@ pub use connection::{Address, ListenAddress, UnixListenerOptions};
 use error::WireFailure;
 pub use error::{Cause, Rejection};
 pub use latest::{LatestResults, LatestSender};
-pub use request::{AktorRetryOptions, Reply, Request};
+use parking_lot as lock;
+pub use request::{AktorRetryOptions, Request};
 pub use server::{ListenError, ServerOptions, listen};
 
 pub use aktor::message::{

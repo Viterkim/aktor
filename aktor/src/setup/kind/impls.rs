@@ -88,39 +88,20 @@ pub(crate) fn spawner<Form, O: crate::AktorJobOutput<Form, Value = ()>>(
 mod local {
     use super::*;
 
-    #[allow(non_snake_case)]
-    pub fn Custom<Clock: AktorGroupClock, Runner>(
-        _clock: Clock,
-        runner: Runner,
-    ) -> Custom<Clock, Runner> {
-        Custom {
-            runner,
-            clock: PhantomData,
-        }
-    }
-
-    #[allow(non_snake_case)]
-    pub fn Local<Clock: AktorGroupClock>() -> Local<Clock> {
-        Local { clock: PhantomData }
-    }
-
-    impl<Clock: AktorGroupClock, Runner> AktorMode for Custom<Clock, Runner> {
+    impl<Runner> AktorMode for Custom<Runner> {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::Custom;
     }
 
-    impl<Clock: AktorGroupClock> AktorMode for Local<Clock> {
+    impl AktorMode for Local {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
         type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::Local;
     }
 }
-
-#[cfg(feature = "local")]
-pub use local::*;
 
 #[cfg(feature = "embassy")]
 mod embassy {
@@ -169,12 +150,7 @@ impl<C: crate::AktorWorkerContract> AktorMode for BrowserWebWorker<C> {
     const EXECUTION: AktorExecution = AktorExecution::BrowserWebWorker;
 }
 
-#[cfg(all(
-    feature = "wasm_threads",
-    target_family = "wasm",
-    target_os = "unknown",
-    target_feature = "atomics"
-))]
+#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
 impl AktorMode for BrowserThread {
     type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
     type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;

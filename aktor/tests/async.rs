@@ -1,5 +1,3 @@
-#![cfg(feature = "macros")]
-
 use aktor::*;
 use er::*;
 use std::{cell::RefCell, rc::Rc, sync::Arc, thread, time::Duration};
@@ -11,17 +9,17 @@ struct State {
     timer: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 
-fn start<Path, Actors: AktorActors<Path, Group = AktorGroup>>(
-    actors: Actors,
-) -> AktorStarting<Actors> {
-    aktor_start(AktorSetup {
-        actors,
+async fn start<S>(actor: impl AktorDefinition<Aktor<S>>) -> AktorMain<Aktor<S>> {
+    aktor_main(AktorMainSetup {
+        start: async |app| app.start(actor, ()).await,
         on_close: |_| {},
-        grace: aktor::AktorGrace {
+        grace: AktorGrace {
             duration: Duration::from_secs(5),
             process: AktorProcess::KeepRunning,
         },
     })
+    .await
+    .unwrap()
 }
 
 #[aktor]
@@ -80,8 +78,8 @@ async fn ownership() -> ErTest {
             assert_eq!(thread::current().id(), state.owner);
             *observed.lock() = Some(state.values.borrow().clone());
         },
-    });
-    let (actors, _) = actors.await.er_test()?;
+    })
+    .await;
     let database = &actors;
 
     let (started, running) = oneshot::channel();
@@ -91,13 +89,13 @@ async fn ownership() -> ErTest {
 
     running.await.er_test()?;
 
-    let second = finish(database).send().await;
+    let second = finish(database).push();
     release.send(()).er_test()?;
 
     assert_eq!(first.await.er_test()?, 1);
     assert_eq!(second.await, 1);
 
-    assert!(!actors.close_now().await.failed());
+    actors.close_now().await.into_result().er_test()?;
 
     assert_eq!(*cleaned.lock(), Some(vec![1, 2]));
 
@@ -129,12 +127,11 @@ async fn panic_after_await() -> ErTest {
 
             Err::<(), _>(((), String::from("cleanup failed too")))
         },
-    });
-    let (actors, _) = actors.await.er_test()?;
+    })
+    .await;
     let database = &actors;
 
-    // A grouped actor's lost reply parks, so only send it.
-    drop(fail(database).send().await);
+    drop(fail(database).push());
 
     let report = actors.wait_until_closed().await.to_string();
     assert!(report.contains("after await"));
@@ -152,8 +149,8 @@ async fn completion() -> ErTest {
         kind: AktorKind::TokioThread(AktorStuck::Kill),
         start: AktorStart::Ready(async || 0usize),
         end: async |_| Err::<(), _>(((), String::from("database connection stayed open"))),
-    });
-    let (actors, _) = actors.await.er_test()?;
+    })
+    .await;
 
     let report = actors.close_now().await.to_string();
     let repeated = actors.wait_until_closed().await.to_string();

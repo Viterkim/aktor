@@ -19,10 +19,10 @@ impl External {
         work: impl Future<Output = O> + Send + 'static,
         policy: AktorJob,
         from: JobFrom,
-    ) -> AktorOwnerTask<O::Value, O::Error>
+    ) -> AktorOwnerTask<O::Value, O::Err>
     where
         O: AktorJobOutput<Form> + 'static,
-        O::Error: Send + 'static,
+        O::Err: Send + 'static,
         O::Value: Send + 'static,
     {
         let receipt = AktorOwnerTask::new(policy);
@@ -61,7 +61,7 @@ impl External {
             match admission.admit_job(&receipt.shared, from, enqueue) {
                 JobAdmission::Queued => {}
                 JobAdmission::Closing(rejected) => {
-                    receipt.shared.finished.store(true, Ordering::Release);
+                    *lock(&receipt.shared.result) = JobResult::Refused;
                     drop(rejected);
                 }
             }
@@ -70,7 +70,7 @@ impl External {
                 wake.wake_by_ref();
             }
         } else {
-            receipt.shared.finished.store(true, Ordering::Release);
+            *lock(&receipt.shared.result) = JobResult::Refused;
             drop(work);
         }
 
@@ -84,7 +84,7 @@ impl Drop for External {
         for job in jobs {
             let owner = job.owner.clone();
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(job))) {
-                owner.unwinding(payload);
+                owner.unwinding(payload, None);
             }
         }
     }

@@ -1,23 +1,24 @@
 use aktor::{
-    AktorData, aktor, data,
+    Pak, aktor,
     dispatch::DataCodec,
+    pakke,
     worker::{self, Codec},
 };
 
 use er::*;
 
-#[derive(AktorData, Debug, PartialEq)]
+#[derive(Pak, Debug, PartialEq)]
 struct Record {
     key: String,
     bytes: Vec<u8>,
-    #[aktor(skip)]
+    #[pak(skip)]
     local: usize,
 }
 
 #[derive(Default)]
 struct State(usize);
 
-#[derive(AktorData, Er)]
+#[derive(Pak, Er)]
 struct EmptyKey;
 
 #[cfg_attr(all(feature = "remote", unix), aktor(remote))]
@@ -36,13 +37,13 @@ async fn data_codec() -> ErTest {
         local: 42,
     };
     let saved = store(&mut state, input).await.er_test()?;
-    let bytes = data::encode(&saved).er_test()?;
-    let decoded: Record = data::decode(&bytes).er_test()?;
+    let bytes = pakke::encode(&saved).er_test()?;
+    let decoded: Record = pakke::decode(&bytes).er_test()?;
     assert_eq!(decoded.local, 0);
 
     let error = er_assert_err!(<DataCodec as Codec<Record>>::decode(&[255]));
-    assert!(error.er_report().contains("DataReason::Truncated"));
-    assert!(worker::Operations::for_actor::<State, ()>().0[0].ends_with("[aktor-data]"));
+    assert!(error.er_report().contains("PakReason::Truncated"));
+    assert!(worker::Operations::for_actor::<State, ()>().0[0].ends_with("[pakke]"));
 
     Ok(())
 }
@@ -56,13 +57,13 @@ async fn registry_dispatch() -> ErTest {
         bytes: vec![37],
         local: 0,
     };
-    let mut bytes = data::encode(&(record,)).er_test()?;
+    let mut bytes = pakke::encode(&(record,)).er_test()?;
     let mut state = State::default();
     let output = registry
         .dispatch(&mut state, store::NAME.into(), bytes.clone())
         .await
         .er_test()?;
-    let saved: Result<Record, (EmptyKey, String)> = data::decode(&output).er_test()?;
+    let saved: Result<Record, (EmptyKey, String)> = pakke::decode(&output).er_test()?;
     assert_eq!(saved.er_test()?.key, "config");
     assert_eq!(state.0, 1);
 

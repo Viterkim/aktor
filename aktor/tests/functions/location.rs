@@ -10,7 +10,7 @@ async fn explode(_: &()) {
 async fn caller() -> ErTest {
     let (db, app) = thread_actor(());
     let expected = line!() + 1;
-    drop(explode(&db).send().await);
+    drop(explode(&db).push());
 
     let report = app.wait_until_closed().await.to_string();
 

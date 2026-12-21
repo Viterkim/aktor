@@ -1,6 +1,6 @@
 #[cfg(feature = "wasm_browser_worker_server")]
 use super::Outgoing;
-use super::{AktorData, Incoming, JsData, PayloadRange, WorkerCause, encode_value};
+use super::{Incoming, JsData, Pak, PayloadRange, WorkerCause, encode_value};
 use er::*;
 use js_sys::{ArrayBuffer, Uint8Array};
 use std::cell::RefCell;
@@ -158,15 +158,9 @@ pub(super) fn outgoing(
             },
             bytes,
         ),
-        Outgoing::Ready {
-            payload,
-            version,
-            build,
-        } => (
+        Outgoing::Ready { payload } => (
             Outgoing::Ready {
                 payload: PayloadRange::for_header(payload.len()),
-                version: *version,
-                build: build.clone(),
             },
             payload,
         ),
@@ -176,7 +170,7 @@ pub(super) fn outgoing(
     prepare(&header, bytes, header.payload(), buffers)
 }
 
-fn prepare<T: AktorData>(
+fn prepare<T: Pak>(
     frame: &T,
     payload: &[u8],
     range: Option<&PayloadRange>,

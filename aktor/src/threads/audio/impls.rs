@@ -2,19 +2,21 @@ use super::*;
 use std::collections::btree_map::Entry;
 
 impl AktorAudioWorkletOwner {
-    pub fn stop(&self) {
+    pub fn close_now(&self) -> AktorThreadClosed {
         self.control.stop();
+        self.wait_until_closed()
     }
 
-    pub async fn wait_until_closed(&self) {
-        if let Err(error) = JsFuture::from(self.control.done()).await {
-            wasm_bindgen::throw_val(error);
+    pub fn wait_until_closed(&self) -> AktorThreadClosed {
+        AktorThreadClosed {
+            promise: self.control.closed(),
+            wait: None,
         }
     }
 }
 impl Drop for AktorAudioWorkletOwner {
     fn drop(&mut self) {
-        self.stop();
+        self.control.stop();
     }
 }
 

@@ -1,9 +1,9 @@
 use super::*;
-use er::*;
 
 #[cfg(feature = "testing")]
 mod native {
     use super::*;
+    use er::*;
     use std::{
         pin::Pin,
         sync::{
@@ -25,7 +25,8 @@ mod native {
         let (actor, app) = thread_actor(Vec::new(), 1).await;
         let release = hold(&actor).await;
         drop(call(&actor, async |rows| rows.push("unpolled")));
-        let first = call(&actor, async |rows| rows.push("first")).send().await;
+        let mut first = call(&actor, async |rows| rows.push("first"));
+        assert!(poll(&mut first).is_pending());
 
         let drops = Arc::new(AtomicUsize::new(0));
         let input = Count(drops.clone());
@@ -41,7 +42,7 @@ mod native {
         first.await;
         assert_eq!(call(&actor, async |rows| rows.clone()).await, vec!["first"]);
 
-        assert!(!app.close_now().await.failed());
+        app.close_now().await.into_result().er_test()?;
 
         Ok(())
     }
@@ -50,7 +51,7 @@ mod native {
     async fn abandon() -> ErTest {
         let (actor, app) = thread_actor(0, 1).await;
         let release = hold(&actor).await;
-        let mut reply = call(&actor, async |state| *state += 1).send().await;
+        let mut reply = call(&actor, async |state| *state += 1).push();
 
         let wake = Arc::new(support::CountWake::default());
         let weak = Arc::downgrade(&wake);
@@ -67,7 +68,7 @@ mod native {
         release.send(()).er_test()?;
         assert_eq!(call(&actor, async |s| *s).await, 1);
 
-        assert!(!app.close_now().await.failed());
+        app.close_now().await.into_result().er_test()?;
 
         Ok(())
     }
@@ -79,7 +80,7 @@ mod native {
             let release = hold(&actor).await;
             let drops = Arc::new(AtomicUsize::new(0));
             let input = Count(drops.clone());
-            let reply = call(&actor, async move |_| input).send().await;
+            let reply = call(&actor, async move |_| input).push();
 
             if finish_first {
                 release.send(()).er_test()?;
@@ -98,7 +99,7 @@ mod native {
         for take in [false, true] {
             let drops = Arc::new(AtomicUsize::new(0));
             let input = Count(drops.clone());
-            let mut reply = call(&actor, async move |_| input).send().await;
+            let mut reply = call(&actor, async move |_| input).push();
             call(&actor, async |_| ()).await;
 
             let output = if take {
@@ -119,8 +120,7 @@ mod native {
             let _input = input;
             panic!("operation failed");
         })
-        .send()
-        .await;
+        .push();
         assert!(futures_util::FutureExt::now_or_never(reply).is_none());
         assert!(app.wait_until_closed().await.failed());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -132,7 +132,7 @@ mod native {
     async fn reply_wake() -> ErTest {
         let (actor, app) = thread_actor(85, 1).await;
         let release = hold(&actor).await;
-        let mut reply = call(&actor, async |s| *s).send().await;
+        let mut reply = call(&actor, async |s| *s).push();
         let count = Arc::new(support::CountWake::default());
         let waker = Waker::from(count.clone());
 
@@ -151,7 +151,7 @@ mod native {
         );
         assert_eq!(reply.try_take(), Some(85));
 
-        assert!(!app.close_now().await.failed());
+        app.close_now().await.into_result().er_test()?;
 
         Ok(())
     }
@@ -161,24 +161,36 @@ mod native {
 async fn local_app(
     executor: &tokio::task::LocalSet,
     state: std::rc::Rc<std::cell::Cell<u32>>,
-) -> AktorStarted<AktorLocal<std::rc::Rc<std::cell::Cell<u32>>, (), local::clock::Tokio>> {
-    aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "local".into(),
-            kind: AktorKind::TokioLocal { executor },
-            start: AktorStart::Ready(async move || state),
-            end: (),
-        }
-        .capacity(1),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
-    })
-    .await
-    .unwrap()
-    .0
+    grace: Duration,
+) -> AktorMain<AktorLocal<std::rc::Rc<std::cell::Cell<u32>>>> {
+    let actor = AktorNew {
+        name: "local".into(),
+        kind: AktorKind::TokioLocal { executor },
+        start: AktorStart::Ready(async move || state),
+        end: (),
+    }
+    .capacity(1);
+
+    aktor_main(main_setup(grace, async |app| app.start(actor, ()).await))
+        .await
+        .unwrap()
+}
+
+#[cfg(all(feature = "local", feature = "macros"))]
+#[tokio::test]
+async fn local_cut() {
+    use std::{cell::Cell, rc::Rc};
+
+    let executor = tokio::task::LocalSet::new();
+    let state = Rc::new(Cell::new(0));
+    let opening = local_app(&executor, state.clone(), Duration::from_millis(50));
+    let app = executor.run_until(opening).await;
+
+    drop(local_values::count(&*app).push());
+    app.close_now().await;
+    executor.await;
+
+    assert_eq!(state.get(), 0);
 }
 
 #[cfg(all(feature = "local", feature = "macros"))]
@@ -191,7 +203,7 @@ async fn local_waiting() {
     executor
         .run_until(async {
             let state = Rc::new(Cell::new(0));
-            let app = local_app(&executor, state.clone()).await;
+            let app = local_app(&executor, state.clone(), Duration::from_secs(1)).await;
             let drops = Rc::new(Cell::new(0));
             let input = |value| Input {
                 drops: drops.clone(),
@@ -199,7 +211,9 @@ async fn local_waiting() {
             };
 
             // Nothing yields to the actor until `first` is awaited, so the mailbox stays full.
-            let first = add(&*app, input(1)).send().await;
+            let mut first = add(&*app, input(1)).into_future();
+            assert!(poll(&mut first).is_pending());
+
             let mut abandoned = add(&*app, input(100)).into_future();
             assert!(poll(&mut abandoned).is_pending());
             drop(abandoned);
@@ -208,45 +222,14 @@ async fn local_waiting() {
             let mut waiting = add(&*app, input(10)).into_future();
             assert!(poll(&mut waiting).is_pending());
             assert_eq!(first.await.0.get(), 1);
-            let reply = waiting.send().await;
-            assert_eq!(reply.await.0.get(), 11);
+            assert_eq!(waiting.await.0.get(), 11);
             assert_eq!(drops.get(), 3);
 
             let mut admitted = add(&*app, input(1000)).into_future();
             assert!(poll(&mut admitted).is_pending());
-            let closing = app.close_now();
-            let reply = admitted.send().await;
-            closing.await;
-            assert_eq!(reply.await.0.get(), 1011);
+            app.close_now().await;
+            assert_eq!(admitted.await.0.get(), 1011);
             assert_eq!(drops.get(), 4);
-        })
-        .await;
-}
-
-#[cfg(all(feature = "local", feature = "macros"))]
-#[tokio::test]
-async fn local_consumed() {
-    use local_values::count;
-    use std::{cell::Cell, rc::Rc};
-
-    let executor = tokio::task::LocalSet::new();
-    executor
-        .run_until(async {
-            for extract in 0..2 {
-                let state = Rc::new(Cell::new(0));
-                let app = local_app(&executor, state.clone()).await;
-                let mut request = count(&*app).into_future();
-                assert!(poll(&mut request).is_pending());
-                (&mut request).await;
-
-                let panic = match extract {
-                    0 => panics(async { drop(request.send().await) }).await,
-                    _ => panics(request.cast()).await,
-                };
-                assert!(panic);
-                assert_eq!(state.get(), 1);
-                app.close_now().await;
-            }
         })
         .await;
 }
@@ -278,50 +261,4 @@ mod local_values {
     pub async fn count(state: &mut Rc<Cell<u32>>) {
         state.set(state.get() + 1);
     }
-}
-
-#[cfg(all(feature = "embassy_cross_core", feature = "macros"))]
-#[tokio::test]
-async fn cross_core_consumed() -> ErTest {
-    use local_values::count;
-    use std::{cell::Cell, rc::Rc};
-
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            for extract in 0..2 {
-                let state = Rc::new(Cell::new(0));
-                let owned = state.clone();
-                let (app, _) = aktor_start(AktorSetup {
-                    actors: AktorNew {
-                        name: "counter".into(),
-                        kind: AktorKind::EmbassyCrossCore,
-                        start: AktorStart::Ready(async move || owned),
-                        end: (),
-                    },
-                    grace: AktorLocalGrace {
-                        duration: Duration::from_secs(1),
-                        spawn: |future| {
-                            tokio::task::spawn_local(future);
-                        },
-                    },
-                    on_close: |_| {},
-                })
-                .await
-                .er_test()?;
-
-                let mut request = count(&app).into_future();
-                (&mut request).await.er_test()?;
-
-                let panic = match extract {
-                    0 => panics(request.send()).await,
-                    _ => panics(request.cast()).await,
-                };
-                assert!(panic);
-                assert_eq!(state.get(), 1);
-                app.close_now().await;
-            }
-
-            ErTest::Ok(())
-        })
-        .await
 }

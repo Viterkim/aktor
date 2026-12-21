@@ -1,8 +1,7 @@
 use super::*;
+use crate::connection::configure;
 use aktor::dispatch::{OwnedState, ReadState, RemoteCodec, WriteState};
 use er::*;
-use std::pin::pin;
-use tokio::{io::AsyncBufReadExt, sync::Notify};
 
 impl<S: 'static, Role> ReadState<S, Role> for &Client<S, Role> {
     type Lease = OwnedState<S>;
@@ -105,7 +104,7 @@ impl Inner {
 pub struct OpenErr {
     pub cause: Cause,
     pub msg: &'static str,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     pub rejection: Option<Rejection>,
 }
 impl Inner {
@@ -179,7 +178,7 @@ impl Inner {
             Address::Tcp(address) => {
                 let stream = tokio::net::TcpStream::connect(address).await.er(e)?;
 
-                stream.set_nodelay(true).er(e)?;
+                configure(&stream).er(e)?;
                 Ok(Stream::Tcp(stream))
             }
             #[cfg(feature = "udp")]
@@ -203,12 +202,12 @@ impl Inner {
 
 #[derive(Er)]
 pub struct SendErr {
-    pub operation: &'static str,
+    pub attempt: usize,
     pub outcome: AktorDeliveryOutcome,
     pub cause: Cause,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     pub rejection: Option<Rejection>,
-    #[er(default)]
+    #[er(default, fmt_skip)]
     pub failure_id: Option<aktor::FailureId>,
 }
 impl Inner {
@@ -217,26 +216,16 @@ impl Inner {
         operation: &'static str,
         input: Vec<u8>,
         mut options: watch::Receiver<AktorRetryOptions>,
-        mut call: Option<Call>,
-        receipt: &crate::receipt::Pending,
     ) -> ErResult<Payload<'static>, SendErr> {
         let mut outcome = AktorDeliveryOutcome::NotAdmitted;
         let mut earlier = Vec::new();
         let mut attempt = 0;
         let mut updating = true;
-        let mut detached = false;
 
         loop {
             let started = Instant::now();
             let tried = {
-                let answer = self.attempt(
-                    operation,
-                    &input,
-                    &mut outcome,
-                    &mut call,
-                    &mut detached,
-                    receipt,
-                );
+                let answer = self.attempt(operation, &input, &mut outcome);
 
                 tokio::pin!(answer);
 
@@ -256,6 +245,7 @@ impl Inner {
                 }
             };
 
+            attempt += 1;
             let error = match tried {
                 Tried::Answered(Ok(output)) => return Ok(output),
                 Tried::Answered(Err(error)) => {
@@ -271,15 +261,15 @@ impl Inner {
                     };
 
                     er_new!(
-                        SendErr::new(operation, outcome, cause, rejection, failure_id),
+                        SendErr::new(attempt, outcome, cause, rejection, failure_id),
                         error
                     )
                 }
                 Tried::Options(error) => {
-                    er_new!((operation, outcome, Cause::Protocol), error)
+                    er_new!((attempt, outcome, Cause::Protocol), error)
                 }
                 Tried::Elapsed => {
-                    er_new!((operation, outcome, Cause::Timeout))
+                    er_new!((attempt, outcome, Cause::Timeout))
                 }
             };
 
@@ -288,11 +278,8 @@ impl Inner {
                 Cause::Protocol | Cause::Codec => false,
             };
 
-            attempt += 1;
-
             if attempt >= options.borrow().attempts.get()
                 || !recoverable
-                || detached
                 || error.top.failure_id.is_some()
             {
                 return Err(error.er_add(earlier));
@@ -316,6 +303,7 @@ pub enum AttemptErr {
     IdleData,
     Encode,
     Open {
+        #[er(fmt_skip)]
         rejection: Option<Rejection>,
         cause: Cause,
     },
@@ -327,10 +315,11 @@ pub enum AttemptErr {
     ReadReply {
         cause: Cause,
     },
-    AnswerBeforeAdmission,
     Server {
+        #[er(fmt_skip)]
         rejection: Rejection,
         cause: Cause,
+        #[er(fmt_skip)]
         failure_id: Option<aktor::FailureId>,
     },
     UnexpectedReply,
@@ -339,7 +328,7 @@ impl AttemptErr {
     fn cause(&self) -> Cause {
         match *self {
             Self::IdsExhausted => Cause::Closed,
-            Self::IdleData | Self::AnswerBeforeAdmission | Self::UnexpectedReply => Cause::Protocol,
+            Self::IdleData | Self::UnexpectedReply => Cause::Protocol,
             Self::TooLarge { .. } | Self::Encode => Cause::Codec,
             Self::Send => Cause::Connection,
             Self::Open { cause, .. } | Self::ReadReply { cause } | Self::Server { cause, .. } => {
@@ -354,9 +343,6 @@ impl Inner {
         operation: &str,
         input: &[u8],
         outcome: &mut AktorDeliveryOutcome,
-        call: &mut Option<Call>,
-        detached: &mut bool,
-        receipt: &crate::receipt::Pending,
     ) -> ErResult<Payload<'static>, AttemptErr> {
         let id = {
             let mut connection = self.connection.lock();
@@ -373,17 +359,10 @@ impl Inner {
         let limit = cached
             .as_ref()
             .map_or(local_limit, |active| active.max_frame.min(local_limit));
-        let message = match call {
-            None => Message::Cast {
-                id,
-                operation: operation.into(),
-                input: input.into(),
-            },
-            Some(_) => Message::Call {
-                id,
-                operation: operation.into(),
-                input: input.into(),
-            },
+        let message = Message::Call {
+            id,
+            operation: operation.into(),
+            input: input.into(),
         };
 
         let bytes = match wire::Frame::encode(message, limit) {
@@ -429,153 +408,42 @@ impl Inner {
 
         *outcome = AktorDeliveryOutcome::OutcomeUnknown;
 
-        let mut accepted = false;
+        let reply = self
+            .frames
+            .read(&mut active.stream, self.options.max_frame)
+            .await
+            .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?;
 
-        loop {
-            let detach = call
-                .as_ref()
-                .filter(|_| accepted)
-                .map(|call| call.detach.clone());
-            let reply = self
-                .next_reply(&mut active.stream, id, detach.as_deref(), detached)
-                .await
-                .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?;
-
-            let Some(reply) = reply else {
-                *call = None;
-                wire::write(&mut active.stream, Message::Detach { id }, limit)
-                    .await
-                    .er(AttemptErr::send)?;
-
-                loop {
-                    match self
-                        .frames
-                        .read(&mut active.stream, self.options.max_frame)
-                        .await
-                        .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?
-                    {
-                        Message::Detach { id: answer } if answer == id => {
-                            return Ok(Default::default());
-                        }
-                        Message::Answer { id: answer, .. } if answer == id => {}
-                        _ => {
-                            er_bail!(AttemptErr::read_reply(Cause::Protocol));
-                        }
-                    }
-                }
-            };
-
-            match reply {
-                Message::Admitted { id: answer } if answer == id && !accepted => {
-                    accepted = true;
-
-                    if let Some(admitted) = call.as_mut().and_then(|call| call.admitted.take()) {
-                        let _ = admitted.send(());
-                    }
-
-                    if call.is_none() {
-                        exchange.keep();
-                        return Ok(Default::default());
-                    }
-                }
-                Message::Answer { id: answer, output } if answer == id => {
-                    if let Err(failure) = &output
-                        && failure.outcome != AktorDeliveryOutcome::OutcomeUnknown
-                        && earlier != AktorDeliveryOutcome::OutcomeUnknown
-                    {
-                        *outcome = failure.outcome;
-                    }
-
-                    if !accepted && output.is_ok() {
-                        er_bail!(AttemptErr::AnswerBeforeAdmission);
-                    }
-
-                    let failure = match output {
-                        Ok(output) => {
-                            exchange.keep();
-                            return Ok(output);
-                        }
-                        Err(failure) => failure,
-                    };
-
-                    if let Some(id) = failure.receipt() {
-                        if let Some(active) = exchange.active.take() {
-                            *receipt.lock() = Some(crate::receipt::confirm(
-                                active.stream,
-                                id,
-                                active.max_frame,
-                                self.options.timeout,
-                            ));
-                        }
-                    } else {
-                        match failure.cause {
-                            Cause::Closed | Cause::Protocol => {}
-                            Cause::Connection | Cause::Timeout | Cause::Codec => exchange.keep(),
-                        }
-                    }
-
-                    let cause = failure.cause;
-
-                    er_bail!(
-                        AttemptErr::Server {
-                            rejection: failure.reason,
-                            cause,
-                            failure_id: failure.failure_id
-                        },
-                        failure.received()
-                    );
-                }
-                _ => {
-                    er_bail!(AttemptErr::UnexpectedReply);
-                }
-            }
-        }
-    }
-}
-
-impl Inner {
-    async fn next_reply(
-        &self,
-        stream: &mut BufferedStream,
-        id: u64,
-        detach: Option<&Notify>,
-        detached: &mut bool,
-    ) -> ErResult<Option<Message<'static>>, wire::ReadFrameErr> {
-        let Some(detach) = detach else {
-            return self
-                .frames
-                .read(stream, self.options.max_frame)
-                .await
-                .map(Some);
+        let output = match reply {
+            Message::Answer { id: answer, output } if answer == id => output,
+            _ => er_bail!(AttemptErr::UnexpectedReply),
         };
-        let mut detach = pin!(detach.notified());
 
-        tokio::select! {
-            biased;
-            _ = &mut detach => {
-                *detached = true;
-                return Ok(None);
+        let failure = match output {
+            Ok(output) => {
+                exchange.keep();
+                return Ok(output);
             }
-            arrived = stream.fill_buf() => {
-                arrived.er((Cause::Connection, "wait for reply"))?;
-            }
+            Err(failure) => failure,
+        };
+
+        if earlier != AktorDeliveryOutcome::OutcomeUnknown {
+            *outcome = failure.outcome;
         }
 
-        // If we stop halfway through a reply, the rest looks like the start of the next one.
-        let mut reading = pin!(self.frames.read(stream, self.options.max_frame));
-        let reply = tokio::select! {
-            biased;
-            _ = &mut detach => {
-                *detached = true;
-                reading.await
-            }
-            reply = &mut reading => reply,
-        }?;
-
-        match reply {
-            Message::Answer { id: answer, .. } if *detached && answer == id => Ok(None),
-            reply => Ok(Some(reply)),
+        match failure.cause {
+            Cause::Closed | Cause::Protocol => {}
+            Cause::Connection | Cause::Timeout | Cause::Codec => exchange.keep(),
         }
+
+        er_bail!(
+            AttemptErr::Server {
+                rejection: failure.reason,
+                cause: failure.cause,
+                failure_id: failure.failure_id
+            },
+            failure.received()
+        );
     }
 }
 

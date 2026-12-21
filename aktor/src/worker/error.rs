@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, PartialEq, Eq, Er, aktor_macros::AktorData)]
+#[derive(Clone, PartialEq, Eq, Er, pakke::Pak)]
 #[non_exhaustive]
 pub struct WorkerError<T = ()> {
     pub cause: WorkerCause,
@@ -8,7 +8,7 @@ pub struct WorkerError<T = ()> {
     pub data: Option<T>,
 }
 
-#[derive(Clone, PartialEq, Eq, Er, aktor_macros::AktorData)]
+#[derive(Clone, PartialEq, Eq, Er, pakke::Pak)]
 pub enum WorkerCause {
     Closed,
     Full,
@@ -20,7 +20,7 @@ pub enum WorkerCause {
     UnknownOperation(String),
     Transport,
     Version { expected: u32, actual: u32 },
-    Build { expected: String, actual: String },
+    Build { different: String },
     InvalidSetup(crate::AktorSetupError),
 }
 

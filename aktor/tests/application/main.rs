@@ -1,4 +1,4 @@
-#![cfg(all(feature = "tokio", not(target_family = "wasm")))]
+#![cfg(not(target_family = "wasm"))]
 
 use er::*;
 #[cfg(feature = "macros")]
@@ -10,21 +10,26 @@ use std::{fmt, time::Duration};
 #[path = "../support/mod.rs"]
 pub mod support;
 
+async fn start<S>(actor: impl AktorDefinition<Aktor<S>>) -> AktorMain<Aktor<S>> {
+    aktor_main(AktorMainSetup {
+        start: async |app| app.start(actor, ()).await,
+        on_close: |_| {},
+        grace: AktorGrace {
+            duration: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
+        },
+    })
+    .await
+    .unwrap()
+}
+
 #[test]
 fn closed_runtime() -> ErTest {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .er_test()?;
-    let started = aktor_start(AktorSetup {
-        actors: support::thread_actor((), 1),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(3),
-            process: AktorProcess::KeepRunning,
-        },
-    });
-    let (started, _) = runtime.block_on(started).er_test()?;
+    let started = runtime.block_on(start(support::thread_actor((), 1)));
     drop(runtime);
 
     let (sent, received) = std::sync::mpsc::channel();
@@ -34,13 +39,15 @@ fn closed_runtime() -> ErTest {
     );
     received.recv_timeout(Duration::from_secs(2)).er_test()?;
 
-    assert!(!executor::block_on(started.close_now()).failed());
+    executor::block_on(started.close_now())
+        .into_result()
+        .er_test()?;
 
     Ok(())
 }
 
 struct ApplicationError {
-    app: AktorStarted<Aktor<()>>,
+    app: AktorMain<Aktor<()>>,
     panic: bool,
 }
 impl fmt::Display for ApplicationError {
@@ -80,26 +87,19 @@ fn application_error() -> ErTest {
     runtime.block_on(async {
         let (send, receive) = tokio::sync::oneshot::channel();
         let panic = case == "panicking display";
-        let started = aktor_start(AktorSetup {
-            actors: AktorNew {
-                name: "application".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async || ()),
-                end: async move |()| {
-                    let error = ApplicationError {
-                        app: receive.await.unwrap(),
-                        panic,
-                    };
-                    Err::<(), _>(((), error.to_string()))
-                },
+        let started = start(AktorNew {
+            name: "application".into(),
+            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            start: AktorStart::Ready(async || ()),
+            end: async move |()| {
+                let error = ApplicationError {
+                    app: receive.await.unwrap(),
+                    panic,
+                };
+                Err::<(), _>(((), error.to_string()))
             },
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_secs(5),
-                process: AktorProcess::KeepRunning,
-            },
-        });
-        let (started, _) = started.await.er_test()?;
+        })
+        .await;
         let closing = started.close_now();
         assert!(send.send(started).is_ok());
         let report = closing.await;

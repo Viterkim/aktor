@@ -8,7 +8,6 @@ mod inner;
 mod owner;
 
 pub use channel::channel;
-pub(crate) use channel::closed_channel;
 
 use super::*;
 
@@ -33,8 +32,41 @@ impl Completion {
     }
 }
 
+impl EndWait {
+    #[cfg(feature = "std")]
+    pub async fn track<F: Future>(&mut self, end: F) -> F::Output {
+        let mut turn = crate::turn::Turn::default();
+        let mut end = core::pin::pin!(end);
+
+        core::future::poll_fn(|cx| {
+            let progress = turn.poll_end(cx, end.as_mut());
+            self.operation = turn.waiting();
+            progress
+        })
+        .await
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub fn track<F: Future>(&mut self, end: F) -> F {
+        end
+    }
+
+    #[cfg(feature = "std")]
+    pub fn timeout(&self) -> Option<String> {
+        self.operation.map(crate::turn::end_timeout)
+    }
+}
+
 #[cfg(not(feature = "std"))]
 impl Dead {
+    pub fn new(_: AktorOperation) -> Self {
+        Self
+    }
+
+    pub fn fresh(&self) -> Self {
+        Self
+    }
+
     fn pending<T>(&mut self, _: &mut core::task::Context<'_>) -> Poll<T> {
         Poll::Pending
     }

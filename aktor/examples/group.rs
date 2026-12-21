@@ -41,33 +41,41 @@ async fn log_until_stop(log: &Aktor<File>) -> ErResult<(), LogUntilStopErr> {
     tokio::signal::ctrl_c().await.er(())
 }
 
-#[tokio::main]
-async fn main() -> ErMain {
+#[derive(Er)]
+pub struct BootErr;
+async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<File>, BootErr> {
     let path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "aktor.log".into());
 
-    let started = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "log".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Try(async move || open_log(&path)),
-            end: sync_log,
-        },
+    let log = AktorNew {
+        name: "log".into(),
+        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        start: AktorStart::Try(async move || open_log(&path)),
+        end: sync_log,
+    };
+    app.start(log, ()).await.er(())
+}
+
+#[tokio::main]
+async fn main() -> ErMain {
+    let app = aktor_main(AktorMainSetup {
+        start: boot,
         on_close: async |_| println!("application cleanup finished"),
-        grace: aktor::AktorGrace {
+        grace: AktorGrace {
             duration: Duration::from_secs(5),
             process: AktorProcess::KeepRunning,
         },
-    });
-    let (started, _) = started.await.er(())?;
+    })
+    .await
+    .er(())?;
 
     tokio::select! {
-        logged = log_until_stop(&started) => {
-            let closed = started.close_now().await;
+        logged = log_until_stop(&app) => {
+            let closed = app.close_now().await;
             er_all!((), [logged, closed.into_result()])?;
         }
-        report = started.wait_until_closed() => report.into_result().er(())?,
+        report = app.wait_until_closed() => report.into_result().er(())?,
     }
 
     Ok(())

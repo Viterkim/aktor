@@ -42,6 +42,8 @@ struct Control<Clock: AktorGroupClock> {
     owners_count: Cell<u32>,
     frozen: core::cell::OnceCell<AktorShutdownReport>,
     published: Cell<bool>,
+    #[cfg(all(feature = "std", not(aktor_host_producer)))]
+    late_calls: crate::report::LateCalls,
     changed: Event,
     report: RefCell<crate::Recorder>,
 }

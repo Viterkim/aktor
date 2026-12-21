@@ -3,6 +3,7 @@ use web_sys::{AudioContext, AudioWorkletNode};
 
 #[wasm_bindgen(module = "/src/threads/audio/runtime.js")]
 extern "C" {
+    #[derive(Clone)]
     pub type AudioControl;
 
     #[wasm_bindgen(js_name = registerAudio)]
@@ -37,4 +38,10 @@ extern "C" {
 
     #[wasm_bindgen(method, getter)]
     pub fn done(this: &AudioControl) -> js_sys::Promise;
+
+    #[wasm_bindgen(method, getter)]
+    pub fn closed(this: &AudioControl) -> js_sys::Promise;
+
+    #[wasm_bindgen(method)]
+    pub fn observed(this: &AudioControl);
 }

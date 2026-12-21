@@ -1,7 +1,6 @@
 use super::*;
 #[cfg(feature = "std")]
-use crate::panic::{dispose_with, panic_tree};
-use crate::report::PanicErr;
+use crate::panic::{dispose_with, panic_texts};
 
 impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
     fn drop(&mut self) {
@@ -187,13 +186,13 @@ impl OwnerStatus {
     }
 }
 
-pub fn contain(action: impl FnOnce(), mut record: impl FnMut(ErTree<PanicErr>)) {
+pub fn contain(action: impl FnOnce(), mut record: impl FnMut(Vec<String>)) {
     capture(action, |_, error| record(error));
 }
 
 pub(super) fn capture<T>(
     action: impl FnOnce() -> T,
-    record: impl FnMut(bool, ErTree<PanicErr>),
+    record: impl FnMut(bool, Vec<String>),
 ) -> Option<T> {
     #[cfg(feature = "std")]
     {
@@ -203,9 +202,9 @@ pub(super) fn capture<T>(
             Err(payload) => {
                 let mut record = record;
                 if !payload.is::<crate::local::panic::Reported>() {
-                    record(false, panic_tree(&payload));
+                    record(false, panic_texts(&payload));
                 }
-                dispose_with(payload, |nested| record(true, panic_tree(nested)));
+                dispose_with(payload, |nested| record(true, panic_texts(nested)));
                 None
             }
         }

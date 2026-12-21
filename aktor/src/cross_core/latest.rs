@@ -111,20 +111,16 @@ struct Shared<S, I, O, F, Role> {
     function: Lock<Option<F>>,
     changed: Arc<Event>,
     operation: AktorOperation,
-    this: Weak<Self>,
 }
 
 struct Slot<I, O> {
     pending: Option<I>,
     output: Option<O>,
-    scheduled: bool,
     running: bool,
     senders: usize,
     discard_output: bool,
     failed: Option<Option<crate::Delivery>>,
 }
-
-type Scheduled<S, I> = Option<Result<Option<Waker>, (Message<S>, Option<I>)>>;
 
 struct LatestJob<S, I, O, F, Role> {
     shared: Arc<Shared<S, I, O, F, Role>>,
@@ -139,7 +135,7 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
         let discarded = self.shared.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
 
-            if !slot.scheduled && !slot.running {
+            if slot.pending.is_none() && !slot.running {
                 return None;
             }
 
@@ -151,7 +147,6 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
                     .state
                     .lock(|s| s.borrow().lost.clone()),
             );
-            slot.scheduled = false;
             slot.running = false;
             Some((slot.pending.take(), slot.output.take()))
         });
@@ -160,45 +155,8 @@ impl<S, I, O, F, Role> Drop for LatestJob<S, I, O, F, Role> {
             return;
         }
 
-        drop(discarded);
         self.shared.handle.inner.status.wake(&self.shared.changed);
-    }
-}
-
-impl<S: 'static, I: Send + 'static, O: Send + 'static, F, Role: 'static> Shared<S, I, O, F, Role>
-where
-    F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-{
-    fn schedule(&self, slot: &mut Slot<I, O>) -> Scheduled<S, I> {
-        if slot.scheduled || slot.running || slot.failed.is_some() || slot.pending.is_none() {
-            return None;
-        }
-
-        let this = self.this.upgrade()?;
-        let message = Message {
-            operation: self.operation,
-            job: Box::new(LatestJob {
-                shared: this,
-                finished: false,
-            }),
-        };
-        let committed = self.handle.inner.commit_service(message);
-
-        slot.scheduled = committed.is_ok();
-        Some(match committed {
-            Ok(wake) => Ok(wake),
-            Err(message) => Err((message, slot.pending.take())),
-        })
-    }
-
-    fn publish(&self, committed: Scheduled<S, I>) {
-        match committed {
-            Some(Ok(Some(wake))) => self.handle.inner.status.wake_one(wake),
-            Some(Err(refused)) => drop(refused),
-            Some(Ok(None)) | None => {}
-        }
-
-        self.handle.inner.status.wake(&self.changed);
+        drop(discarded);
     }
 }
 
@@ -212,22 +170,44 @@ where
         let transition = self.slot.lock(|slot| {
             let mut slot = slot.borrow_mut();
 
-            if slot.failed.is_some() || !self.handle.inner.queue.lock(|queue| queue.borrow().open) {
+            if slot.failed.is_some() {
                 return None;
             }
 
-            let old = (
-                core::mem::replace(&mut slot.pending, input.take()),
-                slot.output.take(),
-            );
+            self.handle.inner.queue.lock(|queue| {
+                let mut queue = queue.borrow_mut();
+                if !queue.open {
+                    return None;
+                }
 
-            Some((old, self.schedule(&mut slot)))
+                let old = (
+                    core::mem::replace(&mut slot.pending, input.take()),
+                    slot.output.take(),
+                );
+                if old.0.is_some() {
+                    return Some((old, None));
+                }
+
+                queue.services.push_back(Message {
+                    operation: self.operation,
+                    job: Box::new(LatestJob {
+                        shared: self.clone(),
+                        finished: false,
+                    }),
+                });
+                Some((old, queue.owner.take()))
+            })
         });
 
         drop(input);
 
-        if let Some((old, committed)) = transition {
-            self.publish(committed);
+        if let Some((old, wake)) = transition {
+            let status = &self.handle.inner.status;
+            if let Some(wake) = wake {
+                status.wake_one(wake);
+            }
+
+            status.wake(&self.changed);
             drop(old);
         }
     }
@@ -264,10 +244,7 @@ impl<S, I: Send, O: Send, F: Send, Role> Output<O> for Arc<Shared<S, I, O, F, Ro
                 }));
             }
 
-            if (completed.is_some() || slot.senders == 0)
-                && slot.pending.is_none()
-                && !slot.scheduled
-                && !slot.running
+            if (completed.is_some() || slot.senders == 0) && slot.pending.is_none() && !slot.running
             {
                 return Ok(Poll::Ready(None));
             }
@@ -301,9 +278,6 @@ where
         Box::pin(async move {
             let request = self.shared.slot.lock(|slot| {
                 let mut slot = slot.borrow_mut();
-
-                slot.scheduled = false;
-
                 let input = slot.pending.take()?;
 
                 slot.running = true;
@@ -333,23 +307,19 @@ where
             let output = hooks.after_call(state, operation, output);
             self.finished = true;
 
-            let (discarded, committed) = self.shared.slot.lock(|slot| {
+            let discarded = self.shared.slot.lock(|slot| {
                 let mut slot = slot.borrow_mut();
 
                 slot.running = false;
 
-                if slot.pending.is_some() {
-                    return (Some(output), self.shared.schedule(&mut slot));
-                }
-
-                if slot.discard_output {
-                    (Some(output), None)
+                if slot.pending.is_some() || slot.discard_output {
+                    Some(output)
                 } else {
-                    (slot.output.replace(output), None)
+                    slot.output.replace(output)
                 }
             });
 
-            self.shared.publish(committed);
+            self.shared.handle.inner.status.wake(&self.shared.changed);
             drop(discarded);
         })
     }
@@ -370,12 +340,11 @@ impl<
     where
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
     {
-        let shared = Arc::new_cyclic(|this| Shared {
+        let shared = Arc::new(Shared {
             handle: self.with_membership(()),
             slot: Mutex::new(RefCell::new(Slot {
                 pending: None,
                 output: None,
-                scheduled: false,
                 running: false,
                 senders: 1,
                 discard_output: false,
@@ -384,7 +353,6 @@ impl<
             function: Mutex::new(RefCell::new(Some(function))),
             changed: Arc::new(Event::default()),
             operation,
-            this: this.clone(),
         });
 
         (

@@ -58,7 +58,6 @@ pub struct Session<M, I, O> {
 struct Slot<I, O> {
     pending: Option<I>,
     output: Option<O>,
-    scheduled: bool,
     running: bool,
     senders: usize,
     discard_output: bool,
@@ -95,7 +94,6 @@ where
                 state: Mutex::new(Slot {
                     pending: None,
                     output: None,
-                    scheduled: false,
                     running: false,
                     senders: 1,
                     discard_output: false,
@@ -131,7 +129,7 @@ where
                 source: ResultsSource::Session(SessionResults {
                     output: session,
                     failure: None,
-                    dead: Default::default(),
+                    dead: crate::turn::DeadCall::new(operation),
                 }),
             },
         )
@@ -146,21 +144,16 @@ where
         }
     }
 
-    fn schedule(&self, mut slot: MutexGuard<'_, Slot<I, O>>, draining: bool) {
-        if slot.scheduled || slot.running {
-            return;
-        }
-
+    fn schedule(&self, mut slot: MutexGuard<'_, Slot<I, O>>) {
         let (Some(this), Some(message)) = (self.this.upgrade(), self.message.get()) else {
             return;
         };
 
-        slot.scheduled = true;
+        let draining = slot.running;
         let publication = self.handle.sender.commit_service(message(this), draining);
 
         let mut dropped = None;
         let wake = if publication.is_err() {
-            slot.scheduled = false;
             dropped = slot.pending.take();
 
             if draining || !self.handle.admission.calls_closed() {
@@ -208,8 +201,6 @@ where
     pub fn begin(&self) -> Option<I> {
         let mut slot = lock(&self.state);
 
-        slot.scheduled = false;
-
         if slot.ended || slot.failed.is_some() {
             return None;
         }
@@ -224,16 +215,7 @@ where
         let mut slot = lock(&self.state);
         slot.running = false;
 
-        if slot.ended || slot.failed.is_some() {
-            return;
-        }
-
-        if slot.pending.is_some() {
-            self.schedule(slot, true);
-            return;
-        }
-
-        if slot.discard_output {
+        if slot.ended || slot.failed.is_some() || slot.pending.is_some() || slot.discard_output {
             return;
         }
 
@@ -253,7 +235,7 @@ impl<M, I, O> Session<M, I, O> {
     pub fn lost(&self) {
         let mut slot = lock(&self.state);
 
-        if !slot.scheduled && !slot.running {
+        if slot.ended || slot.failed.is_some() || (slot.pending.is_none() && !slot.running) {
             return;
         }
 
@@ -265,7 +247,6 @@ impl<M, I, O> Session<M, I, O> {
             },
             self.handle.admission.lost.get().cloned(),
         ));
-        slot.scheduled = false;
         slot.running = false;
 
         let pending = slot.pending.take();
@@ -273,12 +254,13 @@ impl<M, I, O> Session<M, I, O> {
         let wake = slot.wake.take();
 
         drop(slot);
-        drop(pending);
-        drop(output);
-
+        // Their destructors can panic, and then nobody would wake the reader.
         if let Some(wake) = wake {
             wake.wake();
         }
+
+        drop(pending);
+        drop(output);
     }
 }
 
@@ -299,11 +281,15 @@ where
             return;
         }
 
-        let previous = slot.pending.replace(input);
-        let unread = slot.output.take();
+        if let Some(previous) = slot.pending.replace(input) {
+            drop(slot);
+            drop(previous);
+            return;
+        }
 
-        self.schedule(slot, false);
-        drop(previous);
+        // Waiting for the running call to finish would let a replacement session jump the queue.
+        let unread = slot.output.take();
+        self.schedule(slot);
         drop(unread);
     }
 
@@ -375,10 +361,15 @@ where
             return Poll::Ready(Some(Ok(output)));
         }
 
-        let in_flight = slot.pending.is_some() || slot.running || slot.scheduled;
+        let in_flight = slot.pending.is_some() || slot.running;
+        if slot.senders == 0 && !in_flight && slot.failed.is_none() {
+            slot.ended = true;
+            return Poll::Ready(None);
+        }
+
         let runner_ended = runner_closed.is_some_and(|closed| closed || slot.owner_finished);
         let lost = slot.failed.take().or_else(|| {
-            ((runner_ended && (slot.senders != 0 || in_flight))
+            (runner_ended
                 || (slot.owner_finished
                     && (*self.handle.finished.borrow() || !self.handle.admission.calls_closed())))
             .then(|| {
@@ -397,7 +388,7 @@ where
             return Poll::Ready(Some(Err(outcome)));
         }
 
-        if (slot.senders == 0 || slot.owner_finished) && !in_flight {
+        if slot.owner_finished && !in_flight {
             slot.ended = true;
             return Poll::Ready(None);
         }
@@ -476,7 +467,7 @@ impl<O> AktorLatestResults<O> {
     pub async fn next(&mut self) -> Option<O> {
         match &mut self.source {
             ResultsSource::Session(session) => {
-                let mut dead = crate::turn::DeadCall::default();
+                let mut dead = session.dead.fresh();
                 poll_fn(|cx| {
                     SessionResults::poll(&*session.output, &mut session.failure, &mut dead, cx)
                 })

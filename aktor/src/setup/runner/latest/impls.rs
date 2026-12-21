@@ -65,8 +65,8 @@ impl<T: Stream> Stream for Results<T> {
 }
 
 macro_rules! session {
-    ($target:ty, $($generics:tt)*) => {
-        impl<'a, S, I, O, Lease, Role, Codec, T, $($generics)*> TypedSession<S, I, O, Lease, Role, Codec>
+    ($target:ty) => {
+        impl<'a, S, I, O, Lease, Role, Codec, T, H> TypedSession<S, I, O, Lease, Role, Codec>
             for &'a $target
         where
             H: 'a,
@@ -86,7 +86,8 @@ macro_rules! session {
                 F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
                 Fut: Future<Output = (Lease, O)>,
             {
-                let (sender, results) = TypedSession::session(self.target(), operation, function, factory);
+                let (sender, results) =
+                    TypedSession::session(self.target(), operation, function, factory);
                 (sender, results.into_runner())
             }
         }

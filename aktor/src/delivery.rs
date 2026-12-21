@@ -11,7 +11,7 @@ use er::*;
     feature = "bevy",
     all(feature = "remote", unix, not(target_family = "wasm"))
 ))]
-#[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
+#[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Copy, Er, PartialEq, Eq)]
 pub enum RemoteOutcome {
     #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
@@ -24,7 +24,7 @@ pub enum RemoteOutcome {
 }
 
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-#[cfg_attr(feature = "transport", derive(aktor_macros::AktorData))]
+#[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteCause {
     Connection,
@@ -35,7 +35,7 @@ pub enum RemoteCause {
 }
 
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-#[derive(aktor_macros::AktorData, Clone, Copy, PartialEq, Eq, Er)]
+#[derive(pakke::Pak, Clone, Copy, PartialEq, Eq, Er)]
 pub enum RemoteRejection {
     ExpectedHello,
     InvalidFrameLimit { limit: u32 },
@@ -50,6 +50,7 @@ pub enum RemoteRejection {
     Dispatch,
     ReplyTooLarge { size: u64, limit: u32 },
     ReplyEncoding,
+    UnadvertisedOperation,
 }
 
 #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]

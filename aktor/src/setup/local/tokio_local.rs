@@ -1,65 +1,38 @@
-use super::{closed_local_handle, launch_local, readiness};
+use super::{launch_local, readiness};
 use crate::setup::arguments::LocalStart;
-use crate::setup::{AktorAppError, Member, group::Launch};
-use crate::start_context::GroupCreation;
+use crate::setup::{AktorAppError, InitShape, group::Launch};
 use crate::{
-    AktorConfigured, AktorStart,
-    local::{self, AktorLocal},
-    setup::{AktorLaunch, AktorStartContext, InvalidMember, kind::TokioLocal},
+    AktorConfigured, AktorExecution, AktorSetupError, AktorStart,
+    local::AktorLocal,
+    setup::{AktorLaunch, AktorStartContext, kind::TokioLocal},
 };
 
-impl<'a, S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Member
+impl<'a, S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch<crate::AktorGroup>
     for AktorConfigured<S, AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, SM), Before, After>
 where
     Before: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
     S: 'static,
-    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
+    Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
     X: AktorAppError<SM> + 'static,
-    X::Error: Send + 'static,
+    X::Err: Send + 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: 'static,
+    End::Err: 'static,
 {
     type Inputs = Args;
+    type Given = AktorLocal<S>;
+    type Err = X::Err;
+    type Shape = <Start as InitShape<X::Err>>::Shape;
+    type Ready = crate::local::LocalReady<Self::Given, X::Err>;
 
-    type Dependency = Self::Handles;
-    type Membership = crate::setup::AktorGroupMember;
-    type Group = crate::AktorGroup;
-    type Error = X::Error;
-    type Handles = AktorLocal<S, (), local::clock::Tokio>;
-    type Opened = ();
-    type Pending = Self::Handles;
-}
-
-impl<'a, S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, SM), Before, After>
-where
-    Before: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
-    S: 'static,
-    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: AktorAppError<SM> + 'static,
-    X::Error: Send + 'static,
-    End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: 'static,
-{
-    actor_fields!();
-
-    fn closed(
-        _: GroupCreation,
-        name: &str,
-        group: &crate::AktorGroup,
-    ) -> <Self as Member>::Handles {
-        closed_local_handle(name, group, crate::AktorExecution::TokioLocal)
-    }
+    actor_fields!(TokioLocal<'a>);
 
     fn launch(
         self,
-        mut context: AktorStartContext<crate::AktorGroup>,
+        context: AktorStartContext<crate::AktorGroup>,
         inputs: Args,
-    ) -> AktorLaunch<Self> {
-        let id = context.group.killswitch().actor_id();
-        let this = pair_start!(self, inputs, context, local_call, EM, SM);
+    ) -> AktorLaunch<crate::AktorGroup, Self> {
+        let this = pair_start!(self, inputs, local_call, EM, SM);
 
         let executor = this.kind.executor;
         let spawn = move |future| {
@@ -71,10 +44,6 @@ where
             crate::group::shutdown::timer(duration)
         })?;
 
-        Ok((
-            handle,
-            Box::pin(readiness(ready, completion)),
-            alloc::vec![id],
-        ))
+        Ok(readiness(handle, ready, completion))
     }
 }

@@ -2,10 +2,10 @@ use aktor::*;
 use std::time::Duration;
 
 fn start(app: &impl AktorApp) {
-    drop(aktor_run(
+    drop(aktor_runner(
         app,
         AktorRunnerSetup {
-            actors: (),
+            start: async |_| {},
             grace: Duration::from_secs(1),
             process: AktorProcess::End,
             on_close: |_| {},

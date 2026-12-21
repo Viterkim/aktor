@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+// Each thread's 2 MiB stack counts toward the 1 GiB cap on shared memory. Allocating past it aborts the page.
 const THREAD_FLAGS: &str = "-C target-feature=+atomics,+bulk-memory,+mutable-globals \
     -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 \
     -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size \
@@ -22,8 +23,7 @@ struct SetupErr {
     hint: String,
 }
 fn prerequisites() -> ErResult<PathBuf, SetupErr> {
-    let chromium =
-        browser::executable().er("Install Chromium or set AKTOR_CHROMIUM to its executable")?;
+    let chromium = browser::executable().er("Find Chromium")?;
 
     let mut lock = include_str!("../../workers/Cargo.lock").lines();
     let version = lock
@@ -116,7 +116,7 @@ struct WorkerErr {
     input: String,
 }
 fn table(browser: &mut Browser, input: &str) -> ErResult<(), WorkerErr> {
-    let mut names = vec!["Shared Wasm thread", "AktorData", "Gloo", "Yew", "Leptos"];
+    let mut names = vec!["Shared Wasm thread", "pakke", "Gloo", "Yew", "Leptos"];
     if input != "10,485 records" {
         names.push("Leptos transferable");
     }

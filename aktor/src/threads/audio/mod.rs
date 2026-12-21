@@ -2,7 +2,8 @@ mod impls;
 mod runtime;
 
 use super::{
-    NEXT, OpenErr, Sleeper, TEMP_STACK, browser_program, install_panic_hook, runtime::audio_program,
+    AktorThreadClosed, NEXT, OpenErr, Sleeper, TEMP_STACK, browser_program, install_panic_hook,
+    runtime::audio_program,
 };
 use crate::{js::JsData, lock};
 use core::{cell::RefCell, sync::atomic::Ordering};
@@ -22,7 +23,7 @@ where
     pub input_channels: u32,
     pub output_channels: u32,
     pub start: Start,
-    /// You get one callback on the page, even after `stop()` or dropping the owner.
+    /// You get one callback on the page, even after `close_now()` or dropping the owner.
     /// An `Err` from `aktor_browser_audio_worklet` means no callback.
     /// Don't keep the owner alive through this closure or the player may never stop.
     pub on_result: F,
@@ -145,11 +146,16 @@ where
     }
 
     let done = JsFuture::from(handle.control.done());
+    let control = handle.control.clone();
     spawn_local(async move {
         let result = match done.await {
             Ok(value) if value.is_undefined() => Ok(()),
             Ok(errors) | Err(errors) => Err(error.er_add(processor_errors(errors)).er_split()),
         };
+
+        // Promise reactions run after this turn, even if on_result traps.
+        control.observed();
+        drop(control);
         on_result(result);
     });
 

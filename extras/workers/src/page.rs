@@ -33,7 +33,7 @@ pub async fn transfer(value: Transfer) -> Transfer {
 
 #[wasm_bindgen]
 pub struct Workers {
-    aktor: AktorStarted<AktorWorker<Echo>>,
+    aktor: AktorMain<AktorWorker<Echo>>,
     gloo: gloo_worker::oneshot::OneshotBridge<Gloo>,
     yew: yew_agent::oneshot::OneshotBridge<Yew>,
     leptos: PoolExecutor<Leptos>,
@@ -45,17 +45,19 @@ impl Workers {
         #[derive(Er)]
         struct OpenErr;
 
-        let (aktor, _) = aktor_start(AktorSetup {
-            actors: AktorWorkerNew::<Echo> {
-                name: "echo".into(),
-                program: "/worker.js?aktor".into(),
-                stuck: AktorStuck::Kill,
-                config: (),
-                options: AktorWorkerOptions {
-                    max_outstanding_calls: 32,
-                    max_outstanding_bytes: 4 * 1024 * 1024,
-                },
+        let echo = AktorWorkerNew::<Echo> {
+            name: "echo".into(),
+            program: "/worker.js?aktor".into(),
+            stuck: AktorStuck::Kill,
+            config: (),
+            options: AktorWorkerOptions {
+                max_outstanding_calls: 32,
+                max_outstanding_bytes: 4 * 1024 * 1024,
             },
+        };
+
+        let aktor = aktor_main(AktorMainSetup {
+            start: async |app| app.start(echo, ()).await,
             grace: Duration::from_secs(5),
             on_close: |_| {},
         })
@@ -77,7 +79,7 @@ impl Workers {
     pub async fn run(&mut self, name: &str, input: &str, calls: u32) -> Result<f64, String> {
         round(input, calls, async |value| {
             Ok(match name {
-                "AktorData" => echo(&self.aktor, value).await,
+                "pakke" => echo(&self.aktor, value).await,
                 "Gloo" => self.gloo.run(value).await,
                 "Yew" => self.yew.run(value).await,
                 "Leptos" => self.leptos.run(value).er("Leptos")?.1.await,

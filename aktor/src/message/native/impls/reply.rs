@@ -39,10 +39,6 @@ impl<O> AktorReply<O> {
 
         result.map_err(crate::queue::forward)
     }
-
-    pub fn timeout(&mut self, duration: core::time::Duration) -> crate::AktorTimeout<&mut Self> {
-        crate::AktorTimeout::queued(self, duration)
-    }
 }
 impl<O> Future for AktorReply<O> {
     type Output = O;

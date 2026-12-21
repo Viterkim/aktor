@@ -280,10 +280,10 @@ async fn raw_unready_worker() -> ErResult<(), RawUnreadyErr> {
     note_configured();
     wasm_bindgen_futures::JsFuture::from(gate())
         .await
-        .er_val(|thrown| RawUnreadyErr::Gate(thrown.into()))?;
+        .er_val(RawUnreadyErr::gate)?;
 
     group_worker(false, false, false)
         .await
-        .er(|| RawUnreadyErr::Serve)?;
+        .er(RawUnreadyErr::serve)?;
     Ok(())
 }

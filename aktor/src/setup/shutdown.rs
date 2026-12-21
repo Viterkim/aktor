@@ -8,10 +8,7 @@ pub trait AktorShutdown<Cleanup, CleanupOutput, Mode> {
     fn on_shutdown(&self, cleanup: Cleanup) -> ErResult<(), AktorGroupError>;
 }
 
-#[cfg(all(
-    any(feature = "tokio", feature = "std_thread"),
-    not(target_family = "wasm")
-))]
+#[cfg(aktor_dedicated)]
 impl<Cleanup, Output, Mode> AktorShutdown<Cleanup, Output, Mode> for AktorGroup
 where
     Cleanup: FnOnce(AktorShutdownReport) -> Output + Send + 'static,

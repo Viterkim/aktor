@@ -1,25 +1,24 @@
-use crate::{Cause, WireFailure, packet};
+use crate::{Cause, WireFailure, lock::Mutex, packet};
 use aktor::{
-    AktorData,
-    data::frame::{Payload, PayloadRange},
+    Pak,
+    frame::{Payload, PayloadRange},
     worker::Operations,
 };
 use er::*;
-use parking_lot::Mutex;
 use std::{borrow::Cow, io, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
-pub const VERSION: u32 = 0;
+pub const VERSION: u32 = 2;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MIN_FRAME: usize = 128;
 pub const MAX_HANDSHAKE: usize = 1024 * 1024;
 
 pub type Message<'a> = Envelope<'a, Payload<'a>>;
 
-#[derive(AktorData)]
+#[derive(Pak)]
 pub enum Envelope<'a, P> {
     Hello {
         version: u32,
@@ -38,9 +37,6 @@ pub enum Envelope<'a, P> {
     Answer {
         id: u64,
         output: Result<P, WireFailure>,
-    },
-    Admitted {
-        id: u64,
     },
     Latest {
         operation: String,
@@ -63,24 +59,13 @@ pub enum Envelope<'a, P> {
         revision: u64,
         output: Result<P, WireFailure>,
     },
-    Cast {
-        id: u64,
-        operation: Cow<'a, str>,
-        input: P,
-    },
     LatestClosed,
-    DeliveryReceived(aktor::FailureId),
-    Detach {
-        id: u64,
-    },
 }
 
 impl<'a, P> Envelope<'a, P> {
     fn payload(&self) -> Option<&P> {
         match self {
-            Self::Call { input, .. } | Self::Cast { input, .. } | Self::Update { input, .. } => {
-                Some(input)
-            }
+            Self::Call { input, .. } | Self::Update { input, .. } => Some(input),
             Self::Answer { output, .. } | Self::LatestAnswer { output, .. } => output.as_ref().ok(),
             _ => None,
         }
@@ -108,20 +93,10 @@ impl<'a, P> Envelope<'a, P> {
                 operation,
                 input: payload(input),
             },
-            Self::Cast {
-                id,
-                operation,
-                input,
-            } => Envelope::Cast {
-                id,
-                operation,
-                input: payload(input),
-            },
             Self::Answer { id, output } => Envelope::Answer {
                 id,
                 output: output.map(payload),
             },
-            Self::Admitted { id } => Envelope::Admitted { id },
             Self::Latest {
                 operation,
                 session,
@@ -148,8 +123,6 @@ impl<'a, P> Envelope<'a, P> {
                 output: output.map(payload),
             },
             Self::LatestClosed => Envelope::LatestClosed,
-            Self::DeliveryReceived(id) => Envelope::DeliveryReceived(id),
-            Self::Detach { id } => Envelope::Detach { id },
         }
     }
 }
@@ -215,7 +188,7 @@ impl<'a> Frame<'a> {
         payload: Payload<'a>,
         limit: usize,
     ) -> ErResult<Self, EncodeFrameErr> {
-        let header = aktor::data::encode(header).er(EncodeFrameErr::encode)?;
+        let header = pakke::encode(header).er(EncodeFrameErr::encode)?;
         let frame = Self { header, payload };
         let size = frame.len();
 
@@ -248,7 +221,7 @@ impl<'a> Frame<'a> {
 
 #[cfg(test)]
 pub fn encode(message: &Message<'_>, limit: usize) -> ErResult<Vec<u8>, EncodeFrameErr> {
-    let bytes = aktor::data::encode(message).er(EncodeFrameErr::encode)?;
+    let bytes = pakke::encode(message).er(EncodeFrameErr::encode)?;
     if bytes.len() > limit {
         er_bail!(EncodeFrameErr::TooLarge {
             size: bytes.len(),
@@ -475,7 +448,12 @@ impl FrameReader {
                 let remaining = length - large.len();
 
                 if large.len() == large.capacity() {
-                    let additional = large.len().max(4096).min(remaining);
+                    let additional = large
+                        .len()
+                        .saturating_mul(3)
+                        .saturating_add(64)
+                        .max(4096)
+                        .min(remaining);
 
                     large
                         .try_reserve_exact(additional)
@@ -505,11 +483,11 @@ impl FrameReader {
         };
         let message = match bytes {
             Cow::Borrowed(bytes) if length <= 64 => {
-                aktor::data::decode(bytes).er((Cause::Protocol, "decode frame"))?
+                pakke::decode(bytes).er((Cause::Protocol, "decode frame"))?
             }
             bytes => {
                 let header: Envelope<'_, PayloadRange> =
-                    aktor::data::decode(&bytes).er((Cause::Protocol, "decode frame"))?;
+                    pakke::decode(&bytes).er((Cause::Protocol, "decode frame"))?;
                 let mut payload = Payload::default();
                 if let Some(range) = header.payload() {
                     let frame = match bytes {

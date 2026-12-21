@@ -10,13 +10,13 @@ use er::*;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
-#[derive(Er, AktorData, serde::Serialize)]
+#[derive(Er, Pak, deser::Serialize)]
 pub enum DatabaseError {
     Busy,
     Open,
 }
 
-#[derive(AktorData)]
+#[derive(Pak)]
 pub struct Opened {
     volume: Option<String>,
 }

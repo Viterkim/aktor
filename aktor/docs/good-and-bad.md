@@ -52,10 +52,12 @@ Inside `end`, your own mailbox has already closed too, so do the last write on t
 
 ```rust
 // Bad, the database closes before the writer flushes
-actors: (writer, database),
+let writer = app.start(writer, ()).await.er("start the writer")?;
+let database = app.start(database, ()).await.er("open the database")?;
 
 // Good, the writer can still call the database from end
-actors: (database, writer),
+let database = app.start(database, ()).await.er("open the database")?;
+let writer = app.start(writer, &database).await.er("start the writer")?;
 ```
 
 Actors close in reverse start order. Use `AktorStuck::Leave` on the writer to keep the database open until the writer finishes or the group hits its hard deadline.
@@ -94,13 +96,14 @@ async fn start_refresh(db: &mut Database) {
 
 ```rust
 // Bad, you lose the database too
-actors: (database, connection),
+let database = app.start(database, ()).await.er("open the database")?;
+let connection = app.start(connection, ()).await.er("connect")?;
 
 // Good, you can reconnect while the database stays up
-let (app, _) = aktor_start(database_setup).await?;
+let app = aktor_main(database_setup).await.er(())?;
 
-match aktor_run(&app, connection_setup).await {
-    Ok((connection, _)) => serve_connection(connection).await,
+match aktor_runner(&app, connection_setup).await {
+    Ok(connection) => serve_connection(connection).await,
     Err((_, report)) => eprintln!("Couldn't open the connection: {report}"),
 }
 ```

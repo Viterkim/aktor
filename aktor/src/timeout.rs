@@ -1,115 +1,8 @@
-use alloc::boxed::Box;
-use core::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
+#[cfg(any(aktor_browser, all(test, feature = "tokio")))]
+use core::future::Future;
+use core::time::Duration;
+#[cfg(test)]
 use er::*;
-
-/// Once the call is queued, a timeout only stops you from waiting for the reply. The call can still run.
-#[derive(Er, Clone, Copy, PartialEq, Eq)]
-pub struct AktorTimeoutError {
-    pub duration: Duration,
-}
-
-#[cfg(not(target_family = "wasm"))]
-type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-type Timer = Pin<Box<dyn Future<Output = ()>>>;
-
-/// The timer starts when you begin awaiting this future.
-#[must_use = "futures do nothing unless you await or poll them"]
-pub struct AktorTimeout<F> {
-    future: Pin<Box<F>>,
-    duration: Duration,
-    timer: Option<Timer>,
-    clock: fn(Duration) -> Timer,
-}
-impl<F> AktorTimeout<F> {
-    #[cfg(all(feature = "local", feature = "std_thread", not(target_family = "wasm")))]
-    pub(crate) fn standard(future: F, duration: Duration) -> Self {
-        Self::new(future, duration, standard_clock)
-    }
-
-    #[cfg(any(
-        aktor_dedicated,
-        feature = "bevy",
-        all(feature = "tokio", feature = "local")
-    ))]
-    pub(crate) fn queued(future: F, duration: Duration) -> Self {
-        #[cfg(target_family = "wasm")]
-        {
-            Self::browser(future, duration)
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            Self::new(future, duration, crate::group::shutdown::timer)
-        }
-    }
-
-    #[cfg(aktor_browser)]
-    pub(crate) fn browser(future: F, duration: Duration) -> Self {
-        Self::new(future, duration, |duration| {
-            Box::pin(browser_sleep(duration))
-        })
-    }
-
-    #[cfg(feature = "embassy")]
-    pub(crate) fn local(future: F, duration: Duration) -> Self {
-        Self::new(future, duration, |duration| {
-            // Read the clock before the first poll of the wrapped future, its work counts too.
-            let deadline = embassy_deadline(embassy_time::Instant::now(), duration);
-
-            Box::pin(embassy_time::Timer::at(deadline))
-        })
-    }
-
-    #[cfg(any(aktor_dedicated, feature = "embassy", feature = "bevy", aktor_browser))]
-    fn new(future: F, duration: Duration, clock: fn(Duration) -> Timer) -> Self {
-        Self {
-            future: Box::pin(future),
-            duration,
-            timer: None,
-            clock,
-        }
-    }
-}
-impl<F: Future> Future for AktorTimeout<F> {
-    type Output = Result<F::Output, AktorTimeoutError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let timer = this
-            .timer
-            .get_or_insert_with(|| (this.clock)(this.duration));
-
-        // Let `end` handle the timeout even when the actor it called has crashed.
-        #[cfg(feature = "std")]
-        let result = crate::turn::Turn::default().poll(|| this.future.as_mut().poll(cx));
-        #[cfg(not(feature = "std"))]
-        let result = this.future.as_mut().poll(cx);
-
-        if let Poll::Ready(value) = result {
-            return Poll::Ready(Ok(value));
-        }
-
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(AktorTimeoutError {
-                duration: this.duration,
-            }));
-        }
-
-        Poll::Pending
-    }
-}
-
-#[cfg(all(feature = "local", feature = "std_thread", not(target_family = "wasm")))]
-fn standard_clock(duration: Duration) -> Timer {
-    let deadline = crate::group::shutdown_deadline(std::time::Instant::now(), duration);
-
-    Box::pin(crate::executor::sleep_until(deadline))
-}
 
 #[cfg(any(aktor_browser, all(test, feature = "tokio")))]
 pub(crate) fn browser_millis(duration: Duration) -> u32 {
@@ -214,10 +107,32 @@ mod embassy_tests {
     }
 }
 
+/// On the page it's always `Running`.
 #[cfg(aktor_browser)]
-#[must_use = "use `while aktor_browser_sleep(duration).await` so the loop ends when the thread stops"]
-pub async fn aktor_browser_sleep(duration: Duration) -> bool {
-    until_stopped(browser_sleep(duration)).await.is_some()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "return when the thread is stopping"]
+pub enum AktorThreadState {
+    Running,
+    Stopping,
+}
+
+#[cfg(aktor_browser)]
+pub async fn aktor_browser_sleep(duration: Duration) -> AktorThreadState {
+    thread_state(browser_sleep(duration)).await
+}
+
+/// Give the browser a turn between chunks of work.
+#[cfg(aktor_browser)]
+pub async fn aktor_browser_yield() -> AktorThreadState {
+    thread_state(crate::slot::yield_now()).await
+}
+
+#[cfg(aktor_browser)]
+async fn thread_state(wait: impl Future<Output = ()>) -> AktorThreadState {
+    match until_stopped(wait).await {
+        Some(()) => AktorThreadState::Running,
+        None => AktorThreadState::Stopping,
+    }
 }
 
 /// Draw inside each `requestAnimationFrame` callback with its timestamp in milliseconds.
@@ -245,11 +160,7 @@ pub async fn aktor_browser_frames(draw: impl FnMut(f64) + 'static) {
 async fn until_stopped<F: Future>(wait: F) -> Option<F::Output> {
     #[cfg(aktor_browser_threads)]
     if let Some(stop) = crate::threads::current_stop() {
-        return tokio::select! {
-            biased;
-            _ = stop.stopped() => None,
-            value = wait => Some(value),
-        };
+        return stop.until_stopped(wait).await;
     }
 
     Some(wait.await)

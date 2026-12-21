@@ -74,7 +74,6 @@ struct StopWait<'a> {
 #[derive(Default)]
 pub struct LocalStop {
     pub flag: StopFlag,
-    // Fast path flag so an owner poll with no caught panics skips the lock.
     pending: AtomicBool,
     caught: Mutex<Caught>,
 }

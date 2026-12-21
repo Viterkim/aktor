@@ -1,13 +1,9 @@
-#![cfg(feature = "macros")]
+pub mod get;
+pub mod post;
 
 use aktor::*;
 use er::*;
 use std::time::Duration;
-
-#[path = "get.rs"]
-pub mod get;
-#[path = "post.rs"]
-pub mod post;
 
 #[derive(Default)]
 pub struct Database {
@@ -20,12 +16,18 @@ async fn modules() -> ErTest {
 
     assert_eq!(post::row(&mut local, "local".into()).await, 0);
 
-    let (started, _) = aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "database".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Ready(async || Database::default()),
-            end: (),
+    let started = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "database".into(),
+                    kind: AktorKind::TokioThread(AktorStuck::Kill),
+                    start: AktorStart::Ready(async || Database::default()),
+                    end: (),
+                },
+                (),
+            )
+            .await
         },
         on_close: |_| {},
         grace: aktor::AktorGrace {
@@ -39,6 +41,6 @@ async fn modules() -> ErTest {
 
     assert_eq!(get::row(&started, id).await.as_deref(), Some("BingoManden"));
 
-    assert!(!started.close_now().await.failed());
+    started.close_now().await.into_result().er_test()?;
     Ok(())
 }

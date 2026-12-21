@@ -10,7 +10,7 @@ pub mod support;
 
 #[cfg(any(feature = "macros", feature = "testing"))]
 use futures_util::FutureExt;
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 #[cfg(any(feature = "testing", feature = "macros", feature = "local"))]
 use support::poll;
 
@@ -32,56 +32,90 @@ mod spawned;
 #[cfg(feature = "macros")]
 mod task;
 
-#[cfg(all(feature = "macros", feature = "local", feature = "embassy_cross_core"))]
+#[cfg(all(feature = "macros", feature = "embassy_cross_core"))]
 mod teardown;
+
+type Closed = fn(AktorShutdownReport);
+
+/// What a `start` returns when nothing it starts has an error of its own.
+type Boot<T> = Result<T, (Infallible, String)>;
+
+fn main_setup<F, S>(grace: Duration, start: F) -> AktorMainSetup<F, Closed, S>
+where
+    F: AsyncFnOnce(&AktorMainStarting) -> S,
+{
+    AktorMainSetup {
+        start,
+        on_close: |_| {},
+        grace: AktorGrace {
+            duration: grace,
+            process: AktorProcess::KeepRunning,
+        },
+    }
+}
+
+fn runner_setup<F, S>(grace: Duration, start: F) -> AktorRunnerSetup<F, Closed, S>
+where
+    F: AsyncFnOnce(&AktorRunnerStarting) -> S,
+{
+    AktorRunnerSetup {
+        start,
+        on_close: |_| {},
+        grace,
+    }
+}
+
+#[cfg(all(feature = "local", feature = "macros"))]
+type Spawner = fn(message::LocalFuture<'static, ()>);
+
+#[cfg(all(feature = "local", feature = "macros"))]
+fn local_setup<C, F, S>(
+    clock: C,
+    grace: Duration,
+    start: F,
+) -> AktorLocalMainSetup<C, Spawner, F, Closed, (), S>
+where
+    C: local::clock::AktorGroupClock,
+    F: AsyncFnOnce(&local::AktorMainStarting<C>) -> S,
+{
+    AktorLocalMainSetup {
+        clock,
+        spawn: |future| {
+            tokio::task::spawn_local(future);
+        },
+        start,
+        on_close: |_| {},
+        grace,
+    }
+}
 
 #[cfg(any(feature = "macros", feature = "testing"))]
 async fn thread_actor<S: Send + 'static>(
     state: S,
     capacity: usize,
-) -> (Aktor<S>, AktorStarted<Aktor<S>>) {
-    let actors = aktor_start(AktorSetup {
-        actors: support::thread_actor(state, capacity),
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
-    });
-    let (actors, _) = actors.await.unwrap();
+) -> (Aktor<S>, AktorMain<Aktor<S>>) {
+    let actor = support::thread_actor(state, capacity);
+    let app = aktor_main(main_setup(Duration::from_secs(5), async |app| {
+        app.start(actor, ()).await
+    }))
+    .await
+    .unwrap();
 
-    {
-        let actor = Aktor::clone(&actors);
-        let owner = actors;
-        (actor, owner)
-    }
+    (Aktor::clone(&app), app)
 }
 
 #[cfg(feature = "testing")]
 async fn hold<S: 'static>(actor: &Aktor<S>) -> tokio::sync::oneshot::Sender<()> {
     let (entered, running) = tokio::sync::oneshot::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
-    call(actor, async move |_| {
-        entered.send(()).unwrap();
-        gate.await.unwrap();
-    })
-    .cast()
-    .await;
+    drop(
+        call(actor, async move |_| {
+            entered.send(()).unwrap();
+            gate.await.unwrap();
+        })
+        .push(),
+    );
     running.await.unwrap();
 
     release
-}
-
-#[cfg(any(feature = "testing", all(feature = "local", feature = "macros")))]
-async fn panics<F: std::future::Future>(future: F) -> bool {
-    let mut future = Box::pin(future);
-
-    std::future::poll_fn(|cx| {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-            Ok(std::task::Poll::Ready(_)) => std::task::Poll::Ready(false),
-            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
-            Err(_) => std::task::Poll::Ready(true),
-        }
-    })
-    .await
 }

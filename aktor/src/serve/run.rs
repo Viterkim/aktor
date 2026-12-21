@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
-    AktorPhase, InitState, OwnerExit,
+    AktorPhase, InitState, OwnerExit, below,
     owner_tasks::{Spawned, Work, scoped},
-    panic::panic_tree,
+    panic::panic_texts,
     queue::{
         Admission,
         mailbox::{self, Received},
@@ -23,8 +23,7 @@ enum Ran {
 enum Ending {
     Ended(std::thread::Result<Result<(), AktorCleanupFailure>>),
     NotStarted,
-    PastGrace,
-    DependencyStopped,
+    PastGrace(Option<crate::AktorOperation>),
 }
 
 struct Inbox<M> {
@@ -169,7 +168,8 @@ where
 
         match started {
             Some(Ok(Ok(state))) => {
-                parts.owner
+                parts
+                    .owner
                     .starting
                     .store(false, core::sync::atomic::Ordering::Release);
                 report.outcome.init = InitState::Ready;
@@ -194,13 +194,12 @@ where
             }
             None => {
                 report.outcome.retirement = OwnerExit::Released;
-                parts.inbox.admission.cut_jobs(&parts.owner, false);
                 tell(&mut ready, Started::Cut);
             }
         }
 
         let Some(state) = parts.state.as_mut() else {
-            discard(&mut report, &mut parts.inbox);
+            drain(&mut parts.inbox, &mut parts.spawned, &mut report).await;
             let_go(&mut report, parts);
             gone(&mut report, finished);
             report.finish();
@@ -245,38 +244,35 @@ where
             report.panicked(AktorPhase::Drop, payload);
         }
 
-        discard(&mut report, &mut parts.inbox);
-        let force = &mut parts.inbox.force;
-        if let Some(spawned) = parts.spawned.as_mut() {
-            drain(spawned, force, &mut report).await;
-        }
+        drain(&mut parts.inbox, &mut parts.spawned, &mut report).await;
         report.dispose(parts.spawned.take());
 
         let (Some(state), Some(end)) = (parts.state.take(), parts.end.take()) else {
             crate::message::consumed();
         };
         let mut ending = Box::pin(AssertUnwindSafe(async move { end(state).await }).catch_unwind());
+        let force = &mut parts.inbox.force;
         let until = kill.cleanup_turn(force).await;
         let ended = match until {
             Some(until) => {
-                let mut within = pin!(crate::group::shutdown::end_within(until, stuck, &mut ending));
                 let mut turn = crate::turn::Turn::default();
+                let end = poll_fn(|cx| turn.poll_end(cx, ending.as_mut()));
 
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
-                    _ = force.wait_for(cut) => Ending::PastGrace,
-                    ended = poll_fn(|cx| crate::turn::poll_turn(cx, within.as_mut(), &mut turn, || parts.inbox.admission.is_closed())) => match ended {
-                        Some(Some(ended)) => Ending::Ended(ended),
-                        Some(None) => Ending::PastGrace,
-                        None => Ending::DependencyStopped,
-                    },
+                    _ = force.wait_for(cut) => None,
+                    ended = crate::group::shutdown::end_within(until, stuck, end) => ended,
+                };
+                match result {
+                    Some(ended) => Ending::Ended(ended),
+                    None => Ending::PastGrace(turn.waiting()),
                 }
             }
             None => Ending::NotStarted,
         };
 
-        report.dispose(ending);
         record_end(&mut report, ended);
+        report.dispose(ending);
 
         let_go(&mut report, parts);
 
@@ -300,12 +296,12 @@ fn start_panicked(
         if payload.is::<crate::owner_tasks::JobPanic>() {
             let receipt = report.panicked(AktorPhase::Background, payload);
             let failure =
-                er_new!(receipt.failure().below(crate::AktorStartReason::Init)).er_share();
+                er_new!(below(crate::AktorStartReason::Init, receipt.failure())).er_share();
             publish(receipt.0, failure);
             return;
         }
 
-        let failure = er_new!(crate::AktorStartReason::Init, panic_tree(&payload)).er_share();
+        let failure = er_new!(crate::AktorStartReason::Init, panic_texts(&payload)).er_share();
         report.fail_startup(phase.clone(), failure, publish);
         report.dispose(payload);
     });
@@ -427,17 +423,22 @@ async fn receive<M: Mail, W: Work>(
     }
 }
 
-async fn drain<W: Work>(
-    spawned: &mut Spawned<W>,
-    force: &mut watch::Receiver<bool>,
+async fn drain<M, W: Work>(
+    inbox: &mut Inbox<M>,
+    spawned: &mut Option<Spawned<W>>,
     report: &mut Report,
 ) {
+    discard(report, inbox);
+
+    let Some(spawned) = spawned else {
+        return;
+    };
     spawned.stop();
 
     loop {
         tokio::select! {
             biased;
-            _ = force.wait_for(cut) => break,
+            _ = inbox.force.wait_for(cut) => break,
             drained = spawned.drain() => match drained {
                 Some(payload) => { report.panicked(AktorPhase::Background, payload); }
                 None => break,
@@ -454,12 +455,13 @@ fn record_end(report: &mut Report, ended: Ending) {
             report.outcome.retirement = OwnerExit::Released;
         }
         Ending::Ended(Ok(Err(failure))) => {
-            let saved = AktorCleanupError
-                .er_save("cleanup", failure.report)
-                .er_share();
             report.outcome.retirement = OwnerExit::Released;
 
-            let delivery = report.failed(report.source(AktorPhase::End).er_add(saved));
+            let delivery = report.failed(
+                report
+                    .source(AktorPhase::End)
+                    .er_save("cleanup", failure.report),
+            );
             report.first_failure.get_or_insert(delivery);
             if let Err(panic) = failure.dropped {
                 report.failed(report.source(AktorPhase::Drop).er_add(panic));
@@ -468,22 +470,16 @@ fn record_end(report: &mut Report, ended: Ending) {
         Ending::Ended(Err(payload)) => {
             report.panicked(AktorPhase::End, payload);
         }
-        Ending::DependencyStopped => {
-            report.outcome.retirement = OwnerExit::Released;
-
-            let failure = er_new!(
-                report.source(AktorPhase::End),
-                crate::report::DEPENDENCY_STOPPED
-            );
-            let delivery = report.failed(failure);
-            report.first_failure.get_or_insert(delivery);
-        }
         Ending::NotStarted => {
             report.outcome.retirement = OwnerExit::EndNotStarted;
         }
-        Ending::PastGrace => {
+        Ending::PastGrace(waiting) => {
             report.outcome.ran_past_grace = true;
-            report.failed(er_new!(report.source(AktorPhase::End), EndTimeout));
+            let mut failure = er_new!(report.source(AktorPhase::End), EndTimeout);
+            if let Some(operation) = waiting {
+                failure = failure.er_save("cleanup", crate::turn::end_timeout(operation));
+            }
+            report.failed(failure);
         }
     }
 }

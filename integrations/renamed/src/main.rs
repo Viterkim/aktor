@@ -16,10 +16,10 @@ pub async fn add(state: &mut State, value: usize) -> usize {
     state.value
 }
 
-#[derive(AktorData, Debug, Clone, PartialEq)]
+#[derive(Pak, Debug, Clone, PartialEq)]
 pub struct Update {
     pub by: usize,
-    #[aktor(skip)]
+    #[pak(skip)]
     pub cached: String,
 }
 
@@ -68,7 +68,7 @@ pub async fn call_page(worker: &AktorWorker<State>, input: Update) {
 
 #[cfg(target_family = "wasm")]
 pub async fn update_runner(
-    runner: &AktorRunner<AktorWorker<State>>,
+    runner: &AktorRunner<AktorRunnerHandle<AktorWorker<State>>>,
     input: Update,
 ) -> Result<Update, AktorRunnerEnded> {
     update(runner, input).await
@@ -89,63 +89,60 @@ async fn main() -> ErMain {
             .iter()
             .any(|name| name.contains("renamed::add"))
     );
-    assert!(
-        operations
-            .0
-            .iter()
-            .any(|name| name.contains("[aktor-data]"))
-    );
+    assert!(operations.0.iter().any(|name| name.contains("[pakke]")));
 
-    let bytes = actor::data::encode(&Update {
+    let bytes = actor::pakke::encode(&Update {
         by: 7,
         cached: "local".into(),
     })
     .er(())?;
     assert_eq!(
-        actor::data::decode::<Update>(&bytes).er(())?,
+        actor::pakke::decode::<Update>(&bytes).er(())?,
         Update {
             by: 7,
             cached: String::new()
         }
     );
 
-    let actors = actor::aktor_start(AktorSetup {
-        actors: AktorNew {
-            name: "named counter".into(),
-            kind: AktorKind::TokioTask {
-                stuck: AktorStuck::Kill,
-                runtime: tokio::runtime::Handle::current(),
-            },
-            start: actor::AktorStart::Ready(async || State::default()),
-            end: (),
+    let counter = AktorNew {
+        name: "named counter".into(),
+        kind: AktorKind::TokioTask {
+            stuck: AktorStuck::Kill,
+            runtime: tokio::runtime::Handle::current(),
         },
+        start: actor::AktorStart::Ready(async || State::default()),
+        end: (),
+    };
+    let app = actor::aktor_main(AktorMainSetup {
+        start: async |app| app.start(counter, ()).await,
         on_close: |_| {},
         grace: actor::AktorGrace {
             duration: Duration::from_secs(5),
             process: actor::AktorProcess::KeepRunning,
         },
-    });
-    let (actors, _) = actors.await.er(())?;
+    })
+    .await
+    .er(())?;
 
-    assert_eq!(add(&actors, 85).await, 85);
+    assert_eq!(add(&app, 85).await, 85);
 
     let input = Update {
         by: 1,
         cached: "kept locally".into(),
     };
     assert_eq!(
-        update(&actors, input.clone()).await,
+        update(&app, input.clone()).await,
         Update {
             by: 86,
             cached: input.cached.clone()
         }
     );
 
-    let (sender, mut results) = update(&actors, input).latest();
+    let (sender, mut results) = update(&app, input).latest();
     assert_eq!(results.next().await.unwrap().by, 87);
     drop((sender, results));
 
-    assert!(!actors.close_now().await.failed());
+    app.close_now().await.into_result().er(())?;
 
     Ok(())
 }

@@ -1,37 +1,13 @@
 macro_rules! work_fields {
-    ($closed:expr) => {
-        fn validate(&self, _: GroupCreation) -> Result<(), InvalidMember<'_>> {
-            Ok(())
-        }
+    ($kind:ty) => {
+        const KIND: crate::AktorExecution = <$kind as crate::setup::AktorMode>::EXECUTION;
 
-        fn actor_name(&self, _: GroupCreation) -> &str {
+        fn actor_name(&self) -> &str {
             &self.setup.name
         }
 
-        fn needs_tokio_group(&self, _: GroupCreation) -> bool {
-            crate::setup::group::needs_tokio(&self.setup.kind)
-        }
-
-        fn dependency(_: GroupCreation, pending: &Self::Pending) -> Self::Dependency {
-            pending.actor.clone()
-        }
-
-        fn opened(
-            _: GroupCreation,
-            pending: Self::Pending,
-        ) -> crate::setup::group::OpenResult<Self> {
-            Ok((pending, ()))
-        }
-
-        fn closed(_: GroupCreation, name: &str, group: &AktorGroup) -> Self::Pending {
-            Working {
-                bind: core::convert::identity,
-                actor: ($closed)(group, name),
-                committed: None,
-                product: WorkProduct {
-                    product: Arc::default(),
-                },
-            }
+        fn validate(&self) -> Result<(), crate::AktorSetupError> {
+            Ok(())
         }
     };
 }
@@ -41,23 +17,21 @@ mod browser;
 mod impls;
 
 use super::{
-    AktorLaunch, AktorMode, EndCallback, InvalidMember, Member,
+    AktorLaunch, AktorMode, EndCallback,
     closures::AktorNoCleanup,
-    group::Launch,
-    membership::{Membership, Product, RunnerSend, Token},
-    runner::{AktorRunnerHandle, RunnerMember},
+    group::{Launch, SharedReady, SharedSend},
 };
 use crate::{
-    AktorGroup, AktorJob, AktorJobOutput, AktorKillSwitch, AktorNew, AktorStart,
+    AktorGroup, AktorJob, AktorJobOutput, AktorKillSwitch, AktorNew, AktorStart, AktorWorkHandle,
     lock::{Mutex, lock},
-    start_context::{AktorStartContext, GroupCreation},
+    start_context::AktorStartContext,
 };
 use alloc::string::String;
 use core::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// After startup, `work` runs once with any earlier tuple handles you listed as arguments.
+/// Runs once and then ends the runner it's in. You get the handles of the actors it needs as arguments.
 /// Return `()` or a `Result`. An `Err` fails the runner and you still get it from `result()`.
 pub struct AktorWorkNew<Kind: AktorMode, Work, Args = (), Form = ()> {
     pub name: String,
@@ -75,26 +49,15 @@ struct WorkEnd<F>(F);
 
 pub struct Ran<O>(Option<O>);
 
-pub struct WorkProduct<T, E> {
-    product: Slot<T, E>,
-}
+pub type Slot<T, E> = Arc<Mutex<Option<Result<T, E>>>>;
 
-pub struct Working<H, P, Bound = H> {
-    bind: fn(H) -> Bound,
-    actor: H,
-    committed: Option<oneshot::Sender<()>>,
-    product: P,
-}
-
-type Slot<T, E> = Arc<Mutex<Option<Result<T, E>>>>;
-
-async fn wait_commit(mut gate: oneshot::Receiver<()>, kill: AktorKillSwitch) -> bool {
+async fn wait_begin(mut gate: oneshot::Receiver<()>, kill: AktorKillSwitch, job: AktorJob) -> bool {
     tokio::select! {
         biased;
-        result = &mut gate => result.is_ok(),
+        result = &mut gate => result.is_ok() && kill.may_begin_work(job),
         () = kill.wait_stopping() => {
-            // A sibling can finish between two sends. After commit only the job policy can cut us.
-            !kill.is_starting() && gate.await.is_ok()
+            // A sibling can finish just before we begin. Once everything is up only the job policy can cut us.
+            kill.may_begin_work(job) && gate.await.is_ok()
         }
     }
 }

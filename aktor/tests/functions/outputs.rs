@@ -30,14 +30,20 @@ async fn local_results() -> ErTest {
         let executor = tokio::task::LocalSet::new();
         executor
             .run_until(async {
-                let (app, _) = aktor_start(AktorSetup {
-                    actors: AktorNew {
-                        name: "local results".into(),
-                        kind: AktorKind::TokioLocal {
-                            executor: &executor,
-                        },
-                        start: AktorStart::Ready(async move || value),
-                        end: (),
+                let app = aktor_main(AktorMainSetup {
+                    start: async |app| {
+                        app.start(
+                            AktorNew {
+                                name: "local results".into(),
+                                kind: AktorKind::TokioLocal {
+                                    executor: &executor,
+                                },
+                                start: AktorStart::Ready(async move || value),
+                                end: (),
+                            },
+                            (),
+                        )
+                        .await
                     },
                     on_close: |_| {},
                     grace: aktor::AktorGrace {
@@ -153,14 +159,12 @@ async fn replies() -> ErTest {
     assert_eq!(nested_owned.collect::<Vec<_>>(), [15]);
 
     let (handle, app) = thread_actor(3usize);
-    let plain = indices(&handle).send().await;
-    let nested = fallible(&handle).send().await;
-    let generic = supplied(&handle, vec!["a", "b"]).send().await;
-    let captured = precise(&handle).send().await;
-    let named = named(&handle).send().await;
-    let nested_inputs = lengths(&handle, vec![String::from("Haandboldfuglen")])
-        .send()
-        .await;
+    let plain = indices(&handle).push();
+    let nested = fallible(&handle).push();
+    let generic = supplied(&handle, vec!["a", "b"]).push();
+    let captured = precise(&handle).push();
+    let named = named(&handle).push();
+    let nested_inputs = lengths(&handle, vec![String::from("Haandboldfuglen")]).push();
 
     drop(handle);
 
@@ -195,7 +199,7 @@ async fn replies() -> ErTest {
     assert_eq!(nested_inputs.await.collect::<Vec<_>>(), [15]);
     assert_eq!(named.await.collect::<Vec<_>>(), [0, 1, 2]);
 
-    assert!(!app.close_now().await.failed());
+    app.close_now().await.into_result().er_test()?;
 
     Ok(())
 }
@@ -216,15 +220,22 @@ async fn lengths(
 async fn runner_calls() -> ErTest {
     use core::time::Duration;
 
-    let (_, app) = start(());
-    let (runner, _) = aktor_run(
+    let (_, app) = start(async |_| {});
+    let runner = aktor_runner(
         &app,
         AktorRunnerSetup {
-            actors: AktorNew {
-                name: "indices".into(),
-                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                start: AktorStart::Ready(async || 3usize),
-                end: (),
+            start: async |runner| {
+                runner
+                    .start(
+                        AktorNew {
+                            name: "indices".into(),
+                            kind: AktorKind::TokioThread(AktorStuck::Kill),
+                            start: AktorStart::Ready(async || 3usize),
+                            end: (),
+                        },
+                        (),
+                    )
+                    .await
             },
             grace: Duration::from_secs(1),
             on_close: |_| {},
@@ -245,57 +256,24 @@ async fn runner_calls() -> ErTest {
     }
 
     let (release, wait) = tokio::sync::oneshot::channel();
-    let mut reply = overwrite(&runner, 9u8, wait).send().await;
-    assert!(reply.timeout(Duration::ZERO).await.is_err());
+    let mut reply = overwrite(&runner, 9u8, wait).push();
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut reply)
+            .await
+            .is_err()
+    );
     release.send(()).unwrap();
     assert_eq!(reply.await.er_test()?, 9);
 
     let handle = (*runner).clone();
-    let owner: AktorRunnerOwner<Aktor<usize>> = runner.into_owner();
-    let output = indices(&owner)
-        .timeout(Duration::from_secs(10))
-        .await
-        .er_test()?
-        .er_test()?;
+    let output = indices(&runner).await.er_test()?;
     assert_eq!(output.count(), 9);
 
-    let closed = owner.wait_until_closed();
-    drop(owner);
+    let closed = runner.wait_until_closed();
+    drop(runner);
     closed.await.into_result().er_test()?;
-    assert!(matches!(
-        indices(&handle).timeout(Duration::ZERO).await,
-        Ok(Err(AktorRunnerEnded))
-    ));
+    assert!(matches!(indices(&handle).await, Err(AktorRunnerEnded)));
 
-    app.close_now().await.into_result().er_test()?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn role_work() -> ErTest {
-    struct Reader;
-    let (_, app) = start(());
-    let (runner, _) = aktor_run(
-        &app,
-        AktorRunnerSetup {
-            actors: AktorRole {
-                actor: AktorWorkNew {
-                    name: "reader".into(),
-                    kind: AktorKind::TokioThread(AktorStuck::Kill),
-                    work: async || Ok::<_, ((), String)>(7),
-                    job: AktorJob::DropAtStop,
-                },
-                role: Reader,
-            },
-            grace: core::time::Duration::from_secs(1),
-            on_close: |_| {},
-        },
-    )
-    .await
-    .er_test()?;
-
-    let _: &AktorRunnerHandle<Aktor<(), Reader>> = &runner;
-    assert_eq!(runner.result().await.er_test()?, 7);
     app.close_now().await.into_result().er_test()?;
     Ok(())
 }

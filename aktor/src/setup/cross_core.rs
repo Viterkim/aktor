@@ -1,6 +1,6 @@
 use super::*;
-use crate::AktorFailureInput;
 use crate::setup::arguments::LocalStart;
+use crate::{AktorFailureInput, below};
 use crate::{cross_core, local::hooks::CallHooks};
 
 use kind::EmbassyCrossCore;
@@ -34,70 +34,36 @@ fn cleanup_failure<E>(
     #[cfg(not(feature = "std"))]
     drop(error);
 
-    er_new!(
-        cross_core::RunErr::new(primary),
-        crate::AktorCleanupError.er_save("cleanup", report)
-    )
+    cross_core::RunErr::new(primary).er_save("cleanup", report)
 }
 
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Member
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After>
+    Launch<crate::embassy::AktorGroup>
     for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, SM), Before, After>
 where
     Before:
         crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
     After: crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
-    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
+    Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
     X: AktorAppError<SM> + 'static,
-    X::Error: 'static,
+    X::Err: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: 'static,
+    End::Err: 'static,
 {
     type Inputs = Args;
+    type Given = cross_core::AktorCrossCore<S>;
+    type Err = X::Err;
+    type Shape = <Start as InitShape<X::Err>>::Shape;
+    type Ready = crate::local::LocalReady<Self::Given, X::Err>;
 
-    type Dependency = Self::Handles;
-    type Membership = crate::setup::AktorGroupMember;
-    type Group = crate::embassy::AktorGroup;
-    type Error = X::Error;
-    type Handles = cross_core::AktorCrossCore<S>;
-    type Opened = ();
-    type Pending = Self::Handles;
-}
-
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch
-    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, SM), Before, After>
-where
-    Before:
-        crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<EmbassyCrossCore as crate::setup::AktorMode>::Each<S>>,
-    Start: LocalStart<Args, Output = Result<S, X>> + 'static,
-    X: AktorAppError<SM> + 'static,
-    X::Error: 'static,
-    End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
-    End::Error: 'static,
-{
-    actor_fields!();
-
-    fn closed(
-        _: GroupCreation,
-        _name: &str,
-        group: &crate::embassy::AktorGroup,
-    ) -> <Self as Member>::Handles {
-        let (handle, owner) = cross_core::closed_channel(
-            group.killswitch().actor_id(),
-            #[cfg(aktor_host_producer)]
-            group.producer(),
-        );
-        drop(owner);
-        handle
-    }
+    actor_fields!(EmbassyCrossCore);
 
     fn launch(
         self,
         mut context: AktorStartContext<crate::embassy::AktorGroup>,
         inputs: Args,
-    ) -> AktorLaunch<Self> {
-        let id = context.group.killswitch().actor_id();
-        let setup = pair_start!(self, inputs, context, local_call, EM, SM);
+    ) -> AktorLaunch<crate::embassy::AktorGroup, Self> {
+        let setup = pair_start!(self, inputs, local_call, EM, SM);
 
         let capacity = setup.capacity;
         let start = setup.start;
@@ -108,7 +74,7 @@ where
             after_each,
         } = setup.hooks;
 
-        let channel = cross_core::channel(
+        let (handle, mut owner) = cross_core::channel(
             capacity,
             #[cfg(aktor_host_producer)]
             context.group.producer(),
@@ -117,8 +83,7 @@ where
             LaunchError::new(AktorStartReason::InvalidSetup(
                 AktorSetupError::InvalidCapacity(capacity),
             ))
-        });
-        let (handle, mut owner) = channel?;
+        })?;
 
         let handle = context.cross_core_member(handle);
         owner.hooks = CallHooks {
@@ -188,25 +153,32 @@ where
                                             .er_save("startup", message))
                                     }
                                 },
-                                async |state| {
-                                    let result = ending.end_within(end.run_typed(state)).await?;
-                                    Some(result.map_err(|(error, report)| {
-                                        cleanup_failure(&ending, &owner_name, error, report)
-                                    }))
+                                async |state, wait| {
+                                    let end = wait.track(end.run_typed(state));
+                                    let result = ending.end_within(end).await?;
+                                    Some(match result {
+                                        Ok(()) => Ok(()),
+                                        Err((error, report)) => Err(cleanup_failure(
+                                            &ending,
+                                            &owner_name,
+                                            error,
+                                            report,
+                                        )),
+                                    })
                                 },
                             )
                             .await
                             .inspect(|()| finished.succeed())
                             .err()
                             .filter(|(id, _)| id.is_none())
-                            .map(|(_, error)| crate::AktorFailureInput {
-                                source: crate::AktorFailureSource::Actor {
+                            .map(|(_, error)| {
+                                let source = crate::AktorFailureSource::Actor {
                                     id: (),
                                     name: owner_name,
                                     kind: AktorExecution::EmbassyCrossCore,
                                     phase: crate::AktorPhase::Runner,
-                                },
-                                cause: crate::types::Recorded::CrossCore(error),
+                                };
+                                AktorFailureInput::from_tree(below(source, &error))
                             })
                     });
 
@@ -228,11 +200,12 @@ where
             .er_with(|error| LaunchError::new(error.start_reason()));
         registered?;
 
-        let waiting = handle.clone();
+        let waiting = handle;
         let kill = context.group.killswitch();
-        let ready: crate::message::LocalFuture<'static, _> = Box::pin(async move {
+
+        Ok(Box::pin(async move {
             if let Some(result) = initialized.await {
-                return result;
+                return result.map(|()| waiting);
             }
 
             if let Some(failure) = kill.driver_loss() {
@@ -248,9 +221,7 @@ where
                 return Err(er_new!(LaunchError::new(reason), failure));
             }
 
-            Ok(())
-        });
-
-        Ok((handle, ready, alloc::vec![id]))
+            Ok(waiting)
+        }))
     }
 }
