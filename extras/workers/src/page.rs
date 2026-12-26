@@ -1,5 +1,5 @@
 use super::{
-    browser::{Echo, Gloo, Yew},
+    browser::{Gloo, Yew},
     round::round,
     *,
 };
@@ -33,7 +33,7 @@ pub async fn transfer(value: Transfer) -> Transfer {
 
 #[wasm_bindgen]
 pub struct Workers {
-    aktor: AktorMain<AktorWorker<Echo>>,
+    aktor: AktorMain<AktorWebWorker<Echo>>,
     gloo: gloo_worker::oneshot::OneshotBridge<Gloo>,
     yew: yew_agent::oneshot::OneshotBridge<Yew>,
     leptos: PoolExecutor<Leptos>,
@@ -45,21 +45,19 @@ impl Workers {
         #[derive(Er)]
         struct OpenErr;
 
-        let echo = AktorWorkerNew::<Echo> {
+        let echo = AktorWebWorkerNew::<Echo> {
             name: "echo".into(),
             program: "/worker.js?aktor".into(),
-            stuck: AktorStuck::Kill,
+            stuck: AktorStuck::Cancel,
             config: (),
-            options: AktorWorkerOptions {
-                max_outstanding_calls: 32,
-                max_outstanding_bytes: 4 * 1024 * 1024,
-            },
         };
 
         let aktor = aktor_main(AktorMainSetup {
             start: async |app| app.start(echo, ()).await,
             grace: Duration::from_secs(5),
-            on_close: |_| {},
+            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+            process: AktorProcess::KeepRunning,
         })
         .await
         .er_report()?;
@@ -102,6 +100,6 @@ impl Workers {
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        self.aktor.close_now().await.into_result().er_report()
+        self.aktor.close_now().await.er_report()
     }
 }

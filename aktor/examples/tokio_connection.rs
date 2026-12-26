@@ -8,26 +8,28 @@ pub struct Connection {
 }
 
 #[aktor]
-pub async fn insert(connection: &mut Connection, value: String) -> usize {
+pub fn insert(connection: &mut Connection, value: String) -> usize {
     connection.rows.push(value);
 
     connection.rows.len() - 1
 }
 
 #[aktor]
-pub async fn find(connection: &Connection, id: usize) -> Option<String> {
+pub fn find(connection: &Connection, id: usize) -> Option<String> {
     connection.rows.get(id).cloned()
 }
 
 #[aktor]
-pub async fn count(connection: &Connection) -> usize {
+pub fn count(connection: &Connection) -> usize {
     connection.rows.len()
 }
 
 async fn boot(app: &AktorMainStarting) -> Aktor<Connection> {
     let database = AktorNew {
         name: "database".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || Connection::default()),
         end: (),
     };
@@ -38,11 +40,10 @@ async fn boot(app: &AktorMainStarting) -> Aktor<Connection> {
 async fn main() -> ErMain {
     let app = aktor_main(AktorMainSetup {
         start: boot,
-        on_close: |_| {},
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::KeepRunning,
     })
     .await
     .er(())?;
@@ -56,7 +57,7 @@ async fn main() -> ErMain {
     assert_eq!(row.as_deref(), Some("BingoManden"));
     assert_eq!(rows, 1);
 
-    app.close_now().await.into_result().er(())?;
+    app.close_now().await.er(())?;
 
     Ok(())
 }

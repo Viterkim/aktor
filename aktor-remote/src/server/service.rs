@@ -1,22 +1,23 @@
-use super::{Failures, ServerFailure};
-use crate::{AktorDeliveryOutcome, Cause, Rejection, WireFailure};
+use super::ClientFailures;
+use crate::{AktorDeliveryOutcome, AktorRefusal, AktorRemoteCause, WireFailure};
 use aktor::frame::Payload;
 use aktor::{
     message::LocalFuture,
-    worker::{Registry, WorkerCause, WorkerError},
+    worker::{self, AktorRegistry, WorkerCause},
 };
 use er::*;
 use std::collections::HashMap;
 
-pub(super) type Run<S> = for<'a> fn(
-    &'a Registry,
-    &'a mut S,
-    String,
-    Payload<'static>,
-) -> LocalFuture<'a, Result<Vec<u8>, (WorkerError, String)>>;
+pub(super) type Run<S> =
+    for<'a> fn(
+        &'a AktorRegistry,
+        &'a mut S,
+        String,
+        Payload<'static>,
+    ) -> LocalFuture<'a, Result<Vec<u8>, (worker::DispatchErr, String)>>;
 
 pub struct Service<S> {
-    pub registry: Registry,
+    pub registry: AktorRegistry,
     pub operations: HashMap<String, &'static str>,
     pub run: Run<S>,
     pub caller: &'static core::panic::Location<'static>,
@@ -27,9 +28,9 @@ pub struct Service<S> {
 }
 
 impl<S> core::ops::Deref for Service<S> {
-    type Target = Registry;
+    type Target = AktorRegistry;
 
-    fn deref(&self) -> &Registry {
+    fn deref(&self) -> &AktorRegistry {
         &self.registry
     }
 }
@@ -37,8 +38,9 @@ impl<S> core::ops::Deref for Service<S> {
 #[derive(Er)]
 pub struct DispatchErr {
     pub outcome: AktorDeliveryOutcome,
-    pub cause: Cause,
-    pub reason: Rejection,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
+    pub refusal: Option<AktorRefusal>,
 }
 impl<S> Service<S> {
     pub async fn dispatch(
@@ -50,44 +52,58 @@ impl<S> Service<S> {
         (self.run)(&self.registry, state, name, input)
             .await
             .er_with(|err| {
-                // A codec error could mean we failed to decode the input or to encode the reply after the call ran.
-                let outcome = match &err.cause {
-                    WorkerCause::UnknownOperation(_) => AktorDeliveryOutcome::Discarded,
-                    _ => AktorDeliveryOutcome::OutcomeUnknown,
+                let (outcome, refusal) = match err.cause {
+                    WorkerCause::UnknownOperation(_) => (
+                        AktorDeliveryOutcome::NeverRan,
+                        Some(AktorRefusal::UnknownOperation),
+                    ),
+                    _ => (err.outcome, None),
                 };
-                let (cause, reason) = match &err.cause {
-                    WorkerCause::Codec => (Cause::Codec, Rejection::Dispatch),
-                    WorkerCause::Closed => (Cause::Closed, Rejection::ActorClosed),
-                    WorkerCause::Full => (Cause::Closed, Rejection::AdmissionRefused),
-                    WorkerCause::UnknownOperation(_) => {
-                        (Cause::Protocol, Rejection::UnknownOperation)
-                    }
-                    WorkerCause::Setup
+                let cause = match err.cause {
+                    WorkerCause::Codec => AktorRemoteCause::Codec,
+                    WorkerCause::Closed | WorkerCause::Full => AktorRemoteCause::Closed,
+                    WorkerCause::Crashed => AktorRemoteCause::Crashed,
+                    WorkerCause::UnknownOperation(_)
+                    | WorkerCause::Setup
                     | WorkerCause::InvalidSetup(_)
                     | WorkerCause::Cleanup
-                    | WorkerCause::Crashed
-                    | WorkerCause::Protocol
+                    | WorkerCause::WrongType { .. }
+                    | WorkerCause::UnexpectedMessage { .. }
+                    | WorkerCause::WrongCall { .. }
+                    | WorkerCause::LostCall { .. }
+                    | WorkerCause::NoInput { .. }
                     | WorkerCause::Version { .. }
                     | WorkerCause::Build { .. }
-                    | WorkerCause::Transport => (Cause::Protocol, Rejection::Dispatch),
+                    | WorkerCause::Transport => AktorRemoteCause::Protocol,
                 };
-                DispatchErr::new(outcome, cause, reason)
+
+                DispatchErr::new(outcome, cause, refusal)
             })
     }
 }
 
 pub fn answer(
     output: ErResult<Vec<u8>, DispatchErr>,
-    errors: &Failures,
+    errors: &ClientFailures,
 ) -> Result<Vec<u8>, WireFailure> {
     match output {
         Ok(bytes) => Ok(bytes),
         Err(error) => {
-            let mut failure =
-                WireFailure::rejected(error.top.outcome, error.top.cause, error.top.reason);
-            failure.owner_report = Some(error.er_report());
-            errors.record(er_new!(ServerFailure::session(failure.cause), error));
-            Err(failure)
+            let DispatchErr {
+                outcome,
+                cause,
+                refusal,
+            } = error.top;
+            let owner_report = Some(error.er_report());
+            errors.session(cause, error);
+
+            Err(WireFailure {
+                failure_id: None,
+                outcome,
+                cause,
+                refusal,
+                owner_report,
+            })
         }
     }
 }

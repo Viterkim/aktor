@@ -1,14 +1,14 @@
 use super::*;
 use crate::{
     Aktor, AktorExecution, AktorGroup, AktorKind, AktorNew, AktorSetupError, AktorStuck,
-    dispatch::{OwnedState, ReadCall, ReadState, WriteCall, WriteState},
+    dispatch::{OnHandle, OwnedState, ReadCall, ReadState, WriteCall, WriteState},
+    message::body::Body,
     operation::AktorOperation,
-    setup::group::{AktorLaunch, Launch, SharedReady},
+    setup::group::{AktorLaunch, Launch, SharedReady, Starting},
     start_context::AktorStartContext,
 };
 use alloc::string::String;
-use core::{future::Future, ops::AsyncFnOnce};
-use er::*;
+use core::future::Future;
 
 /// Fail the test with the close report if the app closes before your calls finish.
 pub async fn drive<H, F: core::future::IntoFuture>(
@@ -17,7 +17,12 @@ pub async fn drive<H, F: core::future::IntoFuture>(
 ) -> F::Output {
     tokio::select! {
         biased;
-        report = app.wait_until_closed() => panic!("test app closed before its calls finished: {report}"),
+        closed = app.closed() => {
+            match closed {
+                Ok(()) => panic!("test app closed before its calls finished"),
+                Err((_, report)) => panic!("test app closed before its calls finished: {report}"),
+            }
+        }
         output = calls.into_future() => output,
     }
 }
@@ -32,12 +37,14 @@ impl<S: 'static, Role: 'static> Launch<AktorGroup> for Preset<S, Role> {
     type Given = Mock<S, Role>;
     type Err = core::convert::Infallible;
     type Shape = crate::setup::CannotFail;
-    type Ready = SharedReady<Self::Given, Self::Err>;
+    type Ready = SharedReady<Self::Given>;
 
-    #[cfg(feature = "tokio")]
+    #[cfg(aktor_tokio)]
     const KIND: AktorExecution = AktorExecution::TokioThread;
-    #[cfg(not(feature = "tokio"))]
+    #[cfg(all(aktor_std_thread, not(aktor_tokio)))]
     const KIND: AktorExecution = AktorExecution::StdThread;
+    #[cfg(aktor_browser_threads)]
+    const KIND: AktorExecution = AktorExecution::BrowserThread;
 
     fn actor_name(&self) -> &str {
         "test handlers"
@@ -63,11 +70,10 @@ impl<S: 'static, Role: 'static> Launch<AktorGroup> for Preset<S, Role> {
     }
 }
 
-type HandlersLaunch =
-    Result<SharedReady<Aktor<Handlers>, core::convert::Infallible>, crate::setup::StartFailure>;
+type HandlersLaunch = Result<Starting<Aktor<Handlers>, SharedReady>, crate::setup::StartFailure>;
 
 fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -> HandlersLaunch {
-    #[cfg(all(feature = "tokio", feature = "std_thread"))]
+    #[cfg(all(aktor_tokio, aktor_std_thread))]
     if let crate::owner::ThreadBackend::Std =
         crate::owner::ThreadBackend::for_group(&context.group)?
     {
@@ -76,7 +82,9 @@ fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -
         return Launch::launch(
             AktorNew {
                 name: "test handlers".into(),
-                kind: AktorKind::StdThread(AktorStuck::Kill),
+                kind: AktorKind::StdThread {
+                    stuck: AktorStuck::Cancel,
+                },
                 start,
                 end: (),
             },
@@ -85,15 +93,23 @@ fn launch_handlers(handlers: Handlers, context: AktorStartContext<AktorGroup>) -
         );
     }
 
-    #[cfg(feature = "tokio")]
-    let kind = AktorKind::TokioThread;
-    #[cfg(not(feature = "tokio"))]
-    let kind = AktorKind::StdThread;
+    #[cfg(aktor_tokio)]
+    let kind = AktorKind::TokioThread {
+        stuck: AktorStuck::Cancel,
+    };
+    #[cfg(all(aktor_std_thread, not(aktor_tokio)))]
+    let kind = AktorKind::StdThread {
+        stuck: AktorStuck::Cancel,
+    };
+    #[cfg(aktor_browser_threads)]
+    let kind = AktorKind::BrowserThread {
+        stuck: AktorStuck::Cancel,
+    };
 
     Launch::launch(
         AktorNew {
             name: "test handlers".into(),
-            kind: kind(AktorStuck::Kill),
+            kind,
             start: crate::AktorStart::Ready(async move || handlers),
             end: (),
         },
@@ -107,7 +123,7 @@ impl<S, Role> Mock<S, Role> {
         self.actor.handle.inner.admission.home()
     }
 
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    #[cfg(aktor_remote)]
     pub fn handler_queue(&self) -> crate::listener::Handle<Handlers> {
         self.actor.handle.clone()
     }
@@ -120,81 +136,79 @@ impl<S, Role> Clone for Mock<S, Role> {
         }
     }
 }
-impl<S: 'static, Role> ReadState<S, Role> for &Mock<S, Role> {
+impl<S: 'static, Role> ReadState<S, Role, OnHandle> for &Mock<S, Role> {
     type Lease = OwnedState<S>;
 }
-impl<S: 'static, Role> WriteState<S, Role> for &Mock<S, Role> {
+impl<S: 'static, Role> WriteState<S, Role, OnHandle> for &Mock<S, Role> {
     type Lease = OwnedState<S>;
 }
 
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role, OnHandle>
     for &Mock<S, Role>
 {
-    type Request<Fut> = crate::message::AktorRequest<Handlers, O>;
+    type Request<F, Fut> = crate::message::AktorRequest<Handlers, O>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         _: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        request(&self.actor.handle, TypeId::of::<F>(), operation, input)
+        request(&self.actor.handle, F::id(), operation, input)
     }
 }
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role, OnHandle>
     for &Mock<S, Role>
 {
-    type Request<Fut> = crate::message::AktorRequest<Handlers, O>;
+    type Request<F, Fut> = crate::message::AktorRequest<Handlers, O>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         _: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        request(&self.actor.handle, TypeId::of::<F>(), operation, input)
+        request(&self.actor.handle, F::id(), operation, input)
     }
 }
 
 impl<S: 'static, I: Send + 'static, O: Send + 'static, Role, C>
     crate::latest::TypedSession<S, I, O, OwnedState<S>, Role, C> for &Mock<S, Role>
 {
-    type Sender<Fut> = crate::message::AktorLatestSender<I>;
+    type Sender<F, Fut> = crate::message::AktorLatestSender<I>;
     type Results = crate::message::AktorLatestResults<O>;
 
+    #[inline(always)]
     fn session<F, Fut>(
         self,
         operation: AktorOperation,
         _: F,
-        _: fn(OwnedState<S>, I) -> Fut,
-    ) -> (Self::Sender<Fut>, Self::Results)
+    ) -> (Self::Sender<F, Fut>, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-        Fut: Future<Output = (OwnedState<S>, O)>,
+        F: Body<S, I, O> + Clone,
     {
         crate::latest::Session::session(
             &self.actor.handle,
             operation,
             async move |handlers: &mut Handlers, input: I| {
-                invoke(handlers, TypeId::of::<F>(), operation, input).await
+                invoke(handlers, F::id(), operation, input).await
             },
         )
     }
-}
-
-#[derive(Er)]
-struct MissingHandler {
-    operation: &'static str,
 }
 
 async fn invoke<I: Send + 'static, O: Send + 'static>(
@@ -204,13 +218,17 @@ async fn invoke<I: Send + 'static, O: Send + 'static>(
     input: I,
 ) -> O {
     let output = handlers
-        .run_local(body, Box::new(input))
+        .run_local(operation.name, body, Box::new(input))
         .await
-        .unwrap_or_else(|| panic!("{}", MissingHandler::new(operation.name)));
+        .unwrap_or_else(|error| panic!("{}", error.top));
 
-    *output
-        .downcast::<O>()
-        .unwrap_or_else(|_| panic!("incorrect test output for {}", operation.name))
+    *output.downcast::<O>().unwrap_or_else(|_| {
+        panic!(
+            "the test handler for {} didn't return `{}`",
+            operation.name,
+            core::any::type_name::<O>()
+        )
+    })
 }
 
 fn request<I: Send + 'static, O: Send + 'static>(
@@ -231,4 +249,8 @@ impl<S, Role> crate::start_context::Application for Mock<S, Role> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.actor.application(crate::start_context::GroupCreation)
     }
+}
+
+shows! {
+    [S, Role] Mock<S, Role>;
 }

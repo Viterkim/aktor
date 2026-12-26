@@ -1,4 +1,7 @@
-pub type CallLoss = (crate::delivery::RemoteOutcome, Option<crate::Delivery>);
+pub type CallLoss = (
+    crate::delivery::AktorDeliveryOutcome,
+    Option<crate::Delivery>,
+);
 
 pub mod latest;
 pub mod mailbox;
@@ -9,24 +12,18 @@ mod impls;
 pub use impls::channel;
 
 use crate::group::watch;
-use crate::lock::Mutex;
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+use crate::lock::{Mutex, SetOnce};
+#[cfg(aktor_remote)]
 use er::*;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use slab::Slab;
+use std::sync::{Arc, Weak};
 
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+#[cfg(aktor_remote)]
 pub fn forward((outcome, receipt): crate::queue::CallLoss) -> crate::message::ForwardError {
     let id = receipt.as_ref().map(|receipt| receipt.0);
-    let error = crate::delivery::RemoteDeliveryError {
-        outcome,
-        cause: crate::delivery::RemoteDeliveryCause::Local,
-    };
     let reported = match receipt {
-        Some(receipt) => (error, receipt.report()),
-        None => er_new!(error).into(),
+        Some(receipt) => (outcome, receipt.report()),
+        None => er_new!(outcome).into(),
     };
     (reported, id)
 }
@@ -46,37 +43,29 @@ pub struct Mailbox<M> {
 }
 
 pub struct Admission {
-    pub owner: std::sync::OnceLock<Arc<crate::owner_tasks::JobOwner>>,
-    pub(crate) lost: std::sync::OnceLock<crate::Delivery>,
-    pub(crate) terminal: std::sync::OnceLock<crate::Delivery>,
-    #[cfg(aktor_dedicated)]
-    actor: std::sync::OnceLock<Actor>,
+    pub owner: SetOnce<Arc<crate::owner_tasks::JobOwner>>,
+    pub(crate) lost: SetOnce<crate::Delivery>,
+    pub(crate) terminal: SetOnce<crate::Delivery>,
     receiver_closed: std::sync::atomic::AtomicBool,
-    close_mailbox: Box<dyn Fn() + Send + Sync>,
     state: Mutex<AdmissionState>,
-    pub stop: crate::stopping::StopFlag,
-}
-
-#[cfg(aktor_dedicated)]
-pub struct Actor {
-    pub group: crate::AktorKillSwitch,
-    pub name: String,
-    pub runner: bool,
+    pub stop: crate::stopping::StopFlag<crate::stopping::SendCallback>,
+    #[cfg(not(target_family = "wasm"))]
+    called: crate::stopping::StopFlag<crate::stopping::SendCallback>,
 }
 
 struct AdmissionState {
     refused: Option<crate::Delivery>,
-    jobs: BTreeMap<usize, Arc<crate::owner_tasks::Shared>>,
-    sessions: Vec<Weak<dyn Fn(Phase) -> bool + Send + Sync>>,
+    jobs: Slab<Arc<crate::owner_tasks::Shared>>,
+    jobs_over: bool,
+    sessions: Vec<Weak<dyn Fn(Phase) + Send + Sync>>,
     prune_at: usize,
-    #[cfg(not(target_family = "wasm"))]
-    stopping_callbacks: Option<tokio::sync::mpsc::Receiver<std::io::Error>>,
 }
 
 #[derive(Clone, Copy)]
 pub enum Phase {
     Running,
     Closing,
+    LeftBehind,
 }
 
 pub enum JobAdmission<F> {
@@ -87,7 +76,7 @@ pub enum JobAdmission<F> {
 #[derive(Clone, Copy)]
 pub enum JobFrom {
     Member,
-    #[cfg(aktor_dedicated)]
+    #[cfg(aktor_threads)]
     Runner,
 }
 

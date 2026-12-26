@@ -15,12 +15,14 @@ async fn run() -> Result<(), cli::Report> {
         .nth(1)
         .unwrap_or_else(|| "/tmp/aktor-power.sock".into());
 
-    let power = remote::Client::<PowerManager, PowerRemote>::new(
-        remote::Address::Unix(path.into()),
-        remote::ClientOptions {
+    let power = remote::AktorClient::<PowerManager, PowerRemote>::new(
+        remote::AktorAddress::Unix(path.into()),
+        remote::AktorClientOptions {
             timeout: std::time::Duration::from_secs(5),
             retry_delay: std::time::Duration::from_millis(100),
-            max_frame: 4 * 1024 * 1024,
+            max_idle: 1,
+            compress: false,
+            max_frame: aktor_remote::MAX_FRAME,
         },
     )?;
 

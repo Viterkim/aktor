@@ -1,7 +1,7 @@
 #[cfg(feature = "page")]
 mod page;
 #[cfg(feature = "worker")]
-mod server;
+pub mod server;
 
 use aktor::*;
 use er::*;
@@ -18,25 +18,37 @@ struct Config {
     setup_delay: u32,
 }
 
-#[cfg(feature = "worker")]
+#[aktor(worker)]
 struct Counter {
     value: Rc<Cell<u32>>,
     before: usize,
     after: usize,
+    turns: usize,
     interval: bool,
+    fail_end: bool,
 }
-#[cfg(not(feature = "worker"))]
-enum Counter {}
-impl AktorWorkerContract for Counter {
-    type State = Self;
-    type Role = ();
+impl AktorWebWorkerContract for Counter {
     type Config = Config;
-    type Ready = u32;
-    type StartError = CounterErr;
+    type Start = AktorWebWorkerStart::TryOpened<u32, CounterErr>;
 }
 
-#[aktor(worker, latest)]
-async fn add(counter: &mut Counter, by: u32) -> Result<u32, bool> {
+#[aktor(worker)]
+struct Unserved;
+impl AktorWebWorkerContract for Unserved {
+    type Config = ();
+    type Start = AktorWebWorkerStart::Ready;
+
+    const SERVED: bool = false;
+}
+
+// checks/browser.sh looks for this text in the worker and fails when it's there.
+#[aktor(worker)]
+async fn unserved(_: &Unserved) -> String {
+    "body of a worker nobody serves".into()
+}
+
+#[aktor(worker)]
+fn add(counter: &mut Counter, by: u32) -> Result<u32, bool> {
     if by == 0 {
         return Err(false);
     }
@@ -46,57 +58,36 @@ async fn add(counter: &mut Counter, by: u32) -> Result<u32, bool> {
 }
 
 #[aktor(worker)]
-async fn inspect(counter: &Counter) -> (u32, usize, usize) {
+fn inspect(counter: &Counter) -> (u32, usize, usize) {
     (counter.value.get(), counter.before, counter.after)
 }
 
+// pakke packs a list of the same bytes into a few bytes.
+fn noise(seed: u32, size: u32) -> Vec<u8> {
+    (0..size)
+        .map(|index| (index.wrapping_mul(index) ^ seed) as u8)
+        .collect()
+}
+
+// Too short on purpose, a `max_len` doesn't count between a page and its worker.
 #[derive(Debug, Clone, PartialEq, Eq, Pak)]
 struct Buffer {
+    #[pak(max_len = 4)]
     data: Vec<u8>,
 }
 
-#[aktor(worker, latest)]
+#[aktor(worker, remote)]
 async fn echo(_: &Counter, buffer: Buffer) -> Buffer {
     buffer
 }
 
-#[derive(Pak, Debug, Clone, PartialEq, Eq)]
-struct DataBuffer {
-    data: Vec<u8>,
-    #[pak(skip)]
-    cache: String,
-}
-
-#[derive(Pak, Clone, PartialEq)]
-struct Packed {
-    flags: Vec<bool>,
-    values: Vec<f64>,
-    bytes: [u8; 16],
-    switches: [bool; 9],
-}
-
 #[aktor(worker)]
-async fn packed(_: &Counter, value: Packed) -> Packed {
-    value
-}
-
-#[aktor(worker, latest)]
-async fn echo_data(_: &Counter, mut buffer: DataBuffer) -> Result<DataBuffer, String> {
-    if !buffer.cache.is_empty() {
-        return Err("local cache crossed the worker boundary".into());
-    }
-
-    buffer.cache = "worker cache".into();
-    Ok(buffer)
-}
-
-#[aktor(worker, latest)]
 async fn bytes(counter: &Counter, size: u32) -> Vec<u8> {
-    vec![counter.value.get() as u8; size as usize]
+    noise(counter.value.get(), size)
 }
 
 #[aktor(worker)]
-async fn checksum_data(_: &Counter, buffer: DataBuffer) -> u64 {
+async fn checksum(_: &Counter, buffer: Buffer) -> u64 {
     buffer.data.iter().map(|byte| *byte as u64).sum()
 }
 

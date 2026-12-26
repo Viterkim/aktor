@@ -6,7 +6,7 @@ artifact=$(mktemp)
 trap 'rm -f "$artifact"' EXIT
 host=$(rustc -vV | sed -n 's/^host: //p')
 
-cargo build -p aktor --features tokio,embassy_cross_core,wasm_browser_workers \
+cargo build -p aktor --features tokio,embassy_cross_core,web_workers \
     --target "$host" --message-format=json-render-diagnostics > "$artifact"
 
 cargo run --quiet --locked --manifest-path extras/checks/Cargo.toml \

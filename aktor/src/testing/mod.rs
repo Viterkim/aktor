@@ -1,16 +1,21 @@
 mod impls;
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 mod native;
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 pub use native::{Mock, drive};
 
-use crate::{dispatch::Export, message::LocalFuture};
+use crate::{
+    dispatch::{Described, Export},
+    message::LocalFuture,
+    message::body::Runs,
+};
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     any::{Any, TypeId},
     marker::PhantomData,
     ops::AsyncFnMut,
 };
+use er::*;
 
 /// Give functions test responses. Each actor has its own handlers.
 pub struct Preset<S, Role = ()> {
@@ -23,13 +28,14 @@ pub struct Handler<S, Role> {
     state: PhantomData<fn() -> (S, Role)>,
 }
 
-struct Callback<E, F, C> {
+struct Callback<F, I, O> {
     function: F,
-    export: PhantomData<fn() -> (E, C)>,
+    types: PhantomData<fn(I) -> O>,
 }
 
 type Value = Box<dyn Any>;
 
+#[doc(hidden)]
 #[derive(Default)]
 pub struct Handlers {
     entries: Vec<Entry>,
@@ -37,30 +43,44 @@ pub struct Handlers {
 
 struct Entry {
     name: &'static str,
-    bodies: [TypeId; 2],
+    body: TypeId,
     handler: Box<dyn Run + Send>,
 }
 
+#[doc(hidden)]
+#[derive(Er)]
+pub enum HandlerErr {
+    Missing {
+        operation: &'static str,
+        handlers: Vec<&'static str>,
+    },
+    WrongInput {
+        operation: &'static str,
+        expected: &'static str,
+    },
+}
+
 trait Run {
-    fn run(&mut self, input: Value) -> LocalFuture<'_, Option<Value>>;
+    fn run(
+        &mut self,
+        name: &'static str,
+        input: Value,
+    ) -> LocalFuture<'_, ErResult<Value, HandlerErr>>;
 }
 
 #[doc(hidden)]
-pub fn handler<E, F, C>(_: E, bodies: [TypeId; 2], function: F) -> Handler<E::State, E::Role>
+pub fn handler<D, F>(function: F) -> Handler<D::State, D::Role>
 where
-    E: Export<C> + 'static,
-    E::Input: 'static,
-    E::Output: 'static,
-    C: 'static,
-    F: AsyncFnMut(E::Input) -> E::Output + Send + 'static,
+    D: Described<Export: Export<Function = D>> + 'static,
+    F: AsyncFnMut(D::Input) -> D::Output + Send + 'static,
 {
     Handler {
         entry: Entry {
-            bodies,
-            name: E::NAME,
-            handler: Box::new(Callback::<E, F, C> {
+            name: <D::Export as Export>::NAME,
+            body: TypeId::of::<Runs<D::Export>>(),
+            handler: Box::new(Callback::<F, D::Input, D::Output> {
                 function,
-                export: PhantomData,
+                types: PhantomData,
             }),
         },
         state: PhantomData,

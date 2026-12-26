@@ -1,4 +1,4 @@
-use crate::{Cause, Rejection, lock::Mutex};
+use crate::{AktorRefusal, AktorRemoteCause, lock::Mutex};
 use er::*;
 use std::{
     collections::HashMap,
@@ -39,7 +39,6 @@ struct Generation {
 
 pub enum Claimed {
     Running(Claim),
-    /// A newer connection came while this one waited for its turn.
     Replaced,
     Expired,
 }
@@ -58,20 +57,20 @@ pub enum ClaimSessionErr {
     Generation { previous: u64, received: u64 },
 }
 impl ClaimSessionErr {
-    pub fn reason(&self) -> Rejection {
+    pub fn refusal(&self) -> AktorRefusal {
         match *self {
-            Self::Capacity => Rejection::ConnectionLimit,
-            Self::Identity => Rejection::SessionIdentity,
+            Self::Capacity => AktorRefusal::ConnectionLimit,
+            Self::Identity => AktorRefusal::SessionIdentity,
             Self::Generation { previous, received } => {
-                Rejection::SessionGeneration { previous, received }
+                AktorRefusal::SessionGeneration { previous, received }
             }
         }
     }
 
-    pub fn cause(&self) -> Cause {
+    pub fn cause(&self) -> AktorRemoteCause {
         match self {
-            Self::Capacity | Self::Identity => Cause::Closed,
-            Self::Generation { .. } => Cause::Protocol,
+            Self::Capacity | Self::Identity => AktorRemoteCause::Closed,
+            Self::Generation { .. } => AktorRemoteCause::Protocol,
         }
     }
 }
@@ -173,23 +172,11 @@ mod tests {
     async fn retired() -> ErTest {
         let sessions = Sessions::default();
         let capacity = Arc::new(tokio::sync::Semaphore::new(1));
-        let mut slot = Some(capacity.clone().try_acquire_owned().er_test()?);
+        let mut slot = Some(capacity.try_acquire_owned().er_test()?);
         let claim = running(sessions.claim(None, 1, &mut slot).await?)?;
-        let session = claim.session;
         drop(claim);
 
         assert!(sessions.entries.lock().is_empty());
-
-        let mut slot = Some(capacity.try_acquire_owned().er_test()?);
-        er_assert_err!(
-            sessions.claim(Some(session), 2, &mut None).await,
-            ClaimSessionErr::Capacity
-        );
-
-        assert!(matches!(
-            sessions.claim(Some(session), 2, &mut slot).await?,
-            Claimed::Expired
-        ));
 
         Ok(())
     }

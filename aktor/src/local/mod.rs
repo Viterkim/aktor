@@ -1,59 +1,67 @@
-pub use crate::AktorShutdownReport;
 pub mod clock;
-pub mod hooks;
+pub(crate) mod hooks;
 #[cfg(feature = "std")]
 pub(crate) mod panic;
 
 mod calls;
 mod dispatch;
 pub(crate) mod event;
-pub(crate) use event::wake;
 mod group;
 mod impls;
+pub(crate) mod interval;
 mod jobs;
 mod latest;
-pub use jobs::AktorLocalJob;
+pub use jobs::AktorLocalJobReceipt;
 #[cfg(aktor_browser_local)]
 pub(crate) use jobs::JobFrom;
-#[cfg(feature = "std")]
-pub(crate) use jobs::Jobs;
-mod opaque_dispatch;
 mod request;
 mod signal;
-
-pub use crate::setup::{
-    AktorLocalDefinition as AktorDefinition, AktorLocalTryDefinition as AktorTryDefinition,
-};
+#[cfg(not(feature = "std"))]
+mod turn;
 
 pub type AktorMainStarting<Clock> = crate::setup::AktorMainStarting<AktorGroup<Clock>>;
 
-pub(crate) type LocalReady<T, E> = LocalFuture<'static, Result<T, crate::setup::StartFailure<E>>>;
+pub(crate) type LocalReady = LocalFuture<'static, crate::setup::StartAnswer>;
 
 pub(crate) use calls::Calls;
 pub use group::AktorGroup;
 pub(crate) use group::AktorKillSwitch;
-#[cfg(feature = "embassy_cross_core")]
-pub(crate) use group::OwnerStatus;
+pub(crate) use hooks::Job;
 pub(crate) use impls::channel;
+#[cfg(all(test, feature = "std", aktor_cross_core))]
+pub(crate) use impls::channel_with_inbox;
+#[cfg(aktor_cross_core)]
+pub(crate) use impls::cross_core_channel;
+#[cfg(any(aktor_task, aktor_browser_local))]
+pub(crate) use impls::runner::Running;
 pub use impls::runner::serve;
 pub use impls::runner::{AktorCustomCall, AktorInbox};
-pub use latest::{AktorLocalLatestResults, AktorLocalLatestSender};
+pub(crate) use impls::runner::{RunnerStep, Steps, every_call, runner};
+pub use latest::AktorLocalLatestResults;
+#[doc(hidden)]
+pub use latest::AktorLocalLatestSender;
 
 use crate::{
-    message::{AktorStateError, LocalFuture},
+    Cut,
+    latest::slot::Sessions,
+    message::{
+        LocalFuture,
+        body::{Answers, Around, Run},
+    },
     operation::AktorOperation,
+    waker::{Payload, Theirs},
 };
 use alloc::{
     boxed::Box,
-    collections::VecDeque,
     rc::{Rc, Weak},
     string::String,
 };
 use core::{
+    any::Any,
     cell::{Cell, RefCell},
     future::Future,
     marker::PhantomData,
-    task::{Poll, Waker},
+    task::Poll,
 };
 use er::*;
 use event::Event;
@@ -61,174 +69,156 @@ pub(crate) use signal::StopSignal;
 
 pub struct AktorLocal<S, Role = (), Member = crate::ActorId> {
     membership: Member,
-    inner: Rc<Inner<S>>,
-    result: OwnerResult,
-    role: PhantomData<fn() -> Role>,
+    inner: Rc<Shared>,
+    role: PhantomData<fn(S) -> (S, Role)>,
 }
 
-#[cfg(any(
-    all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-    aktor_browser_local
-))]
+#[cfg(any(aktor_task, aktor_browser_local))]
 pub(crate) struct WeakHandle<S, Role = (), Member = crate::ActorId> {
     membership: Member,
-    inner: Weak<Inner<S>>,
-    result: Weak<Published>,
-    role: PhantomData<fn() -> Role>,
+    inner: Weak<Shared>,
+    role: PhantomData<fn(S) -> (S, Role)>,
 }
 
-pub(crate) struct Owner<S> {
-    pub hooks: hooks::CallHooks<S>,
+pub(crate) struct Owner {
+    pub hooks: hooks::CallHooks<dyn Any>,
     #[cfg(aktor_browser_local)]
     pub page: bool,
-    inner: Rc<OwnerState<S>>,
+    inner: Rc<Shared>,
 }
 
-pub(crate) struct Completion {
-    inner: Rc<Completed>,
-    result: OwnerResult,
-}
-
+#[doc(hidden)]
 #[must_use = "await the request or push it"]
 pub struct AktorLocalRequest<'a, S, O, Role = ()> {
-    inner: &'a Inner<S>,
-    role: PhantomData<fn() -> Role>,
-    call: Option<Message<S>>,
+    // Drop the reply first, otherwise the call that leaves the line wakes the caller who's just dropping this.
     reply: AktorLocalReply<O>,
-    space: Option<event::Listener<'a>>,
+    call: Asking<'a>,
+    role: PhantomData<fn(S) -> (S, Role)>,
+}
+
+struct Asking<'a> {
+    inner: &'a Shared,
+    message: Option<Message>,
+    place: Option<u64>,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct AktorLocalReply<O> {
-    answer: Rc<Call<O, dyn core::any::Any>>,
+    answer: Rc<Call<O, dyn Any>>,
     dead: Dead,
 }
 
 #[derive(Default)]
 pub(crate) struct EndWait {
+    began: Cell<bool>,
     #[cfg(feature = "std")]
-    operation: Option<AktorOperation>,
+    operation: Cell<Option<AktorOperation>>,
 }
 
 #[cfg(feature = "std")]
-type Dead = crate::turn::DeadCall;
+pub(crate) type Dead = crate::turn::DeadCall;
 #[cfg(not(feature = "std"))]
 #[derive(Default)]
-struct Dead;
+pub(crate) struct Dead;
 
-pub(crate) type Channel<S> = (AktorLocal<S, (), ()>, Owner<S>);
+pub(crate) type Channel = (AktorLocal<(), (), ()>, Owner);
 
-#[derive(Er)]
-pub(crate) enum OwnerError<E = ()> {
-    Setup(#[er(fmt_skip)] E),
-    SetupDiagnostic { id: crate::FailureId },
+#[derive(Clone, Copy, Er)]
+pub(crate) enum OwnerError {
+    SetupDiagnostic {
+        id: crate::FailureId,
+    },
+    #[cfg(feature = "std")]
     SetupPanic,
-    Cleanup(#[er(fmt_skip)] E),
-    CleanupFailure { id: Option<crate::FailureId> },
+    Cleanup,
+    CleanupFailure {
+        id: crate::FailureId,
+    },
     Runner,
     Cancelled,
 }
 
-type OwnerFailure = crate::report::Stored<OwnerError>;
-type Observed<E> = (Rc<OwnerError<E>>, OwnerFailure);
+pub(crate) type OwnerFailure = crate::report::Stored<OwnerError>;
+pub(crate) type Observed = (OwnerError, OwnerFailure);
 
-#[derive(Er)]
-pub(crate) struct SharedOwnerError {
-    #[er(source)]
-    pub cause: Rc<OwnerError>,
-    pub later: alloc::vec::Vec<Rc<OwnerError>>,
-}
-
-struct Published {
-    outcome: RefCell<Option<Result<(), Observed<()>>>>,
-    later: RefCell<alloc::vec::Vec<Rc<OwnerError>>>,
-}
-
-type OwnerResult = Rc<Published>;
-
-struct OwnerState<S> {
-    mailbox: Rc<Inner<S>>,
-    result: OwnerResult,
-}
-impl<S> core::ops::Deref for OwnerState<S> {
-    type Target = Inner<S>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.mailbox
-    }
-}
-
-struct Inner<S> {
-    queue: RefCell<Calls<Message<S>>>,
-    services: RefCell<VecDeque<Message<S>>>,
-    prefer_service: Cell<bool>,
-    sessions: RefCell<alloc::vec::Vec<Weak<dyn Fn() -> bool>>>,
-    prune_at: Cell<usize>,
-    cancelled: Cell<bool>,
+// Keep the state's type out of here, code that knows it gets compiled again for every actor.
+pub(crate) struct Shared {
+    #[cfg(aktor_cross_core)]
+    cross_core: Option<crate::cross_core::Inbox>,
+    queue: RefCell<Calls<Message>>,
+    jobs: RefCell<alloc::vec::Vec<jobs::Work>>,
+    jobs_over: Cell<bool>,
+    completion: Rc<Completion>,
+    closed: Event,
+    #[cfg(any(aktor_task, aktor_browser_local))]
+    piled_up: Cell<bool>,
+    polling: Cell<bool>,
+    #[cfg(not(feature = "std"))]
+    open: Cell<bool>,
+    #[cfg(feature = "std")]
+    pub stop: alloc::sync::Arc<crate::stopping::LocalStop>,
+    sessions: Sessions,
+    cut: Cell<Option<Cut>>,
     handles: Cell<usize>,
-    jobs: Rc<jobs::Jobs>,
-    owner_waker: Cell<Option<Rc<Waker>>>,
-    space: Event,
+    owner_waker: Cell<Option<Rc<Theirs>>>,
 }
+
+// Counts as a handle, so the queue stays open after the user dropped their last one.
+pub(crate) struct Keep(Rc<Shared>);
 
 #[cfg(feature = "std")]
-struct Entered<'a, S> {
-    inner: &'a Inner<S>,
-    previous: Option<Rc<jobs::Jobs>>,
+struct Entered<'a> {
+    shared: &'a Shared,
+    previous: Option<Rc<Shared>>,
 }
 
-struct Completed {
-    #[cfg(aktor_host_producer)]
+pub(crate) struct Completion {
     producer: core::num::NonZeroU128,
     group: RefCell<Option<(Rc<str>, crate::AktorExecution, StopSignal)>>,
     #[cfg(aktor_shared_group)]
     runner: Cell<bool>,
     lost: Cell<bool>,
+    stopped: Cell<bool>,
     init: Cell<crate::InitState>,
-    cleanup_completed: Cell<bool>,
-    ready: RefCell<Option<Result<(), Observed<()>>>>,
-    diagnostics: Rc<RefCell<alloc::vec::Vec<OwnerFailure>>>,
+    exit: Cell<crate::OwnerExit>,
+    ready: Cell<Option<bool>>,
+    result: core::cell::OnceCell<Result<(), Observed>>,
+    diagnostics: RefCell<alloc::vec::Vec<OwnerFailure>>,
     cut_call: Cell<bool>,
     ran_out: Cell<bool>,
     changed: Event,
 }
 
-struct CompletionGuard<'a, S, E> {
-    inner: &'a OwnerState<S>,
-    failure: Option<Observed<E>>,
+struct CompletionGuard<'a> {
+    inner: &'a Shared,
+    failure: Option<Observed>,
     armed: bool,
 }
 
-struct Message<S> {
+struct Message {
     operation: AktorOperation,
-    job: Rc<dyn Job<S>>,
+    job: Rc<dyn Job>,
 }
 
-impl<S> Drop for Message<S> {
+impl Drop for Message {
     fn drop(&mut self) {
         self.job.close();
     }
 }
 
-trait Job<S> {
-    fn close(&self) {}
-
-    fn run<'s>(
-        &'s self,
-        state: &'s mut S,
-        hooks: &'s mut hooks::CallHooks<S>,
-        operation: AktorOperation,
-    ) -> LocalFuture<'s, ()>;
+struct Call<O, Work: ?Sized> {
+    completion: Rc<Completion>,
+    result: RefCell<AnswerState<O>>,
+    work: Work,
 }
 
-struct Call<O, Input: ?Sized> {
-    completion: Rc<Completed>,
-    result: RefCell<AnswerState<O>>,
-    function: Input,
+pub(crate) struct Pending<I, O> {
+    pub call: Cell<Option<I>>,
+    pub run: Run<I, O>,
 }
 
 enum AnswerState<O> {
-    Waiting(Option<Waker>),
+    Waiting(Theirs),
     Ready(O),
     Lost,
     Taken,
@@ -236,12 +226,14 @@ enum AnswerState<O> {
 }
 
 impl<S, Role, Member> AktorLocal<S, Role, Member> {
-    fn with_membership<T>(&self, membership: T) -> AktorLocal<S, Role, T> {
-        self.inner.handles.set(self.inner.handles.get() + 1);
+    pub(crate) fn with_membership<T, NewRole, M>(
+        &self,
+        membership: M,
+    ) -> AktorLocal<T, NewRole, M> {
+        self.inner.hold();
 
         AktorLocal {
             inner: self.inner.clone(),
-            result: self.result.clone(),
             membership,
             role: PhantomData,
         }

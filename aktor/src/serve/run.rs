@@ -1,20 +1,31 @@
 use super::*;
 use crate::{
-    AktorPhase, InitState, OwnerExit, below,
+    AktorNext, AktorPhase, InitState, OwnerExit,
+    operation::turns::Turns,
     owner_tasks::{Spawned, Work, scoped},
-    panic::panic_texts,
+    panic::{Caught, catch, panics_in},
     queue::{
         Admission,
         mailbox::{self, Received},
     },
+    report::EndTimeout,
+    waker::Quiet,
 };
-use core::{future::poll_fn, pin::pin, task::Poll};
-use futures_util::FutureExt;
-use std::panic::AssertUnwindSafe;
+use core::{
+    future::poll_fn,
+    ops::ControlFlow,
+    pin::pin,
+    task::{Poll, ready},
+};
+
+enum Next<M> {
+    Mail(Received<M>),
+    Stopping,
+    Turn,
+}
 
 enum Ran {
     Call(Result<(), Box<dyn Any + Send>>),
-    Spawned(Box<dyn Any + Send>),
     Lost,
     DependencyStopped,
     Forced,
@@ -29,12 +40,12 @@ enum Ending {
 struct Inbox<M> {
     receiver: mailbox::Receiver<M>,
     admission: Arc<Admission>,
-    force: watch::Receiver<bool>,
+    force: watch::Receiver<Option<Cut>>,
     draining: bool,
     forced: bool,
 }
 
-// We catch panics one field at a time because two panicking destructors would abort the process.
+// We catch panics one field at a time, two panicking destructors at once would abort the process.
 struct Parts<M: Mail, W: Work, End> {
     owner: Arc<JobOwner>,
     inbox: Inbox<M>,
@@ -50,9 +61,9 @@ impl<M: Mail, W: Work, End> Drop for Parts<M, W, End> {
         let source = || self.owner.source(AktorPhase::Drop);
         let kill = &self.owner.kill;
 
-        contain_with(|| self.inbox.receiver.close(), kill, source);
-        for message in self.inbox.receiver.take_queued() {
-            contain_with(|| drop(message), kill, source);
+        self.inbox.receiver.close();
+        for message in self.inbox.receiver.take_queued(&self.owner) {
+            contain_with(|| message.discard(), kill, source);
         }
         for interval in self.intervals.drain(..) {
             contain_with(|| drop(interval), kill, source);
@@ -66,7 +77,9 @@ impl<M: Mail, W: Work, End> Drop for Parts<M, W, End> {
     }
 }
 
-pub(crate) async fn serve<M, W, Start, End, EndFuture>(serve: Serve<M, Start, End>)
+pub(crate) fn serve<M, W, Start, End, EndFuture>(
+    serve: Serve<M, Start, End>,
+) -> impl Future<Output = ()>
 where
     M: Mail + Send + 'static,
     W: Work,
@@ -85,7 +98,6 @@ where
         intervals,
         stuck,
         clock,
-        yields,
         ready,
         mut report,
     } = serve;
@@ -96,24 +108,7 @@ where
         finished,
     } = mailbox;
 
-    #[cfg(aktor_dedicated)]
-    let retire = {
-        let queue = receiver.retirer();
-        let admission = admission.clone();
-        let owner = job_owner.clone();
-
-        Arc::new(move || {
-            owner.kill.retire_self();
-            admission.close(&queue);
-        })
-    };
-    let spawned = Spawned::<W>::new(
-        admission.clone(),
-        jobs,
-        job_owner.clone(),
-        #[cfg(aktor_dedicated)]
-        retire,
-    );
+    let spawned = Spawned::<W>::new(admission.clone(), jobs, job_owner.clone());
     let context = spawned.context();
 
     let mut parts = Parts {
@@ -136,20 +131,16 @@ where
         let mut ready = Some(ready);
         let kill = &parts.owner.kill;
 
-        let mut start_phase = AktorPhase::Start;
         report.outcome.init = InitState::Entered;
         kill.init_evidence(InitState::Entered);
         let started = {
-            let mut start = Box::pin(AssertUnwindSafe(start).catch_unwind());
+            let mut start = Box::pin(Caught::new(start));
             let started = match parts.spawned.as_mut() {
                 Some(spawned) => tokio::select! {
                     biased;
                     _ = kill.wait_stopping() => None,
                     started = &mut start => Some(started),
-                    payload = spawned.serve() => {
-                        start_phase = AktorPhase::Background;
-                        Some(Err(payload))
-                    },
+                    never = spawned.serve() => match never {},
                     _ = parts.inbox.force.wait_for(cut) => None,
                 },
                 None => None,
@@ -160,9 +151,11 @@ where
         };
 
         let mut publish = |id, init, reason: ErSharedTree<crate::AktorStartReason>| {
-            let mut error = crate::LaunchError::new(reason.top);
-            error.init = init;
-            error.failure_id = Some(id);
+            let error = crate::LaunchError {
+                reason: reason.top,
+                failure_id: Some(id),
+                init,
+            };
             tell(&mut ready, Started::Init(er_new!(error, reason)));
         };
 
@@ -181,14 +174,14 @@ where
 
                 let mut init = Some(data);
                 let reason = crate::AktorStartReason::Init
-                    .er_save("initializer", text)
+                    .er_save("what your `start` returned", text)
                     .er_share();
                 report.fail_startup(AktorPhase::Start, reason, &mut |id, reason| {
                     publish(id, init.take(), reason);
                 });
             }
             Some(Err(payload)) => {
-                start_panicked(&mut report, start_phase, payload, &mut |id, reason| {
+                start_panicked(&mut report, payload, &mut |id, reason| {
                     publish(id, None, reason);
                 });
             }
@@ -200,6 +193,7 @@ where
 
         let Some(state) = parts.state.as_mut() else {
             drain(&mut parts.inbox, &mut parts.spawned, &mut report).await;
+            parts.inbox.admission.refuse_jobs();
             let_go(&mut report, parts);
             gone(&mut report, finished);
             report.finish();
@@ -213,7 +207,7 @@ where
         };
         report.capture(AktorPhase::Start, || tell(&mut ready, started));
 
-        let serving = AssertUnwindSafe(async {
+        let serving = Caught::new(async {
             let Some(spawned) = parts.spawned.as_mut() else {
                 return;
             };
@@ -233,11 +227,10 @@ where
                 spawned,
                 &mut report,
                 kill,
-                yields,
+                clock,
             )
             .await;
         })
-        .catch_unwind()
         .await;
 
         if let Err(payload) = serving {
@@ -245,27 +238,44 @@ where
         }
 
         drain(&mut parts.inbox, &mut parts.spawned, &mut report).await;
-        report.dispose(parts.spawned.take());
 
         let (Some(state), Some(end)) = (parts.state.take(), parts.end.take()) else {
             crate::message::consumed();
         };
-        let mut ending = Box::pin(AssertUnwindSafe(async move { end(state).await }).catch_unwind());
+        let mut ending = Box::pin(Caught::new(async move { end(state).await }));
         let force = &mut parts.inbox.force;
-        let until = kill.cleanup_turn(force).await;
+        let until = match &mut parts.spawned {
+            Some(spawned) => tokio::select! {
+                biased;
+                until = kill.cleanup_turn(force) => until,
+                never = spawned.serve() => match never {},
+            },
+            None => kill.cleanup_turn(force).await,
+        };
         let ended = match until {
             Some(until) => {
                 let mut turn = crate::turn::Turn::default();
-                let end = poll_fn(|cx| turn.poll_end(cx, ending.as_mut()));
+                let mut began = false;
+                let spawned = &mut parts.spawned;
+                let end = poll_fn(|cx| {
+                    began = true;
+                    let ended = turn.poll_end(cx, ending.as_mut());
+                    // `end` can wait for a job it just started.
+                    if let Some(spawned) = spawned {
+                        spawned.poll_serve(cx);
+                    }
+                    ended
+                });
 
                 let result = tokio::select! {
                     biased;
-                    _ = force.wait_for(cut) => None,
-                    ended = crate::group::shutdown::end_within(until, stuck, end) => ended,
+                    _ = force.wait_for(|cut| Cut::ends(*cut)) => None,
+                    ended = crate::group::shutdown::end_within(until, kill, stuck, end) => ended,
                 };
                 match result {
                     Some(ended) => Ending::Ended(ended),
-                    None => Ending::PastGrace(turn.waiting()),
+                    None if began => Ending::PastGrace(turn.waiting()),
+                    None => Ending::NotStarted,
                 }
             }
             None => Ending::NotStarted,
@@ -274,17 +284,27 @@ where
         record_end(&mut report, ended);
         report.dispose(ending);
 
+        if let Some(spawned) = &mut parts.spawned {
+            tokio::select! {
+                biased;
+                _ = parts.inbox.force.wait_for(|cut| Cut::ends(*cut)) => {
+                    parts.inbox.admission.refuse_jobs();
+                    report.outcome.ran_past_grace |= parts.inbox.admission.has_jobs();
+                    report.capture(AktorPhase::Drop, || spawned.cut());
+                }
+                _ = spawned.drain(Admission::jobs_over) => {}
+            }
+        }
+
         let_go(&mut report, parts);
 
         gone(&mut report, finished);
         report.finish();
     })
-    .await;
 }
 
 fn start_panicked(
     report: &mut Report,
-    phase: AktorPhase,
     payload: Box<dyn Any + Send>,
     publish: &mut dyn FnMut(crate::FailureId, ErSharedTree<crate::AktorStartReason>),
 ) {
@@ -293,16 +313,9 @@ fn start_panicked(
             report.panicked(AktorPhase::Drop, payload);
             return;
         }
-        if payload.is::<crate::owner_tasks::JobPanic>() {
-            let receipt = report.panicked(AktorPhase::Background, payload);
-            let failure =
-                er_new!(below(crate::AktorStartReason::Init, receipt.failure())).er_share();
-            publish(receipt.0, failure);
-            return;
-        }
 
-        let failure = er_new!(crate::AktorStartReason::Init, panic_texts(&payload)).er_share();
-        report.fail_startup(phase.clone(), failure, publish);
+        let failure = er_new!(crate::AktorStartReason::Init, panics_in(&payload)).er_share();
+        report.fail_startup(AktorPhase::Start, failure, publish);
         report.dispose(payload);
     });
 }
@@ -314,87 +327,126 @@ async fn receive<M: Mail, W: Work>(
     spawned: &mut Spawned<W>,
     report: &mut Report,
     kill: &AktorKillSwitch,
-    yields: bool,
+    clock: Clock,
 ) {
     let mut budget = 32_u8;
-    let stopping = async {
-        #[cfg(aktor_dedicated)]
-        if W::STAYS {
-            return kill.thread_stopping().await;
-        }
-
-        kill.wait_stopping().await;
-    };
-    let mut stopping = pin!(stopping.fuse());
+    let has_turn = hooks.turn.is_some();
+    let mut turns = Turns::new(has_turn);
+    let mut turn_budget = 32_u8;
+    let stopping = pin!(kill.wait_stopping());
+    let mut stopping = Quiet::new(stopping);
+    let mut nudged = true;
 
     loop {
-        if forced_now(report, inbox) {
+        if nudged && forced_now(inbox) {
             break;
         }
+        nudged = false;
 
-        let mut message = tokio::select! {
-            biased;
-            () = &mut stopping => {
+        if turns.due {
+            turns.due = false;
+
+            match own_turn(state, inbox, hooks, spawned, &mut stopping, report).await {
+                ControlFlow::Continue(next) => turns.next = next,
+                ControlFlow::Break(()) => break,
+            }
+        }
+        drain_if_closed(inbox);
+
+        let next = poll_fn(|cx| {
+            if stopping.poll(cx).is_ready() {
+                return Poll::Ready(Next::Stopping);
+            }
+            spawned.poll_serve(cx);
+
+            if let Poll::Ready(mail) = inbox.receiver.poll_mail(cx) {
+                return Poll::Ready(Next::Mail(mail));
+            }
+            if !has_turn {
+                return Poll::Pending;
+            }
+            // Without coop budget `poll_mail` is pending even when a call waits. Tokio wakes us again for that one.
+            #[cfg(aktor_tokio)]
+            if !tokio::task::coop::has_budget_remaining() {
+                return Poll::Pending;
+            }
+
+            turns
+                .poll(cx, |at| Box::pin(clock.wait_until(at)))
+                .map(|()| Next::Turn)
+        })
+        .await;
+
+        let mut message = match next {
+            Next::Mail(Received::Message(message)) => message,
+            Next::Mail(Received::Closed) => break,
+            Next::Mail(Received::Nudged) => {
+                nudged = true;
+                continue;
+            }
+            Next::Stopping => {
                 spawned.wake_jobs();
                 continue;
             }
-            payload = spawned.serve() => {
-                report.panicked(AktorPhase::Background, payload);
-                break;
-            },
-            next = inbox.receiver.next() => match next {
-                Received::Message(message) => message,
-                Received::Closed => break,
-                Received::Nudged => continue,
-            },
+            Next::Turn => {
+                turns.due = true;
+                turn_budget -= 1;
+
+                if turn_budget == 0 {
+                    turn_budget = 32;
+                    clock::yield_owner().await;
+                }
+                continue;
+            }
         };
 
         let operation = message.operation();
+        #[cfg(aktor_browser_threads)]
+        let running = inbox.receiver.running(&message);
 
-        let mut call = pin!(AssertUnwindSafe(message.run(state, hooks)).catch_unwind());
+        let mut call = pin!(Caught::new(message.run(state, hooks)));
 
-        // If the call goes pending, we can still run a job it just spawned in the same poll.
+        // When the call goes pending, run the job it just spawned in the same poll.
         let mut turn = crate::turn::Turn::default();
         let mut polled = false;
-        let ran = loop {
-            tokio::select! {
-                biased;
-                ran = poll_fn(|cx| {
-                    // Closing can wake the very call a push just reported stuck.
-                    if polled
-                        && inbox.admission.lost.get().is_some()
-                        && !inbox.receiver.is_receiving()
-                    {
-                        return Poll::Ready(Ran::Lost);
-                    }
-                    polled = true;
+        let ran = poll_fn(|cx| {
+            loop {
+                // Closing can wake the very call that a push just reported stuck.
+                if polled && inbox.admission.lost.get().is_some() && !inbox.receiver.is_receiving()
+                {
+                    return Poll::Ready(Ran::Lost);
+                }
+                polled = true;
 
-                    let result = crate::turn::poll_turn(cx, call.as_mut(), &mut turn, || {
-                        kill.is_stopping() || inbox.admission.is_closed()
-                    });
-                    result.map(|output| match output {
+                let result = crate::turn::poll_turn(cx, call.as_mut(), &mut turn, || {
+                    kill.is_stopping() || inbox.admission.is_closed()
+                });
+                if let Poll::Ready(output) = result {
+                    return Poll::Ready(match output {
                         Some(result) => Ran::Call(result),
                         None => Ran::DependencyStopped,
-                    })
-                }) => break ran,
-                payload = spawned.serve() => break Ran::Spawned(payload),
-                () = &mut stopping => spawned.wake_jobs(),
-                () = poll_fn(|cx| inbox.receiver.poll_nudge(cx)) => {
-                    if forced_now(report, inbox) {
-                        break Ran::Forced;
-                    }
-                },
+                    });
+                }
+
+                spawned.poll_serve(cx);
+                if stopping.poll(cx).is_ready() {
+                    spawned.wake_jobs();
+                    continue;
+                }
+
+                ready!(inbox.receiver.poll_nudge(cx));
+                if forced_now(inbox) {
+                    return Poll::Ready(Ran::Forced);
+                }
+                drain_if_closed(inbox);
             }
-        };
+        })
+        .await;
 
         match ran {
             Ran::Call(Ok(())) => inbox.receiver.finished(),
             Ran::Call(Err(payload)) => {
                 report.panicked(operation.phase(), payload);
-                break;
-            }
-            Ran::Spawned(payload) => {
-                report.panicked(AktorPhase::Background, payload);
                 break;
             }
             Ran::Lost => break,
@@ -411,19 +463,83 @@ async fn receive<M: Mail, W: Work>(
                 break;
             }
         }
+        turns.due = has_turn;
 
-        if yields {
+        if clock.yields() {
             budget -= 1;
 
             if budget == 0 {
                 budget = 32;
+                #[cfg(aktor_browser_threads)]
+                drop(running);
                 clock::yield_owner().await;
             }
         }
     }
 }
 
-async fn drain<M, W: Work>(
+async fn own_turn<M: Mail, W: Work, Stopping: Future<Output = ()> + Unpin>(
+    state: &mut M::State,
+    inbox: &mut Inbox<M>,
+    hooks: &mut CallHooks<dyn Any>,
+    spawned: &mut Spawned<W>,
+    stopping: &mut Quiet<Stopping>,
+    report: &mut Report,
+) -> ControlFlow<(), AktorNext> {
+    let Some(turn) = &mut hooks.turn else {
+        return ControlFlow::Continue(AktorNext::AfterCall);
+    };
+
+    // This only waits when an interval took the state and never gave it back.
+    let ran = poll_fn(|cx| {
+        loop {
+            #[cfg(aktor_browser_threads)]
+            report
+                .owner
+                .in_turn
+                .store(true, core::sync::atomic::Ordering::Release);
+            let ran = catch(|| turn(M::any(state), cx));
+            #[cfg(aktor_browser_threads)]
+            report
+                .owner
+                .in_turn
+                .store(false, core::sync::atomic::Ordering::Release);
+
+            match ran {
+                Ok(Poll::Ready(next)) => return Poll::Ready(Ok(next)),
+                Ok(Poll::Pending) => {}
+                Err(payload) => return Poll::Ready(Err(Some(payload))),
+            }
+
+            spawned.poll_serve(cx);
+            if stopping.poll(cx).is_ready() {
+                spawned.wake_jobs();
+                continue;
+            }
+
+            ready!(inbox.receiver.poll_nudge(cx));
+            if forced_now(inbox) {
+                return Poll::Ready(Err(None));
+            }
+            drain_if_closed(inbox);
+        }
+    })
+    .await;
+
+    match ran {
+        Ok(next) => return ControlFlow::Continue(next),
+        Err(Some(payload)) => {
+            report.panicked(AktorPhase::Turn, payload);
+        }
+        Err(None) => {
+            report.cut(AktorPhase::Turn);
+            report.outcome.ran_past_grace = true;
+        }
+    }
+    ControlFlow::Break(())
+}
+
+async fn drain<M: Mail, W: Work>(
     inbox: &mut Inbox<M>,
     spawned: &mut Option<Spawned<W>>,
     report: &mut Report,
@@ -435,20 +551,44 @@ async fn drain<M, W: Work>(
     };
     spawned.stop();
 
-    loop {
+    let has_end = report.outcome.init == InitState::Ready;
+    let kill = &report.owner.kill;
+    let drained = async {
+        #[cfg(not(target_family = "wasm"))]
         tokio::select! {
             biased;
-            _ = inbox.force.wait_for(cut) => break,
-            drained = spawned.drain() => match drained {
-                Some(payload) => { report.panicked(AktorPhase::Background, payload); }
-                None => break,
-            },
+            _ = inbox.admission.callbacks_done() => {}
+            never = spawned.serve() => match never {},
         }
+
+        // After a crash we can still get saves from another actor's `end`. Opening our turn wakes `force` below.
+        spawned
+            .drain(|admission| (!has_end || kill.can_end()) && !admission.has_jobs())
+            .await;
+    };
+
+    let forced = tokio::select! {
+        biased;
+        _ = inbox.force.wait_for(cut) => true,
+        _ = drained => false,
+    };
+    if !forced {
+        return;
     }
+
+    report.outcome.ran_past_grace |= !spawned.is_idle();
+    #[cfg(not(target_family = "wasm"))]
+    if inbox.admission.runs_callbacks() {
+        let source = report.source(AktorPhase::Background);
+        report.owner.kill.fail(crate::AktorFailureInput {
+            tree: er_new!(source, "an on_stop callback still runs after the grace"),
+            uncounted: Some(crate::Uncounted::WhileClosing),
+            known: None,
+        });
+    }
+    report.capture(AktorPhase::Drop, || spawned.cut());
 }
 
-#[derive(Er)]
-struct EndTimeout;
 fn record_end(report: &mut Report, ended: Ending) {
     match ended {
         Ending::Ended(Ok(Ok(()))) => {
@@ -460,7 +600,7 @@ fn record_end(report: &mut Report, ended: Ending) {
             let delivery = report.failed(
                 report
                     .source(AktorPhase::End)
-                    .er_save("cleanup", failure.report),
+                    .er_save("what your `end` returned", failure.report),
             );
             report.first_failure.get_or_insert(delivery);
             if let Err(panic) = failure.dropped {
@@ -475,9 +615,11 @@ fn record_end(report: &mut Report, ended: Ending) {
         }
         Ending::PastGrace(waiting) => {
             report.outcome.ran_past_grace = true;
-            let mut failure = er_new!(report.source(AktorPhase::End), EndTimeout);
+            let grace = report.owner.kill.grace();
+            let mut failure = er_new!(report.source(AktorPhase::End), EndTimeout { grace });
             if let Some(operation) = waiting {
-                failure = failure.er_save("cleanup", crate::turn::end_timeout(operation));
+                failure =
+                    failure.er_save("what it waited for", crate::turn::end_timeout(operation));
             }
             report.failed(failure);
         }
@@ -494,65 +636,58 @@ fn let_go<M: Mail, W: Work, End>(report: &mut Report, mut parts: Parts<M, W, End
     report.dispose(parts);
 }
 
-fn gone(report: &mut Report, finished: crate::group::watch::Sender<bool>) {
+fn gone(report: &mut Report, finished: watch::Sender<bool>) {
     let admission = &report.admission;
     if let Some(receipt) = admission.lost.get().or(report.first_failure.as_ref()) {
         admission.terminal.get_or_init(|| receipt.clone());
     }
     let failed = report.went_wrong() || admission.terminal.get().is_some();
 
-    report.capture(AktorPhase::Drop, || {
-        if failed {
-            finished.send_replace(true);
-        }
-
-        drop(finished);
-    });
-}
-
-fn cut(forced: &bool) -> bool {
-    *forced
-}
-
-// Avoids the watch lock on the hot path, `wait_for` and `cleanup_turn` still read the value.
-fn forced_now<M>(report: &mut Report, inbox: &mut Inbox<M>) -> bool {
-    let forced = match inbox.force.has_changed() {
-        Ok(false) => false,
-        Ok(true) | Err(_) => *inbox.force.borrow_and_update(),
-    };
-    if forced {
-        inbox.forced = true;
-        return true;
+    if failed {
+        finished.send_replace(true);
     }
+}
 
+fn cut(forced: &Option<Cut>) -> bool {
+    forced.is_some()
+}
+
+// Whoever forces an actor nudges its queue after that, so only ask this after a nudge.
+fn forced_now<M>(inbox: &mut Inbox<M>) -> bool {
+    inbox.forced = inbox.force.borrow_and_update().is_some();
+    inbox.forced
+}
+
+fn drain_if_closed<M>(inbox: &mut Inbox<M>) {
     if !inbox.draining && inbox.admission.is_closed() {
-        close(report, inbox);
+        close(inbox);
         inbox.draining = true;
     }
-    false
 }
 
-fn tell<E, Ready: FnOnce(Started<E>)>(ready: &mut Option<Ready>, started: Started<E>) {
+fn tell(ready: &mut Option<Box<dyn FnOnce(Started) + Send>>, started: Started) {
     if let Some(ready) = ready.take() {
         ready(started);
     }
 }
 
-fn close<M>(report: &mut Report, inbox: &mut Inbox<M>) {
-    report.capture(AktorPhase::Drop, || inbox.admission.shutdown());
-    report.capture(AktorPhase::Drop, || inbox.receiver.close());
+fn close<M>(inbox: &mut Inbox<M>) {
+    inbox.admission.shutdown();
+    inbox.receiver.close();
 }
 
-fn discard<M>(report: &mut Report, inbox: &mut Inbox<M>) {
-    close(report, inbox);
+fn discard<M: Mail>(report: &mut Report, inbox: &mut Inbox<M>) {
+    close(inbox);
+    // A cut call is over too, otherwise it gets the blame when `end` hangs.
+    inbox.receiver.finished();
 
-    let queued = inbox.receiver.take_queued();
+    let queued = inbox.receiver.take_queued(&report.owner);
     if inbox.forced && !queued.is_empty() {
         report.cut(AktorPhase::Runner);
         report.outcome.ran_past_grace = true;
     }
 
     for message in queued {
-        report.dispose(message);
+        report.capture(AktorPhase::Drop, || message.discard());
     }
 }

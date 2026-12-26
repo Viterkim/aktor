@@ -80,11 +80,6 @@ aktor = { path = "../../../aktor", features = ["tokio"] }
     for (name, attr, source) in [
         ("#[aktor] function", "#[aktor::aktor]", function),
         (
-            "#[aktor(latest)] function",
-            "#[aktor::aktor(latest)]",
-            function,
-        ),
-        (
             "Pak struct, 2 fields",
             derive,
             "struct User { id: u64, name: String }",

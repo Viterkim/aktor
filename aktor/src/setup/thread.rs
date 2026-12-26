@@ -1,107 +1,130 @@
-use super::closures::AktorEndCall;
-use super::*;
-use crate::setup::arguments::LocalStart;
-use crate::{
-    Aktor,
-    lock::Mutex,
-    message,
-    operation::AktorOperation,
-    operation::hooks::CallHooks,
-    owner::{self, Launched, ThreadStarted},
-    owner_tasks::JobOwner,
-    serve::{self, Started},
+use super::{
+    arguments::LocalStart,
+    closures::{AktorEndCall, end_step, start_step},
+    group::SharedReady,
+    *,
 };
-use std::{ops::AsyncFnOnce, sync::Arc};
+#[cfg(aktor_dedicated)]
+use crate::owner::ThreadBackend;
+use crate::{
+    Aktor, AktorFailureInput, AktorGroup, AktorNext,
+    lock::{Mutex, lock},
+    message::{self, Message},
+    operation::{
+        AktorOperation,
+        hooks::{CallHooks, Turn},
+    },
+    owner::{self, Launched, ThreadSetup, ThreadStarted},
+    owner_tasks::JobOwner,
+    serve::{self, Due, InitError, Started},
+};
+use core::task::Poll;
+use std::{ops::AsyncFnMut, sync::Arc};
 use tokio::sync::oneshot;
 
-#[cfg(feature = "tokio")]
-use super::kind::TokioThread;
-use crate::AktorFailureInput;
-
-#[cfg(feature = "tokio")]
-impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After>
-    Launch<crate::AktorGroup>
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioThread, End, (EM, SM), Before, After>
+#[cfg(aktor_tokio)]
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X> Launch<AktorGroup>
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::TokioThread, End, (EM, SM)>
 where
-    Before: crate::setup::closures::EachHook<<TokioThread as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<TokioThread as crate::setup::AktorMode>::Each<S>>,
     S: 'static,
     End: AktorEndCall<S, EM> + Send + 'static,
     End::Err: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + Send + 'static,
-    X: AktorAppError<SM> + 'static,
+    X: AktorUserError<SM> + 'static,
     X::Err: Send + 'static,
 {
     type Inputs = Args;
     type Given = Aktor<S>;
     type Err = X::Err;
     type Shape = <Start as InitShape<X::Err>>::Shape;
-    type Ready = group::SharedReady<Self::Given, X::Err>;
+    type Ready = group::Starting<Self::Given, SharedReady>;
 
-    actor_fields!(TokioThread);
+    actor_fields!(kind::TokioThread);
 
     fn launch(
         self,
-        context: AktorStartContext<crate::AktorGroup>,
+        context: AktorStartContext<AktorGroup>,
         inputs: Args,
-    ) -> AktorLaunch<crate::AktorGroup, Self> {
+    ) -> AktorLaunch<AktorGroup, Self> {
         let this = pair_start!(self, inputs, local_call, EM, SM);
 
-        launch_thread(
-            this.kind.0,
-            this,
-            context,
-            crate::owner::ThreadBackend::Tokio,
-        )
+        launch_thread(this.kind.stuck, this, context, ThreadBackend::Tokio)
     }
 }
 
-#[cfg(feature = "std_thread")]
-impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X, Before, After>
-    Launch<crate::AktorGroup>
-    for AktorConfigured<S, AktorStart<Start, Args>, kind::StdThread, End, (EM, SM), Before, After>
+#[cfg(aktor_std_thread)]
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X> Launch<AktorGroup>
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::StdThread, End, (EM, SM)>
 where
-    Before: crate::setup::closures::EachHook<<kind::StdThread as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<kind::StdThread as crate::setup::AktorMode>::Each<S>>,
     S: 'static,
     End: AktorEndCall<S, EM> + Send + 'static,
     End::Err: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + Send + 'static,
-    X: AktorAppError<SM> + 'static,
+    X: AktorUserError<SM> + 'static,
     X::Err: Send + 'static,
 {
     type Inputs = Args;
     type Given = Aktor<S>;
     type Err = X::Err;
     type Shape = <Start as InitShape<X::Err>>::Shape;
-    type Ready = group::SharedReady<Self::Given, X::Err>;
+    type Ready = group::Starting<Self::Given, SharedReady>;
 
     actor_fields!(kind::StdThread);
 
     fn launch(
         self,
-        context: AktorStartContext<crate::AktorGroup>,
+        context: AktorStartContext<AktorGroup>,
         inputs: Args,
-    ) -> AktorLaunch<crate::AktorGroup, Self> {
+    ) -> AktorLaunch<AktorGroup, Self> {
         let this = pair_start!(self, inputs, local_call, EM, SM);
 
-        launch_thread(this.kind.0, this, context, crate::owner::ThreadBackend::Std)
+        launch_thread(this.kind.stuck, this, context, ThreadBackend::Std)
     }
 }
 
-type ThreadLaunch<S, E> = Result<group::SharedReady<Aktor<S>, E>, StartFailure<E>>;
+#[cfg(aktor_browser_threads)]
+impl<S, Args: 'static + Send, Start, End, EM: 'static, SM, X> Launch<AktorGroup>
+    for AktorConfigured<S, AktorStart<Start, Args>, kind::BrowserThread, End, (EM, SM)>
+where
+    S: 'static,
+    End: AktorEndCall<S, EM> + Send + 'static,
+    End::Err: 'static,
+    Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + Send + 'static,
+    X: AktorUserError<SM> + 'static,
+    X::Err: Send + 'static,
+{
+    type Inputs = Args;
+    type Given = Aktor<S>;
+    type Err = X::Err;
+    type Shape = <Start as InitShape<X::Err>>::Shape;
+    type Ready = group::Starting<Self::Given, SharedReady>;
+
+    actor_fields!(kind::BrowserThread);
+
+    fn launch(
+        self,
+        context: AktorStartContext<AktorGroup>,
+        inputs: Args,
+    ) -> AktorLaunch<AktorGroup, Self> {
+        let this = pair_start!(self, inputs, local_call, EM, SM);
+
+        launch_thread(this.kind.stuck, this, context)
+    }
+}
+
+type ThreadLaunch<S> = Result<group::Starting<Aktor<S>, SharedReady>, StartFailure>;
 
 fn launch_thread<S, Start, Kind, End, CM: 'static, E>(
     stuck: crate::AktorStuck,
-    setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
-    mut context: AktorStartContext<crate::AktorGroup>,
-    backend: crate::owner::ThreadBackend,
-) -> ThreadLaunch<S, E>
+    setup: AktorConfigured<S, Start, Kind, End, CM>,
+    mut context: AktorStartContext<AktorGroup>,
+    #[cfg(aktor_dedicated)] backend: ThreadBackend,
+) -> ThreadLaunch<S>
 where
     S: 'static,
     Kind: AktorMode<
             Each<S> = dyn FnMut(&mut S, AktorOperation) + Send,
-            Interval<S> = dyn AktorIntervalLogic<S> + Send,
+            Interval<S> = dyn AktorThreadInterval<S> + Send,
         >,
     End: AktorEndCall<S, CM> + Send + 'static,
     End::Err: 'static,
@@ -120,64 +143,79 @@ where
         intervals,
         before_each,
         after_each,
+        turn,
     } = hooks;
 
-    let hooks = CallHooks {
-        before_each,
-        after_each,
-    };
-    let intervals = intervals
-        .into_iter()
-        .map(|interval| thread_interval(interval.every, interval.run))
-        .collect();
+    let mut timers = Vec::with_capacity(intervals.len());
+    for interval in intervals {
+        timers.push(serve::Interval {
+            every: interval.every,
+            message: interval.run.messages(),
+        });
+    }
 
-    let launched = owner::launch(
-        &mut context.group,
-        owner::ThreadSetup {
-            name,
-            capacity,
-            backend,
-            stuck,
-            hooks,
-            intervals,
-        },
-        start,
-        move |state| end.run(state),
-    )
-    .er_with(|error| LaunchError::new(error.reason));
+    let setup = ThreadSetup {
+        name,
+        capacity,
+        stuck,
+        start: Box::new(move || start_step(start, |error| Box::new(error) as InitError)),
+        end: Box::new(move |state| end_step::<S, CM>(end, state)),
+        hooks: serve::hooks(CallHooks {
+            before_each,
+            after_each,
+            turn: turn.map(on_state),
+        }),
+        intervals: timers,
+    };
+
     let Launched {
-        actor,
+        handle,
+        kill,
         owner,
         started,
-    } = launched?;
+    } = owner::launch(
+        &mut context.group,
+        #[cfg(aktor_dedicated)]
+        backend,
+        setup,
+    )
+    .er_with(|error| error.reason)?;
 
-    Ok(Box::pin(async move {
-        ready(owner, started).await?;
-        Ok(actor)
-    }))
+    let ready: SharedReady = Box::pin(group::awaited(kill.clone(), ready(owner, started)));
+    Ok(group::Starting::new(Aktor::new(handle, kill), ready))
 }
 
-fn thread_interval<S: 'static>(
-    every: Duration,
-    run: Box<dyn AktorIntervalLogic<S> + Send>,
-) -> serve::Interval<message::Message> {
-    let run = Arc::new(Mutex::new(Some(run)));
+fn on_state<S: 'static>(run: fn(&mut S) -> AktorNext) -> Turn {
+    Box::new(move |state, _| {
+        let state = state.downcast_mut().unwrap_or_else(|| message::consumed());
+        Poll::Ready(run(state))
+    })
+}
 
-    serve::Interval {
-        every,
-        message: Box::new(move |due| {
+// On the closure and not in the launch, so an actor without intervals doesn't compile the message.
+pub trait AktorThreadInterval<S> {
+    fn messages(self: Box<Self>) -> Box<dyn FnMut(Due) -> Message + Send>;
+}
+impl<S: 'static, F> AktorThreadInterval<S> for F
+where
+    F: for<'a> AsyncFnMut(&'a mut S) + Send + 'static,
+{
+    fn messages(self: Box<Self>) -> Box<dyn FnMut(Due) -> Message + Send> {
+        let run = Arc::new(Mutex::new(Some(self)));
+
+        Box::new(move |due| {
             let run = run.clone();
 
             message::detached(AktorOperation::INTERVAL, async move |state: &mut S, ()| {
                 let _due = due;
-                let work = run.lock().take();
+                let work = lock(&run).take();
 
                 if let Some(mut work) = work {
-                    work.run(state).await;
-                    *run.lock() = Some(work);
+                    work(state).await;
+                    *lock(&run) = Some(work);
                 }
             })
-        }),
+        })
     }
 }
 
@@ -186,10 +224,10 @@ enum ThreadSetupErr {
     Cut,
     ObserverGone,
 }
-async fn ready<E: Send + 'static>(
+async fn ready<E: core::error::Error + Send + Sync + 'static>(
     owner: Arc<JobOwner>,
     mut started: oneshot::Receiver<ThreadStarted<E>>,
-) -> Result<(), StartFailure<E>> {
+) -> StartAnswer {
     let completion = crate::group::shutdown::wait_rollback(&owner.kill);
     let result = tokio::select! {
         biased;
@@ -199,12 +237,9 @@ async fn ready<E: Send + 'static>(
 
     let failure = match result {
         Ok(Ok(Started::Ready)) => return Ok(()),
-        Ok(Ok(Started::Init(failure))) => failure,
-        Ok(Ok(Started::Cut)) => er_new!(
-            LaunchError::new(AktorStartReason::Stopping),
-            ThreadSetupErr::Cut
-        ),
-        Ok(Err(error)) => er_new!(LaunchError::new(AktorStartReason::OwnerGone), error),
+        Ok(Ok(Started::Init(failure))) => LaunchError::arrived(failure),
+        Ok(Ok(Started::Cut)) => ThreadSetupErr::Cut.er(AktorStartReason::Stopping),
+        Ok(Err(error)) => error.er(AktorStartReason::OwnerGone),
         Err(error) => {
             let error = error.er_share();
             let reason = if owner.kill.is_stopping() {
@@ -219,7 +254,7 @@ async fn ready<E: Send + 'static>(
                 AktorStartReason::OwnerGone
             };
 
-            er_new!(LaunchError::new(reason), error)
+            error.er(reason)
         }
     };
 

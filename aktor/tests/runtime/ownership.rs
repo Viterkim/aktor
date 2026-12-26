@@ -6,52 +6,56 @@ mod native {
     use er::*;
     use std::{
         pin::Pin,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::{Arc, atomic::Ordering},
         task::{Context, Waker},
     };
-
-    struct Count(Arc<AtomicUsize>);
-    impl Drop for Count {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
 
     #[tokio::test]
     async fn cancel() -> ErTest {
         let (actor, app) = thread_actor(Vec::new(), 1).await;
         let release = hold(&actor).await;
-        drop(call(&actor, async |rows| rows.push("unpolled")));
         let mut first = call(&actor, async |rows| rows.push("first"));
         assert!(poll(&mut first).is_pending());
 
-        let drops = Arc::new(AtomicUsize::new(0));
-        let input = Count(drops.clone());
-        let mut canceled = call(&actor, async move |rows| {
-            drop(input);
-            rows.push("canceled");
-        });
+        let mut canceled = call(&actor, async |rows| rows.push("canceled"));
         assert!(poll(&mut canceled).is_pending());
         drop(canceled);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         release.send(()).er_test()?;
         first.await;
         assert_eq!(call(&actor, async |rows| rows.clone()).await, vec!["first"]);
 
-        app.close_now().await.into_result().er_test()?;
+        app.close_now().await.er_test()?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gave_up_in_line() -> ErTest {
+        let (actor, app) = thread_actor(Vec::new(), 1).await;
+        let release = hold(&actor).await;
+
+        let mut gave_up = call(&actor, async |rows| rows.push("awaited"));
+        assert!(poll(&mut gave_up).is_pending());
+        drop(gave_up);
+        drop(call(&actor, async |rows| rows.push("pushed")).push());
+
+        release.send(()).er_test()?;
+        assert_eq!(
+            call(&actor, async |rows| rows.clone()).await,
+            vec!["pushed"]
+        );
+
+        app.close_now().await.er_test()?;
 
         Ok(())
     }
 
     #[tokio::test]
     async fn abandon() -> ErTest {
-        let (actor, app) = thread_actor(0, 1).await;
+        let (actor, app) = thread_actor((), 1).await;
         let release = hold(&actor).await;
-        let mut reply = call(&actor, async |state| *state += 1).push();
+        let mut reply = call(&actor, async |_| ()).push();
 
         let wake = Arc::new(support::CountWake::default());
         let weak = Arc::downgrade(&wake);
@@ -66,73 +70,33 @@ mod native {
         assert!(weak.upgrade().is_none());
 
         release.send(()).er_test()?;
-        assert_eq!(call(&actor, async |s| *s).await, 1);
-
-        app.close_now().await.into_result().er_test()?;
+        app.close_now().await.er_test()?;
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn output() -> ErTest {
+    async fn unread_answer() -> ErTest {
         let (actor, app) = thread_actor((), 1).await;
-        for finish_first in [false, true] {
-            let release = hold(&actor).await;
-            let drops = Arc::new(AtomicUsize::new(0));
-            let input = Count(drops.clone());
-            let reply = call(&actor, async move |_| input).push();
+        let release = hold(&actor).await;
+        let answer = Arc::new(());
+        let kept = Arc::downgrade(&answer);
 
-            if finish_first {
-                release.send(()).er_test()?;
-                call(&actor, async |_| ()).await;
-                assert_eq!(drops.load(Ordering::SeqCst), 0);
-                drop(reply);
-            } else {
-                drop(reply);
-                assert_eq!(drops.load(Ordering::SeqCst), 0);
-                release.send(()).er_test()?;
-                call(&actor, async |_| ()).await;
-            }
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
-        }
+        drop(call(&actor, async move |_| answer).push());
+        release.send(()).er_test()?;
+        call(&actor, async |_| ()).await;
+        assert!(kept.upgrade().is_none());
 
-        for take in [false, true] {
-            let drops = Arc::new(AtomicUsize::new(0));
-            let input = Count(drops.clone());
-            let mut reply = call(&actor, async move |_| input).push();
-            call(&actor, async |_| ()).await;
-
-            let output = if take {
-                let output = reply.try_take().er_test()?;
-                assert!(reply.try_take().is_none());
-                output
-            } else {
-                reply.await
-            };
-            assert_eq!(drops.load(Ordering::SeqCst), 0);
-            drop(output);
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let input = Count(drops.clone());
-        let reply = call(&actor, async move |_| {
-            let _input = input;
-            panic!("operation failed");
-        })
-        .push();
-        assert!(futures_util::FutureExt::now_or_never(reply).is_none());
-        assert!(app.wait_until_closed().await.failed());
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        app.close_now().await.er_test()?;
 
         Ok(())
     }
 
     #[tokio::test]
     async fn reply_wake() -> ErTest {
-        let (actor, app) = thread_actor(85, 1).await;
+        let (actor, app) = thread_actor((), 1).await;
         let release = hold(&actor).await;
-        let mut reply = call(&actor, async |s| *s).push();
+        let mut reply = call(&actor, async |_| ()).push();
         let count = Arc::new(support::CountWake::default());
         let waker = Waker::from(count.clone());
 
@@ -149,9 +113,8 @@ mod native {
             count.0.load(Ordering::Relaxed) > 0,
             "try_take replaced the reply waker"
         );
-        assert_eq!(reply.try_take(), Some(85));
 
-        app.close_now().await.into_result().er_test()?;
+        app.close_now().await.er_test()?;
 
         Ok(())
     }
@@ -165,7 +128,10 @@ async fn local_app(
 ) -> AktorMain<AktorLocal<std::rc::Rc<std::cell::Cell<u32>>>> {
     let actor = AktorNew {
         name: "local".into(),
-        kind: AktorKind::TokioLocal { executor },
+        kind: AktorKind::TokioLocal {
+            stuck: aktor::AktorStuck::Cancel,
+            executor,
+        },
         start: AktorStart::Ready(async move || state),
         end: (),
     }
@@ -187,7 +153,7 @@ async fn local_cut() {
     let app = executor.run_until(opening).await;
 
     drop(local_values::count(&*app).push());
-    app.close_now().await;
+    drop(app.close_now().await);
     executor.await;
 
     assert_eq!(state.get(), 0);
@@ -196,7 +162,7 @@ async fn local_cut() {
 #[cfg(all(feature = "local", feature = "macros"))]
 #[tokio::test]
 async fn local_waiting() {
-    use local_values::{Input, add};
+    use local_values::add;
     use std::{cell::Cell, rc::Rc};
 
     let executor = tokio::task::LocalSet::new();
@@ -204,32 +170,24 @@ async fn local_waiting() {
         .run_until(async {
             let state = Rc::new(Cell::new(0));
             let app = local_app(&executor, state.clone(), Duration::from_secs(1)).await;
-            let drops = Rc::new(Cell::new(0));
-            let input = |value| Input {
-                drops: drops.clone(),
-                value,
-            };
 
             // Nothing yields to the actor until `first` is awaited, so the mailbox stays full.
-            let mut first = add(&*app, input(1)).into_future();
+            let mut first = add(&*app, 1).into_future();
             assert!(poll(&mut first).is_pending());
 
-            let mut abandoned = add(&*app, input(100)).into_future();
+            let mut abandoned = add(&*app, 100).into_future();
             assert!(poll(&mut abandoned).is_pending());
             drop(abandoned);
-            assert_eq!(drops.get(), 1);
 
-            let mut waiting = add(&*app, input(10)).into_future();
+            let mut waiting = add(&*app, 10).into_future();
             assert!(poll(&mut waiting).is_pending());
-            assert_eq!(first.await.0.get(), 1);
-            assert_eq!(waiting.await.0.get(), 11);
-            assert_eq!(drops.get(), 3);
+            first.await;
+            assert_eq!(waiting.await, 11);
 
-            let mut admitted = add(&*app, input(1000)).into_future();
+            let mut admitted = add(&*app, 1000).into_future();
             assert!(poll(&mut admitted).is_pending());
-            app.close_now().await;
-            assert_eq!(admitted.await.0.get(), 1011);
-            assert_eq!(drops.get(), 4);
+            app.close_now().await.unwrap();
+            assert_eq!(admitted.await, 1011);
         })
         .await;
 }
@@ -239,22 +197,10 @@ mod local_values {
     use super::*;
     use std::{cell::Cell, rc::Rc};
 
-    pub struct Input {
-        pub drops: Rc<Cell<usize>>,
-        pub value: u32,
-    }
-    impl Drop for Input {
-        fn drop(&mut self) {
-            self.drops.set(self.drops.get() + 1);
-        }
-    }
-
-    pub struct Output(pub Rc<Cell<u32>>);
-
-    #[aktor(latest)]
-    pub async fn add(state: &mut Rc<Cell<u32>>, input: Input) -> Output {
-        state.set(state.get() + input.value);
-        Output(state.clone())
+    #[aktor]
+    pub async fn add(state: &mut Rc<Cell<u32>>, by: u32) -> u32 {
+        state.set(state.get() + by);
+        state.get()
     }
 
     #[aktor]

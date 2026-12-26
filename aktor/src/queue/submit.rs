@@ -3,13 +3,12 @@ use crate::{message::consumed, serve::Mail};
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
-pub enum Submission<M> {
+pub enum Submission<M: Mail> {
     Unsent {
         sender: Arc<HandleInner<M>>,
         message: M,
     },
-    Waiting(mailbox::Waiting<M>),
-    Submitted,
+    Submitted(mailbox::Queued<M>),
     Closed,
     Consumed,
 }
@@ -19,6 +18,17 @@ pub fn refused<M: Mail>(sender: &HandleInner<M>, message: &M) {
     if let Some(owner) = sender.admission.owner.get() {
         owner.kill.late_call(&owner.name, message.operation());
     }
+}
+
+#[cfg(aktor_tokio)]
+fn proceed(cx: &mut Context<'_>) -> Poll<()> {
+    let budget = core::task::ready!(tokio::task::coop::poll_proceed(cx));
+    budget.made_progress();
+    Poll::Ready(())
+}
+#[cfg(not(aktor_tokio))]
+fn proceed(_: &mut Context<'_>) -> Poll<()> {
+    Poll::Ready(())
 }
 
 impl<M: Mail + Send + 'static> Submission<M> {
@@ -33,67 +43,51 @@ impl<M: Mail + Send + 'static> Submission<M> {
             .inspect_err(|message| refused(&sender, message))
     }
 
+    #[inline]
     pub fn poll(&mut self, cx: &mut Context<'_>, refused: fn(&HandleInner<M>, &M)) -> Poll<bool> {
-        let first = match self {
-            Submission::Submitted => return Poll::Ready(true),
-            Submission::Closed => return Poll::Ready(false),
-            Submission::Consumed => consumed(),
-            Submission::Waiting(waiting) if waiting.is_closed() => return self.submitted(false),
-            Submission::Waiting(_) => false,
-            Submission::Unsent { .. } => true,
-        };
-
-        #[cfg(feature = "tokio")]
-        let budget = match tokio::task::coop::poll_proceed(cx) {
-            Poll::Ready(budget) => budget,
-            Poll::Pending => {
-                if let Submission::Unsent { sender, message } = self
-                    && sender.admission.is_closed()
-                {
-                    refused(sender, message);
-                    return self.submitted(false);
+        match self {
+            Self::Submitted(_) => Poll::Ready(true),
+            Self::Closed => Poll::Ready(false),
+            Self::Consumed => consumed(),
+            Self::Unsent { sender, message } if proceed(cx).is_pending() => {
+                if !sender.admission.is_closed() {
+                    return Poll::Pending;
                 }
 
-                return Poll::Pending;
+                refused(sender, message);
+                self.closed()
             }
-        };
-
-        if first {
-            let Submission::Unsent { sender, message } =
-                core::mem::replace(self, Submission::Consumed)
-            else {
-                consumed()
-            };
-
-            #[cfg(feature = "tokio")]
-            budget.made_progress();
-
-            match mailbox::Sender::send(sender, message) {
-                Ok(None) => return self.submitted(true),
-                Ok(Some(waiting)) => *self = Submission::Waiting(waiting),
-                Err((sender, message)) => {
-                    refused(&sender, &message);
-                    return self.submitted(false);
-                }
-            }
+            Self::Unsent { .. } => self.submit(refused),
         }
-
-        let Submission::Waiting(waiting) = self else {
-            consumed()
-        };
-        let sent = core::task::ready!(waiting.poll(cx, first));
-
-        #[cfg(feature = "tokio")]
-        budget.made_progress();
-        self.submitted(sent)
     }
 
-    fn submitted(&mut self, sent: bool) -> Poll<bool> {
-        *self = if sent {
-            Submission::Submitted
-        } else {
-            Submission::Closed
+    #[inline(never)]
+    fn submit(&mut self, refused: fn(&HandleInner<M>, &M)) -> Poll<bool> {
+        let Self::Unsent { sender, message } = core::mem::replace(self, Self::Consumed) else {
+            consumed()
         };
-        Poll::Ready(sent)
+
+        match mailbox::Sender::send(sender, message) {
+            Ok(queued) => {
+                *self = Self::Submitted(queued);
+                Poll::Ready(true)
+            }
+            Err((sender, message)) => {
+                refused(&sender, &message);
+                self.closed()
+            }
+        }
+    }
+
+    fn closed(&mut self) -> Poll<bool> {
+        *self = Self::Closed;
+        Poll::Ready(false)
+    }
+
+    pub fn answered(&mut self) {
+        if let Self::Submitted(queued) = self {
+            queued.answered();
+        }
+        *self = Self::Consumed;
     }
 }

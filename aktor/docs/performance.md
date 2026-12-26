@@ -6,32 +6,32 @@ The native timings use one caller on a Core Ultra 9 285H running Linux (caller a
 
 ## Direct state
 
-When you already have the state, `step(&mut state, work).await` runs the call on it without allocating.
+When you already have the state, `step(&mut state, 1).await` adds one to the counter without allocating.
 
 ```text
 Handwritten function        0.3 ns     0 allocations
-step                        2.4 ns     0 allocations
+step                        1.7 ns     0 allocations
 ```
 
 ## Native tasks
 
-Each measurement covers one call and reply on an empty counter.
+Each call adds one and gives you the new value back.
 
 ```text
-Handwritten local task      176 ns     1 allocation
-Handwritten task            177 ns     1 allocation
-Aktor TokioLocal            199 ns     2 allocations
-Aktor TokioTask             226 ns     2 allocations
-Actify                      227 ns     4 allocations
-Aktor TokioTask runner      279 ns     2 allocations
-Kameo                       375 ns     5 allocations
+Handwritten task            180 ns     1 allocation
+Handwritten local task      184 ns     1 allocation
+Aktor TokioLocal            214 ns     2 allocations
+Actify                      233 ns     4 allocations
+Aktor TokioTask             268 ns     2 allocations
+Aktor TokioTask runner      319 ns     2 allocations
+Kameo                       382 ns     5 allocations
 ```
 
 ## Dedicated threads
 
 ```text
-Handwritten thread         1.62 µs
-Aktor TokioThread          1.75 µs
+Handwritten thread         1.60 µs
+Aktor TokioThread          1.73 µs
 Aktor StdThread            1.78 µs
 ```
 
@@ -70,7 +70,7 @@ Leptos                   24.330 ms
 
 ## aktor-remote
 
-An 8 byte echo on loopback took 6.8 µs over TCP and 5.5 µs over a Unix socket. A 2 MiB patterned echo over TCP took 2.3 ms round trip on one core.
+An 8 byte echo on loopback took 6.7 µs over TCP and 5.5 µs over a Unix socket. A 2 MiB patterned echo over TCP took 2.3 ms round trip on one core.
 
 ## Versions
 

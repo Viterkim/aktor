@@ -24,7 +24,7 @@ pub struct CheckErr(pub &'static str);
 #[derive(Er)]
 struct AppendErr;
 
-#[aktor(latest)]
+#[aktor]
 async fn append(state: &mut State, line: Line) -> ErResult<String, AppendErr> {
     if line.0.is_empty() {
         er_bail!(());
@@ -84,7 +84,9 @@ fn lines(
 ) -> impl embassy::AktorDefinition<AktorEmbassy<State>> {
     AktorNew {
         name: name.into(),
-        kind: AktorKind::EmbassyLocal,
+        kind: AktorKind::EmbassyLocal {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || State {
             text: String::new(),
         }),
@@ -95,16 +97,13 @@ fn lines(
 
 #[derive(Er)]
 struct ListeningErr(&'static str);
-async fn listening(
-    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
-) -> ErResult<(), ListeningErr> {
+async fn listening(failure_ids: core::num::NonZeroU128) -> ErResult<(), ListeningErr> {
     let (opening, closing) = manual::launch(
         local::clock::Embassy,
         async |app| app.start(lines("lines", async |_| ()), ()).await,
         core::time::Duration::from_secs(5),
         async |_| (),
-        #[cfg(target_family = "wasm")]
-        producer,
+        failure_ids,
     );
     let work = async {
         let app = opening.await.er("start listener")?;
@@ -116,9 +115,9 @@ async fn listening(
         value
     };
 
-    let (report, value) = join(closing, work).await;
+    let (closed, value) = join(closing, work).await;
 
-    let closed = report.map(AktorShutdownReport::into_result).transpose();
+    let closed = closed.transpose();
     let (value, callback) = er_all!("listener", [value, closed])?;
     callback.er("listener callback")?;
 
@@ -131,9 +130,7 @@ async fn listening(
 
 #[derive(Er)]
 struct GroupedErr(&'static str);
-async fn grouped(
-    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
-) -> ErResult<(), GroupedErr> {
+async fn grouped(failure_ids: core::num::NonZeroU128) -> ErResult<(), GroupedErr> {
     let cleaned = Rc::new(Cell::new(false));
     let cleanup = cleaned.clone();
 
@@ -143,8 +140,7 @@ async fn grouped(
         async |app| app.start(cleaning, ()).await,
         core::time::Duration::from_secs(5),
         async |_| (),
-        #[cfg(target_family = "wasm")]
-        producer,
+        failure_ids,
     );
     let work = async {
         let group = opening.await.er("start grouped actor")?;
@@ -170,9 +166,9 @@ async fn grouped(
         group.close_now();
         value
     };
-    let (report, value) = join(closing, work).await;
+    let (closed, value) = join(closing, work).await;
 
-    let closed = report.map(AktorShutdownReport::into_result).transpose();
+    let closed = closed.transpose();
     let (_, callback) = er_all!("local group", [value, closed])?;
     callback.er("group callback")?;
 
@@ -186,18 +182,13 @@ async fn grouped(
         async |app| app.start(stuck, ()).await,
         core::time::Duration::from_micros(10),
         async |_| (),
-        #[cfg(target_family = "wasm")]
-        producer,
+        failure_ids,
     );
     let work = async {
         let group = opening.await.er("start grouped actor")?;
-        let result = async {
-            append(&group, Line("a".into()))
-                .await
-                .er("timeout append")?;
-            ErOk::<_, GroupedErr>(())
-        }
-        .await;
+        let result = append(&group, Line("a".into()))
+            .await
+            .er::<GroupedErr>("timeout append");
 
         group.close_now();
         result
@@ -205,7 +196,7 @@ async fn grouped(
     let (timed, result) = join(closing, work).await;
     result?;
 
-    if !timed.er("timeout callback")?.failed() {
+    if timed.er("timeout callback")?.is_ok() {
         er_bail!("group timeout outcome");
     }
 
@@ -214,9 +205,7 @@ async fn grouped(
 
 #[derive(Er)]
 struct LocalSetupErr(&'static str);
-async fn local_setup(
-    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
-) -> ErResult<(), LocalSetupErr> {
+async fn local_setup(failure_ids: core::num::NonZeroU128) -> ErResult<(), LocalSetupErr> {
     use aktor::message::LocalFuture;
 
     let tasks: Rc<RefCell<Vec<LocalFuture<'static, ()>>>> = Rc::new(RefCell::new(Vec::new()));
@@ -225,7 +214,9 @@ async fn local_setup(
     let ended = cleaned.clone();
     let host = AktorNew {
         name: "host executor".into(),
-        kind: AktorKind::Local,
+        kind: AktorKind::Local {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || State {
             text: String::new(),
         }),
@@ -235,8 +226,8 @@ async fn local_setup(
     };
     let work = async move {
         let app = aktor_main(AktorLocalMainSetup {
-            #[cfg(target_family = "wasm")]
-            producer,
+            on_failure: |(_, report)| std::eprintln!("{report}"),
+            failure_ids,
             clock: local::clock::Embassy,
             spawn: move |future| spawner.borrow_mut().push(future),
             start: async |app| app.start(host, ()).await,
@@ -265,7 +256,7 @@ async fn local_setup(
             er_bail!("host ordinary input");
         }
 
-        app.close_now().await.into_result().er("host cleanup")?;
+        app.close_now().await.er("host cleanup")?;
 
         ErOk::<_, LocalSetupErr>(())
     };
@@ -289,21 +280,16 @@ async fn local_setup(
     Ok(())
 }
 
-async fn exercise(
-    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
-) -> ErResult<(), CheckErr> {
-    local_setup(
-        #[cfg(target_family = "wasm")]
-        producer,
-    )
-    .await
-    .er("local_setup")?;
+async fn exercise(failure_ids: core::num::NonZeroU128) -> ErResult<(), CheckErr> {
+    local_setup(failure_ids).await.er("local_setup")?;
 
     let cleaned = Rc::new(Cell::new(false));
     let cleanup = cleaned.clone();
     let lines = AktorNew {
         name: "lines".into(),
-        kind: AktorKind::EmbassyLocal,
+        kind: AktorKind::EmbassyLocal {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || {
             yield_once().await;
             State {
@@ -321,8 +307,7 @@ async fn exercise(
         async |app| app.start(lines, ()).await,
         core::time::Duration::from_secs(5),
         async |_| (),
-        #[cfg(target_family = "wasm")]
-        producer,
+        failure_ids,
     );
 
     let client = async {
@@ -366,8 +351,8 @@ async fn exercise(
         ErOk::<_, CheckErr>(())
     };
 
-    let (report, client) = join(closing, client).await;
-    let closed = report.map(AktorShutdownReport::into_result).transpose();
+    let (closed, client) = join(closing, client).await;
+    let closed = closed.transpose();
     let (_, callback) = er_all!("actor calls", [client, closed])?;
     callback.er("close callback")?;
 
@@ -380,7 +365,9 @@ async fn exercise(
 
     let backup = AktorNew {
         name: "backup".into(),
-        kind: AktorKind::EmbassyLocal,
+        kind: AktorKind::EmbassyLocal {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || ()),
         end: async |()| -> ErResult<(), BackupErr> { er_bail!("backup folder is read only") },
     };
@@ -389,43 +376,29 @@ async fn exercise(
         async |app| app.start(backup, ()).await,
         core::time::Duration::from_secs(5),
         async |_| (),
-        #[cfg(target_family = "wasm")]
-        producer,
+        failure_ids,
     );
     let work = async {
         let group = opening.await.er("start backup")?;
         group.close_now();
         ErOk::<_, CheckErr>(())
     };
-    let (report, result) = join(closing, work).await;
+    let (closed, result) = join(closing, work).await;
     result?;
 
-    if !report
-        .er("backup callback")?
-        .to_string()
-        .contains("backup folder is read only")
-    {
+    let closed = closed.er("backup callback")?;
+    if !closed.is_err_and(|(_, report)| report.contains("backup folder is read only")) {
         er_bail!("cleanup diagnostics");
     }
 
-    listening(
-        #[cfg(target_family = "wasm")]
-        producer,
-    )
-    .await
-    .er("listening")?;
-    grouped(
-        #[cfg(target_family = "wasm")]
-        producer,
-    )
-    .await
-    .er("grouped")?;
+    listening(failure_ids).await.er("listening")?;
+    grouped(failure_ids).await.er("grouped")?;
     Ok(())
 }
 
 #[cfg(target_family = "wasm")]
-pub fn check(producer: core::num::NonZeroU128) -> ErResult<(), CheckErr> {
-    let mut exercise = Box::pin(exercise(producer));
+pub fn check(failure_ids: core::num::NonZeroU128) -> ErResult<(), CheckErr> {
+    let mut exercise = Box::pin(exercise(failure_ids));
     let mut context = Context::from_waker(Waker::noop());
 
     for _ in 0..128 {
@@ -459,7 +432,7 @@ pub fn check() -> ErResult<(), CheckErr> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let waker = Waker::from(Arc::new(Wakeup(thread::current())));
     let mut context = Context::from_waker(&waker);
-    let mut exercise = Box::pin(exercise());
+    let mut exercise = Box::pin(exercise(core::num::NonZeroU128::MIN));
 
     loop {
         if let Poll::Ready(result) = exercise.as_mut().poll(&mut context) {
@@ -477,11 +450,11 @@ pub fn check() -> ErResult<(), CheckErr> {
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
 pub extern "C" fn aktor_check(high: u64, low: u64) -> u32 {
-    let Some(producer) = core::num::NonZeroU128::new((u128::from(high) << 64) | u128::from(low))
+    let Some(failure_ids) = core::num::NonZeroU128::new((u128::from(high) << 64) | u128::from(low))
     else {
         return 1;
     };
-    u32::from(check(producer).is_err())
+    u32::from(check(failure_ids).is_err())
 }
 
 #[cfg(test)]

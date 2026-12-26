@@ -1,24 +1,33 @@
-use super::*;
+use super::{
+    failed::{GaveUp, NotUp, Panicked, Said},
+    *,
+};
 #[cfg(feature = "std")]
 use crate::panic::poll_caught;
-#[cfg(aktor_shared_group)]
-use crate::setup::runner::{AktorApp, AktorRunner};
+#[cfg(aktor_works)]
+use crate::setup::work::AktorOwner;
 use crate::{
-    AktorFailureInput, AktorFailureSource, AktorJobOutput, AktorPhase,
-    setup::{
-        GroupCreation, LaunchError, StartFailure, group::AktorLaunch, impls::validation_error,
-        shutdown::AktorShutdown,
-    },
-    start_context::AktorStartContext,
+    AktorExecution, AktorFailureInput, AktorFailureSource, AktorJobOutput, AktorPhase,
+    AktorStartReason,
+    message::consumed,
+    setup::{GroupCreation, group::AktorLaunch, shutdown::AktorShutdown},
+    start_context::{AktorStartContext, StartPoll},
+};
+#[cfg(aktor_shared_group)]
+use crate::{
+    AktorKillSwitch, CloseRecord,
+    setup::runner::{AktorApp, AktorRunner},
+    start_context::StartScope,
+    turn::Turn,
 };
 #[cfg(feature = "local")]
 use crate::{local::clock::AktorGroupClock, setup::kind::spawner};
-use alloc::{boxed::Box, format};
+use alloc::boxed::Box;
 use core::{
     marker::PhantomData,
     panic::Location,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use er::*;
 
@@ -41,29 +50,140 @@ where
         };
 
         let (group, value) = run(group, guard, async move { start(&app).await }, None).await?;
-        Ok(AktorMain { value, group })
+        Ok(AktorMain {
+            value,
+            app: group.into_app(),
+        })
+    }
+}
+
+/// An app that starts empty, for runners, threads and tasks. It can't fail, needs no async and starts no thread by
+/// itself.
+#[cfg(aktor_shared_group)]
+#[track_caller]
+pub fn aktor_app(setup: AktorAppSetup) -> AktorMain {
+    let AktorAppSetup {
+        on_failure,
+        on_close,
+        grace,
+        process,
+    } = setup;
+    let mut group = AktorGroup::new_group(grace, process);
+    group.killswitch().hears(Some(on_failure));
+
+    let mut guard = begin(&mut group, tells(on_close));
+    open_empty(&mut group);
+    guard.0 = None;
+
+    AktorMain {
+        value: (),
+        app: group.into_app(),
+    }
+}
+
+/// A runner without actors, for threads and tasks that stop together. Dropping it closes it, like any other runner.
+/// In an app that's closed already it's closed too.
+#[cfg(aktor_shared_group)]
+#[track_caller]
+pub fn aktor_empty_runner(
+    app: &(impl AktorApp + ?Sized),
+    setup: AktorEmptyRunnerSetup,
+) -> AktorRunner<()> {
+    let parent = app.application(GroupCreation);
+    let mut group = AktorGroup::new_runner(setup.grace.of(&parent));
+
+    let on_close = setup.on_close.told();
+    let mut guard = begin(&mut group, on_close);
+    GroupCreation::attach_runner(&group, &parent);
+    open_empty(&mut group);
+    guard.0 = None;
+
+    AktorRunner::new(group.killswitch(), (), AktorAtDrop::DontWait)
+}
+
+/// A runner of its own, for threads and tasks in code that has no app. It can't fail and starts no thread by itself.
+///
+/// Dropping it closes it. With [`AktorAtDrop::Wait`] the drop blocks its thread until everything is done, also in async
+/// code.
+#[cfg(aktor_shared_group)]
+#[track_caller]
+pub fn aktor_own_runner(setup: AktorOwnRunnerSetup) -> AktorRunner {
+    let AktorOwnRunnerSetup {
+        on_close,
+        grace,
+        at_drop,
+    } = setup;
+    let mut group = AktorGroup::new_runner(grace);
+    group.killswitch().hears(None);
+
+    let mut guard = begin(&mut group, tells(on_close));
+    open_empty(&mut group);
+    guard.0 = None;
+
+    AktorRunner::new(group.killswitch(), (), at_drop)
+}
+
+#[cfg(aktor_shared_group)]
+fn open_empty(group: &mut AktorGroup) {
+    if !group.commit_start() {
+        group.close_unopened();
     }
 }
 
 #[cfg(aktor_shared_group)]
-impl<Start, Close, Started, Closed> IntoMain<()> for AktorMainSetup<Start, Close, Started, Closed>
+pub enum Told {
+    #[cfg(not(target_family = "wasm"))]
+    Tells(Box<dyn FnOnce(CloseRecord) + Send>),
+    #[cfg(target_family = "wasm")]
+    Tells(Box<dyn FnOnce(CloseRecord)>),
+    ToApp,
+}
+
+#[cfg(all(aktor_shared_group, not(target_family = "wasm")))]
+fn tells(on_close: Box<dyn FnOnce(AktorClosed) + Send>) -> Told {
+    Told::Tells(Box::new(move |report| on_close(report.into_closed())))
+}
+#[cfg(all(aktor_shared_group, target_family = "wasm"))]
+fn tells(on_close: Box<dyn FnOnce(AktorClosed)>) -> Told {
+    Told::Tells(Box::new(move |report| on_close(report.into_closed())))
+}
+
+#[cfg(aktor_shared_group)]
+impl AktorOnClose {
+    fn told(self) -> Told {
+        match self {
+            Self::Tell(on_close) => tells(on_close),
+            Self::ToApp => Told::ToApp,
+        }
+    }
+}
+
+#[cfg(aktor_shared_group)]
+impl AktorGrace {
+    fn of(self, parent: &AktorKillSwitch) -> Duration {
+        match self {
+            Self::LikeApp => parent.app().grace(),
+            Self::Own(grace) => grace,
+        }
+    }
+}
+
+#[cfg(aktor_shared_group)]
+impl<Start, Started> IntoMain<()> for AktorMainSetup<Start, Started>
 where
     Start: AktorStartFn<AktorMainStarting, Started>,
-    Close: FnOnce(AktorShutdownReport) -> Closed,
 {
     type Group = AktorGroup;
     type Start = Start;
     type Started = Started;
-    type Close = Close;
-    type Closed = Closed;
+    type Close = Told;
+    type Closed = ();
 
-    fn split(self) -> (AktorGroup, Start, Close) {
-        #[cfg(not(target_family = "wasm"))]
-        let group = AktorGroup::new_group(self.grace.duration, self.grace.process);
-        #[cfg(target_family = "wasm")]
-        let group = AktorGroup::with_grace(self.grace);
+    fn split(self) -> (AktorGroup, Start, Told) {
+        let group = AktorGroup::new_group(self.grace, self.process);
+        group.killswitch().hears(Some(self.on_failure));
 
-        (group, self.start, self.on_close)
+        (group, self.start, tells(self.on_close))
     }
 }
 
@@ -75,7 +195,7 @@ where
     Spawn: Fn(LocalFuture<'static, ()>) -> Spawned + 'static,
     Spawned: AktorJobOutput<SpawnForm, Value = ()>,
     Start: AktorStartFn<local::AktorMainStarting<Clock>, Started>,
-    Close: FnOnce(AktorShutdownReport) -> Closed,
+    Close: FnOnce(AktorClosed) -> Closed,
 {
     type Group = local::AktorGroup<Clock>;
     type Start = Start;
@@ -86,9 +206,9 @@ where
     fn split(self) -> (Self::Group, Start, Close) {
         let group = local::AktorGroup::spawned_by(
             self.grace,
+            self.on_failure,
             spawner(self.spawn),
-            #[cfg(aktor_host_producer)]
-            self.producer,
+            self.failure_ids,
         );
 
         (group, self.start, self.on_close)
@@ -98,41 +218,47 @@ where
 /// If you drop this during startup, the runner closes.
 #[cfg(aktor_shared_group)]
 #[track_caller]
-pub fn aktor_runner<App, Start, Close, Started, Closed, Form, Mode>(
+pub fn aktor_runner<App, Start, Started, Form>(
     app: &App,
-    setup: AktorRunnerSetup<Start, Close, Started, Closed>,
+    setup: AktorRunnerSetup<Start, Started>,
 ) -> impl Future<Output = StartResult<AktorRunner<Started::Value>, Started::Err>>
-+ use<App, Start, Close, Started, Closed, Form, Mode>
++ use<App, Start, Started, Form>
 where
     App: AktorApp + ?Sized,
     Start: AktorStartFn<AktorRunnerStarting, Started>,
-    Close: FnOnce(AktorShutdownReport) -> Closed + 'static,
     Started: AktorJobOutput<Form>,
-    AktorGroup: AktorShutdown<Close, Closed, Mode>,
 {
     let parent = app.application(GroupCreation);
     let caller = Location::caller();
-    let mut group = AktorGroup::new_group(
-        setup.grace,
-        #[cfg(not(target_family = "wasm"))]
-        crate::AktorProcess::KeepRunning,
-    );
+    let mut group = AktorGroup::new_runner(setup.grace.of(&parent));
 
     async move {
-        let guard = begin(&mut group, setup.on_close);
+        let on_close = setup.on_close.told();
+        let guard = begin(&mut group, on_close);
         GroupCreation::attach_runner(&group, &parent);
 
         let runner = AktorRunnerStarting {
             group: group.registration(),
         };
-        let (group, value) = run(
+        let kill = group.killswitch();
+        let started = run(
             group,
             guard,
             async move { (setup.start)(&runner).await },
             Some(caller),
         )
-        .await?;
-        Ok(AktorRunner::new(group.killswitch(), value))
+        .await;
+
+        // A refused runner has no parent and only knows that somebody asked it to close, so the app has to agree.
+        if let Err((AktorStartError::Stopped | AktorStartError::Crashed, _)) = &started
+            && kill.closed_by_quit()
+            && parent.closed_by_quit()
+        {
+            Turn::mark_quit();
+        }
+
+        let (_, value) = started?;
+        Ok(AktorRunner::new(kill, value, AktorAtDrop::DontWait))
     }
 }
 
@@ -157,7 +283,7 @@ where
     guard
 }
 
-struct Abandon<G: AktorSetupGroup>(Option<G>);
+pub struct Abandon<G: AktorSetupGroup>(pub Option<G>);
 impl<G: AktorSetupGroup> Drop for Abandon<G> {
     fn drop(&mut self) {
         if let Some(group) = &self.0 {
@@ -174,137 +300,72 @@ struct Running<G: AktorSetupGroup, F> {
 impl<G: AktorSetupGroup, F> Drop for Running<G, F> {
     fn drop(&mut self) {
         if let (Some(group), Some(function)) = (&self.guard.0, self.function.take()) {
-            G::stop(&group.killswitch(GroupCreation));
+            let kill = group.killswitch(GroupCreation);
+            // Dropping the function runs the user's code too, and the close has to wait for that.
+            G::marks_start(&kill, StartPoll::Running);
+            G::stop(&kill);
             discard(group, function);
+            G::marks_start(&kill, StartPoll::Gone);
         }
     }
 }
-
-#[cfg(feature = "std")]
-type Panicked = Box<dyn core::any::Any + Send>;
-#[cfg(not(feature = "std"))]
-type Panicked = Infallible;
-
-enum Said<E> {
-    Error(E, String),
-    #[cfg(feature = "std")]
-    Panicked(Panicked),
-    Nothing,
-}
-
-#[cfg(feature = "std")]
-#[derive(Er)]
-struct StartPanicked;
 
 async fn run<G: AktorSetupGroup, Started: AktorJobOutput<Form>, Form>(
     mut group: G,
     guard: Abandon<G>,
     function: impl Future<Output = Started>,
-    #[cfg_attr(not(feature = "std"), expect(unused_variables))] runner: Option<
-        &'static Location<'static>,
-    >,
+    runner: Option<&'static Location<'static>>,
 ) -> StartResult<(G, Started::Value), Started::Err> {
     let mut running = Running {
         guard,
         function: None,
     };
+    let function = async move { function.await.into_job() };
     let function = running.function.insert(Box::pin(function));
+    let kill = group.killswitch(GroupCreation);
+    let ran = !G::is_stopping(&kill);
     let ended = follow(&group, function.as_mut()).await;
+    G::marks_start(&kill, StartPoll::Running);
     discard(&group, running.function.take());
 
+    // Locals drop in reverse. When this gets dropped half way, `error` has to go before `closing` lets `on_close` run.
+    let mut closing = None;
+    let mut error = None;
     let said = match ended {
         None => Said::Nothing,
         #[cfg(feature = "std")]
         Some(Err(payload)) => Said::Panicked(payload),
         #[cfg(not(feature = "std"))]
         Some(Err(never)) => match never {},
-        Some(Ok(output)) => match output.into_job() {
-            Err((error, text)) => Said::Error(error, text),
-            Ok(value) if group.commit_start() => {
-                group.begin_work();
-                running.guard.0 = None;
-                return Ok((group, value));
-            }
-            Ok(value) => {
-                discard(&group, value);
-                Said::Nothing
-            }
-        },
+        Some(Ok(Err((own, text)))) => {
+            error = Some(own);
+            Said::Error(core::any::type_name::<Started::Err>(), text)
+        }
+        Some(Ok(Ok(value))) if group.commit_start() => {
+            G::marks_start(&kill, StartPoll::Gone);
+            running.guard.0 = None;
+            return Ok((group, value));
+        }
+        Some(Ok(Ok(value))) => {
+            discard(&group, value);
+            Said::TooLate
+        }
     };
 
-    let kill = group.killswitch(GroupCreation);
-    G::stop(&kill);
-    group.wait_rollback().await;
-    let report = group.accept_failure().await;
-    running.guard.0 = None;
-
-    Err(match said {
+    let guard = Abandon(running.guard.0.take());
+    let not_up = NotUp { said, ran, runner };
+    let (why, text) = match closing.insert(group.gives_up(guard, not_up)).await {
+        GaveUp::Heard(why, text) => (why, text),
         #[cfg(feature = "std")]
-        Said::Panicked(payload) if let Some(caller) = runner => {
-            let panic = er_new!(StartPanicked, crate::panic::panic_report(payload)).er_at(caller);
-            let text: Vec<_> = core::iter::once(crate::report::text(panic.er_snapshot()))
-                .chain(report.problems())
-                .collect();
-
-            (AktorStartError::Failed, text.join("\n"))
-        }
-        #[cfg(feature = "std")]
-        Said::Panicked(payload) => {
-            for failure in &report.failures {
-                crate::report::report_after_callback(failure);
-            }
-            std::panic::resume_unwind(payload)
-        }
-        Said::Nothing => (AktorStartError::Failed, crate::report::startup(report)),
-        Said::Error(_, text) if !G::start_failed_it(&kill) && died(&report) => {
-            let text = format!("{}\n{text}", crate::report::startup(report));
-            (AktorStartError::Failed, text)
-        }
-        Said::Error(error, text) => (
-            AktorStartError::Application(error),
-            crate::report::application_error(report, text),
-        ),
-    })
-}
-
-fn died(report: &AktorShutdownReport) -> bool {
-    report.failures.iter().any(|failure| {
-        let AktorFailureSource::Actor { id, phase, .. } = &failure.source else {
-            return false;
-        };
-
-        // A call that's still running at the grace gets cut, that's only because we were closing.
-        let cut = report
-            .actors
-            .iter()
-            .any(|actor| actor.id == *id && actor.ran_past_grace());
-        !cut && crashed(phase)
-    })
-}
-
-fn crashed(phase: &AktorPhase) -> bool {
-    match phase {
-        #[cfg(feature = "std")]
-        AktorPhase::Call { .. } | AktorPhase::Interval => true,
-        AktorPhase::Runner => true,
-        AktorPhase::Background | AktorPhase::Start | AktorPhase::End | AktorPhase::Drop => false,
-        #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
-        AktorPhase::Join => false,
-        #[cfg(all(
-            feature = "wasm_browser_workers",
-            target_family = "wasm",
-            target_os = "unknown"
-        ))]
-        AktorPhase::Worker(crate::AktorWorkerPhase::Transport) => true,
-        #[cfg(all(
-            feature = "wasm_browser_workers",
-            target_family = "wasm",
-            target_os = "unknown"
-        ))]
-        AktorPhase::Worker(crate::AktorWorkerPhase::Setup | crate::AktorWorkerPhase::Cleanup) => {
-            false
-        }
-    }
+        GaveUp::Panicked(payload) => crate::panic::resume(payload),
+    };
+    let why = match why {
+        AktorStartError::Failed(()) => AktorStartError::Failed(error.unwrap_or_else(|| consumed())),
+        AktorStartError::NeverRan => AktorStartError::NeverRan,
+        AktorStartError::Crashed => AktorStartError::Crashed,
+        AktorStartError::Stopped => AktorStartError::Stopped,
+    };
+    Err((why, text))
 }
 
 #[cfg(feature = "std")]
@@ -335,14 +396,15 @@ async fn follow<G: AktorSetupGroup, F: Future>(
     let mut closed = group.wait_rollback();
 
     core::future::poll_fn(|cx| {
-        if G::is_stopping(&kill) && !G::start_failed_it(&kill) {
+        // Marked before we look, or a close can miss the poll that's about to run.
+        G::marks_start(&kill, StartPoll::Running);
+        if G::is_stopping(&kill) && G::failed_start(&kill).is_none() {
             return Poll::Ready(None);
         }
 
         if let Poll::Ready(output) = poll_caught(function.as_mut(), cx) {
             return Poll::Ready(Some(output));
         }
-        group.begin_work();
 
         if let Some(wait) = &mut stopping
             && Pin::new(wait).poll(cx).is_ready()
@@ -351,11 +413,13 @@ async fn follow<G: AktorSetupGroup, F: Future>(
         }
 
         // After a failed start the function still gets to return its own error.
-        let died = G::is_stopping(&kill) && !G::start_failed_it(&kill);
+        let died = G::is_stopping(&kill) && G::failed_start(&kill).is_none();
         if died || Pin::new(&mut closed).poll(cx).is_ready() {
             return Poll::Ready(None);
         }
 
+        // It stays `Running` on the other returns, because dropping the function runs the user's code too.
+        G::marks_start(&kill, StartPoll::Between);
         Poll::Pending
     })
     .await
@@ -373,18 +437,37 @@ pub struct Unfinished<G: AktorSetupGroup> {
     kill: G::AktorKillSwitch,
     source: Option<AktorFailureSource<()>>,
 }
-impl<G: AktorSetupGroup> Drop for Unfinished<G> {
-    fn drop(&mut self) {
+impl<G: AktorSetupGroup> Unfinished<G> {
+    fn identify<E: 'static>(&mut self, failure: &mut StartFailure<E>) {
         let Some(source) = self.source.take() else {
             return;
         };
-        if G::is_stopping(&self.kill) {
+        if failure.top.reason == AktorStartReason::Stopping || failure.top.failure_id.is_some() {
             return;
         }
 
-        let failure = er_new!(source, "its start was dropped before it was done");
-        G::fail_startup(&self.kill, AktorFailureInput::from_tree(failure));
+        let id = G::name_failure(&self.kill, source, failure.er_snapshot());
+        failure.top.failure_id = Some(id);
     }
+}
+impl<G: AktorSetupGroup> Drop for Unfinished<G> {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.take() {
+            G::start_dropped(&self.kill, source);
+        }
+    }
+}
+
+#[track_caller]
+fn attempt<G: AktorSetupGroup>(group: &G, name: &str, kind: AktorExecution) -> (G, Unfinished<G>) {
+    let mut group = group.registration();
+    group.track_member();
+
+    let unfinished = Unfinished {
+        kill: group.killswitch(GroupCreation),
+        source: Some(AktorFailureSource::actor((), name, kind, AktorPhase::Start)),
+    };
+    (group, unfinished)
 }
 
 #[track_caller]
@@ -392,21 +475,21 @@ fn launch<G: AktorSetupGroup, A: Launch<G>, Place>(
     actor: A,
     needs: impl AktorNeeds<Place, A::Inputs>,
     group: G,
-    source: AktorFailureSource<()>,
 ) -> AktorLaunch<G, A> {
-    if G::is_stopping(&group.killswitch(GroupCreation)) {
-        er_bail!(LaunchError::new(crate::AktorStartReason::Stopping));
+    let kill = group.killswitch(GroupCreation);
+    if G::is_stopping(&kill) {
+        actor.refuse(&group, needs.hand_over());
+        er_bail!(AktorStartReason::Stopping);
+    }
+    if let Some(foreign) = needs::foreign(needs.homes(), |id| G::has_actor(&kill, id)) {
+        let foreign = group.foreign_needs(actor.actor_name(), A::KIND, foreign);
+        actor.refuse(&group, needs.hand_over());
+        return Err(foreign);
     }
 
-    needs::check(&needs, &group, source)?;
     if let Err(invalid) = actor.validate() {
-        let reason = er_new!(crate::AktorStartReason::InvalidSetup(invalid));
-        return Err(validation_error(
-            &group,
-            actor.actor_name(),
-            A::KIND,
-            reason,
-        ));
+        let reason = er_new!(AktorStartReason::InvalidSetup(invalid));
+        return Err(group.invalid_setup(actor.actor_name(), A::KIND, reason));
     }
 
     let context = AktorStartContext {
@@ -416,23 +499,6 @@ fn launch<G: AktorSetupGroup, A: Launch<G>, Place>(
     actor.launch(context, needs.hand_over())
 }
 
-fn identify<G: AktorSetupGroup, E: 'static>(
-    kill: &G::AktorKillSwitch,
-    source: AktorFailureSource<()>,
-    failure: &mut StartFailure<E>,
-) {
-    if failure.top.reason == crate::AktorStartReason::Stopping || failure.top.failure_id.is_some() {
-        return;
-    }
-
-    failure.top.failure_id = G::startup_id(kill);
-    if failure.top.failure_id.is_none() {
-        let evidence = source.er_save("startup", failure.er_snapshot());
-        let id = G::fail_startup(kill, AktorFailureInput::from_tree(evidence));
-        failure.top.failure_id = Some(id);
-    }
-}
-
 #[track_caller]
 fn start_one<'a, G: AktorSetupGroup, A: Launch<G>, Place, T>(
     group: &'a G,
@@ -440,23 +506,17 @@ fn start_one<'a, G: AktorSetupGroup, A: Launch<G>, Place, T>(
     needs: impl AktorNeeds<Place, A::Inputs>,
     wrap: fn(A::Given) -> T,
 ) -> AktorOneStart<'a, G, A::Ready, A::Given, A::Err, A::Shape, T> {
-    let mut group = group.registration();
-    group.track_member();
-
-    let kill = group.killswitch(GroupCreation);
-    let source = AktorFailureSource::actor((), actor.actor_name(), A::KIND, AktorPhase::Start);
-    let unfinished = Unfinished::<G> {
-        kill: kill.clone(),
-        source: Some(source.clone()),
+    let (group, mut unfinished) = attempt(group, actor.actor_name(), A::KIND);
+    let ready = match launch(actor, needs, group) {
+        Ok(ready) => Some(ready),
+        Err(mut failure) => {
+            unfinished.identify(&mut failure);
+            None
+        }
     };
 
-    let mut launched = launch(actor, needs, group, source.clone());
-    if let Err(failure) = &mut launched {
-        identify::<G, _>(&kill, source, failure);
-    }
-
     AktorOneStart {
-        launched: Some(launched),
+        ready,
         unfinished,
         wrap,
         app: PhantomData,
@@ -471,46 +531,37 @@ impl<G: AktorSetupGroup, Ready: Unpin, Given, E, Shape, T> Unpin
 impl<G, Ready, Given, E, Shape, T> Future for AktorOneStart<'_, G, Ready, Given, E, Shape, T>
 where
     G: AktorSetupGroup,
-    Ready: Future<Output = Result<Given, StartFailure<E>>> + Unpin,
+    Ready: Future<Output = StartAnswer<Given>> + Unpin,
     E: 'static,
     Shape: AktorStartShape<E>,
+    T: StartedActor,
 {
     type Output = Shape::Started<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let started = match self.launched.take() {
-            Some(Ok(mut ready)) => match Pin::new(&mut ready).poll(cx) {
-                Poll::Ready(started) => started,
-                Poll::Pending => {
-                    self.launched = Some(Ok(ready));
-                    return Poll::Pending;
-                }
-            },
-            Some(Err(failure)) => Err(failure),
-            None => return Poll::Pending,
-        };
-        let source = self.unfinished.source.take();
-
-        let mut failure = match started {
-            Ok(given) => return Poll::Ready(Shape::started(Ok((self.wrap)(given)))),
-            Err(failure) => failure,
-        };
-        let kill = &self.unfinished.kill;
-        if let Some(source) = source {
-            identify::<G, _>(kill, source, &mut failure);
-        }
-
-        // Without an error of its own it never answers. The app is closing then, and that drops the function.
-        let Some(error) = failure.top.init.take() else {
+        // Without an error of its own the start never answers. The app is closing then, and that drops the function.
+        let Some(ready) = &mut self.ready else {
+            G::start_never_returns(&self.unfinished.kill);
             return Poll::Pending;
         };
+        let started = ready!(Pin::new(ready).poll(cx));
+        self.ready = None;
 
-        let text = failure
-            .top
-            .failure_id
-            .and_then(|id| G::failure_text(kill, id))
-            .unwrap_or_else(|| crate::report::text(failure.er_snapshot()));
-        Poll::Ready(Shape::started(Err((error, text))))
+        let answer = match started {
+            Ok(given) => {
+                self.unfinished.source = None;
+                Ok((self.wrap)(given))
+            }
+            Err(mut failure) => {
+                self.unfinished.identify(&mut failure);
+                let Some((error, text)) = G::own_error(&self.unfinished.kill, &mut failure) else {
+                    G::start_never_returns(&self.unfinished.kill);
+                    return Poll::Pending;
+                };
+                Err((*error.downcast().unwrap_or_else(|_| consumed()), text))
+            }
+        };
+        Poll::Ready(Shape::started(answer))
     }
 }
 
@@ -535,6 +586,24 @@ impl<G: AktorSetupGroup> AktorMainStarting<G> {
     }
 }
 
+#[cfg(aktor_works)]
+macro_rules! starting {
+    ($($starting:ty),+) => {
+        $(impl AktorOwner for $starting {
+            fn owner(&self) -> AktorKillSwitch {
+                self.group.killswitch()
+            }
+        })+
+    };
+}
+#[cfg(aktor_works)]
+starting!(
+    AktorMainStarting,
+    &AktorMainStarting,
+    AktorRunnerStarting,
+    &AktorRunnerStarting
+);
+
 #[cfg(aktor_shared_group)]
 type RunnerStart<'a, A> = AktorOneStart<
     'a,
@@ -557,4 +626,61 @@ impl AktorRunnerStarting {
     {
         start_one(&self.group, actor, needs, AktorRunnerGiven::safe)
     }
+
+    /// The plain handle of an actor in this runner, for a thread or a task in the same runner. Its calls give you what
+    /// the function returns, without the `AktorRunnerEnded` around it.
+    ///
+    /// Don't let it out of the runner, a call through it panics when the runner is closed. An actor from another runner
+    /// fails this start.
+    #[track_caller]
+    pub fn inside<H: needs::AktorPlainHandle>(&self, actor: &crate::AktorInRunner<H>) -> H {
+        if let Err(foreign) = needs::check_inside(actor, &self.group) {
+            self.group.killswitch().fail_startup(foreign);
+        }
+
+        actor.handle.clone()
+    }
+}
+
+shows! {
+    [G] AktorMainStarting<G>;
+    [G: AktorSetupGroup] Abandon<G>;
+    ['a, G: AktorSetupGroup, Ready, Given, E, Shape, T] AktorOneStart<'a, G, Ready, Given, E, Shape, T>;
+}
+#[cfg(aktor_shared_group)]
+shows! {
+    [] Told;
+    [] AktorRunnerStarting;
+    [Start: AktorStartFn<AktorMainStarting, Started>, Started] AktorMainSetup<Start, Started> (setup =>
+        grace: setup.grace,
+        process: setup.process
+    );
+    [] AktorAppSetup (setup => grace: setup.grace, process: setup.process);
+    [Start: AktorStartFn<AktorRunnerStarting, Started>, Started] AktorRunnerSetup<Start, Started> (setup =>
+        on_close: setup.on_close,
+        grace: setup.grace
+    );
+    [] AktorEmptyRunnerSetup (setup => on_close: setup.on_close, grace: setup.grace);
+    [] AktorOwnRunnerSetup (setup => grace: setup.grace, at_drop: setup.at_drop);
+}
+#[cfg(aktor_shared_group)]
+impl core::fmt::Debug for AktorOnClose {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::ToApp => "ToApp",
+            Self::Tell(_) => "Tell(..)",
+        })
+    }
+}
+#[cfg(feature = "local")]
+shows! {
+    [
+        Clock: AktorGroupClock,
+        Spawn: Fn(LocalFuture<'static, ()>) -> Spawned,
+        Start: AktorStartFn<local::AktorMainStarting<Clock>, Started>,
+        Close: FnOnce(AktorClosed) -> Closed,
+        Spawned,
+        Started,
+        Closed
+    ] AktorLocalMainSetup<Clock, Spawn, Start, Close, Spawned, Started, Closed> (setup => grace: setup.grace);
 }

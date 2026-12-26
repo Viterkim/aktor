@@ -1,5 +1,4 @@
 use super::super::*;
-use crate::turn::ReplyStatus;
 
 impl<O> AktorReply<O> {
     pub fn lost<T>(&mut self, cx: &mut Context<'_>) -> Poll<T> {
@@ -15,7 +14,7 @@ impl<O> AktorReply<O> {
             return None;
         }
 
-        let result = self.answer.as_ref()?.try_take()?;
+        let result = self.answer.as_ref()?.completion().try_take()?;
         match result {
             Ok(value) => {
                 self.status = ReplyStatus::Taken;
@@ -28,13 +27,13 @@ impl<O> AktorReply<O> {
         }
     }
 
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-    pub async fn forward(mut self) -> Result<O, crate::message::ForwardError> {
+    #[cfg(aktor_remote)]
+    pub async fn forward(&mut self) -> Result<O, crate::message::ForwardError> {
         let Some(answer) = &self.answer else {
             return Err(self.admission.refused_call());
         };
 
-        let result = core::future::poll_fn(|cx| answer.poll(cx)).await;
+        let result = core::future::poll_fn(|cx| answer.completion().poll(cx.waker())).await;
         self.status = ReplyStatus::Taken;
 
         result.map_err(crate::queue::forward)
@@ -55,7 +54,7 @@ impl<O> Future for AktorReply<O> {
             return this.lost(cx);
         };
 
-        match answer.poll(cx) {
+        match answer.completion().poll(cx.waker()) {
             Poll::Ready(Ok(value)) => {
                 this.status = ReplyStatus::Taken;
                 Poll::Ready(value)
@@ -68,7 +67,7 @@ impl<O> Future for AktorReply<O> {
                 if let Some((group, _)) = this.admission.runner()
                     && this.dead.runner_closed(cx, group)
                 {
-                    // The owner could have answered and closed since we polled the packet.
+                    // The actor could have answered and closed since we polled the answer.
                     return match this.try_take() {
                         Some(value) => Poll::Ready(value),
                         None => this.lost(cx),
@@ -85,7 +84,11 @@ impl<O> Drop for AktorReply<O> {
         if self.status == ReplyStatus::Waiting
             && let Some(answer) = &self.answer
         {
-            answer.abandon();
+            answer.completion().abandon();
         }
     }
+}
+
+shows! {
+    [O] AktorReply<O> (reply => call: reply.dead.call());
 }

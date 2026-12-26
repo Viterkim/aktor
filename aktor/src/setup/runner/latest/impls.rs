@@ -1,10 +1,12 @@
 use super::*;
+#[cfg(aktor_threads)]
+use crate::queue::latest;
 
 #[cfg(aktor_browser)]
-impl<O> AktorLatestResults<O> {
+impl<O> AktorBrowserLatestResults<O> {
     pub async fn next(&mut self) -> Option<O> {
         match &mut self.0 {
-            #[cfg(feature = "wasm_browser_workers")]
+            #[cfg(aktor_browser_workers)]
             Source::Worker(results) => results.next().await,
             Source::Runner(stream) => {
                 core::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
@@ -13,36 +15,49 @@ impl<O> AktorLatestResults<O> {
     }
 }
 #[cfg(aktor_browser)]
-impl<O> Stream for AktorLatestResults<O> {
+impl<O> Stream for AktorBrowserLatestResults<O> {
     type Item = O;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<O>> {
         match &mut self.get_mut().0 {
-            #[cfg(feature = "wasm_browser_workers")]
+            #[cfg(aktor_browser_workers)]
             Source::Worker(results) => Pin::new(results).poll_next(cx),
             Source::Runner(stream) => stream.as_mut().poll_next(cx),
         }
     }
 }
-#[cfg(all(aktor_browser, feature = "wasm_browser_workers"))]
-impl<O> From<WorkerResults<O>> for AktorLatestResults<O> {
+#[cfg(aktor_browser_workers)]
+impl<O> From<WorkerResults<O>> for AktorBrowserLatestResults<O> {
     fn from(results: WorkerResults<O>) -> Self {
         Self(Source::Worker(results))
     }
 }
 
-#[cfg(aktor_dedicated)]
-impl<T: Stream + Send + 'static> RunnerStream for T {
-    fn into_runner(self) -> AktorLatestResults<Result<Self::Item, AktorRunnerEnded>> {
-        runner_results(Box::pin(Results { stream: Some(self) }))
+#[cfg(aktor_threads)]
+impl<O: 'static> RunnerStream for latest::AktorLatestResults<O> {
+    type Results = latest::AktorLatestResults<Result<O, AktorRunnerEnded>>;
+
+    fn into_runner(self) -> Self::Results {
+        latest::runner_results(Box::pin(Results { stream: Some(self) }))
     }
 }
+
 #[cfg(aktor_browser)]
-impl<T: Stream + 'static> RunnerStream for T {
-    fn into_runner(self) -> AktorLatestResults<Result<Self::Item, AktorRunnerEnded>> {
-        AktorLatestResults(Source::Runner(Box::pin(Results { stream: Some(self) })))
-    }
+macro_rules! stays_here {
+    ($results:ty) => {
+        impl<O: 'static> RunnerStream for $results {
+            type Results = AktorBrowserLatestResults<Result<O, AktorRunnerEnded>>;
+
+            fn into_runner(self) -> Self::Results {
+                AktorBrowserLatestResults(Source::Runner(Box::pin(Results { stream: Some(self) })))
+            }
+        }
+    };
 }
+#[cfg(aktor_browser_workers)]
+stays_here!(AktorBrowserLatestResults<O>);
+#[cfg(aktor_browser_local)]
+stays_here!(crate::AktorLocalLatestResults<O>);
 
 impl<T: Stream> Stream for Results<T> {
     type Item = Result<T::Item, AktorRunnerEnded>;
@@ -73,21 +88,20 @@ macro_rules! session {
             &'a H: TypedSession<S, I, O, Lease, Role, Codec, Results = T>,
             T: RunnerStream<Item = O>,
         {
-            type Sender<Fut> = <&'a H as TypedSession<S, I, O, Lease, Role, Codec>>::Sender<Fut>;
-            type Results = AktorLatestResults<Result<O, AktorRunnerEnded>>;
+            type Sender<F, Fut> =
+                <&'a H as TypedSession<S, I, O, Lease, Role, Codec>>::Sender<F, Fut>;
+            type Results = T::Results;
 
+            #[inline(always)]
             fn session<F, Fut>(
                 self,
                 operation: AktorOperation,
                 function: F,
-                factory: fn(Lease, I) -> Fut,
-            ) -> (Self::Sender<Fut>, Self::Results)
+            ) -> (Self::Sender<F, Fut>, Self::Results)
             where
-                F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-                Fut: Future<Output = (Lease, O)>,
+                F: Body<S, I, O> + Clone,
             {
-                let (sender, results) =
-                    TypedSession::session(self.target(), operation, function, factory);
+                let (sender, results) = TypedSession::session(self.target(), operation, function);
                 (sender, results.into_runner())
             }
         }

@@ -12,30 +12,34 @@ keywords = ["actor", "rpc", "remote", "async", "tokio"]
 categories = ["asynchronous", "network-programming"]
 
 [package.metadata.docs.rs]
-features = ["udp"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-default = ["testing"]
+default = ["testing", "server"]
 testing = ["aktor/testing"]
-udp = ["dep:utp", "dep:tokio-util"]
+server = ["aktor/remote_server", "dep:rustix", "dep:getrandom"]
 
-[target.'cfg(unix)'.dependencies]
-aktor = { version = "=0.0.19", path = "../aktor", default-features = false, features = ["macros", "tokio", "remote"] }
+[target.'cfg(any(unix, windows))'.dependencies]
+aktor = { version = "=0.0.20", path = "../aktor", default-features = false, features = ["macros", "tokio", "remote"] }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
 er.workspace = true
 pakke = { workspace = true, features = ["std", "macros"] }
 lz4_flex.workspace = true
 futures-core.workspace = true
 parking_lot.workspace = true
-getrandom.workspace = true
-rustix.workspace = true
+getrandom = { workspace = true, optional = true }
 socket2 = { workspace = true, features = ["all"] }
-utp = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
+utp.workspace = true
+librqbit-dualstack-sockets.workspace = true
+dontfrag.workspace = true
+tracing.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true
 
 [lints]

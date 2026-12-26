@@ -5,7 +5,9 @@ struct History;
 fn files() -> impl AktorDefinition<Aktor<u32>, Aktor<History>> {
     AktorNew {
         name: "files".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async |_: Aktor<History>| 0_u32),
         end: (),
     }

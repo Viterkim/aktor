@@ -1,38 +1,40 @@
-use super::{HandleInner, Phase};
-use crate::lock::{Mutex, MutexGuard, lock};
-use crate::{delivery::RemoteOutcome, latest::SendLatest, operation::AktorOperation};
-use core::{
-    future::{Future, poll_fn},
-    pin::Pin,
-    task::{Context, Poll, Waker},
+use super::{CallLoss, HandleInner, Phase};
+use crate::latest::slot::{Input, Owner, Read, Slot, sender};
+use crate::lock::{Mutex, MutexGuard, SetOnce, lock};
+use crate::{
+    AktorFailureInput, delivery::AktorDeliveryOutcome, group::watch, operation::AktorOperation,
+    panic::keep_during, report::LastInputLost, waker::Theirs,
 };
+use core::{
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use er::*;
 use futures_util::Stream;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 pub struct AktorLatestSender<I> {
-    input: Arc<dyn Input<I>>,
+    input: Arc<dyn Input<I> + Send + Sync>,
 }
+sender!(AktorLatestSender);
 
 pub struct AktorLatestResults<O> {
     source: ResultsSource<O>,
 }
 
 enum ResultsSource<O> {
-    Session(SessionResults<O>),
-    #[cfg(aktor_dedicated)]
+    Session(SessionResults<O>, crate::turn::DeadCall),
+    #[cfg(aktor_threads)]
     Runner(Pin<Box<dyn Stream<Item = O> + Send>>),
 }
 
 struct SessionResults<O> {
-    failure: Option<crate::queue::CallLoss>,
-    dead: crate::turn::DeadCall,
+    failure: Option<CallLoss>,
+    #[cfg(aktor_remote)]
+    over: bool,
+    finished: Option<watch::Receiver<bool>>,
     output: Arc<dyn Output<O>>,
-}
-
-trait Input<I>: Send + Sync {
-    fn send(&self, input: I);
-    fn clone_sender(&self);
-    fn close_sender(&self);
 }
 
 trait Output<O>: Send + Sync {
@@ -40,32 +42,27 @@ trait Output<O>: Send + Sync {
         &self,
         cx: &mut Context<'_>,
         runner_closed: Option<bool>,
-    ) -> Poll<Option<Result<O, crate::queue::CallLoss>>>;
+        waiting: &mut Option<watch::Receiver<bool>>,
+    ) -> Poll<Option<Result<O, CallLoss>>>;
     fn close_receiver(&self);
-    #[cfg(aktor_dedicated)]
+    #[cfg(all(aktor_remote, aktor_dedicated))]
+    fn cancel(&self) -> bool;
+    #[cfg(any(aktor_remote, aktor_threads))]
     fn admission(&self) -> &super::Admission;
 }
 
 pub struct Session<M, I, O> {
     handle: Arc<HandleInner<M>>,
-    state: Mutex<Slot<I, O>>,
+    state: Mutex<State<I, O>>,
     pub operation: AktorOperation,
-    message: OnceLock<Maker<M, I, O>>,
+    message: SetOnce<Maker<M, I, O>>,
     this: Weak<Self>,
-    phase_callback: Arc<dyn Fn(Phase) -> bool + Send + Sync>,
+    phase_callback: Arc<dyn Fn(Phase) + Send + Sync>,
 }
 
-struct Slot<I, O> {
-    pending: Option<I>,
-    output: Option<O>,
-    running: bool,
-    senders: usize,
-    discard_output: bool,
-    ended: bool,
-    failed: Option<crate::queue::CallLoss>,
-    owner_finished: bool,
-    closing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    wake: Option<Waker>,
+struct State<I, O> {
+    slot: Slot<I, O, CallLoss>,
+    left_behind: bool,
 }
 
 type Maker<M, I, O> = Box<dyn Fn(Arc<Session<M, I, O>>) -> M + Send + Sync>;
@@ -91,26 +88,20 @@ where
 
             Self {
                 handle,
-                state: Mutex::new(Slot {
-                    pending: None,
-                    output: None,
-                    running: false,
-                    senders: 1,
-                    discard_output: false,
-                    ended: false,
-                    failed: None,
-                    owner_finished: false,
-                    closing: None,
-                    wake: None,
+                state: Mutex::new(State {
+                    slot: Slot::new(),
+                    left_behind: false,
                 }),
                 operation,
-                message: message.map(OnceLock::from).unwrap_or_default(),
+                message: message.map(SetOnce::from).unwrap_or_default(),
                 this: this.clone(),
-                phase_callback: Arc::new(move |_| {
-                    weak.upgrade().is_some_and(|session| {
-                        session.change();
-                        true
-                    })
+                phase_callback: Arc::new(move |phase| {
+                    if let Some(session) = weak.upgrade() {
+                        match phase {
+                            Phase::Running | Phase::Closing => session.change(),
+                            Phase::LeftBehind => session.left_behind(),
+                        }
+                    }
                 }),
             }
         });
@@ -126,50 +117,50 @@ where
                 input: session.clone(),
             },
             AktorLatestResults {
-                source: ResultsSource::Session(SessionResults {
-                    output: session,
-                    failure: None,
-                    dead: crate::turn::DeadCall::new(operation),
-                }),
+                source: ResultsSource::Session(
+                    SessionResults {
+                        output: session,
+                        failure: None,
+                        #[cfg(aktor_remote)]
+                        over: false,
+                        finished: None,
+                    },
+                    crate::turn::DeadCall::new(operation),
+                ),
             },
         )
     }
 
-    #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
+    #[cfg(aktor_task)]
     pub fn message(&self, message: impl FnOnce() -> Maker<M, I, O>) {
-        if self.message.get().is_none() {
-            // Racing first sends must not park the page in OnceLock.
-            let _slot = lock(&self.state);
-            self.message.get_or_init(message);
-        }
+        self.message.get_or_init(message);
     }
 
-    fn schedule(&self, mut slot: MutexGuard<'_, Slot<I, O>>) {
+    fn schedule(&self, mut state: MutexGuard<'_, State<I, O>>) -> Option<I> {
         let (Some(this), Some(message)) = (self.this.upgrade(), self.message.get()) else {
-            return;
+            return None;
         };
 
-        let draining = slot.running;
+        let draining = state.slot.running;
         let publication = self.handle.sender.commit_service(message(this), draining);
 
-        let mut dropped = None;
+        let mut refused = None;
         let wake = if publication.is_err() {
-            dropped = slot.pending.take();
+            refused = state.slot.pending.take();
 
             if draining || !self.handle.admission.calls_closed() {
-                slot.failed = Some((
-                    RemoteOutcome::Discarded,
-                    self.handle.admission.lost.get().cloned(),
-                ));
+                let crash = self.handle.admission.lost.get().cloned();
+                state.slot.failed = Some((AktorDeliveryOutcome::NeverRan, crash));
+            } else {
+                state.slot.refused = true;
             }
 
-            slot.wake.take()
+            state.slot.wake.take()
         } else {
-            None
+            Theirs::default()
         };
 
-        drop(slot);
-        drop(dropped);
+        drop(state);
 
         #[cfg(test)]
         if let Some(gate) = SERVICE_GATE.with(|gate| gate.borrow_mut().take()) {
@@ -177,90 +168,108 @@ where
         }
 
         match publication {
-            Ok(ready) => ready.wake(),
+            Ok(ready) => ready.wake(&self.handle.admission),
             Err(message) => drop(message),
         }
 
-        if let Some(wake) = wake {
-            wake.wake();
+        self.wake(wake);
+        if refused.is_some() {
+            self.never_ran();
         }
+        refused
     }
 
     fn change(&self) {
-        let mut slot = lock(&self.state);
-
-        let wake = slot.wake.take();
-
-        drop(slot);
-
-        if let Some(wake) = wake {
-            wake.wake();
-        }
+        let wake = lock(&self.state).slot.wake.take();
+        self.wake(wake);
     }
 
     pub fn begin(&self) -> Option<I> {
-        let mut slot = lock(&self.state);
+        let mut state = lock(&self.state);
 
-        if slot.ended || slot.failed.is_some() {
+        if state.slot.ended || state.slot.failed.is_some() {
             return None;
         }
 
-        let input = slot.pending.take()?;
-
-        slot.running = true;
-        Some(input)
+        state.slot.begin()
     }
 
     pub fn end(&self, output: O) {
-        let mut slot = lock(&self.state);
-        slot.running = false;
-
-        if slot.ended || slot.failed.is_some() || slot.pending.is_some() || slot.discard_output {
-            return;
-        }
-
-        let discarded = slot.output.replace(output);
-        let wake = slot.wake.take();
-
-        drop(slot);
+        let (discarded, wake) = lock(&self.state).slot.finish(Some(output));
+        self.wake(wake);
         drop(discarded);
-
-        if let Some(wake) = wake {
-            wake.wake();
-        }
     }
 }
 
 impl<M, I, O> Session<M, I, O> {
-    pub fn lost(&self) {
-        let mut slot = lock(&self.state);
+    fn wake(&self, waker: Theirs) {
+        waker.wake(|payload| self.handle.admission.caught(payload));
+    }
 
-        if slot.ended || slot.failed.is_some() || (slot.pending.is_none() && !slot.running) {
+    #[cold]
+    fn never_ran(&self) {
+        let admission = &self.handle.admission;
+        let Some(owner) = admission.owner.get() else {
+            return;
+        };
+        if owner.kill.late_call(&owner.name, self.operation) {
             return;
         }
 
-        slot.failed = Some((
-            if slot.running {
-                RemoteOutcome::OutcomeUnknown
-            } else {
-                RemoteOutcome::Discarded
-            },
-            self.handle.admission.lost.get().cloned(),
-        ));
-        slot.running = false;
+        let mut state = lock(&self.state);
+        let stopped =
+            state.slot.failed.is_some() || state.left_behind || admission.lost.get().is_some();
+        #[cfg(aktor_threads)]
+        if !stopped && !state.slot.discard_output && admission.runner().is_some() {
+            // Whoever reads the results hears `AktorRunnerEnded`.
+            return;
+        }
+        if core::mem::replace(&mut state.slot.told, true) {
+            return;
+        }
+        drop(state);
 
-        let pending = slot.pending.take();
-        let output = slot.output.take();
-        let wake = slot.wake.take();
+        if !stopped {
+            owner.kill.late_input(&owner.name, self.operation);
+            return;
+        }
+        let source = owner.source(self.operation.phase());
+        let failure = AktorFailureInput::from_tree(er_new!(source, LastInputLost::stopped()));
+        owner.kill.record_failure(failure, false, |_| {});
+    }
 
-        drop(slot);
-        // Their destructors can panic, and then nobody would wake the reader.
-        if let Some(wake) = wake {
-            wake.wake();
+    fn left_behind(&self) {
+        let mut state = lock(&self.state);
+        state.left_behind = true;
+        let waits = state.slot.pending.is_some();
+        drop(state);
+
+        if waits {
+            self.never_ran();
+        }
+    }
+
+    pub fn lost(&self) {
+        let mut state = lock(&self.state);
+
+        if state.slot.ended || state.slot.failed.is_some() || !state.slot.in_flight() {
+            return;
         }
 
-        drop(pending);
-        drop(output);
+        let outcome = if state.slot.running {
+            AktorDeliveryOutcome::MayHaveRun
+        } else {
+            AktorDeliveryOutcome::NeverRan
+        };
+        let loss = (outcome, self.handle.admission.lost.get().cloned());
+        let (pending, output, wake) = state.slot.fail(loss);
+
+        drop(state);
+        if pending.is_some() {
+            self.never_ran();
+        }
+        self.wake(wake);
+        drop(keep_during(output, || drop(pending)));
     }
 }
 
@@ -272,43 +281,50 @@ where
 {
     fn send(&self, input: I) {
         if self.handle.admission.calls_closed() {
+            lock(&self.state).slot.refused = true;
+            self.never_ran();
             return;
         }
 
-        let mut slot = lock(&self.state);
+        let mut state = lock(&self.state);
 
-        if slot.ended || slot.failed.is_some() || self.handle.admission.calls_closed() {
+        if state.slot.ended {
+            return;
+        }
+        if state.slot.failed.is_some() {
+            drop(state);
+            self.never_ran();
             return;
         }
 
-        if let Some(previous) = slot.pending.replace(input) {
-            drop(slot);
+        if self.handle.admission.calls_closed() {
+            state.slot.refused = true;
+            drop(state);
+            self.never_ran();
+            return;
+        }
+
+        let (previous, unread) = state.slot.replace(input);
+        if let Some(previous) = previous {
+            drop(state);
             drop(previous);
             return;
         }
 
-        // Waiting for the running call to finish would let a replacement session jump the queue.
-        let unread = slot.output.take();
-        self.schedule(slot);
-        drop(unread);
+        // Schedule it now, even while a call runs. Waiting for the call would let a replacement session jump the queue.
+        match self.schedule(state) {
+            Some(refused) => drop(keep_during(unread, || drop(refused))),
+            None => drop(unread),
+        }
     }
 
     fn clone_sender(&self) {
-        lock(&self.state).senders += 1;
+        lock(&self.state).slot.senders += 1;
     }
 
     fn close_sender(&self) {
-        let mut slot = lock(&self.state);
-
-        slot.senders = slot.senders.saturating_sub(1);
-
-        let wake = slot.wake.take();
-
-        drop(slot);
-
-        if let Some(wake) = wake {
-            wake.wake();
-        }
+        let wake = lock(&self.state).slot.close_sender();
+        self.wake(wake);
     }
 }
 
@@ -322,141 +338,111 @@ where
         &self,
         cx: &mut Context<'_>,
         runner_closed: Option<bool>,
-    ) -> Poll<Option<Result<O, crate::queue::CallLoss>>> {
-        let replacement = cx.waker().clone();
-        let mut slot = lock(&self.state);
+        waiting: &mut Option<watch::Receiver<bool>>,
+    ) -> Poll<Option<Result<O, CallLoss>>> {
+        let finished = waiting.take();
+        let mut state = lock(&self.state);
 
-        if slot.ended {
+        if state.slot.ended {
             return Poll::Ready(None);
         }
-
-        if !slot.owner_finished && slot.output.is_none() && slot.failed.is_none() {
-            let mut closing = slot.closing.take().unwrap_or_else(|| {
-                let mut finished = self.handle.finished.clone();
-
-                Box::pin(async move {
-                    let _ = finished.changed().await;
-                })
-            });
-
-            drop(slot);
-
-            let result = closing.as_mut().poll(cx);
-
-            slot = lock(&self.state);
-
-            if result.is_pending() {
-                slot.closing = Some(closing);
-            } else {
-                slot.owner_finished = true;
-                drop(slot);
-                drop(closing);
-                slot = lock(&self.state);
-            }
-        }
-
-        if slot.failed.is_none()
-            && let Some(output) = slot.output.take()
+        if state.slot.failed.is_none()
+            && let Some(output) = state.slot.output.take()
         {
             return Poll::Ready(Some(Ok(output)));
         }
 
-        let in_flight = slot.pending.is_some() || slot.running;
-        if slot.senders == 0 && !in_flight && slot.failed.is_none() {
-            slot.ended = true;
-            return Poll::Ready(None);
+        drop(state);
+
+        let mut replacement = Theirs::of(cx);
+        let mut finished = finished.unwrap_or_else(|| self.handle.finished.clone());
+        let owner_finished = finished.poll_changed(cx).is_ready();
+        let runner_ended = runner_closed.is_some_and(|closed| closed || owner_finished);
+        let owner = if runner_ended
+            || owner_finished && (*finished.borrow() || !self.handle.admission.calls_closed())
+        {
+            Owner::Lost
+        } else if owner_finished {
+            Owner::Closed
+        } else {
+            Owner::Running
+        };
+
+        let mut state = lock(&self.state);
+        match state.slot.poll(owner, &mut replacement) {
+            Poll::Ready(Read::Value(value)) => Poll::Ready(Some(Ok(value))),
+            Poll::Ready(Read::Closed) => Poll::Ready(None),
+            Poll::Ready(Read::Lost) => {
+                let loss = state.slot.failed.take().unwrap_or_else(|| {
+                    let outcome = if state.slot.in_flight() {
+                        AktorDeliveryOutcome::MayHaveRun
+                    } else {
+                        AktorDeliveryOutcome::NeverRan
+                    };
+                    (outcome, self.handle.admission.terminal.get().cloned())
+                });
+                state.slot.ended = true;
+                let pending = state.slot.pending.take();
+
+                drop(state);
+                drop(pending);
+                Poll::Ready(Some(Err(loss)))
+            }
+            Poll::Pending => {
+                *waiting = Some(finished);
+                Poll::Pending
+            }
         }
-
-        let runner_ended = runner_closed.is_some_and(|closed| closed || slot.owner_finished);
-        let lost = slot.failed.take().or_else(|| {
-            (runner_ended
-                || (slot.owner_finished
-                    && (*self.handle.finished.borrow() || !self.handle.admission.calls_closed())))
-            .then(|| {
-                (
-                    RemoteOutcome::OutcomeUnknown,
-                    self.handle.admission.terminal.get().cloned(),
-                )
-            })
-        });
-        if let Some(outcome) = lost {
-            slot.ended = true;
-            let pending = slot.pending.take();
-
-            drop(slot);
-            drop(pending);
-            return Poll::Ready(Some(Err(outcome)));
-        }
-
-        if slot.owner_finished && !in_flight {
-            slot.ended = true;
-            return Poll::Ready(None);
-        }
-
-        let previous = slot.wake.replace(replacement);
-
-        drop(slot);
-        drop(previous);
-        Poll::Pending
     }
 
-    #[cfg(aktor_dedicated)]
+    #[cfg(any(aktor_remote, aktor_threads))]
     fn admission(&self) -> &super::Admission {
         &self.handle.admission
     }
 
+    #[cfg(all(aktor_remote, aktor_dedicated))]
+    fn cancel(&self) -> bool {
+        let mut state = lock(&self.state);
+
+        state.slot.ended = true;
+
+        let pending = state.slot.pending.take();
+
+        drop(state);
+        pending.is_some()
+    }
+
     fn close_receiver(&self) {
-        let mut slot = lock(&self.state);
-
-        slot.discard_output = true;
-
-        let output = slot.output.take();
-        let wake = slot.wake.take();
-        let closing = slot.closing.take();
-
-        drop(slot);
-        drop(output);
-        drop(wake);
-        drop(closing);
+        let discarded = lock(&self.state).slot.close_receiver();
+        drop(discarded);
     }
 }
 
-impl<I> Clone for AktorLatestSender<I> {
-    fn clone(&self) -> Self {
-        self.input.clone_sender();
-
-        Self {
-            input: self.input.clone(),
-        }
-    }
-}
-impl<I> Drop for AktorLatestSender<I> {
-    fn drop(&mut self) {
-        self.input.close_sender();
-    }
-}
-impl<I> SendLatest<I> for AktorLatestSender<I> {
-    fn send(&self, input: I) {
-        self.input.send(input);
-    }
-}
-
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 pub fn runner_results<O>(stream: Pin<Box<dyn Stream<Item = O> + Send>>) -> AktorLatestResults<O> {
     AktorLatestResults {
         source: ResultsSource::Runner(stream),
     }
 }
 
+// The input drops right here, but its entry is still in the actor's queue. The caller finds that by this address.
+#[cfg(all(aktor_remote, aktor_dedicated))]
+pub fn cancel<O>(results: &AktorLatestResults<O>) -> Option<*const ()> {
+    match &results.source {
+        ResultsSource::Session(session, _) => session
+            .output
+            .cancel()
+            .then(|| Arc::as_ptr(&session.output).cast()),
+        ResultsSource::Runner(_) => None,
+    }
+}
+
 impl<O> AktorLatestResults<O> {
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    #[cfg(aktor_remote)]
     pub async fn forward(&mut self) -> Option<Result<O, crate::message::ForwardError>> {
         let result = match &mut self.source {
-            ResultsSource::Session(session) => match session.failure.take() {
-                Some(error) => Some(Err(error)),
-                None => poll_fn(|cx| session.output.poll(cx, None)).await,
-            },
-            #[cfg(aktor_dedicated)]
+            ResultsSource::Session(session, _) => poll_fn(|cx| session.poll_forward(cx)).await,
+            #[cfg(aktor_threads)]
             ResultsSource::Runner(stream) => {
                 return poll_fn(|cx| stream.as_mut().poll_next(cx)).await.map(Ok);
             }
@@ -466,52 +452,65 @@ impl<O> AktorLatestResults<O> {
 
     pub async fn next(&mut self) -> Option<O> {
         match &mut self.source {
-            ResultsSource::Session(session) => {
-                let mut dead = session.dead.fresh();
-                poll_fn(|cx| {
-                    SessionResults::poll(&*session.output, &mut session.failure, &mut dead, cx)
-                })
-                .await
+            ResultsSource::Session(session, dead) => {
+                let mut dead = dead.fresh();
+                poll_fn(|cx| session.poll(&mut dead, cx)).await
             }
-            #[cfg(aktor_dedicated)]
+            #[cfg(aktor_threads)]
             ResultsSource::Runner(stream) => poll_fn(|cx| stream.as_mut().poll_next(cx)).await,
         }
     }
 }
 
 impl<O> SessionResults<O> {
-    fn poll(
-        output: &dyn Output<O>,
-        failure: &mut Option<crate::queue::CallLoss>,
-        dead: &mut crate::turn::DeadCall,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<O>> {
+    #[cfg(aktor_remote)]
+    fn poll_forward(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<O, CallLoss>>> {
+        if self.over {
+            return Poll::Ready(None);
+        }
+
+        let result = match self.failure.take() {
+            Some(error) => Some(Err(error)),
+            None => core::task::ready!(self.output.poll(cx, None, &mut self.finished)),
+        };
+
+        // The server drops its sender when the actor stops, so a crash with nothing on its way looks like
+        // a clean end here.
+        let result = result.or_else(|| {
+            let crash = self.output.admission().lost.get()?.clone();
+            Some(Err((AktorDeliveryOutcome::NeverRan, Some(crash))))
+        });
+
+        self.over = !matches!(result, Some(Ok(_)));
+        Poll::Ready(result)
+    }
+
+    fn poll(&mut self, dead: &mut crate::turn::DeadCall, cx: &mut Context<'_>) -> Poll<Option<O>> {
+        #[cfg(aktor_threads)]
+        let runner = self.output.admission().runner();
         let lost = |dead: &mut crate::turn::DeadCall, cx: &mut Context<'_>| {
-            #[cfg(aktor_dedicated)]
+            #[cfg(aktor_threads)]
             {
-                dead.pending_in_group(cx, output.admission().runner())
+                dead.pending_in_group(cx, runner)
             }
-            #[cfg(not(aktor_dedicated))]
+            #[cfg(not(aktor_threads))]
             {
                 dead.pending(cx)
             }
         };
-        if failure.is_some() {
+        if self.failure.is_some() {
             return lost(dead, cx);
         }
 
-        #[cfg(aktor_dedicated)]
-        let runner_closed = output
-            .admission()
-            .runner()
-            .map(|(group, _)| dead.runner_closed(cx, group));
-        #[cfg(not(aktor_dedicated))]
+        #[cfg(aktor_threads)]
+        let runner_closed = runner.map(|(group, _)| dead.runner_closed(cx, group));
+        #[cfg(not(aktor_threads))]
         let runner_closed = None;
 
-        match output.poll(cx, runner_closed) {
+        match self.output.poll(cx, runner_closed, &mut self.finished) {
             Poll::Ready(Some(Ok(value))) => Poll::Ready(Some(value)),
             Poll::Ready(Some(Err(error))) => {
-                *failure = Some(error);
+                self.failure = Some(error);
                 lost(dead, cx)
             }
             Poll::Ready(None) => Poll::Ready(None),
@@ -524,13 +523,8 @@ impl<O> Stream for AktorLatestResults<O> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<O>> {
         match &mut self.get_mut().source {
-            ResultsSource::Session(session) => SessionResults::poll(
-                &*session.output,
-                &mut session.failure,
-                &mut session.dead,
-                cx,
-            ),
-            #[cfg(aktor_dedicated)]
+            ResultsSource::Session(session, dead) => session.poll(dead, cx),
+            #[cfg(aktor_threads)]
             ResultsSource::Runner(stream) => stream.as_mut().poll_next(cx),
         }
     }
@@ -539,4 +533,9 @@ impl<O> Drop for SessionResults<O> {
     fn drop(&mut self) {
         self.output.close_receiver();
     }
+}
+
+shows! {
+    [I] AktorLatestSender<I>;
+    [O] AktorLatestResults<O>;
 }

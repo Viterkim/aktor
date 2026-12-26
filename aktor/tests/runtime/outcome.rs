@@ -26,7 +26,9 @@ async fn settle_before_cleanup() -> ErTest {
         let (end, cleaned) = oneshot::channel();
         let actor = AktorNew {
             name: "settlement".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            kind: AktorKind::TokioThread {
+                stuck: AktorStuck::Cancel,
+            },
             start: aktor::AktorStart::Ready(async || ()),
             end: move |_| end.send(count.load(Ordering::SeqCst)).unwrap(),
         };
@@ -52,7 +54,7 @@ async fn settle_before_cleanup() -> ErTest {
         let first = Notice(dropped.clone(), true);
         drop(call(&actors, async move |_| drop(first)).push());
         let second = Notice(dropped, false);
-        let discarded = call(&actors, async move |_| drop(second)).push();
+        drop(call(&actors, async move |_| drop(second)).push());
 
         if force {
             actors.close_now();
@@ -60,16 +62,8 @@ async fn settle_before_cleanup() -> ErTest {
             release.send(()).er_test()?;
         }
 
-        let report = actors.wait_until_closed().await;
-        assert!(report.failed(), "{report}");
-
-        if force {
-            assert!(cleaned.await.is_err());
-        } else {
-            assert_eq!(cleaned.await.er_test()?, 2);
-        }
-
-        assert!(discarded.now_or_never().is_none());
+        actors.wait_until_closed().await;
+        assert_eq!(cleaned.await.er_test()?, 2);
     }
 
     Ok(())

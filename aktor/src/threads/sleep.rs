@@ -1,18 +1,20 @@
 use super::*;
-use core::time::Duration;
+use crate::AktorInstant;
 use js_sys::{Atomics, Int32Array, WebAssembly::Memory};
 use tokio::sync::Notify;
-use wasm_bindgen::{JsCast, memory, throw_str, throw_val};
+use wasm_bindgen::{JsCast, memory, throw_val};
 
 // Rebuilding the view after memory.grow would allocate in the audio callback.
 // These words are in the initial memory, even for slots created later.
 // Sleepers on the same word just recheck their own slots on each wake.
 static WORDS: [AtomicI32; 1024] = [const { AtomicI32::new(0) }; 1024];
 static NEXT_WORD: AtomicU32 = AtomicU32::new(0);
-pub const AWAKE: u32 = u32::MAX;
 
 thread_local! {
     static VIEW: Int32Array = {
+        if let Err(error) = runtime::needs_shared_memory("Slots and bells", &memory(), BUILD) {
+            throw_val(error);
+        }
         let memory = memory().unchecked_into::<Memory>();
         Int32Array::new_with_byte_offset_and_length(
             &memory.buffer(),
@@ -70,10 +72,6 @@ impl Sleeper {
         VIEW.with(|_| ());
     }
 
-    pub fn is_stopping() -> bool {
-        ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|run| run.stop.is_stopping()))
-    }
-
     pub fn arm(&self) -> Armed<'_> {
         let version = WORDS[self.index as usize].load(Ordering::Acquire);
         self.armed.swap(true, Ordering::AcqRel);
@@ -92,31 +90,17 @@ impl Sleeper {
     }
 }
 impl Armed<'_> {
-    pub fn wait(self, timeout: Option<Duration>) {
-        let Some(stop) = current_stop().filter(|stop| stop.state.blocking) else {
-            drop(self);
-            throw_str("wait() would block the event loop. Use next().await or a Blocking thread.");
-        };
-
-        // With both sides in the same order, stop either sees this index
-        // or we see its flag before going to sleep.
+    /// Only for a thread that may block. It can come back early, so look again after it.
+    pub fn wait(self, until: Option<AktorInstant>) {
         let index = self.sleeper.index;
-        stop.state.sleeping.store(index, Ordering::SeqCst);
-        if stop.state.stopping.load(Ordering::SeqCst) {
-            stop.state.sleeping.store(AWAKE, Ordering::Relaxed);
-            return;
-        }
-
-        let result = VIEW.with(|words| match timeout {
-            Some(duration) => Atomics::wait_with_timeout(
-                words,
-                index,
-                self.version,
-                duration.as_secs_f64() * 1000.0,
-            ),
+        let result = VIEW.with(|words| match until {
+            Some(until) => {
+                let left = until.saturating_duration_since(AktorInstant::now());
+                let millis = left.as_secs_f64() * 1000.0;
+                Atomics::wait_with_timeout(words, index, self.version, millis)
+            }
             None => Atomics::wait(words, index, self.version),
         });
-        stop.state.sleeping.store(AWAKE, Ordering::Relaxed);
 
         if let Err(error) = result {
             throw_val(error);
@@ -126,7 +110,7 @@ impl Armed<'_> {
     pub async fn next(mut self) {
         let ready = Rc::new(Notify::new());
         let signal = ready.clone();
-        let wake = Closure::once(move || signal.notify_one());
+        let wake = Closure::once_assert_unwind_safe(move || signal.notify_one());
 
         self.pending =
             VIEW.with(|words| wait_async(words, self.sleeper.index, self.version, &wake));
@@ -143,12 +127,12 @@ impl Drop for Armed<'_> {
             cancel_wait(pending);
             self.sleeper.notify();
         } else {
-            self.sleeper.armed.store(false, Ordering::Release);
+            self.sleeper.armed.swap(false, Ordering::AcqRel);
         }
     }
 }
 
-pub fn wake(index: u32) {
+fn wake(index: u32) {
     WORDS[index as usize].fetch_add(1, Ordering::Release);
 
     VIEW.with(|words| {

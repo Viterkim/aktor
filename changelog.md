@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.0.20
+
+Threads and tasks without an actor, with `aktor_thread`, `aktor_thread_async`, `aktor_task` and an `end` that always runs, see [Threads and tasks](aktor/docs/threads-and-tasks.md). `AktorWorkNew`, `aktor_browser_thread` and `aktor_browser_thread_tied` are gone, that's all one of those now.
+
+- `aktor_app` for an app without actors, `aktor_empty_runner` for several that stop together, `aktor_own_runner` for a library without an app
+- `aktor_beside` for something nobody waits for, `aktor_after` to run something later, `aktor_block_for` to wait with a limit
+- `on_close` gets a `Result` with the report, and so do you from `close_now()` and `close_with(..)`
+- `on_failure` hears what breaks while the app goes on, see [who hears it](aktor/docs/examples.md#who-hears-it-when-something-breaks)
+- The report says which line panicked
+- `settle` runs after every call, for [saving](aktor/docs/examples.md#saving) without anybody waiting for the disk
+- `#[aktor]` works on a plain `fn`, and every function has `.latest()` and mocks
+- A call is a normal `Future`. One you drop before it started doesn't run, use `.push()` for what has to happen
+- Calls from before the close still run, and `end` runs after a call that hangs
+- A `BrowserThread` gives you the same `Aktor<S>` as on desktop, with runners, jobs and presets
+- `aktor_ticket` moves a canvas or a port to another browser thread
+- Browser threads and Web Workers can catch panics with `panic=unwind`, the [threads README](integrations/threads/README.md) has the flags
+- A Web Worker's contract goes on its state, and `aktor_serve::<Store>` takes the same `start` and `end` as desktop
+- `aktor-remote` types start with `Aktor`, a client can be built without the server, `.retry(..)` is `.attempts(n)`
+- `Pak` is only there with the `transport` feature, and `zeroize` lets you send a `#[pak(secret)]`
+
+A lot of names are better now:
+
+- `AktorStuck::Kill` is `Cancel` and `AktorProcess::End` is `Exit`
+- `AktorJob::DropAtStop` is `AktorAtStop::CanBeCut` and `FinishBeforeEnd` is `MustFinish`
+- `AktorReady { state, ready }` is `AktorOpened { state, opened }`
+- `AktorSlot` is `AktorSlotWriter` and `AktorNewest` is `AktorSlotReader`
+- `AktorTask` is `AktorOnTask` and `AktorRunnerHandle` is `AktorInRunner`
+- `AktorOwnerTask` is `AktorJobReceipt`
+- `AktorShutdownError` is `AktorCloseError`, and `AktorStartError::Application` is `Failed`
+- `AktorWorkerNew` is `AktorWebWorkerNew`, and the same for the other worker types
+- The features `wasm_threads`, `wasm_browser_workers` and `wasm_browser_worker_server` are `browser_threads`, `web_workers` and `web_worker_server`
+
+Plus a pile of fixes.
+
 ## 0.0.19
 
 Actors start one at a time now, in a `start` function you pass to `aktor_main`. Each one can get the handles of the ones before it, and whatever `start` returns is what you get back, like `app.db`.

@@ -1,38 +1,71 @@
 use super::shutdown::{contain_drop, drop_panic};
 use super::*;
-use crate::AktorFailureInput;
 #[cfg(not(target_family = "wasm"))]
 use crate::AktorProcess;
+use crate::{AktorFailureInput, panic::Caught};
 use er::*;
-use futures_util::FutureExt;
-use std::panic::AssertUnwindSafe;
 
-pub fn notify_observer(
-    kill: AktorKillSwitch,
-    observer: Option<ShutdownObserver>,
-) -> CloseFuture<()> {
+pub fn notify_observer(kill: AktorKillSwitch, observer: Option<OnClose>) -> Telling {
     Box::pin(notify(kill, observer))
 }
 
-async fn notify(kill: AktorKillSwitch, observer: Option<ShutdownObserver>) {
-    if let Some(observer) = observer {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let mut state = kill.control.lock();
-            state.finished = false;
-            state.callback_running = true;
+async fn notify(kill: AktorKillSwitch, observer: Option<OnClose>) {
+    // When the caller took the start error it took the hook too.
+    let has_observer = observer.is_some();
+    let mut told = 0;
+    let mut tell_after_quit = || {
+        if has_observer {
+            let report = kill.control.lock().snapshot();
+            for failure in report.after_quit().skip(told) {
+                kill.tell(failure);
+                told += 1;
+            }
         }
-        let now = Instant::now();
-        let budget = crate::report::callback_budget(kill.control.grace);
-        let deadline = kill.deadline();
+    };
 
-        let until = if now < deadline {
-            deadline.min(shutdown_deadline(now, budget))
-        } else {
-            kill.callback_window_end()
-        };
-        deliver(&kill, observer, until).await;
+    tell_after_quit();
+    if !kill.told_everything().await {
+        kill.fail(AktorFailureInput::from_tree(er_new!(
+            crate::AktorFailureSource::GroupDriver,
+            "`on_failure` still ran when the grace was over"
+        )));
     }
+    tell_after_quit();
+
+    match observer {
+        Some(OnClose::Tells(observer)) => {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let mut state = kill.control.lock();
+                state.finished = false;
+                state.callback_running = true;
+            }
+            let window = crate::report::callback_window(kill.control.grace);
+            kill.move_deadline(shutdown_deadline(Instant::now(), window));
+            deliver(&kill, observer).await;
+        }
+        Some(OnClose::ToApp) => {
+            let report = kill.control.lock().freeze_report();
+            super::shutdown::contain(
+                || kill.closed_to_app((*report).clone()),
+                &kill,
+                crate::AktorFailureSource::ShutdownCallback,
+            );
+        }
+        None => {}
+    }
+
+    tell_after_quit();
+    #[cfg(not(target_family = "wasm"))]
+    match kill.control.process() {
+        // Leave the watchdog armed through any process exit handlers.
+        AktorProcess::Exit => super::native::exit(&kill).await,
+        AktorProcess::KeepRunning => {}
+    }
+
+    // The callback can have dropped the last handle of something that broke, so wait for `on_failure` once more.
+    kill.told_everything().await;
+    kill.lets_go();
 
     #[cfg(not(target_family = "wasm"))]
     if kill.control.lock().aborting {
@@ -50,16 +83,29 @@ async fn notify(kill: AktorKillSwitch, observer: Option<ShutdownObserver>) {
     kill.publish_stopped();
 }
 
-pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadline: Instant) {
+pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver) {
+    let grace = crate::report::callback_time(kill.control.grace);
     let recording = kill.clone();
     #[cfg(not(target_family = "wasm"))]
     let (mut done, finished) = tokio::sync::oneshot::channel();
+    // The thread can take a moment to start, and that isn't the callback's time.
+    #[cfg(not(target_family = "wasm"))]
+    let (beginning, begun) = tokio::sync::oneshot::channel();
 
     let notify = async move {
+        #[cfg(not(target_family = "wasm"))]
+        let began = Instant::now();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let window = crate::report::callback_window(recording.control.grace);
+            recording.push_deadline(shutdown_deadline(began, window));
+            recording.control.lock().told_on = Some(std::thread::current().id());
+            let _ = beginning.send(began);
+        }
         let report = recording.control.lock().freeze_report();
 
         let mut future = observer((*report).clone());
-        let delivery = AssertUnwindSafe(&mut future).catch_unwind();
+        let delivery = Caught::new(&mut future);
 
         #[cfg(not(target_family = "wasm"))]
         let result = tokio::select! {
@@ -74,7 +120,7 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
         if let Some(Err(payload)) = result {
             recording.fail(AktorFailureInput::from_tree(er_new!(
                 crate::AktorFailureSource::ShutdownCallback,
-                crate::panic::panic_texts(&payload)
+                crate::panic::panics_in(&payload)
             )));
             drop_panic(
                 payload,
@@ -91,19 +137,24 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
         #[cfg(not(target_family = "wasm"))]
         {
             recording.control.lock().callback_running = false;
-            let _ = done.send(Instant::now());
+            let _ = done.send(began.elapsed());
         }
     };
 
     #[cfg(not(target_family = "wasm"))]
     {
+        // On a busy machine the thread loses a few ms before and after the callback, that's not the callback's fault.
+        let limit = grace.saturating_add(crate::report::reserve(grace));
         let fallback = dispatch(
             kill,
             crate::AktorFailureSource::ShutdownCallback,
             Box::pin(notify),
         );
 
-        let wait = super::shutdown::bounded(deadline, finished);
+        let wait = async {
+            let began = begun.await.unwrap_or_else(|_| Instant::now());
+            super::shutdown::bounded(shutdown_deadline(began, limit), finished).await
+        };
         let result = match fallback {
             Some(notification) => futures_util::future::join(notification, wait).await.1,
             None => wait.await,
@@ -122,25 +173,14 @@ pub async fn deliver(kill: &AktorKillSwitch, observer: ShutdownObserver, deadlin
                 ));
             }
             None => kill.callback_overrun(),
-            Some(Ok(finished_at)) if finished_at > deadline => kill.callback_overrun(),
+            Some(Ok(took)) if took > limit => kill.callback_overrun(),
             Some(Ok(_)) => {}
-        }
-
-        match kill.control.process() {
-            AktorProcess::End => {
-                if kill.control.lock().aborting {
-                    super::native::terminate();
-                }
-
-                // Leave the watchdog armed through any process exit handlers.
-                super::native::exit(kill).await;
-            }
-            AktorProcess::KeepRunning => {}
         }
     }
     #[cfg(target_family = "wasm")]
     {
         kill.control.lock().freeze_report();
+        let deadline = shutdown_deadline(Instant::now(), grace);
         if super::shutdown::bounded(deadline, notify).await.is_none() || Instant::now() > deadline {
             kill.callback_overrun();
         }
@@ -188,7 +228,7 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
         return Ok(worker);
     }
 
-    #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
+    #[cfg(aktor_tokio)]
     let runtime = super::shared::runtime().er(())?;
 
     // Only the caller that took this worker out of IDLE can send to it.
@@ -198,10 +238,10 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
         "aktor shutdown notification",
         Box::new(move || {
             while let Some(future) = inbox.blocking_recv() {
-                #[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
+                #[cfg(aktor_tokio)]
                 runtime.block_on(future);
-                #[cfg(not(any(feature = "tokio", feature = "wasm_browser_workers")))]
-                crate::executor::block_on(future);
+                #[cfg(not(aktor_tokio))]
+                crate::executor::aktor_block_on(future);
 
                 let mut idle = IDLE.lock();
                 if idle.is_some() {
@@ -216,11 +256,17 @@ fn callback_worker() -> ErResult<CallbackWorker, DispatchObserverErr> {
     Ok(sender)
 }
 
+#[derive(Er)]
+struct ShutdownCallbackTooSlow {
+    limit: Duration,
+}
 impl AktorKillSwitch {
     fn callback_overrun(&self) {
         self.fail(AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::ShutdownCallback,
-            "Shutdown callback exceeded its deadline"
+            ShutdownCallbackTooSlow {
+                limit: self.control.grace,
+            }
         )));
     }
 }
@@ -234,13 +280,12 @@ mod tests {
         let group = AktorGroup::with_grace(Duration::from_secs(1));
         let kill = group.killswitch();
         let (sent, received) = std::sync::mpsc::channel();
-        let observer = Box::new(move |report: AktorShutdownReport| -> CloseFuture<()> {
+        let observer = Box::new(move |report: CloseRecord| -> CloseFuture<()> {
             Box::pin(async move { sent.send(report).unwrap() })
         });
         crate::executor::FAIL_SPAWN
             .with(|setting| setting.set(Some("aktor shutdown notification")));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        crate::executor::block_on(deliver(&kill, observer, deadline));
+        crate::executor::aktor_block_on(deliver(&kill, observer));
         crate::executor::FAIL_SPAWN.with(|setting| setting.set(None));
 
         let report = received.recv_timeout(Duration::from_secs(1))?.to_string();

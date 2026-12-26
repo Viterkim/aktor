@@ -2,44 +2,64 @@ mod impls;
 mod runtime;
 
 use super::{
-    AktorThreadClosed, NEXT, OpenErr, Sleeper, TEMP_STACK, browser_program, install_panic_hook,
-    runtime::audio_program,
+    BUILD, NEXT, Sleeper, WITH_JS, browser_program,
+    runtime::{audio_program, needs_isolation, needs_shared_memory},
 };
-use crate::{js::JsData, lock};
-use core::{cell::RefCell, sync::atomic::Ordering};
-use crossbeam_utils::atomic::AtomicCell;
+use crate::{
+    AktorHow, AktorWent,
+    js::JsData,
+    lock,
+    panic::caught,
+    report::{Verdict, tell_open},
+    stopping::{SendCallback, StopFlag},
+    waker::at_hand,
+};
+use alloc::rc::Rc;
+use core::{
+    any::TypeId,
+    cell::{Cell, RefCell},
+    sync::atomic::Ordering,
+};
 use er::*;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
+use tokio::sync::oneshot;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{AudioContext, AudioWorkletNode};
 
-pub struct AktorBrowserAudioWorklet<'a, Start, F>
-where
-    F: FnOnce(Result<(), (AktorAudioWorkletError, String)>),
-{
+/// For [`aktor_browser_audio_worklet`], sound that goes on while the page is busy.
+#[derive(Debug)]
+pub struct AktorBrowserAudioWorkletSetup<'a> {
     pub name: String,
     pub context: &'a AudioContext,
     pub input_channels: u32,
     pub output_channels: u32,
-    pub start: Start,
-    /// You get one callback on the page, even after `close_now()` or dropping the owner.
-    /// An `Err` from `aktor_browser_audio_worklet` means no callback.
-    /// Don't keep the owner alive through this closure or the player may never stop.
-    pub on_result: F,
 }
 
-#[must_use = "dropping the owner stops the audio worklet"]
-pub struct AktorAudioWorkletOwner {
+/// The playing worklet. Dropping this stops it.
+#[must_use = "dropping it stops the audio worklet"]
+pub struct AktorAudioWorkletHandle<Left = ()> {
     pub node: AudioWorkletNode,
     control: runtime::AudioControl,
+    heard: Rc<Heard<Left>>,
+}
+
+struct Heard<Left> {
+    over: StopFlag<SendCallback>,
+    left: RefCell<Option<Left>>,
+    unheard: RefCell<Option<(Verdict, String)>>,
+    taken: Cell<bool>,
+    waited: Cell<bool>,
+}
+
+struct Reply<Left> {
+    heard: Rc<Heard<Left>>,
+    done: bool,
 }
 
 type Start = Box<dyn FnOnce(u32, f32, usize) -> Playing + Send>;
 type Process = Box<dyn FnMut(&[f32], &mut [f32], u64) + Send>;
-type Retired = AtomicCell<Option<Box<Processor>>>;
-
-const _: () = assert!(Retired::is_lock_free());
+type Retired = lock::Mutex<Option<Box<Processor>>>;
 
 struct Playing {
     id: u32,
@@ -62,6 +82,11 @@ thread_local! {
 }
 
 #[derive(Er)]
+struct OpenErr {
+    exception: JsData,
+}
+
+#[derive(Er)]
 struct ProcessorErr {
     exception: JsData,
 }
@@ -73,47 +98,62 @@ fn processor_errors(errors: JsValue) -> Vec<ProcessorErr> {
     }
 }
 
+/// It didn't start, and then its `end` never runs.
 #[derive(Clone, Er)]
 pub struct AktorAudioWorkletError {
     pub name: String,
     pub program: String,
 }
-pub async fn aktor_browser_audio_worklet<S, P, F>(
-    setup: AktorBrowserAudioWorklet<'_, S, F>,
-) -> Result<AktorAudioWorkletOwner, (AktorAudioWorkletError, String)>
+/// Plays sound on the browser's audio thread.
+///
+/// `start` runs there with the sample rate and returns the callback, which gets the input, the output and the
+/// context's frame number for the first frame in the block. `end` runs once on the page when that one is dropped.
+/// It's `Stopped` after a normal stop and `Crashed` when something in there broke. Don't keep the handle alive
+/// through `end` or the player may never stop.
+///
+/// An `Err` means that `start` never got to return its callback, and then `end` doesn't run. When you drop the
+/// future half way it's the same, unless the callback was there already. Then `end` still hears `Stopped`.
+pub async fn aktor_browser_audio_worklet<P, Left: 'static>(
+    setup: AktorBrowserAudioWorkletSetup<'_>,
+    start: impl FnOnce(f32) -> P + Send + 'static,
+    end: impl FnOnce(AktorWent) -> Left + 'static,
+) -> Result<AktorAudioWorkletHandle<Left>, (AktorAudioWorkletError, String)>
 where
-    S: FnOnce(f32) -> P + Send + 'static,
     P: FnMut(&[f32], &mut [f32], u64) + Send + 'static,
-    F: FnOnce(Result<(), (AktorAudioWorkletError, String)>) + 'static,
 {
-    let AktorBrowserAudioWorklet {
+    let AktorBrowserAudioWorkletSetup {
         name,
         context,
         input_channels,
         output_channels,
-        start,
-        on_result,
     } = setup;
 
-    install_panic_hook();
+    crate::panic::listen();
     let error = AktorAudioWorkletError {
         name,
         program: browser_program(),
     };
+    let memory = wasm_bindgen::memory();
+    let allowed = needs_shared_memory("Audio worklets", &memory, BUILD)
+        .and_then(|()| needs_isolation("Audio worklets"));
+    if let Err(exception) = allowed {
+        er_bail!(error, OpenErr::new(exception));
+    }
     let ready = runtime::register(
         context,
         audio_program(&error.program),
         wasm_bindgen::module(),
-        wasm_bindgen::memory(),
+        memory,
         wasm_bindgen::exports(),
-        TEMP_STACK.as_ptr() as u32,
+        WITH_JS.as_ptr() as u32,
+        cfg!(panic = "unwind"),
     );
     let registration = match JsFuture::from(ready).await {
         Ok(registration) => registration,
         Err(exception) => er_bail!(error, OpenErr::new(exception)),
     };
 
-    let retired = Arc::new(Retired::new(None));
+    let retired = Arc::new(lock::new(None));
     let finished = retired.clone();
     let pending = Pending::new(Box::new(move |id, rate, frames| Playing {
         id,
@@ -134,32 +174,79 @@ where
 
     // The port outlives the owner, so the page still drops the callback, its rings and the
     // sample buffer after the last block.
+    let retired = AssertUnwindSafe(retired);
     control.set_release(Closure::once_into_js(move || drop(retired)));
 
     // Cancelling this await must stop a processor that already picked up its closure.
-    let handle = AktorAudioWorkletOwner {
+    let handle = AktorAudioWorkletHandle {
         node: control.node(),
         control,
+        heard: Rc::new(Heard {
+            over: StopFlag::default(),
+            left: RefCell::new(None),
+            unheard: RefCell::new(None),
+            taken: Cell::new(false),
+            waited: Cell::new(false),
+        }),
     };
-    if let Err(errors) = JsFuture::from(handle.control.ready()).await {
-        er_bail!(error, processor_errors(errors));
-    }
-
+    let ready = JsFuture::from(handle.control.ready());
     let done = JsFuture::from(handle.control.done());
-    let control = handle.control.clone();
+    let heard = handle.heard.clone();
+    let (tell, opened) = oneshot::channel();
+    let failed = error.clone();
+
+    // On its own, because whoever awaits us can go when the callback is already there, and its `end` still has to
+    // run.
     spawn_local(async move {
-        let result = match done.await {
-            Ok(value) if value.is_undefined() => Ok(()),
-            Ok(errors) | Err(errors) => Err(error.er_add(processor_errors(errors)).er_split()),
+        let ready = ready.await;
+        let plays = ready.is_ok();
+        let _ = tell.send(ready);
+        if !plays {
+            return;
+        }
+
+        let mut verdict = Verdict::from(AktorHow::Crashed);
+        let went = match done.await {
+            Ok(value) if value.is_undefined() => AktorWent::Stopped,
+            Ok(errors) | Err(errors) => {
+                let errors = processor_errors(errors);
+                verdict = verdict_of(&errors);
+                AktorWent::Crashed(error.clone().er_add(errors).er_report())
+            }
         };
 
-        // Promise reactions run after this turn, even if on_result traps.
-        control.observed();
-        drop(control);
-        on_result(result);
+        let said = went.report().map(|report| (verdict, report.to_owned()));
+        let ended = caught(|| {
+            let left = end(went);
+            heard.left.replace(Some(left));
+        });
+        match ended {
+            // An `end` that returns `()` already got the report in `went`, and nobody asks for its `result()`.
+            Ok(()) if TypeId::of::<Left>() == TypeId::of::<()>() => {}
+            Ok(()) => {
+                let broke = said.is_some();
+                heard.unheard.replace(said);
+                if broke {
+                    heard.clone().unless_asked();
+                }
+            }
+            Err(panics) => {
+                let own = Verdict::panicked(&panics);
+                let broke = er_new!(error, panics).er_report();
+                tells(match said {
+                    Some((verdict, said)) => (verdict, format!("{said}\n{broke}")),
+                    None => (own, broke),
+                });
+            }
+        }
+        heard.over.raise(at_hand);
     });
 
-    Ok(handle)
+    match opened.await {
+        Ok(Ok(_)) => Ok(handle),
+        Ok(Err(errors)) => er_bail!(failed, processor_errors(errors)),
+        Err(_) => crate::message::consumed(),
+    }
 }
 
 #[wasm_bindgen]
@@ -207,4 +294,15 @@ pub fn __aktor_audio_close() {
     for player in PLAYING.take() {
         player.retire();
     }
+}
+
+fn verdict_of(errors: &[ProcessorErr]) -> Verdict {
+    match errors.first() {
+        Some(first) => (&first.exception).into(),
+        None => AktorHow::Crashed.into(),
+    }
+}
+
+fn tells(said: (Verdict, String)) {
+    tell_open("audio worklet".into(), crate::AktorWhat::Thread, None, said);
 }

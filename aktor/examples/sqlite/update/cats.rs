@@ -3,7 +3,7 @@ use aktor::*;
 use rusqlite::{Connection, params};
 
 #[aktor]
-pub async fn rename(db: &Connection, id: CatId, name: impl AsRef<str>) -> Result<()> {
+pub fn rename(db: &Connection, id: CatId, name: impl AsRef<str>) -> Result<()> {
     db.execute(
         "UPDATE cat SET name = ? WHERE id = ?",
         params![name.as_ref(), id.0],
@@ -13,7 +13,7 @@ pub async fn rename(db: &Connection, id: CatId, name: impl AsRef<str>) -> Result
 }
 
 #[aktor]
-pub async fn adopt(db: &Connection, id: CatId, owner: OwnerId) -> Result<()> {
+pub fn adopt(db: &Connection, id: CatId, owner: OwnerId) -> Result<()> {
     let changed = db.execute(
         "UPDATE cat SET owner = ? WHERE id = ?",
         params![owner.0, id.0],

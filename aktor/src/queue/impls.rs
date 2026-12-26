@@ -1,48 +1,19 @@
 use super::*;
+#[cfg(not(target_family = "wasm"))]
+use crate::AktorFailureSource;
 use crate::lock::lock;
-use crate::message::{AktorStateError, AktorStateResult};
 use crate::owner_tasks::External;
-use crate::panic::Failure;
-use crate::{AktorFailureInput, AktorJob, AktorJobOutput, AktorOwnerTask, AktorPhase};
+use crate::panic::catch;
+use crate::waker::{Payload, at_hand, heard_by, wake_all};
+use crate::{AktorAtStop, AktorFailureInput, AktorJobOutput, AktorJobReceipt, AktorPhase};
 
 use core::future::Future;
 use er::*;
 use std::sync::atomic::Ordering;
 
-pub fn channel<M: Send + 'static>(
-    capacity: usize,
-) -> AktorStateResult<(Arc<HandleInner<M>>, Mailbox<M>)> {
-    if capacity == 0 {
-        return Err(AktorStateError::ZeroCapacity);
-    }
-
-    if capacity > tokio::sync::Semaphore::MAX_PERMITS {
-        return Err(AktorStateError::CapacityTooLarge);
-    }
-
-    Ok(build(capacity))
-}
-
-fn build<M: Send + 'static>(capacity: usize) -> (Arc<HandleInner<M>>, Mailbox<M>) {
+pub fn channel<M: Send + 'static>(capacity: usize) -> (Arc<HandleInner<M>>, Mailbox<M>) {
     let (sender, receiver, admission) = mailbox::channel(capacity);
-    let (finished, waiting) = watch::channel(
-        false,
-        #[cfg(aktor_browser_threads)]
-        {
-            let admission = Arc::downgrade(&admission);
-            Box::new(move |payload| {
-                if let Some(admission) = admission.upgrade()
-                    && let Some(owner) = admission.owner.get()
-                {
-                    let failure = er_new!(
-                        owner.source(AktorPhase::Drop),
-                        crate::panic::panic_texts(payload)
-                    );
-                    owner.kill.fail(AktorFailureInput::from_tree(failure));
-                }
-            })
-        },
-    );
+    let (finished, waiting) = watch::channel(false);
 
     let jobs = Arc::new(External::default());
     let handle = Arc::new(HandleInner {
@@ -68,9 +39,9 @@ impl<M> HandleInner<M> {
     pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
-        policy: AktorJob,
+        policy: AktorAtStop,
         from: JobFrom,
-    ) -> AktorOwnerTask<O::Value, O::Err>
+    ) -> AktorJobReceipt<O::Value, O::Err>
     where
         O: AktorJobOutput<Form> + 'static,
         O::Err: Send + 'static,
@@ -85,67 +56,61 @@ impl<M> HandleInner<M> {
 }
 
 impl Admission {
-    pub fn new(close_mailbox: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn name(&self) -> &str {
+        self.owner.get().map_or("", |owner| &owner.name)
+    }
+
+    pub fn new() -> Self {
         Self {
             owner: Default::default(),
             lost: Default::default(),
             terminal: Default::default(),
-            #[cfg(aktor_dedicated)]
-            actor: Default::default(),
             receiver_closed: false.into(),
-            close_mailbox: Box::new(close_mailbox),
             state: Mutex::new(AdmissionState {
                 refused: None,
                 sessions: Vec::new(),
                 prune_at: 64,
-                jobs: BTreeMap::new(),
-                #[cfg(not(target_family = "wasm"))]
-                stopping_callbacks: None,
+                jobs: Slab::new(),
+                jobs_over: false,
             }),
             stop: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            called: Default::default(),
         }
     }
 
-    #[cfg(aktor_dedicated)]
-    pub fn manage(&self, group: crate::AktorKillSwitch, name: &str) {
-        self.actor.get_or_init(|| Actor {
-            runner: group.is_runner(),
-            group,
-            name: name.into(),
-        });
+    #[cold]
+    pub fn caught(&self, payload: Payload) {
+        match self.owner.get() {
+            Some(owner) => owner.caught(payload),
+            None => at_hand(payload),
+        }
     }
 
-    #[cfg(aktor_dedicated)]
+    #[cfg(aktor_threads)]
     pub fn home(&self) -> (crate::ActorId, Option<String>) {
-        let actor = self
-            .actor
+        let owner = self
+            .owner
             .get()
             .unwrap_or_else(|| crate::message::consumed());
-        (actor.group.actor_id(), Some(actor.name.clone()))
+        (owner.kill.actor_id(), Some(owner.name.clone()))
     }
 
-    #[cfg(aktor_dedicated)]
+    #[cfg(aktor_threads)]
     pub fn runner(&self) -> Option<(&crate::AktorKillSwitch, &str)> {
-        self.actor
+        self.owner
             .get()
-            .filter(|actor| actor.runner)
-            .map(|actor| (&actor.group, actor.name.as_str()))
+            .filter(|owner| owner.in_runner)
+            .map(|owner| (&owner.kill, owner.name.as_str()))
     }
 
-    #[cfg(aktor_dedicated)]
+    #[cfg(aktor_threads)]
     pub fn runner_closing(&self) -> bool {
         self.runner().is_some_and(|(group, _)| group.is_stopping())
     }
 
-    pub fn phase(&self) -> Phase {
-        match self.stop.is_stopping() {
-            false => Phase::Running,
-            true => Phase::Closing,
-        }
-    }
-
     pub fn calls_closed(&self) -> bool {
-        self.phase().is_closing()
+        self.stop.is_stopping()
     }
 
     pub fn push<M>(&self, sender: &mailbox::Sender<M>, message: M) -> Result<(), M> {
@@ -163,14 +128,14 @@ impl Admission {
             sender.nudge();
         }
 
-        ready.wake();
+        ready.wake(self);
         Ok(())
     }
 
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    #[cfg(aktor_remote)]
     pub fn refused_call(&self) -> crate::message::ForwardError {
         let receipt = lock(&self.state).refused.clone();
-        crate::queue::forward((crate::delivery::RemoteOutcome::NotAdmitted, receipt))
+        crate::queue::forward((crate::delivery::AktorDeliveryOutcome::NeverRan, receipt))
     }
 
     pub fn admit_job<F: FnOnce(JobPermit)>(
@@ -182,16 +147,20 @@ impl Admission {
         let mut state = lock(&self.state);
         let runner_closing = match from {
             JobFrom::Member => false,
-            #[cfg(aktor_dedicated)]
+            #[cfg(aktor_threads)]
             JobFrom::Runner => self.runner_closing(),
         };
-        if self.is_closed() || runner_closing {
+        let too_late = match job.policy {
+            AktorAtStop::MustFinish => state.jobs_over,
+            AktorAtStop::CanBeCut | AktorAtStop::CantStop => {
+                state.jobs_over || self.is_closed() || runner_closing
+            }
+        };
+        if too_late {
             return JobAdmission::Closing(push);
         }
 
-        let id = Arc::as_ptr(job) as usize;
-        state.jobs.insert(id, job.clone());
-
+        let id = state.jobs.insert(job.clone());
         push(JobPermit {
             admission: self.clone(),
             id,
@@ -200,12 +169,29 @@ impl Admission {
         JobAdmission::Queued
     }
 
+    pub fn has_jobs(&self) -> bool {
+        !lock(&self.state).jobs.is_empty()
+    }
+
+    /// This looks like a getter, but once it says true no new job gets in.
+    pub fn jobs_over(&self) -> bool {
+        let mut state = lock(&self.state);
+        state.jobs_over |= state.jobs.is_empty();
+        state.jobs_over
+    }
+
+    pub fn refuse_jobs(&self) {
+        lock(&self.state).jobs_over = true;
+    }
+
     pub(crate) fn cut_jobs(&self, owner: &crate::owner_tasks::JobOwner, last_cut: bool) {
-        let jobs = self.jobs((!last_cut).then_some(AktorJob::FinishBeforeEnd));
-        for job in jobs {
+        if last_cut {
+            self.refuse_jobs();
+        }
+        for job in self.jobs() {
             match job.policy {
-                AktorJob::DropAtStop => {}
-                AktorJob::FinishBeforeEnd => job.cut(owner),
+                AktorAtStop::CanBeCut | AktorAtStop::CantStop => {}
+                AktorAtStop::MustFinish => job.cut(owner),
             }
             if last_cut {
                 job.abandon(owner);
@@ -213,18 +199,13 @@ impl Admission {
         }
     }
 
-    fn jobs(&self, policy: Option<AktorJob>) -> Vec<Arc<crate::owner_tasks::Shared>> {
+    pub fn jobs(&self) -> Vec<Arc<crate::owner_tasks::Shared>> {
         let state = lock(&self.state);
 
-        state
-            .jobs
-            .values()
-            .filter(|job| policy.is_none_or(|policy| job.policy == policy))
-            .cloned()
-            .collect()
+        state.jobs.iter().map(|(_, job)| job.clone()).collect()
     }
 
-    pub fn register_session(&self, callback: Arc<dyn Fn(Phase) -> bool + Send + Sync>) {
+    pub fn register_session(&self, callback: Arc<dyn Fn(Phase) + Send + Sync>) {
         let phase = {
             let mut state = lock(&self.state);
 
@@ -242,14 +223,33 @@ impl Admission {
             }
 
             state.sessions.push(Arc::downgrade(&callback));
-            self.phase()
+
+            if self.calls_closed() {
+                Phase::Closing
+            } else {
+                Phase::Running
+            }
         };
 
         callback(phase);
     }
 
+    pub fn left_behind(&self) {
+        let sessions: Vec<_> = {
+            let state = lock(&self.state);
+            state.sessions.iter().filter_map(Weak::upgrade).collect()
+        };
+
+        for session in sessions {
+            session(Phase::LeftBehind);
+        }
+    }
+
     pub fn shutdown(self: &Arc<Self>) {
         self.close(&|| {});
+        // In the browser the callbacks can hold JS objects, so they only run here, on the actor's own thread.
+        #[cfg(target_family = "wasm")]
+        self.run_callbacks();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -257,68 +257,51 @@ impl Admission {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn wait_callbacks(&self) -> std::io::Result<()> {
-        let waiting = lock(&self.state).stopping_callbacks.take();
-        if let Some(mut waiting) = waiting
-            && let Some(error) = waiting.recv().await
-        {
-            return Err(error);
-        }
+    pub fn runs_callbacks(&self) -> bool {
+        self.stop.is_stopping() && !self.called.is_stopping()
+    }
 
-        Ok(())
+    /// An actor that never got its thread was never closed, so nothing raises `called` and waiting would hang.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn callbacks_done(&self) {
+        if self.stop.is_stopping() {
+            self.called.stopped().await;
+        }
     }
 
     pub(crate) fn close(self: &Arc<Self>, nudge: &dyn Fn()) {
-        #[cfg(not(target_family = "wasm"))]
-        let mut callbacks = None;
-
         let stop_waits = {
             let mut state = lock(&self.state);
 
+            // The jobs hear the stop before anybody else sees it. Otherwise a `Drop` job that waits for the stop
+            // can go on when its thread is quick.
+            for (_, job) in &state.jobs {
+                match job.policy {
+                    AktorAtStop::CanBeCut | AktorAtStop::CantStop => job.stop(None),
+                    AktorAtStop::MustFinish => {}
+                }
+            }
             let waits = self.stop.close();
             if waits.is_some() {
                 state.refused = self.lost.get().cloned();
-
-                #[cfg(not(target_family = "wasm"))]
-                if self.stop.has_callbacks() {
-                    let (running, waiting) = tokio::sync::mpsc::channel(1);
-                    state.stopping_callbacks = Some(waiting);
-                    callbacks = Some(running);
-                }
             }
             waits
         };
+
+        nudge();
         let Some(stop_waits) = stop_waits else {
-            nudge();
             return;
         };
 
-        let mut first = None;
-        Failure::catch(&mut first, &self.close_mailbox);
-        Failure::catch(&mut first, nudge);
-        for waker in stop_waits {
-            Failure::catch(&mut first, || waker.wake());
-        }
-        for job in self.jobs(Some(AktorJob::DropAtStop)) {
-            Failure::catch(&mut first, || job.stop());
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(callbacks) = callbacks {
-            let admission = self.clone();
-            let running = callbacks.clone();
-            if let Err(error) = crate::impls::spawn_thread(
-                "aktor stop callbacks",
-                Box::new(move || {
-                    admission.run_callbacks();
-                    drop(running);
-                }),
-            ) {
-                drop(callbacks.try_send(error));
+        wake_all(stop_waits, |payload| self.caught(payload));
+        for job in self.jobs() {
+            match job.policy {
+                AktorAtStop::CanBeCut | AktorAtStop::CantStop => job.stop(self.owner.get()),
+                AktorAtStop::MustFinish => {}
             }
         }
-        #[cfg(target_family = "wasm")]
-        self.run_callbacks();
-
+        #[cfg(not(target_family = "wasm"))]
+        self.start_callbacks();
         let callbacks: Vec<_> = {
             let mut state = lock(&self.state);
 
@@ -326,36 +309,71 @@ impl Admission {
             state.sessions.iter().filter_map(Weak::upgrade).collect()
         };
 
+        // A callback can drop the last handle of a `latest()` and the user's input with it, and that can panic.
         for callback in callbacks {
-            Failure::catch(&mut first, || {
-                callback(Phase::Closing);
-            });
-        }
-
-        if let Some(failure) = first {
-            failure.resume();
+            if let Err(payload) = catch(|| callback(Phase::Closing)) {
+                self.caught(payload);
+            }
         }
     }
 
-    fn run_callbacks(&self) {
-        while let Some(stop) = self.stop.next_callback() {
-            stop();
+    #[cfg(not(target_family = "wasm"))]
+    fn start_callbacks(self: &Arc<Self>) {
+        if !self.stop.has_callbacks() {
+            self.called.raise(|payload| self.caught(payload));
+            return;
+        }
+
+        let admission = self.clone();
+        let started = crate::group::start_reaper(move || {
+            let callbacks = admission.clone();
+            let thread = std::thread::Builder::new()
+                .name("aktor stop callbacks".into())
+                .spawn(move || callbacks.run_callbacks());
+
+            match thread.map(std::thread::JoinHandle::join) {
+                Ok(Ok(())) => {}
+                Ok(Err(payload)) => admission.caught(payload),
+                Err(error) => {
+                    admission.callbacks_failed(|source| er_new!(source, error));
+                    admission.run_callbacks();
+                }
+            }
+            admission.called.raise(|payload| admission.caught(payload));
+        });
+        if let Err(error) = started {
+            self.callbacks_failed(|source| er_new!(source, error));
+            self.run_callbacks();
+            self.called.raise(|payload| self.caught(payload));
         }
     }
-}
 
-impl Phase {
-    pub fn is_closing(self) -> bool {
-        match self {
-            Phase::Running => false,
-            Phase::Closing => true,
+    #[cfg(not(target_family = "wasm"))]
+    fn callbacks_failed(
+        &self,
+        failure: impl FnOnce(AktorFailureSource<()>) -> ErTree<AktorFailureSource<()>>,
+    ) {
+        if let Some(owner) = self.owner.get() {
+            let failure = failure(owner.source(AktorPhase::Background));
+            owner.kill.fail(AktorFailureInput::from_tree(failure));
         }
+    }
+
+    fn run_callbacks(self: &Arc<Self>) {
+        let admission = self.clone();
+        let run = || {
+            while let Some(stop) = self.stop.next_callback() {
+                stop();
+            }
+        };
+
+        heard_by(move |payload| admission.caught(payload), run);
     }
 }
 
 impl Drop for JobPermit {
     fn drop(&mut self) {
-        let job = lock(&self.admission.state).jobs.remove(&self.id);
+        let job = lock(&self.admission.state).jobs.try_remove(self.id);
         drop(job);
     }
 }
@@ -399,7 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn reentrant_wake() -> ErTest {
-        let (inner, mut mailbox) = channel(2)?;
+        let (inner, mut mailbox) = channel(2);
         let handle = Handle::<usize>::new(inner);
         let waker = Waker::from(Arc::new(ReenterAdmission {
             handle: handle.clone(),
@@ -445,17 +463,17 @@ mod tests {
 
     #[test]
     fn live_sessions() {
-        let admission = Arc::new(Admission::new(|| {}));
+        let admission = Arc::new(Admission::new());
         let closed = Arc::new(AtomicUsize::new(0));
         let mut sessions = Vec::new();
 
         for _ in 0..512 {
             let closed = closed.clone();
-            let callback = Arc::new(move |phase: Phase| {
-                if phase.is_closing() {
+            let callback = Arc::new(move |phase: Phase| match phase {
+                Phase::Running => {}
+                Phase::Closing | Phase::LeftBehind => {
                     closed.fetch_add(1, Ordering::Relaxed);
                 }
-                true
             });
 
             admission.register_session(callback.clone());
@@ -468,11 +486,11 @@ mod tests {
 
     #[test]
     fn session_churn() {
-        let admission = Admission::new(|| {});
+        let admission = Admission::new();
         let bound = lock(&admission.state).prune_at;
 
         for _ in 0..1000 {
-            admission.register_session(Arc::new(|_| true));
+            admission.register_session(Arc::new(|_| {}));
         }
 
         assert!(lock(&admission.state).sessions.len() <= bound);
@@ -480,7 +498,7 @@ mod tests {
 
     #[test]
     fn session_registration() {
-        let admission = Arc::new(Admission::new(|| {}));
+        let admission = Arc::new(Admission::new());
         let closing = admission.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let saw_close = closed.clone();
@@ -495,9 +513,8 @@ mod tests {
                         .join()
                         .unwrap();
                 }
-                Phase::Closing => saw_close.store(true, Ordering::Relaxed),
+                Phase::Closing | Phase::LeftBehind => saw_close.store(true, Ordering::Relaxed),
             }
-            true
         }));
 
         assert!(closed.load(Ordering::Relaxed));

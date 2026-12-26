@@ -1,146 +1,107 @@
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn worker_setup<C: aktor::AktorWorkerContract>(
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    any(feature = "page", feature = "worker")
+))]
+fn worker_setup<S: aktor::AktorWebWorkerContract>(
     name: &str,
     program: &str,
-    config: C::Config,
-    options: aktor::AktorWorkerOptions,
-) -> aktor::AktorWorkerNew<C> {
-    aktor::AktorWorkerNew {
+    config: S::Config,
+) -> aktor::AktorWebWorkerNew<S> {
+    aktor::AktorWebWorkerNew {
         name: name.into(),
         program: program.into(),
-        stuck: aktor::AktorStuck::Kill,
+        stuck: aktor::AktorStuck::Cancel,
         config,
-        options,
     }
 }
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn options() -> aktor::AktorWorkerOptions {
-    aktor::AktorWorkerOptions {
-        max_outstanding_calls: 32,
-        max_outstanding_bytes: 4 * 1024 * 1024,
-    }
-}
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-async fn open_worker<C: aktor::AktorWorkerContract>(
-    worker: aktor::AktorWorkerNew<C>,
+#[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
+async fn open_worker<T: aktor::AktorMainGiven + 'static, E: 'static>(
+    worker: impl aktor::AktorTryDefinition<T, E>,
     grace: std::time::Duration,
-    on_close: impl FnOnce(aktor::AktorShutdownReport) + 'static,
-) -> Result<aktor::AktorMain<aktor::AktorWorker<C>>, (aktor::AktorStartError<C::StartError>, String)>
-{
+    on_close: impl FnOnce(aktor::AktorClosed) + 'static,
+) -> Result<aktor::AktorMain<T>, (aktor::AktorStartError<E>, String)> {
     aktor::aktor_main(aktor::AktorMainSetup {
-        start: async |app| {
-            app.start(worker.opened(), ())
-                .await
-                .map(|(worker, _)| worker)
-        },
-        on_close,
+        start: async |app| app.start(worker, ()).await,
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(on_close),
         grace,
+        process: aktor::AktorProcess::KeepRunning,
     })
     .await
 }
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    any(feature = "page", feature = "worker")
+))]
 mod browser;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    any(feature = "page", feature = "worker")
+))]
 mod group;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod panic;
+#[cfg(any(not(target_family = "wasm"), feature = "page", feature = "worker"))]
 pub mod preferences;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    any(feature = "page", feature = "worker")
+))]
 mod remote;
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    any(feature = "page", feature = "worker")
+))]
+mod secrets;
 #[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
 mod setup;
 
 #[cfg(test)]
 mod tests {
-    use super::preferences::{StorageError, read::read, write::write};
+    use super::preferences::{OpenConfig, StorageError, close, open, read::read, write::write};
     use aktor::{
-        AktorGrace, AktorKind, AktorMainSetup, AktorNew, AktorProcess, AktorStart, AktorStuck,
-        aktor_main,
+        AktorKind, AktorMainSetup, AktorNew, AktorProcess, AktorStart, AktorStuck, aktor_main,
     };
     use er::*;
-    use rusqlite::Connection;
     use std::time::Duration;
 
     #[tokio::test]
     async fn preferences() -> ErTest {
-        #[derive(Er)]
-        struct OpenErr;
-
-        let start = async || -> Result<_, (OpenErr, String)> {
-            let db = Connection::open_in_memory().er(())?;
-
-            db.execute(
-                "CREATE TABLE preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-                [],
-            )
-            .er(())?;
-
-            Ok(db)
+        let config = OpenConfig {
+            file: ":memory:".into(),
         };
-        #[derive(Er)]
-        struct CloseErr;
-        let preferences = AktorNew {
+        let database = AktorNew {
             name: "preferences".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
-            start: AktorStart::Try(start),
-            end: async |db: Connection| -> Result<(), (CloseErr, String)> {
-                if let Err((_, error)) = db.close() {
-                    er_bail!((), error);
-                }
-
-                Ok(())
+            kind: AktorKind::TokioThread {
+                stuck: AktorStuck::Cancel,
             },
+            start: AktorStart::TryOpened(async move || open(config).await),
+            end: close,
         };
-
-        let db = aktor_main(AktorMainSetup {
-            start: async |app| app.start(preferences, ()).await,
-            on_close: |_| {},
-            grace: AktorGrace {
-                duration: Duration::from_secs(5),
-                process: AktorProcess::KeepRunning,
-            },
+        let app = aktor_main(AktorMainSetup {
+            start: async |app| app.start(database, ()).await,
+            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+            grace: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
         })
         .await
         .er_test()?;
 
-        write(&db, "volume".into(), "0.7".into()).await.er_test()?;
-        assert_eq!(read(&db, "volume".into()).await.er_test()?, "0.7");
-        er_assert_err!(read(&db, "absent".into()).await, StorageError::Missing(key) if key == "absent");
+        let (db, _) = &*app;
 
-        db.close_now().await.into_result().er_test()?;
+        write(db, "volume".into(), "0.7".into()).await.er_test()?;
+        assert_eq!(read(db, "volume".into()).await.er_test()?, "0.7");
+        er_assert_err!(read(db, "absent".into()).await, StorageError::Missing(key) if key == "absent");
+
+        app.close_now().await.er_test()?;
         Ok(())
-    }
-}
-
-#[cfg(all(feature = "wrong-role", target_family = "wasm", target_os = "unknown"))]
-mod wrong_role {
-    use aktor::*;
-
-    struct Database;
-    struct Session;
-
-    impl AktorWorkerContract for Session {
-        type State = u32;
-        type Role = Session;
-        type Config = ();
-        type Ready = ();
-        type StartError = ();
-    }
-
-    #[aktor(role = Database)]
-    async fn read(state: &u32) -> u32 {
-        *state
-    }
-
-    async fn mismatched() {
-        let session = crate::worker_setup::<Session>("session", "session.js", (), crate::options());
-        let worker = crate::open_worker(session, std::time::Duration::from_secs(1), |_| {})
-            .await
-            .unwrap();
-
-        read(&worker).await;
     }
 }

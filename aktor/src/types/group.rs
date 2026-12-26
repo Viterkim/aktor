@@ -1,6 +1,7 @@
 use super::AktorGroupError;
 use er::*;
 
+#[cfg(aktor_shared_group)]
 #[derive(Clone, Copy, Er)]
 pub(crate) enum RegistrationErr {
     NotStarted,
@@ -8,7 +9,7 @@ pub(crate) enum RegistrationErr {
     Stopped,
 }
 
-#[cfg(any(aktor_shared_group, feature = "embassy_cross_core", test))]
+#[cfg(aktor_shared_group)]
 impl RegistrationErr {
     pub(crate) fn public(&self) -> AktorGroupError {
         match self {
@@ -19,7 +20,7 @@ impl RegistrationErr {
     }
 }
 
-#[cfg(any(aktor_shared_group, feature = "embassy_cross_core", test))]
+#[cfg(aktor_shared_group)]
 #[derive(Er)]
 pub(crate) struct RegisterOwnerErr {
     pub name: alloc::string::String,

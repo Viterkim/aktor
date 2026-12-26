@@ -2,7 +2,7 @@ use aktor::*;
 use rusqlite::Connection;
 
 #[aktor]
-pub async fn create(connection: &mut Connection) -> Result<(), rusqlite::Error> {
+pub fn create(connection: &mut Connection) -> Result<(), rusqlite::Error> {
     connection.execute_batch(
         "PRAGMA foreign_keys = ON;
         CREATE TABLE owner (

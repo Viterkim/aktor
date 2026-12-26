@@ -1,73 +1,148 @@
 use super::driver::{contain, poll_owners};
 use super::*;
-#[cfg(test)]
-use er::*;
+use crate::AktorStuck;
 
-pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorShutdownReport {
-    let owners = group.owners.clone();
-    let kill = group.killswitch();
+#[derive(Clone, Copy)]
+enum Step {
+    Turn,
+    Grace,
+    LongWait,
+    CallCut,
+    End,
+}
 
-    kill.stop_with(StopCause::Requested);
-
-    let deadline = kill
-        .control
-        .deadline
-        .get()
-        .map(|deadlines| deadlines.close)
-        .unwrap_or_else(|| Clock::deadline(Duration::ZERO));
+pub async fn drive<Clock: AktorGroupClock>(driver: Driver<Clock>) -> CloseRecord {
+    let Driver { kill, owners } = &driver;
     let changed = kill.control.changed.listen();
-
-    let grace = kill.control.grace;
-    let mut remaining = (0..owners.borrow().len()).rev();
-    let mut current: Option<(usize, LocalFuture<'static, ()>, bool)> = None;
-
-    // We close actors in reverse order because a later actor can still call the earlier ones from `end`.
     poll_fn(|cx| {
         changed.register(cx);
-        poll_owners(&owners, cx, &kill.control);
+        poll_owners(&driver, cx);
+
+        if kill.is_stopping() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+
+    drop(changed);
+    kill.stop_with(StopCause::Requested);
+
+    let grace = kill.control.grace;
+    let reserve = crate::report::reserve(grace);
+    let mut cutoff = Clock::deadline(crate::report::shutdown_budget(grace, owners.borrow().len()));
+    let changed = kill.control.changed.listen();
+
+    let mut remaining = (0..owners.borrow().len()).rev();
+    let mut current: Option<(usize, LocalFuture<'static, ()>, Step)> = None;
+    let mut waited = false;
+
+    let make_room = |cutoff: &mut Clock::Deadline, ends: usize, waited: bool| {
+        let owners = owners.borrow();
+        let mut left = owners[..ends].iter();
+        let long_wait = !waited && left.any(|entry| entry.stuck == AktorStuck::Leave);
+
+        let needed = Clock::deadline(if long_wait {
+            crate::report::shutdown_budget(grace, ends)
+        } else {
+            crate::report::end_budget(grace, ends)
+        });
+        if needed > *cutoff {
+            *cutoff = needed;
+        }
+    };
+
+    // Close in reverse order, the `end` of a later actor can still call the earlier ones.
+    poll_fn(|cx| {
+        changed.register(cx);
+        poll_owners(&driver, cx);
 
         loop {
-            if Clock::deadline(Duration::ZERO) >= deadline {
-                return Poll::Ready(());
-            }
-            if let Some((index, until, cancelled)) = &mut current {
+            if let Some((index, until, step)) = &mut current {
                 let index = *index;
+                let stuck = owners.borrow()[index].stuck;
 
-                if !owners.borrow()[index].finished {
-                    if !*cancelled && until.as_mut().poll(cx).is_pending() {
+                if owners.borrow()[index].finished {
+                    let outcome = owners.borrow()[index].shared.outcome();
+                    waited |= stuck == AktorStuck::Leave && outcome.ran_past_grace;
+                } else {
+                    let turn = kill.control.turn.get();
+                    let end = turn.and_then(|turn| turn.cut);
+                    match (*step, end) {
+                        (Step::Turn, Some(_)) => {
+                            make_room(&mut cutoff, index + 1, waited);
+                            *until = Clock::wait_turns(kill.control.grace);
+                            *step = Step::Grace;
+                        }
+                        (Step::CallCut, Some(_)) => {
+                            *until = Clock::wait_turns(kill.control.grace);
+                            *step = Step::End;
+                        }
+                        (Step::Turn | Step::CallCut, None)
+                        | (Step::Grace | Step::LongWait | Step::End, _) => {}
+                    }
+
+                    if until.as_mut().poll(cx).is_pending() {
                         break;
                     }
+                    waited |= match step {
+                        Step::LongWait => true,
+                        Step::Turn | Step::Grace | Step::CallCut | Step::End => false,
+                    };
 
-                    if !*cancelled {
-                        *cancelled = true;
-
-                        let entries = core::mem::take(&mut *owners.borrow_mut());
-
-                        let entry = &entries[index];
-                        kill.control.report.borrow_mut().past_grace(entry.id);
-                        if let Some(cancel) = &entry.cancel {
-                            contain(cancel, |error| {
-                                record_drop(&kill, entry.id, &entry.name, entry.kind, error)
-                            });
+                    // Only the first actor that hangs gets the long wait, otherwise ten of them wait ten times.
+                    let long_wait = stuck == AktorStuck::Leave && !waited;
+                    let next = match (*step, end) {
+                        (Step::Turn | Step::Grace, _) if long_wait => {
+                            Some((Step::LongWait, cutoff))
                         }
+                        (Step::LongWait, Some(cut)) => Some((Step::End, cut)),
+                        (Step::Turn | Step::LongWait, None) => {
+                            Some((Step::CallCut, Clock::deadline(reserve)))
+                        }
+                        (Step::Turn, Some(_)) | (Step::Grace | Step::CallCut | Step::End, _) => {
+                            None
+                        }
+                    };
 
-                        *owners.borrow_mut() = entries;
-                        poll_owners(&owners, cx, &kill.control);
+                    let id = owners.borrow()[index].id;
+                    if !grace.is_zero() {
+                        kill.control.report.borrow_mut().past_grace(id);
+                    }
+
+                    if let Some((next, deadline)) = next {
+                        *until = Clock::wait(deadline);
+                        *step = next;
+
+                        if let Step::CallCut = next {
+                            make_room(&mut cutoff, index + 1, waited);
+                            let turn = turn.map(|turn| Turn {
+                                patience: None,
+                                ..turn
+                            });
+                            kill.control.turn.set(turn);
+                            cut_owner(&driver, index, Cut::Call);
+                            poll_owners(&driver, cx);
+                        }
                         continue;
                     }
 
-                    poll_owners(&owners, cx, &kill.control);
-                    if owners.borrow()[index].finished {
-                        continue;
-                    }
+                    waited |= stuck == AktorStuck::Leave;
+                    cut_owner(&driver, index, Cut::All);
+                    poll_owners(&driver, cx);
+                    poll_owners(&driver, cx);
 
-                    let entry = owners.borrow_mut().remove(index);
-                    drop_owner(&kill, entry);
+                    if !owners.borrow()[index].finished {
+                        let entry = owners.borrow_mut().remove(index);
+                        drop_owner(kill, entry);
+                    }
                 }
 
                 current = None;
             }
 
+            make_room(&mut cutoff, remaining.len(), waited);
             let Some(index) = remaining.next() else {
                 return Poll::Ready(());
             };
@@ -75,26 +150,26 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
                 continue;
             }
 
-            // The closure can call back into the group, so the owners aren't borrowed meanwhile.
+            // Closing can call back into the group, so never keep the owners borrowed here.
             let entries = core::mem::take(&mut *owners.borrow_mut());
 
             let entry = &entries[index];
-            let owner_deadline = Clock::deadline(grace);
-            let until = if deadline < owner_deadline {
-                deadline
-            } else {
-                owner_deadline
-            };
-
-            kill.control.owner_deadline.set(Some((entry.id, until)));
+            let until = Clock::deadline(grace);
+            let long_wait = entry.stuck == AktorStuck::Leave && !waited;
+            kill.control.turn.set(Some(Turn {
+                actor: entry.id,
+                grace: until,
+                patience: long_wait.then_some(cutoff),
+                cut: None,
+            }));
             contain(
-                || (entry.shutdown)(),
-                |error| record_drop(&kill, entry.id, &entry.name, entry.kind, error),
+                || entry.shared.close(),
+                |error| record_drop(kill, entry.id, &entry.name, entry.kind, error),
             );
 
             *owners.borrow_mut() = entries;
-            current = Some((index, Clock::wait(until), false));
-            poll_owners(&owners, cx, &kill.control);
+            current = Some((index, Clock::wait_turns(grace), Step::Turn));
+            poll_owners(&driver, cx);
         }
 
         Poll::Pending
@@ -103,14 +178,8 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
 
     let entries = core::mem::take(&mut *owners.borrow_mut());
 
-    for (index, entry) in entries.into_iter().enumerate().rev() {
-        let id = entry.id;
-        let unstarted = !entry.finished && index < remaining.len();
-        drop_owner(&kill, entry);
-        if unstarted {
-            let mut report = kill.control.report.borrow_mut();
-            report.set_exit(id, OwnerExit::EndNotStarted);
-        }
+    for entry in entries.into_iter().rev() {
+        drop_owner(kill, entry);
     }
 
     poll_fn(|cx| {
@@ -130,25 +199,35 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
     kill.control.publish().clone()
 }
 
-fn drop_owner<Clock: AktorGroupClock>(kill: &AktorKillSwitch<Clock>, entry: Entry) {
+fn cut_owner<Clock: AktorGroupClock>(driver: &Driver<Clock>, index: usize, cut: Cut) {
+    let Driver { kill, owners } = driver;
+    let entries = core::mem::take(&mut *owners.borrow_mut());
+    let entry = &entries[index];
+
+    contain(
+        || entry.shared.cut_off(cut),
+        |error| record_drop(kill, entry.id, &entry.name, entry.kind, error),
+    );
+    *owners.borrow_mut() = entries;
+}
+
+pub fn drop_owner<Clock: AktorGroupClock>(kill: &AktorKillSwitch<Clock>, entry: Entry) {
     let record = |error| record_drop(kill, entry.id, &entry.name, entry.kind, error);
+    if !entry.finished {
+        contain(|| entry.shared.close(), record);
+    }
     contain(|| drop(entry.owner), record);
-    contain(|| drop(entry.shutdown), record);
 
     if !entry.finished {
-        let status = (entry.status)();
-        let retirement = status.retirement();
-        let mut report = kill.control.report.borrow_mut();
-
-        report
-            .actor_mut(entry.id)
-            .expect("registered actor")
-            .owner_outcome(OwnerOutcome {
-                retirement,
-                init: status.init,
-                ran_past_grace: status.ran_past_grace,
-            });
+        let outcome = entry.shared.outcome();
+        kill.control
+            .report
+            .borrow_mut()
+            .attempt(entry.id, &entry.name, entry.kind, outcome.init)
+            .owner_outcome(outcome);
     }
+
+    contain(|| drop(entry.shared), record);
 }
 
 fn record_drop<Clock: AktorGroupClock>(
@@ -156,7 +235,7 @@ fn record_drop<Clock: AktorGroupClock>(
     actor: crate::ActorId,
     name: &str,
     kind: crate::AktorExecution,
-    error: Vec<String>,
+    error: Vec<crate::report::Panicked>,
 ) {
     kill.owner_failure(
         actor,
@@ -170,100 +249,4 @@ fn record_drop<Clock: AktorGroupClock>(
             error
         )),
     );
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use super::*;
-    use core::{
-        pin::Pin,
-        task::{Context, Waker},
-    };
-
-    struct Timer(bool);
-    impl Future for Timer {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            assert!(!self.0, "completed shutdown timer polled again");
-            self.0 = true;
-            Poll::Ready(())
-        }
-    }
-
-    struct Clock;
-    impl AktorGroupClock for Clock {
-        type Deadline = ();
-
-        fn deadline(_: Duration) {}
-
-        fn wait(_: ()) -> LocalFuture<'static, ()> {
-            Box::pin(Timer(false))
-        }
-    }
-
-    #[test]
-    fn deadline() -> ErTest {
-        for draining in [false, true] {
-            for synchronous in [false, true] {
-                let mut group = AktorGroup::<Clock>::with_grace(Duration::from_secs(5));
-                let completed = group.wait_until_closed();
-                let notified = Rc::new(Cell::new(0));
-                let notify = notified.clone();
-
-                if synchronous {
-                    group
-                        .on_shutdown(move |_| notify.set(notify.get() + 1))
-                        .er_test()?;
-                } else {
-                    group
-                        .on_shutdown(async move |_| {
-                            notify.set(notify.get() + 1);
-                            core::future::pending::<()>().await;
-                        })
-                        .er_test()?;
-                }
-
-                let mut listener = group.listen().er_test()?;
-                group
-                    .register_observed_owner(
-                        "owner".into(),
-                        crate::AktorExecution::Local,
-                        Box::new(|| {}),
-                        None,
-                        Box::new(|| OwnerStatus {
-                            cleanup: CleanupStatus::Returned,
-                            init: crate::InitState::Ready,
-                            ran_past_grace: false,
-                        }),
-                        Box::pin(async move {
-                            if draining {
-                                core::future::pending::<()>().await;
-                            }
-                            None
-                        }),
-                    )
-                    .er_test()?;
-                group.killswitch().stop_with(StopCause::Requested);
-
-                let mut cx = Context::from_waker(Waker::noop());
-                let Poll::Ready(report) = listener.as_mut().poll(&mut cx) else {
-                    panic!("expired shutdown did not finish");
-                };
-
-                assert_eq!(report.failed(), draining);
-                assert_eq!(
-                    report.actors[0].retirement() == Some(OwnerExit::EndNotStarted),
-                    draining
-                );
-                assert_eq!(notified.get(), 1);
-                let mut published = completed;
-                assert!(
-                    matches!(published.as_mut().poll(&mut cx), Poll::Ready(report) if report.failed() == draining)
-                );
-            }
-        }
-
-        Ok(())
-    }
 }

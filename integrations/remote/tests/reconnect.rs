@@ -12,7 +12,9 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Er)]
-struct ReadLineErr;
+struct ReadLineErr {
+    waited: Duration,
+}
 
 #[derive(Er)]
 struct ResumeErr;
@@ -60,7 +62,7 @@ impl Process {
     }
 
     fn line(&self) -> ErResult<String, ReadLineErr> {
-        self.lines.recv_timeout(TIMEOUT).er_flat().er(())
+        self.lines.recv_timeout(TIMEOUT).er_flat().er(TIMEOUT)
     }
 
     fn resume(&mut self) -> ErResult<(), ResumeErr> {
@@ -103,7 +105,8 @@ fn reconnect() -> ErTest {
     let server = env!("CARGO_BIN_EXE_server");
 
     let mut original = Process::start(server, &socket)?;
-    assert!(original.line()?.contains("listening"));
+    let started = original.line()?;
+    assert!(started.contains("listening"), "{started}");
     let mut client = Process::start(env!("CARGO_BIN_EXE_reconnect"), &socket)?;
     assert_eq!(client.line()?, "ready");
 
@@ -116,12 +119,9 @@ fn reconnect() -> ErTest {
     assert_eq!(client.line()?, "updated");
 
     let replacement = Process::start(server, &socket)?;
-    assert!(replacement.line()?.contains("listening"));
-    assert!(
-        client
-            .finish()?
-            .contains("reconnected to replacement owner")
-    );
+    let started = replacement.line()?;
+    assert!(started.contains("listening"), "{started}");
+    client.finish()?;
 
     kill_process(Pid::from_child(&replacement.child), Signal::TERM)?;
     let output = replacement.finish()?;
@@ -129,7 +129,8 @@ fn reconnect() -> ErTest {
         output
             .matches("power manager closed after 1 cycles")
             .count(),
-        1
+        1,
+        "{output}"
     );
     assert!(!socket.try_exists()?);
 

@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<F: FnOnce() -> Fut, Fut: Future> CallStart<()> for F {
     type Future = Fut;
 
@@ -19,7 +19,7 @@ impl<F: AsyncFnOnce() -> O, O> LocalStart<()> for F {
 
 macro_rules! arguments {
     ($($handle:ident $value:ident),+) => {
-        #[cfg(any(aktor_dedicated, feature = "bevy"))]
+        #[cfg(aktor_task)]
         impl<F, Fut, $($handle),+> CallStart<($($handle,)+)> for F
         where
             F: FnOnce($($handle),+) -> Fut,

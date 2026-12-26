@@ -6,21 +6,21 @@ use std::time::Duration;
 pub struct Counter(pub u32);
 
 #[aktor]
-pub async fn add(counter: &mut Counter, by: u32) -> u32 {
+pub fn add(counter: &mut Counter, by: u32) -> u32 {
     counter.0 += by;
 
     counter.0
 }
 
 #[aktor]
-pub async fn clear(counter: &mut Counter) {
+pub fn clear(counter: &mut Counter) {
     counter.0 = 0;
 }
 
 pub struct Main;
 
 #[aktor(role = Main)]
-pub async fn main_count(counter: &Counter) -> u32 {
+pub fn main_count(counter: &Counter) -> u32 {
     counter.0
 }
 
@@ -69,7 +69,7 @@ fn close(database: Connection) -> Result<(), (CloseErr, String)> {
 }
 
 #[aktor]
-pub async fn sqlite_version(database: &Connection) -> rusqlite::Result<String> {
+pub fn sqlite_version(database: &Connection) -> rusqlite::Result<String> {
     database.query_row("SELECT sqlite_version()", [], |row| row.get(0))
 }
 
@@ -85,17 +85,27 @@ struct BootErr(&'static str);
 async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
     let counter = AktorNew {
         name: "counter".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || Counter(0)),
         end: (),
-    };
+    }
+    .hooks(AktorHooks {
+        after_each: Some(Box::new(|counter: &mut Counter, operation| {
+            println!("{} left it at {}", operation.name, counter.0);
+        })),
+        ..AktorHooks::NONE
+    });
     let counter = app.start(counter, ()).await;
 
     let main_counter = AktorRole {
         role: Main,
         actor: AktorNew {
             name: "main counter".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            kind: AktorKind::TokioThread {
+                stuck: AktorStuck::Cancel,
+            },
             start: AktorStart::Ready(async || Counter(6)),
             end: (),
         },
@@ -104,7 +114,9 @@ async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
 
     let sqlite = AktorNew {
         name: "sqlite".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Try(async || open()),
         end: close,
     };
@@ -121,11 +133,14 @@ async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
 async fn main() -> ErMain {
     let app = aktor_main(AktorMainSetup {
         start: boot,
-        on_close: |report| eprintln!("{report}"),
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::End,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|closed| {
+            if let Err((_, report)) = closed {
+                eprintln!("{report}")
+            }
+        }),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::Exit,
     })
     .await
     .er(())?;
@@ -142,6 +157,6 @@ async fn main() -> ErMain {
         .await
         .map(|version| println!("sqlite {version}"));
 
-    app.close_with(result).await;
+    app.close_with(result).await.er(())?;
     Ok(())
 }

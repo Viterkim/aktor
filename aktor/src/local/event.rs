@@ -1,4 +1,4 @@
-use crate::waker;
+use crate::waker::{Payload, Theirs, again, at_hand, wake_all};
 use alloc::{
     rc::{Rc, Weak},
     vec::Vec,
@@ -7,11 +7,6 @@ use core::{
     cell::{Cell, RefCell},
     future::poll_fn,
     task::{Context, Poll, Waker},
-};
-#[cfg(feature = "std")]
-use {
-    super::panic::{Payload, wake_each},
-    crate::panic::dispose_secondary,
 };
 
 pub async fn yield_now() {
@@ -22,29 +17,15 @@ pub async fn yield_now() {
             Poll::Ready(())
         } else {
             yielded = true;
-            cx.waker().wake_by_ref();
+            again(cx, at_hand);
             Poll::Pending
         }
     })
     .await;
 }
 
-pub(crate) fn wake(waker: Waker) {
-    #[cfg(feature = "std")]
-    if std::thread::panicking() {
-        if let Err(payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
-        {
-            dispose_secondary(payload);
-        }
-        return;
-    }
-
-    waker.wake();
-}
-
 struct Waiter {
-    waker: RefCell<Option<Waker>>,
+    waker: RefCell<Theirs>,
     index: Cell<usize>,
 }
 
@@ -56,7 +37,7 @@ impl Event {
     pub fn listen(&self) -> Listener<'_> {
         let mut waiters = self.waiters.borrow_mut();
         let waiter = Rc::new(Waiter {
-            waker: RefCell::new(None),
+            waker: RefCell::default(),
             index: Cell::new(waiters.len()),
         });
 
@@ -68,24 +49,17 @@ impl Event {
         }
     }
 
-    #[cfg(feature = "std")]
-    pub fn notify(&self, record: impl FnMut(&Payload)) {
-        wake_each(self.take(), record);
+    pub fn notify(&self, caught: impl FnMut(Payload)) {
+        wake_all(self.take(), caught);
     }
 
-    #[cfg(not(feature = "std"))]
-    pub fn notify(&self) {
-        for waker in self.take() {
-            waker.wake();
-        }
-    }
-
-    fn take(&self) -> impl Iterator<Item = Waker> + use<> {
+    fn take(&self) -> impl Iterator<Item = Theirs> + use<> {
         let waiters = self.waiters.borrow();
         let mut ready = waiters
             .iter()
             .filter_map(Weak::upgrade)
-            .filter_map(|waiter| waiter.waker.borrow_mut().take());
+            .map(|waiter| waiter.waker.take())
+            .filter(|waker| !waker.is_empty());
 
         ready.next().into_iter().chain(ready.collect::<Vec<_>>())
     }
@@ -113,16 +87,12 @@ impl Drop for Listener<'_> {
     }
 }
 
-pub fn register(slot: &RefCell<Option<Waker>>, wake: &Waker) {
-    if slot
-        .borrow()
-        .as_ref()
-        .is_some_and(|old| waker::same(old, wake))
-    {
+pub fn register(slot: &RefCell<Theirs>, wake: &Waker) {
+    if slot.borrow().is(wake) {
         return;
     }
 
-    let old = slot.replace(Some(wake.clone()));
+    let old = slot.replace(Theirs::from(wake.clone()));
     drop(old);
 }
 

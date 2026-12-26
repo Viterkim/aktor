@@ -1,5 +1,5 @@
 use super::{Admission, Arc, JobOwner};
-use crate::AktorPhase;
+use crate::{AktorPhase, stopping::StopSend};
 use std::sync::Weak;
 
 #[derive(Clone)]
@@ -23,17 +23,20 @@ impl NativeStopping {
         self.admission.stop.is_stopping()
     }
 
-    #[cfg(all(feature = "remote", unix, aktor_dedicated))]
+    #[cfg(all(aktor_remote, aktor_dedicated))]
     pub fn budget(&self) -> core::time::Duration {
-        crate::report::callback_budget(self.owner.kill.grace())
+        let grace = self.owner.kill.grace();
+        grace.saturating_sub(crate::report::reserve(grace))
     }
 
     pub async fn stopped(&self) {
         self.admission.stop.stopped().await;
     }
 
-    pub fn on_stop(&self, callback: impl FnOnce() + Send + 'static) -> Option<NativeStopGuard> {
+    pub fn on_stop(&self, callback: impl FnOnce() + StopSend + 'static) -> Option<NativeStopGuard> {
         let owner = self.owner.clone();
+        #[cfg(all(target_family = "wasm", not(feature = "bevy")))]
+        let callback = crate::kept::stays(callback);
         let contained = Box::new(move || {
             crate::group::shutdown::contain_with(callback, &owner.kill, || {
                 owner.source(AktorPhase::Background)

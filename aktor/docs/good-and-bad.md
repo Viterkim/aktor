@@ -13,7 +13,7 @@ pub async fn load_user_on(db: &Connection, id: u64) -> rusqlite::Result<User> {
 
 // Good
 #[aktor]
-pub async fn load_user(db: &Connection, id: u64) -> rusqlite::Result<User> {
+pub fn load_user(db: &Connection, id: u64) -> rusqlite::Result<User> {
     ..
 }
 
@@ -30,10 +30,13 @@ You can't await your `end` saves in `Drop`. Even dropping the last clone of `app
 // Bad
 on_quit(move || drop(app));
 
-// Good
+// Good, `main` waits for it
+let quitting = app.clone();
 on_quit(move || {
-    app.close_now();
+    quitting.close_now();
 });
+
+app.closed().await.er(())?;
 ```
 
 ## Don't call your own handle inside a query
@@ -60,20 +63,33 @@ let database = app.start(database, ()).await.er("open the database")?;
 let writer = app.start(writer, &database).await.er("start the writer")?;
 ```
 
-Actors close in reverse start order. Use `AktorStuck::Leave` on the writer to keep the database open until the writer finishes or the group hits its hard deadline.
+Actors close in reverse start order. Use `AktorStuck::Leave` on the writer to keep the database open until the writer finishes or there's only time left for `on_close`. When it still hangs then, the database closes without it.
 
-## Don't throw away `on_close`
+## Don't throw a crash away
 
 ```rust
-// Bad, you won't see why a runner ended if nobody waits on it
-on_close: |_| {},
+// Bad, with `UntilDone` nobody hears that it failed
+aktor_thread(&app, setup, move |_| save(notes), |_| {});
 
-// Good, a failed save still reaches the log after the player window closes
-on_close: |report| {
-    if report.failed() {
-        eprintln!("{report}");
+// Good, `on_failure` hears it when nobody asks for the `result()`
+aktor_thread(&app, setup, move |_| save(notes), |went| went);
+```
+
+## Don't sleep where nobody can wake you
+
+```rust
+// Bad, a stop has to wait up to a minute for this
+aktor_thread(&app, setup, move |stop| while !stop.is_stopping() {
+    thread::sleep(Duration::from_secs(60));
+    sync_notes(&server);
+}, |went| went);
+
+// Good
+aktor_thread(&app, setup, move |stop| {
+    while aktor_block_for(Duration::from_secs(60), stop.stopped()) == AktorWaited::TimedOut {
+        sync_notes(&server);
     }
-},
+}, |went| went);
 ```
 
 ## Don't block a call with an endless loop
@@ -87,8 +103,8 @@ async fn start_refresh(db: &mut Database) {
 
 // Good
 #[aktor]
-async fn start_refresh(db: &mut Database) {
-    aktor_spawn(refresh_loop(db.client.clone()), AktorJob::DropAtStop);
+fn start_refresh(db: &mut Database) {
+    aktor_spawn(refresh_loop(db.client.clone()), AktorAtStop::CanBeCut);
 }
 ```
 
@@ -112,7 +128,7 @@ match aktor_runner(&app, connection_setup).await {
 
 ```rust
 // Bad, the app could start closing right after this check anyway
-if app.wait_until_closed().now_or_never().is_some() {
+if app.is_closed() {
     return Err(SaveError::DatabaseGone);
 }
 

@@ -1,7 +1,13 @@
 use super::*;
 use futures_core::Stream;
 
-impl<I> Clone for LatestSender<I> {
+impl<I> fmt::Debug for AktorRemoteLatestSender<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AktorRemoteLatestSender")
+            .finish_non_exhaustive()
+    }
+}
+impl<I> Clone for AktorRemoteLatestSender<I> {
     fn clone(&self) -> Self {
         self.input.clone_sender();
         Self {
@@ -9,17 +15,17 @@ impl<I> Clone for LatestSender<I> {
         }
     }
 }
-impl<I> Drop for LatestSender<I> {
+impl<I> Drop for AktorRemoteLatestSender<I> {
     fn drop(&mut self) {
         self.input.close_sender();
     }
 }
-impl<I> SendLatest<I> for LatestSender<I> {
+impl<I> SendLatest<I> for AktorRemoteLatestSender<I> {
     fn send(&self, input: I) {
         self.input.send(input);
     }
 }
-impl<I> InstallSender<I> for LatestSender<I> {
+impl<I> InstallSender<I> for AktorRemoteLatestSender<I> {
     type Stored = Self;
 
     fn install(self) -> Self {
@@ -27,24 +33,27 @@ impl<I> InstallSender<I> for LatestSender<I> {
     }
 }
 
-impl<I, O> LatestResults<I, O> {
-    pub async fn next(&mut self) -> Option<Result<O, (crate::AktorDeliveryError, String)>> {
+impl<I, O> AktorRemoteLatestResults<I, O> {
+    pub async fn next(&mut self) -> Option<Result<O, (AktorDeliveryError, String)>> {
         poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
     }
 
     #[cfg(test)]
     pub async fn seen(&self, revision: u64) {
         self.shared
-            .seen
+            .progress
             .subscribe()
-            .wait_for(|seen| *seen >= revision)
+            .wait_for(|progress| progress.seen >= revision)
             .await
             .unwrap();
     }
+}
 
-    #[cfg(test)]
-    pub fn buffered(&self) -> bool {
-        self.shared.lock().output.is_some()
+impl<I, O> fmt::Debug for AktorRemoteLatestResults<I, O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AktorRemoteLatestResults")
+            .field("operation", &self.operation.name)
+            .finish_non_exhaustive()
     }
 }
 
@@ -55,17 +64,16 @@ struct LatestCallErr {
 fn public<O>(
     operation: AktorOperation,
     output: ErResult<O, LatestErr>,
-) -> Result<O, (crate::AktorDeliveryError, String)> {
+) -> Result<O, (AktorDeliveryError, String)> {
     let error = match output {
         Ok(output) => return Ok(output),
         Err(error) => error,
     };
-    let delivery = crate::AktorDeliveryError::new(
+    let delivery = AktorDeliveryError::new(
         error.top.outcome,
-        aktor::message::RemoteDeliveryCause::Remote {
-            cause: error.top.cause,
-            rejection: error.top.rejection,
-        },
+        error.top.cause,
+        error.top.refusal,
+        error.top.failure_id,
     );
 
     let error = error
@@ -75,63 +83,48 @@ fn public<O>(
     Err((delivery, error.er_report()))
 }
 
-impl<I, O> futures_core::Stream for LatestResults<I, O> {
-    type Item = Result<O, (crate::AktorDeliveryError, String)>;
+impl<I, O> Stream for AktorRemoteLatestResults<I, O> {
+    type Item = Result<O, (AktorDeliveryError, String)>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.as_mut().get_mut();
-        poll_output(this.operation, &this.shared, &mut this.driver, cx)
-    }
-}
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(task) = &mut this.driver
+            && let Poll::Ready(result) = Pin::new(task).poll(cx)
+        {
+            this.driver = None;
 
-#[derive(Er)]
-struct PollDriverErr {
-    task: tokio::task::Id,
-}
-
-fn poll_output<I, O>(
-    operation: AktorOperation,
-    shared: &Shared<I, O>,
-    driver: &mut Option<tokio::task::JoinHandle<()>>,
-    cx: &mut Context<'_>,
-) -> Poll<Option<Result<O, (crate::AktorDeliveryError, String)>>> {
-    let replacement = cx.waker().clone();
-    if let Some(task) = driver.as_mut()
-        && let Poll::Ready(result) = Pin::new(task).poll(cx)
-    {
-        *driver = None;
-
-        if let Err(error) = result.er_with(|error| PollDriverErr::new(error.id())) {
-            shared.fail(er_new!(
-                (
-                    AktorDeliveryOutcome::NotAdmitted,
-                    Cause::Closed,
-                    "latest driver stopped"
-                ),
-                error
-            ));
+            if let Err(error) = result {
+                this.shared.fail(er_new!(
+                    (
+                        AktorDeliveryOutcome::NeverRan,
+                        AktorRemoteCause::Closed,
+                        "latest driver stopped"
+                    ),
+                    error
+                ));
+            }
         }
-    }
 
-    let mut slot = shared.lock();
+        let replacement = cx.waker().clone();
+        let mut slot = this.shared.slot.lock();
+        if let Some(output) = slot.output.take().or_else(|| slot.terminal.take().map(Err)) {
+            drop(slot);
+            return Poll::Ready(Some(public(this.operation, output)));
+        }
+        if slot.finished {
+            return Poll::Ready(None);
+        }
 
-    if let Some(output) = slot.output.take().or_else(|| slot.terminal.take().map(Err)) {
+        let previous = slot.wake.replace(replacement);
         drop(slot);
-        return Poll::Ready(Some(public(operation, output)));
+        drop(previous);
+        Poll::Pending
     }
-    if slot.finished {
-        return Poll::Ready(None);
-    }
-
-    let previous = slot.wake.replace(replacement);
-    drop(slot);
-    drop(previous);
-    Poll::Pending
 }
-impl<I, O> Drop for LatestResults<I, O> {
+impl<I, O> Drop for AktorRemoteLatestResults<I, O> {
     fn drop(&mut self) {
         let discarded = {
-            let mut slot = self.shared.lock();
+            let mut slot = self.shared.slot.lock();
             slot.discard_output = true;
             (slot.output.take(), slot.terminal.take(), slot.wake.take())
         };
@@ -149,52 +142,41 @@ impl<I, O> Slot<I, O> {
     }
 }
 
-#[derive(Er)]
-struct SubmitUpdateErr {
-    revision: u64,
-    options: AktorRetryOptions,
-}
 impl Update {
-    fn next(previous: u64, options: AktorRetryOptions) -> ErResult<Self, LatestErr> {
+    fn next(previous: u64, timeout: Duration) -> ErResult<Self, LatestErr> {
         let revision = previous.checked_add(1).er((
-            AktorDeliveryOutcome::NotAdmitted,
-            Cause::Closed,
+            AktorDeliveryOutcome::NeverRan,
+            AktorRemoteCause::Closed,
             "latest revisions exhausted",
         ))?;
-        let deadline = options
-            .deadline(Instant::now())
-            .er::<SubmitUpdateErr>((revision, options))
-            .er((
-                AktorDeliveryOutcome::NotAdmitted,
-                Cause::Protocol,
-                "check retry options",
-            ))?;
+        let deadline = Instant::now().checked_add(timeout).er((
+            AktorDeliveryOutcome::NeverRan,
+            AktorRemoteCause::Setup,
+            "latest timeout overflow",
+        ))?;
 
         Ok(Self {
             revision,
             input: None,
             deadline,
-            outcome: AktorDeliveryOutcome::NotAdmitted,
+            outcome: AktorDeliveryOutcome::NeverRan,
             uncertain: false,
-            attempts: 0,
-            options,
         })
     }
 }
 
-impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
+impl<I, O> Input<I> for Shared<I, O> {
     fn send(&self, input: I) {
         let (pending, output, wake) = {
-            let mut slot = self.shared.lock();
+            let mut slot = self.slot.lock();
             if slot.finished {
                 return;
             }
 
-            match Update::next(slot.revision, slot.options) {
+            match Update::next(slot.revision, self.timeout) {
                 Ok(update) => {
                     slot.revision = update.revision;
                     let pending = Pending {
-                        attempts: Vec::new(),
                         input: Some(input),
                         update,
                     };
@@ -210,30 +192,31 @@ impl<I: Send, O: Send> Input<I> for Inputs<I, O> {
                 }
             }
         };
-        self.shared.changed.notify_one();
+        self.changed.notify_one();
         if let Some(wake) = wake {
             wake.wake();
         }
         drop((pending, output));
     }
 
-    fn configure(&self, options: AktorRetryOptions) {
-        self.shared.lock().options = options;
+    fn configure(&self, max_attempts: NonZeroUsize) {
+        self.slot.lock().max_attempts = max_attempts;
     }
 
     fn clone_sender(&self) {
-        self.shared.lock().senders += 1;
+        self.slot.lock().senders += 1;
     }
 
     fn close_sender(&self) {
-        self.shared.lock().senders -= 1;
-        self.shared.changed.notify_one();
+        self.slot.lock().senders -= 1;
+        self.changed.notify_one();
     }
 }
 
 impl<I, O> Shared<I, O> {
-    pub fn new(timeout: std::time::Duration) -> Self {
+    pub fn new(timeout: Duration) -> Self {
         Self {
+            timeout,
             slot: Mutex::new(Slot {
                 revision: 0,
                 pending: None,
@@ -243,19 +226,16 @@ impl<I, O> Shared<I, O> {
                 discard_output: false,
                 finished: false,
                 wake: None,
-                options: AktorRetryOptions {
-                    attempts: core::num::NonZeroUsize::MIN,
-                    timeout,
-                },
+                max_attempts: NonZeroUsize::MIN,
             }),
             changed: Notify::new(),
-            seen: watch::channel(0).0,
+            progress: watch::channel(Progress::default()).0,
         }
     }
 
     pub fn encode(&self, revision: u64, encode: fn(&I) -> CodecResult<Vec<u8>>) -> Option<Update> {
         let input = {
-            let mut slot = self.lock();
+            let mut slot = self.slot.lock();
             let pending = slot.pending.as_mut()?;
             if pending.update.revision != revision {
                 return None;
@@ -268,11 +248,10 @@ impl<I, O> Shared<I, O> {
         };
         let encoded = encode(&input)
             .map(Arc::new)
-            .er_fix(pakke::PakError::into_parts)
-            .er(())
+            .er(std::any::type_name::<I>())
             .er_share();
 
-        let mut slot = self.lock();
+        let mut slot = self.slot.lock();
         let pending = slot.pending.as_mut()?;
         if pending.update.revision != revision {
             return None;
@@ -282,76 +261,69 @@ impl<I, O> Shared<I, O> {
         Some(pending.update.clone())
     }
 
-    pub fn attempt(&self, revision: u64) {
-        if let Some(pending) = &mut self.lock().pending
-            && pending.update.revision == revision
-        {
-            pending.update.attempts = pending.update.attempts.max(1);
+    pub fn deadline(&self) -> ErResult<Instant, driver::SessionErr> {
+        Instant::now()
+            .checked_add(self.timeout)
+            .er((AktorRemoteCause::Setup, "latest timeout overflow"))
+    }
+
+    pub fn max_attempts(&self) -> usize {
+        self.slot.lock().max_attempts.get()
+    }
+
+    /// The old connection may have run it, whatever the next one says.
+    pub fn sending_again(&self) {
+        if let Some(pending) = &mut self.slot.lock().pending {
+            let update = &mut pending.update;
+            update.uncertain |= update.outcome == AktorDeliveryOutcome::MayHaveRun;
         }
     }
 
-    pub fn retry(&self, revision: u64, error: ErTree<driver::SessionErr>) {
-        let mut slot = self.lock();
-        let Some(pending) = slot
-            .pending
-            .as_mut()
-            .filter(|pending| pending.update.revision == revision)
-        else {
-            return;
-        };
+    pub fn lost(&self, error: ErTree<driver::SessionErr>) -> ErTree<LatestErr> {
+        let cause = error.top.cause;
+        let mut slot = self.slot.lock();
+        let pending = slot.pending.as_mut().map(|pending| &mut pending.update);
 
-        pending.attempts.push(error);
-        let update = &mut pending.update;
-        update.uncertain |= update.outcome == AktorDeliveryOutcome::OutcomeUnknown;
-        #[derive(Er)]
-        struct RetryUpdateErr {
-            revision: u64,
-            attempts: usize,
-        }
-        match update
-            .options
-            .deadline(Instant::now())
-            .er::<RetryUpdateErr>((revision, update.attempts))
-        {
-            Ok(deadline) => {
-                update.attempts += 1;
-                update.deadline = deadline;
+        if let Some(rejected) = error.top.rejected {
+            if let Some(update) = pending {
+                update.outcome = rejected.outcome;
             }
-            Err(error) => {
-                drop(slot);
+            return er_new!(
+                LatestErr::new(
+                    rejected.outcome,
+                    cause,
+                    "server closed the latest session",
+                    rejected.refusal,
+                    rejected.id
+                ),
+                error
+            );
+        }
 
-                let error = er_new!(
-                    (
-                        AktorDeliveryOutcome::NotAdmitted,
-                        Cause::Protocol,
-                        "check retry options"
-                    ),
-                    error
-                );
-
-                self.publish(revision, Err(error));
-            }
+        match pending {
+            Some(update) => er_new!((update.outcome, cause, "latest session"), error),
+            None => er_new!(
+                (
+                    AktorDeliveryOutcome::NeverRan,
+                    cause,
+                    "lost the latest connection"
+                ),
+                error
+            ),
         }
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, Slot<I, O>> {
-        self.slot.lock()
-    }
-
-    pub fn pending(&self) -> Option<Update> {
-        self.lock()
-            .pending
-            .as_ref()
-            .map(|pending| pending.update.clone())
+    pub fn pending_revision(&self) -> Option<u64> {
+        Some(self.slot.lock().pending.as_ref()?.update.revision)
     }
 
     pub fn closing(&self) -> bool {
-        let slot = self.lock();
+        let slot = self.slot.lock();
         slot.finished || (slot.senders == 0 && slot.pending.is_none())
     }
 
     pub fn discard_reply(&self, revision: u64) -> bool {
-        let mut slot = self.lock();
+        let mut slot = self.slot.lock();
         if slot.revision != revision || slot.pending.is_none() {
             return true;
         }
@@ -366,25 +338,22 @@ impl<I, O> Shared<I, O> {
         true
     }
 
-    pub fn publish(&self, revision: u64, output: ErResult<O, LatestErr>) {
-        let mut slot = self.lock();
+    pub fn publish(&self, revision: u64, mut output: ErResult<O, LatestErr>) {
+        let mut slot = self.slot.lock();
 
         if slot.revision != revision {
             return;
         }
-        let Some(mut pending) = slot.pending.take() else {
+        let Some(pending) = slot.pending.take() else {
             return;
         };
 
-        let output = match output {
-            Err(mut error) => {
-                if pending.update.uncertain {
-                    error.top.outcome = AktorDeliveryOutcome::OutcomeUnknown;
-                }
-                Err(error.er_add(std::mem::take(&mut pending.attempts)))
-            }
-            Ok(output) => Ok(output),
-        };
+        if pending.update.uncertain
+            && let Err(error) = &mut output
+        {
+            error.top.outcome = AktorDeliveryOutcome::MayHaveRun;
+        }
+
         slot.finished |= output.is_err();
         let discarded = slot.store(output);
         let wake = slot.wake.take();
@@ -397,12 +366,12 @@ impl<I, O> Shared<I, O> {
     }
 
     pub fn finish(&self) {
-        let mut slot = self.lock();
+        let mut slot = self.slot.lock();
         if slot.pending.is_some() {
             drop(slot);
             self.fail(er_new!((
-                AktorDeliveryOutcome::NotAdmitted,
-                Cause::Closed,
+                AktorDeliveryOutcome::NeverRan,
+                AktorRemoteCause::Closed,
                 "actor closed before answering the update"
             )));
             return;
@@ -417,27 +386,24 @@ impl<I, O> Shared<I, O> {
         }
     }
 
-    pub fn fail(&self, error: ErTree<LatestErr>) {
-        let mut slot = self.lock();
+    pub fn fail(&self, mut error: ErTree<LatestErr>) {
+        let mut slot = self.slot.lock();
         if slot.finished {
             return;
         }
 
         slot.finished = true;
-        let mut pending = slot.pending.take();
+        let pending = slot.pending.take();
         if slot.discard_output {
             drop(slot);
             return;
         }
 
-        let mut error = error;
-        if let Some(pending) = &mut pending {
-            if pending.update.uncertain
-                || pending.update.outcome == AktorDeliveryOutcome::OutcomeUnknown
-            {
-                error.top.outcome = AktorDeliveryOutcome::OutcomeUnknown;
-            }
-            error = error.er_add(std::mem::take(&mut pending.attempts));
+        if let Some(pending) = &pending
+            && (pending.update.uncertain
+                || pending.update.outcome == AktorDeliveryOutcome::MayHaveRun)
+        {
+            error.top.outcome = AktorDeliveryOutcome::MayHaveRun;
         }
 
         let discarded = slot.terminal.replace(error);
@@ -452,50 +418,62 @@ impl<I, O> Shared<I, O> {
 }
 
 impl<S, I: Send + 'static, O: Send + 'static, Lease, Role, C>
-    TypedSession<S, I, O, Lease, Role, aktor::dispatch::RemoteCodec<C>> for &Client<S, Role>
+    TypedSession<S, I, O, Lease, Role, aktor::dispatch::RemoteCodec<C>> for &AktorClient<S, Role>
 where
     C: Codec<I> + Codec<O>,
 {
-    type Sender<Fut> = LatestSender<I>;
-    type Results = LatestResults<I, O>;
+    type Sender<F, Fut> = AktorRemoteLatestSender<I>;
+    type Results = AktorRemoteLatestResults<I, O>;
 
+    #[inline(always)]
     fn session<F, Fut>(
         self,
         operation: AktorOperation,
         _: F,
-        _: fn(Lease, I) -> Fut,
-    ) -> (Self::Sender<Fut>, Self::Results)
+    ) -> (Self::Sender<F, Fut>, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-        Fut: Future<Output = (Lease, O)>,
+        F: Body<S, I, O> + Clone,
     {
         start::<I, O, C>(self.inner.clone(), operation)
     }
 }
 
-#[derive(Er)]
-struct StartLatestErr;
+impl<S, I: Send + 'static, O: Send + 'static, Role, C>
+    WorkerSession<S, I, O, Role, aktor::dispatch::RemoteCodec<C>> for &AktorClient<S, Role>
+where
+    C: Codec<I> + Codec<O>,
+{
+    type Sender = AktorRemoteLatestSender<I>;
+    type Results = AktorRemoteLatestResults<I, O>;
+
+    fn open_session(self, operation: AktorOperation) -> (Self::Sender, Self::Results) {
+        start::<I, O, C>(self.inner.clone(), operation)
+    }
+}
+
 pub fn start<I: Send + 'static, O: Send + 'static, C: Codec<I> + Codec<O>>(
     inner: Arc<Inner>,
     operation: AktorOperation,
-) -> (LatestSender<I>, LatestResults<I, O>) {
+) -> (AktorRemoteLatestSender<I>, AktorRemoteLatestResults<I, O>) {
     let shared = Arc::new(Shared::new(inner.options.timeout));
-    let input = Arc::new(Inputs {
-        shared: shared.clone(),
-    });
-    let driver = match tokio::runtime::Handle::try_current().er::<StartLatestErr>(()) {
+    let sender = AktorRemoteLatestSender {
+        input: shared.clone(),
+    };
+    let driver = match tokio::runtime::Handle::try_current() {
         Ok(runtime) => Some(runtime.spawn(driver::drive(
             inner,
             shared.clone(),
             operation,
-            C::encode,
-            C::decode,
+            LatestCodec {
+                encode: C::encode,
+                decode: C::decode,
+            },
         ))),
         Err(error) => {
             shared.fail(er_new!(
                 (
-                    AktorDeliveryOutcome::NotAdmitted,
-                    Cause::Closed,
+                    AktorDeliveryOutcome::NeverRan,
+                    AktorRemoteCause::Setup,
                     "remote latest needs a Tokio runtime"
                 ),
                 error
@@ -503,18 +481,18 @@ pub fn start<I: Send + 'static, O: Send + 'static, C: Codec<I> + Codec<O>>(
             None
         }
     };
-    let results = LatestResults {
+    let results = AktorRemoteLatestResults {
         operation,
         shared,
         driver,
     };
-    (LatestSender { input }, results)
+    (sender, results)
 }
 
-impl<I> aktor::call::RetryRequest for LatestSender<I> {
-    type Options = AktorRetryOptions;
+impl<I> aktor::call::RetryRequest for AktorRemoteLatestSender<I> {
+    type Options = NonZeroUsize;
 
-    fn retry(self, options: Self::Options) -> Self {
+    fn attempts(self, options: Self::Options) -> Self {
         self.input.configure(options);
         self
     }

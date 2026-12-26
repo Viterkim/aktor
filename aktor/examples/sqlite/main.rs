@@ -53,7 +53,9 @@ struct BootErr;
 async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
     let database = AktorNew {
         name: "sqlite".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Try(async || open_database()),
         end: close_database,
     };
@@ -64,11 +66,14 @@ async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
 async fn main() -> ErMain {
     let app = aktor_main(AktorMainSetup {
         start: boot,
-        on_close: |report| eprintln!("{report}"),
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::End,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|closed| {
+            if let Err((_, report)) = closed {
+                eprintln!("{report}")
+            }
+        }),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::Exit,
     })
     .await
     .er(())?;
@@ -78,7 +83,7 @@ async fn main() -> ErMain {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    app.close_with(run(&app).await).await;
+    app.close_with(run(&app).await).await.er(())?;
     Ok(())
 }
 

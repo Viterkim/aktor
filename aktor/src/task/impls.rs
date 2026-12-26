@@ -1,20 +1,24 @@
 use super::*;
-use crate::AktorFailureInput;
-use crate::{group::shutdown::catch_panics, message::consumed, serve::Mail};
+use crate::{
+    AktorFailureInput,
+    group::shutdown::catch_panics,
+    message::{completion::Answer, consumed},
+    report::RuntimeDroppedActor,
+    serve::Mail,
+};
 use core::ops::{Deref, DerefMut};
 use er::*;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-impl<S, Role> AktorTask<S, Role> {
+impl<S, Role> AktorOnTask<S, Role> {
     pub(crate) fn home(&self) -> (crate::ActorId, Option<String>) {
-        #[cfg(aktor_dedicated)]
+        #[cfg(aktor_threads)]
         return self.inner.admission.home();
-        #[cfg(not(aktor_dedicated))]
+        #[cfg(not(aktor_threads))]
         (self.kill.actor_id(), None)
     }
 
-    pub(crate) fn bind_role<NewRole>(self) -> AktorTask<S, NewRole> {
-        AktorTask {
+    pub(crate) fn bind_role<NewRole>(self) -> AktorOnTask<S, NewRole> {
+        AktorOnTask {
             inner: self.inner,
             kill: self.kill,
             role: PhantomData,
@@ -25,8 +29,8 @@ impl<S, Role> AktorTask<S, Role> {
     pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
-        policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, O::Err>
+        policy: crate::AktorAtStop,
+    ) -> crate::AktorJobReceipt<O::Value, O::Err>
     where
         O: crate::AktorJobOutput<Form> + 'static,
         O::Err: Send + 'static,
@@ -36,7 +40,7 @@ impl<S, Role> AktorTask<S, Role> {
             .spawn(work, policy, crate::queue::JobFrom::Member)
     }
 }
-impl<S, Role> Clone for AktorTask<S, Role> {
+impl<S, Role> Clone for AktorOnTask<S, Role> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -46,61 +50,64 @@ impl<S, Role> Clone for AktorTask<S, Role> {
     }
 }
 
-impl<S> Deref for AktorTaskState<S> {
+impl<S> Deref for AktorOnTaskState<S> {
     type Target = S;
 
     fn deref(&self) -> &S {
         self.value.as_deref().unwrap_or_else(|| consumed())
     }
 }
-impl<S> DerefMut for AktorTaskState<S> {
+impl<S> DerefMut for AktorOnTaskState<S> {
     fn deref_mut(&mut self) -> &mut S {
         self.value.as_deref_mut().unwrap_or_else(|| consumed())
     }
 }
 
-impl<S> Drop for AktorTaskState<S> {
+impl<S> Drop for AktorOnTaskState<S> {
     fn drop(&mut self) {
         let Some(value) = self.value.take() else {
             return;
         };
         let previous = core::mem::replace(&mut *lock(&self.owner.slot), Slot::Returned(value));
 
-        if let Slot::Away(Some(waiting)) = previous {
-            waiting.wake();
+        if let Slot::Away(waiting) = previous {
+            waiting.wake(|payload| self.owner.job_owner.caught(payload));
         }
     }
 }
 
 impl<S> Drop for ReturnSlot<S> {
     fn drop(&mut self) {
-        let slot = core::mem::replace(&mut *lock(&self.slot), Slot::Away(None));
+        let slot = core::mem::replace(&mut *lock(&self.slot), Slot::Away(Theirs::default()));
 
-        catch_panics(
-            || drop(slot),
-            |payload| drop_failed(&self.job_owner, payload),
+        catch_panics(|| drop(slot), |payload| self.job_owner.drop_failed(payload));
+    }
+}
+
+impl DropFailed for JobOwner {
+    fn caught(&self, payload: Payload) {
+        self.caught(payload);
+    }
+
+    #[cold]
+    fn drop_failed(&self, payload: &Box<dyn Any + Send>) {
+        let admission = self.admission.upgrade();
+        let failure = er_new!(
+            self.source(crate::AktorPhase::Drop),
+            crate::panic::panics_in(payload)
+        );
+        self.kill.record_loss(
+            AktorFailureInput::from_tree(failure),
+            false,
+            admission.as_ref().map(|mailbox| &mailbox.lost),
+            |_| {},
         );
     }
 }
 
-#[cold]
-fn drop_failed(owner: &JobOwner, payload: &Box<dyn Any + Send>) {
-    let admission = owner.admission.upgrade();
-    let failure = er_new!(
-        owner.source(crate::AktorPhase::Drop),
-        crate::panic::panic_texts(payload)
-    );
-    owner.kill.record_loss(
-        AktorFailureInput::from_tree(failure),
-        false,
-        admission.as_ref().map(|mailbox| &mailbox.lost),
-        |_| {},
-    );
-}
-
 impl<S> Slot<S> {
-    fn recover(owner: &Owner<S>, cx: &Context<'_>) -> Poll<AktorTaskState<S>> {
-        let wake = cx.waker().clone();
+    fn recover(owner: &Owner<S>, cx: &Context<'_>) -> Poll<AktorOnTaskState<S>> {
+        let wake = Theirs::of(cx);
         let mut slot = lock(&owner.slot);
 
         match &mut *slot {
@@ -111,10 +118,12 @@ impl<S> Slot<S> {
                 Poll::Pending
             }
             Self::Returned(_) => {
-                let Self::Returned(value) = core::mem::replace(&mut *slot, Self::Away(None)) else {
+                let Self::Returned(value) =
+                    core::mem::replace(&mut *slot, Self::Away(Theirs::default()))
+                else {
                     consumed()
                 };
-                Poll::Ready(AktorTaskState {
+                Poll::Ready(AktorOnTaskState {
                     value: Some(value),
                     owner: owner.clone(),
                 })
@@ -134,256 +143,307 @@ impl<S> Leased<S> {
     }
 }
 
-pub fn message(operation: AktorOperation, job: impl Job + Send + 'static) -> Message {
-    let named = Box::pin(Named { operation, job });
-    Message(named)
+impl Message {
+    pub fn new(operation: AktorOperation, job: Arc<dyn Job>) -> Self {
+        Self {
+            operation,
+            job,
+            finished: false,
+        }
+    }
 }
-
 impl Mail for Message {
     type State = State;
 
     fn operation(&self) -> AktorOperation {
-        self.0.operation
+        self.operation
+    }
+
+    fn any(state: &mut State) -> &mut dyn Any {
+        &mut **state
     }
 
     async fn run<'a>(&'a mut self, state: &'a mut State, hooks: &'a mut CallHooks<dyn Any>) {
-        let mut first = true;
-        poll_fn(|cx| {
-            let named = self.0.as_mut().project();
-            named
-                .job
-                .poll(cx, &mut **state, &mut first, hooks, *named.operation)
-        })
-        .await;
+        poll_fn(|cx| self.job.poll(cx, &mut **state, hooks, self.operation)).await;
+        self.finished = true;
+    }
+
+    fn discard(mut self) {
+        self.finished = true;
+        self.job.close();
+    }
+
+    fn leaves(queued: &crate::queue::mailbox::Queued<Self>) {
+        queued.withdraw();
+    }
+
+    #[cfg(aktor_browser_threads)]
+    fn twin(&self) -> Self {
+        Self {
+            operation: self.operation,
+            job: self.job.clone(),
+            finished: true,
+        }
     }
 }
-
-impl<J: Job> Run for J {
-    fn poll(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        state: &mut dyn Any,
-        first: &mut bool,
-        hooks: &mut CallHooks<dyn Any>,
-        operation: AktorOperation,
-    ) -> Poll<()> {
-        let state = state
-            .downcast_mut::<Leased<J::State>>()
-            .unwrap_or_else(|| consumed());
-
-        let lease = ready!(state.take(cx, first));
-        let returned = ready!(self.poll_job(cx, lease, &state.owner, hooks, operation));
-
-        // A manually built request can return another actor's state.
-        if Arc::ptr_eq(&returned.owner, &state.owner) {
-            state.lease = Some(returned);
+impl Drop for Message {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
         }
 
-        Poll::Ready(())
+        // If the input's drop panics while we're already unwinding, the process aborts.
+        if !std::thread::panicking() {
+            self.job.close();
+        } else if let Err(secondary) = crate::panic::catch(|| self.job.close()) {
+            crate::owner_tasks::unwinding(secondary, Some(self.operation.caller));
+        }
     }
 }
 
 impl<S> Leased<S> {
-    #[inline(never)]
-    fn take(&mut self, cx: &Context<'_>, first: &mut bool) -> Poll<Option<AktorTaskState<S>>> {
-        if !*first {
-            return Poll::Ready(None);
+    pub fn poll_take(&mut self, cx: &Context<'_>) -> Poll<AktorOnTaskState<S>> {
+        match self.lease.take() {
+            Some(lease) => Poll::Ready(lease),
+            None => Slot::recover(&self.owner, cx),
         }
+    }
 
-        let lease = match self.lease.take() {
-            Some(lease) => lease,
-            None => ready!(Slot::recover(&self.owner, cx)),
-        };
+    pub fn poll_turn(
+        &mut self,
+        cx: &Context<'_>,
+        run: fn(&mut S) -> crate::AktorNext,
+    ) -> Poll<crate::AktorNext> {
+        let lease = ready!(self.poll_take(cx));
+        Poll::Ready(run(self.lease.insert(lease)))
+    }
 
-        *first = false;
-        Poll::Ready(Some(lease))
+    // A manually built request can return another actor's state.
+    fn is_ours(&self, lease: &AktorOnTaskState<S>) -> bool {
+        Arc::ptr_eq(&lease.owner, &self.owner)
+    }
+
+    fn give_back(&mut self, lease: AktorOnTaskState<S>) {
+        if self.is_ours(&lease) {
+            self.lease = Some(lease);
+        }
     }
 }
 
-impl<I, Fut> CallState<I, Fut> {
-    pub fn start<S: 'static>(
-        mut self: Pin<&mut Self>,
-        mut state: AktorTaskState<S>,
-        factory: fn(AktorTaskState<S>, I) -> Fut,
-        hooks: &mut CallHooks<dyn Any>,
-        operation: AktorOperation,
-    ) {
-        // If the before hook panics, dropping the input while we're unwinding could cause a second panic.
-        hooks.before(&mut *state, operation);
-        let CallStateOwn::Queued { input } = self.as_mut().project_replace(Self::Done) else {
-            consumed()
-        };
-        self.set(Self::Running {
-            future: factory(state, input),
-        });
-    }
+pub fn leased<S: 'static>(state: &mut dyn Any) -> &mut Leased<S> {
+    state.downcast_mut().unwrap_or_else(|| consumed())
+}
 
-    pub fn poll<S: 'static, O>(
-        mut self: Pin<&mut Self>,
+impl<S: 'static, O> Running<S, O> {
+    pub fn poll<I>(
+        &mut self,
         cx: &mut Context<'_>,
-        owner: &Owner<S>,
+        leased: &mut Leased<S>,
+        begin: Begin<S, I, O>,
+        input: impl FnOnce() -> Option<I>,
         hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
-    ) -> Poll<(AktorTaskState<S>, O)>
-    where
-        Fut: Future<Output = (AktorTaskState<S>, O)>,
-    {
-        let CallStateProj::Running { future } = self.as_mut().project() else {
-            consumed()
-        };
-        let (mut state, output) = ready!(future.poll(cx));
+    ) -> Poll<Option<O>> {
+        let future = match &mut self.0 {
+            Some(future) => future,
+            None => {
+                let mut lease = ready!(leased.poll_take(cx));
+                let Some(input) = input() else {
+                    leased.give_back(lease);
+                    return Poll::Ready(None);
+                };
 
-        let output = finish(
-            output,
-            &mut || self.set(Self::Done),
-            &mut state,
-            owner,
+                let input = match hooks.around() {
+                    Some(hooks) => {
+                        crate::panic::keep_during(input, || hooks.before(&mut *lease, operation)).0
+                    }
+                    None => input,
+                };
+                self.0.insert(begin(lease, input))
+            }
+        };
+        let (mut lease, output) = ready!(future.as_mut().poll(cx));
+
+        let (output, ()) = crate::panic::keep_during(output, || {
+            self.0 = None;
+            if leased.is_ours(&lease) {
+                hooks.after(&mut *lease, operation);
+            }
+        });
+        leased.give_back(lease);
+
+        Poll::Ready(Some(output))
+    }
+}
+
+impl<S, I, O> Packet<S, I, O> {
+    pub fn new(begin: Begin<S, I, O>, input: I, waiting: Theirs) -> Self {
+        Self {
+            begin,
+            call: Mutex::new(Call {
+                input: Some(input),
+                running: Running(None),
+            }),
+            completion: Completion::new(waiting),
+        }
+    }
+}
+impl<S: Send, I: Send, O: Send> Answer<O, ()> for Packet<S, I, O> {
+    fn completion(&self) -> &Completion<O, ()> {
+        &self.completion
+    }
+}
+impl<S: Send + 'static, I: Send, O: Send> Job for Packet<S, I, O> {
+    fn poll(
+        &self,
+        cx: &mut Context<'_>,
+        state: &mut dyn Any,
+        hooks: &mut CallHooks<dyn Any>,
+        operation: AktorOperation,
+    ) -> Poll<()> {
+        let mut call = lock(&self.call);
+        let Call { input, running } = &mut *call;
+        let output = ready!(running.poll(
+            cx,
+            leased(state),
+            self.begin,
+            || input.take(),
             hooks,
             operation,
-        );
-        Poll::Ready((state, output))
+        ));
+
+        drop(call);
+        if let Some(output) = output {
+            self.completion.finish(Ok(output));
+        }
+
+        Poll::Ready(())
     }
-}
 
-#[inline(never)]
-fn finish<S: 'static, O>(
-    output: O,
-    clear: &mut dyn FnMut(),
-    state: &mut AktorTaskState<S>,
-    owner: &Owner<S>,
-    hooks: &mut CallHooks<dyn Any>,
-    operation: AktorOperation,
-) -> O {
-    let (output, ()) = crate::panic::keep_during(output, || {
-        clear();
-        if Arc::ptr_eq(&state.owner, owner) {
-            hooks.after(&mut **state, operation);
-        }
-    });
-    output
-}
+    fn close(&self) {
+        let call = {
+            let mut call = lock(&self.call);
+            Call {
+                input: call.input.take(),
+                running: Running(call.running.0.take()),
+            }
+        };
 
-#[inline(never)]
-fn reply<O>(sender: oneshot::Sender<O>, output: O) {
-    drop(sender.send(output));
-}
-
-impl<S, I, O, Fut> Job for Call<S, I, O, Fut>
-where
-    S: Send + 'static,
-    I: Send + 'static,
-    O: Send + 'static,
-    Fut: Future<Output = (AktorTaskState<S>, O)> + Send + 'static,
-{
-    type State = S;
-
-    fn poll_job(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        state: Option<AktorTaskState<S>>,
-        owner: &Owner<S>,
-        hooks: &mut CallHooks<dyn Any>,
-        operation: AktorOperation,
-    ) -> Poll<AktorTaskState<S>> {
-        let mut this = self.project();
-
-        if let Some(state) = state {
-            this.state
-                .as_mut()
-                .start(state, *this.factory, hooks, operation);
-        }
-
-        let (state, output) = core::task::ready!(this.state.poll(cx, owner, hooks, operation));
-
-        reply(this.reply.take().unwrap_or_else(|| consumed()), output);
-
-        Poll::Ready(state)
+        self.completion.finish(Err(()));
+        drop(call);
     }
 }
 
 impl<S: Send + 'static> Job for IntervalJob<S> {
-    type State = S;
-
-    fn poll_job(
-        self: Pin<&mut Self>,
+    fn poll(
+        &self,
         cx: &mut Context<'_>,
-        state: Option<AktorTaskState<S>>,
-        owner: &Owner<S>,
+        state: &mut dyn Any,
         hooks: &mut CallHooks<dyn Any>,
         operation: AktorOperation,
-    ) -> Poll<AktorTaskState<S>> {
-        let this = self.get_mut();
+    ) -> Poll<()> {
+        let leased = leased::<S>(state);
+        let mut tick = lock(&self.tick);
 
-        if let Some(mut state) = state {
-            hooks.before(&mut *state, operation);
+        if let Tick::Due = *tick {
+            let mut lease = ready!(leased.poll_take(cx));
+            hooks.before(&mut *lease, operation);
 
-            let mut run = lock(&this.run).take().unwrap_or_else(|| consumed());
-            let future = catch_unwind(AssertUnwindSafe(|| run.run(state)));
-            let previous = lock(&this.run).replace(run);
+            let mut run = lock(&self.run).take().unwrap_or_else(|| consumed());
+            let future = crate::panic::catch(|| run.run(lease));
+            let previous = lock(&self.run).replace(run);
             drop(previous);
 
-            this.future = Some(match future {
-                Ok(future) => future,
-                Err(payload) => resume_unwind(payload),
-            });
+            *tick = match future {
+                Ok(future) => Tick::Running(future),
+                Err(payload) => crate::panic::resume(payload),
+            };
         }
 
-        if let Some(future) = &mut this.future {
+        if let Tick::Running(future) = &mut *tick {
             ready!(future.as_mut().poll(cx));
-            this.future = None;
+            *tick = Tick::Returning;
         }
 
-        let mut state = ready!(Slot::recover(owner, cx));
-        hooks.after(&mut *state, operation);
+        let mut lease = ready!(Slot::recover(&leased.owner, cx));
+        hooks.after(&mut *lease, operation);
+        leased.lease = Some(lease);
 
-        Poll::Ready(state)
+        Poll::Ready(())
+    }
+
+    fn close(&self) {
+        let tick = core::mem::replace(&mut *lock(&self.tick), Tick::Returning);
+        drop(tick);
     }
 }
 
-#[cfg(any(
-    aktor_dedicated,
-    all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )
-))]
-impl<S, R> crate::start_context::Application for AktorTask<S, R> {
+#[cfg(any(aktor_threads, aktor_browser_workers))]
+impl<S, R> crate::start_context::Application for AktorOnTask<S, R> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.kill.clone()
     }
 }
 
 impl TaskOwner {
-    fn source(&self, phase: crate::AktorPhase) -> crate::AktorFailureSource<()> {
-        crate::AktorFailureSource::actor((), self.name.clone(), self.kind, phase)
-    }
-
     pub async fn run(mut self) {
-        use futures_util::FutureExt;
+        let ran = poll_fn(|cx| {
+            let Some(running) = &mut self.running else {
+                consumed();
+            };
 
-        if let Some(future) = self.future.as_mut()
-            && let Err(payload) = AssertUnwindSafe(future).catch_unwind().await
-        {
-            self.kill.fail(AktorFailureInput::from_tree(er_new!(
-                self.source(crate::AktorPhase::Join),
-                crate::panic::panic_texts(&payload)
+            let polled = crate::panic::catch(|| {
+                running
+                    .polls
+                    .poll(&self.owner.kill, cx, |cx| running.serving.as_mut().poll(cx))
+            });
+            match polled {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(())) => {
+                    let running = self.running.take();
+                    Poll::Ready(crate::panic::catch(|| drop(running)))
+                }
+                Err(payload) => Poll::Ready(Err(payload)),
+            }
+        })
+        .await;
+
+        if let Err(payload) = ran {
+            self.owner.kill.fail(AktorFailureInput::from_tree(er_new!(
+                self.owner.source(crate::AktorPhase::Join),
+                crate::panic::panics_in(&payload)
             )));
             crate::group::shutdown::drop_panic(
                 payload,
-                &self.kill,
-                self.source(crate::AktorPhase::Drop),
+                &self.owner.kill,
+                self.owner.source(crate::AktorPhase::Drop),
             );
         }
     }
 }
 impl Drop for TaskOwner {
     fn drop(&mut self) {
-        let future = self.future.take();
+        let running = self.running.take();
+        // `Report` leaves it to whoever caught the panic, but this one came from outside and took our runtime with it.
+        let lost = running.is_some() && std::thread::panicking();
+
         crate::group::shutdown::contain_with(
-            || drop(future),
-            &self.kill,
-            || self.source(crate::AktorPhase::Drop),
+            || drop(running),
+            &self.owner.kill,
+            || self.owner.source(crate::AktorPhase::Drop),
         );
+
+        if lost {
+            self.owner.kill.fail(AktorFailureInput::from_tree(er_new!(
+                self.owner.source(crate::AktorPhase::Join),
+                RuntimeDroppedActor
+            )));
+        }
     }
+}
+
+shows! {
+    [S, Role] AktorOnTask<S, Role> (actor => name: actor.inner.admission.name());
+    [S] AktorOnTaskState<S>;
+    [] Message (message => call: message.operation.name);
 }

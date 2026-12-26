@@ -1,90 +1,52 @@
 use super::*;
-use crate::dispatch::{
-    CallOutput, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState,
+use crate::{
+    call::Names,
+    dispatch::{OnHandle, ReadCall, ReadState, WriteCall, WriteState},
+    message::body::Body,
 };
-use core::ops::AsyncFnOnce;
 
-impl<S: Send + 'static, Role> ReadState<S, Role> for &AktorTask<S, Role> {
-    type Lease = AktorTaskState<S>;
+impl<S: Send, Role> ReadState<S, Role, OnHandle> for &AktorOnTask<S, Role> {
+    type Lease = AktorOnTaskState<S>;
 }
-impl<S: Send + 'static, Role> WriteState<S, Role> for &AktorTask<S, Role> {
-    type Lease = AktorTaskState<S>;
+impl<S: Send, Role> WriteState<S, Role, OnHandle> for &AktorOnTask<S, Role> {
+    type Lease = AktorOnTaskState<S>;
 }
 
-impl<S: Send + 'static, I, O: 'static, Role> ReadCall<S, I, O, Role> for &AktorTask<S, Role> {
-    type Request<Fut> = Prepared<S, I, Fut>;
+impl<S: Send, I, O, Role> ReadCall<S, I, O, Role, OnHandle> for &AktorOnTask<S, Role> {
+    type Request<F, Fut> = Prepared<S, I, O, Names<'static, (F, Fut)>>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         _: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Prepared::new(self, operation, input, factory)
+        Prepared::new(self, operation, input)
     }
 }
-impl<S: Send + 'static, I, O: 'static, Role> WriteCall<S, I, O, Role> for &AktorTask<S, Role> {
-    type Request<Fut> = Prepared<S, I, Fut>;
+impl<S: Send, I, O, Role> WriteCall<S, I, O, Role, OnHandle> for &AktorOnTask<S, Role> {
+    type Request<F, Fut> = Prepared<S, I, O, Names<'static, (F, Fut)>>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         _: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        Prepared::new(self, operation, input, factory)
-    }
-}
-
-impl<S: Send + 'static, I, Role> ReadOpaque<S, I, Role> for &AktorTask<S, Role> {
-    type Output<Fut: Future>
-        = Prepared<S, I, Fut>
-    where
-        Fut::Output: CallOutput;
-
-    fn dispatch<F, Fut, O>(
-        self,
-        operation: AktorOperation,
-        _: F,
-        input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Output<Fut>
-    where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-        O: 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
-    {
-        Prepared::new(self, operation, input, factory)
-    }
-}
-impl<S: Send + 'static, I, Role> WriteOpaque<S, I, Role> for &AktorTask<S, Role> {
-    type Output<Fut: Future>
-        = Prepared<S, I, Fut>
-    where
-        Fut::Output: CallOutput;
-
-    fn dispatch<F, Fut, O>(
-        self,
-        operation: AktorOperation,
-        _: F,
-        input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Output<Fut>
-    where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
-        O: 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
-    {
-        Prepared::new(self, operation, input, factory)
+        Prepared::new(self, operation, input)
     }
 }

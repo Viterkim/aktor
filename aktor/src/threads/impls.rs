@@ -1,293 +1,563 @@
 use super::*;
-use crate::{AktorJobOutput, AktorPhase, report::report_late_panic};
-use core::{
-    pin::Pin,
-    task::{Context, Poll, ready},
+use crate::{
+    AktorInstant,
+    panic::{caught, lines},
+    report::{Panicked, Verdict, tell_open},
 };
+use core::{pin::pin, time::Duration};
+use er::*;
+use futures_util::future::select;
+use std::panic::AssertUnwindSafe;
+use wasm_bindgen_futures::spawn_local;
 
-#[allow(non_snake_case)]
-impl<E: Send + 'static, H: AktorHandOver> AktorThreadBody<E, H> {
-    pub fn Blocking<O, Form>(body: impl FnOnce(H, AktorThreadStop) -> O + Send + 'static) -> Self
-    where
-        O: AktorJobOutput<Form, Value = (), Err = E>,
-    {
-        Self::new(true, async move |handed, stop| body(handed, stop))
+const IDLE: Duration = Duration::from_secs(30);
+
+pub fn seat(id: u32) -> Option<Arc<Seat>> {
+    SEATS.guard().get(&id).cloned()
+}
+
+pub fn next_id() -> u32 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn launch(job: Arc<Job>) {
+    Asked::new(job).launch();
+}
+
+pub fn on_page() -> bool {
+    runtime::thread() == 0
+}
+
+pub fn any_crashed() -> bool {
+    WITH_JS[1].load(Ordering::Relaxed) != 0
+}
+
+pub fn catch_trap(action: impl FnOnce()) -> Result<(), Vec<Panicked>> {
+    let mut action = AssertUnwindSafe(Some(action));
+    let run = &mut move || {
+        if let Some(action) = action.take() {
+            action();
+        }
+    };
+    let trapped = runtime::catch_trap(run, wasm_bindgen::exports(), wasm_bindgen::memory());
+
+    match trapped {
+        Some(trapped) => {
+            WITH_JS[1].fetch_add(1, Ordering::Relaxed);
+            Err(vec![trap(JsValue::from(trapped).into())])
+        }
+        None => Ok(()),
     }
+}
 
-    pub fn EventLoop<O, Form>(
-        body: impl AsyncFnOnce(H, AktorThreadStop) -> O + Send + 'static,
-    ) -> Self
-    where
-        O: AktorJobOutput<Form, Value = (), Err = E>,
-    {
-        Self::new(false, body)
+/// A trap goes on through this, the thread is broken after it.
+#[cfg(panic = "unwind")]
+pub fn catch_thrown(run: &mut dyn FnMut()) -> Option<Panicked> {
+    let mut run = AssertUnwindSafe(run);
+    let thrown = runtime::catch_thrown(&mut move || {
+        let run = &mut run;
+        (run.0)();
+    })?;
+
+    let thrown = JsData::from(JsValue::from(thrown));
+    Some(match &thrown.panic {
+        Some(panic) => panic.clone(),
+        None => Panicked {
+            text: format!("JS threw {thrown}"),
+            at: None,
+        },
+    })
+}
+
+fn trap(trapped: JsData) -> Panicked {
+    trapped.panic.clone().unwrap_or_else(|| Panicked {
+        text: trapped.to_string(),
+        at: None,
+    })
+}
+
+pub fn trap_in(tree: &ErTree<crate::AktorFailureSource<()>>) -> Option<&JsData> {
+    use crate::{
+        group::OpeningThreadCrashed, owner::BrowserThreadErr, setup::work::ThreadErr,
+        work::ThreadTrapped,
+    };
+
+    if let Some(ThreadErr::Trapped(error)) = tree.er_find() {
+        return Some(error);
     }
+    if let Some(BrowserThreadErr::Trapped(error)) = tree.er_find() {
+        return Some(error);
+    }
+    if let Some(ThreadTrapped { error }) = tree.er_find() {
+        return Some(error);
+    }
+    tree.er_find()
+        .map(|crashed: &OpeningThreadCrashed| &crashed.error)
+}
 
-    fn new<O, Form>(
-        blocking: bool,
-        body: impl AsyncFnOnce(H, AktorThreadStop) -> O + Send + 'static,
-    ) -> Self
-    where
-        O: AktorJobOutput<Form, Value = (), Err = E>,
-    {
-        let stop = AktorThreadStop {
-            state: Arc::new(Stop {
-                blocking,
-                stopping: AtomicBool::new(false),
-                sleeping: AtomicU32::new(sleep::AWAKE),
-                changed: Arc::default(),
-            }),
-        };
-        let failure = Arc::new(lock::Mutex::new(None));
-        let stopping = stop.clone();
-        let failed = failure.clone();
-
-        let job = Job {
-            run: Box::new(move |handed| {
-                Box::pin(async move {
-                    let handed = match H::from_array(handed) {
-                        Ok(handed) => handed,
-                        Err(error) => return Err(error.er_report().into()),
-                    };
-
-                    if let Err(error) = body(handed, stopping).await.into_job() {
-                        *failed.guard() = Some(error);
-                        return Ok(true);
-                    }
-
-                    Ok(false)
-                })
-            }),
-            stop,
-        };
-
-        Self {
-            hand_over: PhantomData,
-            job,
-            failure,
+impl From<&JsData> for Verdict {
+    fn from(trapped: &JsData) -> Self {
+        match &trapped.panic {
+            Some(panic) => panic.into(),
+            None => crate::AktorHow::Crashed.into(),
         }
     }
 }
 
-impl AktorThreadStop {
-    pub fn is_stopping(&self) -> bool {
-        self.state.stopping.load(Ordering::Acquire)
+pub fn lives_here(work: &Arc<Work>) {
+    let thread = runtime::thread();
+    if thread == 0 {
+        return;
     }
 
-    pub async fn stopped(&self) {
-        let changed = Event::listen(&self.state.changed);
+    forget_over(thread);
+    LOCAL.guard().push((thread, work.clone()));
+}
 
-        poll_fn(|cx| {
-            changed.register(cx);
-            if self.is_stopping() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+fn forget_over(thread: u32) {
+    let over: Vec<_> = LOCAL
+        .guard()
+        .extract_if(.., |(at, work)| *at == thread && work.is_over())
+        .collect();
+    drop(over);
+}
+
+pub fn started_here(work: &Arc<Work>) {
+    let thread = runtime::thread();
+    if thread == 0 {
+        return;
+    }
+
+    let starter = Work::current().or_else(Work::beside);
+    let starter = starter.map(|starter| Arc::downgrade(&starter));
+    let mut started = STARTED.guard();
+    started.retain(|started| started.work.strong_count() != 0);
+    started.push(StartedHere {
+        thread,
+        starter,
+        work: Arc::downgrade(work),
+    });
+}
+
+pub fn drives(group: Driven) -> Option<Drives> {
+    let thread = runtime::thread();
+    if thread == 0 {
+        return None;
+    }
+
+    let id = next_id();
+    DRIVEN.guard().insert(id, (thread, group));
+    Some(Drives(id))
+}
+impl Drop for Drives {
+    fn drop(&mut self) {
+        DRIVEN.guard().remove(&self.0);
+    }
+}
+
+impl Asked {
+    pub fn new(job: Arc<Job>) -> Self {
+        let id = next_id();
+        ASKED.guard().insert(id, (runtime::thread(), job));
+        Self(id)
+    }
+
+    /// The job's `end` runs right here, on the caller's thread.
+    pub fn refuse(self) {
+        let asked = ASKED.guard().remove(&self.0);
+        if let Some((_, job)) = asked {
+            job.lose(Lost::Unstarted);
+        }
+    }
+
+    pub fn launch(self) {
+        let Self(id) = self;
+        let job = ASKED.guard().get(&id).map(|(_, job)| job.clone());
+        let Some(job) = job else {
+            return;
+        };
+
+        let there = match job.place {
+            Place::Own => hire(&job),
+            // Another task can hold up that worker, so the page still has to hear of this job.
+            Place::Shared(workers) => {
+                hosts::join(&job, workers);
+                false
             }
-        })
-        .await
-    }
-
-    /// `None` when the thread should stop, and your future is dropped.
-    pub async fn until_stopped<F: Future>(&self, wait: F) -> Option<F::Output> {
-        tokio::select! {
-            biased;
-            _ = self.stopped() => None,
-            value = wait => Some(value),
-        }
-    }
-}
-
-impl ThreadControl {
-    pub fn closed(&self) -> AktorThreadClosed {
-        AktorThreadClosed {
-            promise: runtime::closed(&self.worker),
-            wait: None,
-        }
-    }
-
-    pub fn ended(&self) -> AktorThreadClosed {
-        AktorThreadClosed {
-            promise: runtime::ended(&self.worker),
-            wait: None,
-        }
-    }
-
-    pub fn stop(&self) -> bool {
-        let cancelled = cancel(self.job);
-        let state = &self.stop.state;
-        if state.stopping.swap(true, Ordering::SeqCst) {
-            return cancelled;
-        }
-
-        if cancelled {
-            runtime::cancel(&self.worker);
-        }
-
-        let index = state.sleeping.load(Ordering::SeqCst);
-        if index != sleep::AWAKE {
-            sleep::wake(index);
-        }
-
-        state.changed.notify(|payload| {
-            report_late_panic(None, AktorPhase::Background, payload);
-        });
-        cancelled
-    }
-}
-
-impl<E: 'static> Monitor<E> {
-    pub fn owner(&self) -> AktorThreadOwner {
-        AktorThreadOwner {
-            thread: self.thread.clone(),
-        }
-    }
-
-    pub fn watch(
-        self,
-        name: String,
-        on_result: impl FnOnce(Result<(), (AktorThreadError<E>, String)>) + 'static,
-    ) {
-        spawn_local(async move {
-            let outcome = self.outcome().await;
-            on_result(outcome.into_result(name));
-            self.retire().await;
-        });
-    }
-
-    pub async fn outcome(&self) -> Outcome<E> {
-        let exited = JsFuture::from(runtime::finished(&self.thread.worker)).await;
-
-        // An import can fail after the owner was dropped. We still own the unopened job.
-        let never_entered = remove(self.thread.job);
-        let failure = self.failure.guard().take();
-
-        let error = runtime::take_outcome(&self.thread.worker);
-        let destroyed = if error.is_undefined() {
-            Ok(())
-        } else {
-            Err(er_new!(BrowserThreadErr::destroy(error)))
         };
-
-        Outcome {
-            never_entered,
-            failure,
-            exited: exited.map(|_| ()).er_val(BrowserThreadErr::exited),
-            destroyed,
+        if there {
+            ASKED.guard().remove(&id);
+        } else if on_page() {
+            ASKED.guard().remove(&id);
+            place(job);
+        } else {
+            runtime::ask(id);
         }
     }
+}
 
-    pub async fn retire(self) {
-        self.thread.ended().await;
+fn place(job: Arc<Job>) {
+    match job.place {
+        Place::Own => open(job),
+        Place::Shared(_) if job.given.load(Ordering::Acquire) => lose_at_stop(job),
+        Place::Shared(workers) => hosts::share(job, workers),
+    }
+}
 
-        // A browser error can reach the parent while the body is still running.
-        let late = self.failure.guard().take();
-        if let Some((_, report)) = late {
-            runtime::late_error(&self.thread.worker, &report);
+fn hire(job: &Arc<Job>) -> bool {
+    let Some(app) = job.app.as_ref().and_then(WeakKill::upgrade) else {
+        return false;
+    };
+
+    while let Some(seat) = app.take_idle() {
+        if seat.give(job) {
+            return true;
         }
+    }
+    false
+}
 
-        runtime::observed(&self.thread.worker);
-        drop(self.stop);
+/// Whoever started the job can still hold a lock that its `end` takes.
+pub fn lose_later(job: Arc<Job>, lost: Lost) {
+    spawn_local(async move { job.lose(lost) });
+}
+
+pub fn open(job: Arc<Job>) {
+    crate::panic::listen();
+    let stopped = job.work.as_ref().is_some_and(|work| work.is_cut());
+    let closed = job.app.as_ref().is_some_and(|app| app.upgrade().is_none());
+    if stopped || closed {
+        lose_later(job, Lost::Unstarted);
+        return;
+    }
+    if hire(&job) {
+        return;
+    }
+
+    let id = next_id();
+    let seat = Seat {
+        id,
+        app: job.app.clone(),
+        sleeper: Sleeper::default(),
+        desk: lock::new(Desk {
+            next: Some(job.clone()),
+            ..Desk::default()
+        }),
+    };
+    SEATS.guard().insert(id, Arc::new(seat));
+
+    let opened = PAGE.with(|(open, died)| {
+        runtime::open(
+            id,
+            &job.name,
+            &browser_program(),
+            wasm_bindgen::module(),
+            wasm_bindgen::memory(),
+            WITH_JS.as_ptr() as u32,
+            cfg!(panic = "unwind"),
+            BUILD,
+            open,
+            died,
+        )
+    });
+    if let Err(error) = opened {
+        spawn_local(async move { died(id, error, false) });
+        return;
+    }
+
+    lose_at_stop(job);
+}
+
+pub fn lose_at_stop(job: Arc<Job>) {
+    if let Some(work) = job.work.clone() {
+        spawn_local(async move {
+            select(pin!(work.until_cut()), pin!(work.over.stopped())).await;
+            job.lose(Lost::Unstarted);
+        });
+    }
+}
+
+pub fn page() -> (OnOpen, OnDied) {
+    let asked = |id: u32| {
+        let asked = ASKED.guard().remove(&id);
+        if let Some((_, job)) = asked {
+            place(job);
+        }
+    };
+
+    (Closure::new(asked), Closure::new(died))
+}
+
+fn died(id: u32, error: JsValue, ready: bool) {
+    let mut broke = Vec::new();
+    if let Err(panics) = caught(|| clean_up(id, &error, ready, &mut broke)) {
+        broke.extend(panics);
+    }
+    if broke.is_empty() {
+        return;
+    }
+
+    broke.dedup();
+    let said = JsData::from(error);
+    let verdict = Verdict::from(&said);
+    let report = format!(
+        "a browser thread crashed, and the page couldn't clean up everything after it\n{said}\n{}",
+        lines(&broke)
+    );
+    let what = crate::AktorWhat::Thread;
+    tell_open(String::new(), what, None, (verdict, report));
+}
+
+fn clean_up(id: u32, error: &JsValue, ready: bool, broke: &mut Vec<Panicked>) {
+    // Look before anybody hears of the crash. After that the starters on this thread look like they're through.
+    let started: Vec<_> = STARTED
+        .guard()
+        .extract_if(.., |started| started.thread == id)
+        .collect();
+    let took: Vec<_> = started
+        .into_iter()
+        .filter(|started| !started.starter_is_through())
+        .collect();
+
+    let local: Vec<_> = LOCAL
+        .guard()
+        .extract_if(.., |(thread, _)| *thread == id)
+        .collect();
+    for (_, work) in local.into_iter().filter(|(_, work)| !work.is_over()) {
+        step(broke, || work.trapped(error.clone().into()));
+    }
+    let crash = JsData::from(error.clone());
+
+    for work in took.iter().filter_map(|started| started.work.upgrade()) {
+        step(broke, || work.starter_crashed(&crash));
+    }
+
+    let asked: Vec<_> = ASKED
+        .guard()
+        .extract_if(.., |_, (thread, _)| *thread == id)
+        .collect();
+    for (_, (_, job)) in asked {
+        step(broke, || {
+            if job.given.load(Ordering::Acquire) {
+                return lose_at_stop(job);
+            }
+            if job.app.is_none() {
+                return open(job);
+            }
+            if let Some(work) = &job.work {
+                work.starter_crashed(&crash);
+            }
+            job.lose(Lost::Unstarted);
+        });
+    }
+
+    let driven: Vec<_> = DRIVEN
+        .guard()
+        .extract_if(.., |_, (thread, _)| *thread == id)
+        .collect();
+    for (_, (_, group)) in driven {
+        step(broke, || group.take_over(error.clone().into()));
+    }
+    if ready {
+        runtime::sweep_tickets(next_id());
+    }
+
+    let seat = SEATS.guard().remove(&id);
+    let Some(seat) = seat else {
+        return;
+    };
+    let (doing, next) = {
+        let mut desk = lock::lock(&seat.desk);
+        desk.takes = false;
+        (desk.doing.take(), desk.next.take())
+    };
+    if let Some(app) = seat.app() {
+        step(broke, || app.forget_idle(id));
+    }
+
+    let nobody = doing.is_none();
+    if let Some(lost) = doing {
+        step(broke, || lost(Lost::Trapped(error.clone().into()), None));
+    }
+    match next {
+        // This job wasn't running when the thread trapped, so it can go to another worker.
+        Some(job) if ready => {
+            launch(job);
+            if nobody {
+                print_left(error.clone().into());
+            }
+        }
+        Some(job) => step(broke, || job.lose(Lost::NoWorker(error.clone().into()))),
+        None if nobody => print_left(error.clone().into()),
+        None => {}
+    }
+}
+
+/// Somebody else's waker or drop can panic in each of these, and with `panic=abort` that's a trap on the page too.
+/// The others still have to hear about it.
+fn step(broke: &mut Vec<Panicked>, tell: impl FnOnce()) {
+    if let Err(panics) = caught(tell) {
+        broke.extend(panics);
     }
 }
 
 #[derive(Er)]
-struct WorkerErr {
-    name: String,
+struct LeftBehind {
+    error: JsData,
 }
-impl<E: 'static> Outcome<E> {
-    pub fn into_result(self, name: String) -> Result<(), (AktorThreadError<E>, String)> {
-        let Some((error, report)) = self.failure else {
-            er_all!(|| WorkerErr::new(name), [self.exited, self.destroyed])
-                .er(AktorThreadError::failed)?;
-            return Ok(());
+fn print_left(error: JsData) {
+    let verdict = Verdict::from(&error);
+    let report = er_new!(LeftBehind { error }).er_report();
+    tell_open(
+        String::new(),
+        crate::AktorWhat::Task,
+        None,
+        (verdict, report),
+    );
+}
+
+pub fn is_beside() -> bool {
+    BESIDE.get()
+}
+
+impl Blocking {
+    pub fn here() -> Self {
+        BESIDE.set(true);
+        Self(())
+    }
+}
+impl Drop for Blocking {
+    fn drop(&mut self) {
+        BESIDE.set(false);
+    }
+}
+
+impl StartedHere {
+    fn starter_is_through(&self) -> bool {
+        let starter = self.starter.as_ref();
+        starter.is_some_and(|starter| starter.upgrade().is_none_or(|starter| starter.is_over()))
+    }
+}
+
+impl Job {
+    pub fn lose(&self, lost: Lost) {
+        let parts = lock::lock(&self.parts).take();
+        if let Some(Parts { run, lost: tell }) = parts {
+            tell(lost, Some(run));
+        }
+    }
+}
+
+impl Seat {
+    fn app(&self) -> Option<crate::AktorKillSwitch> {
+        self.app.as_ref()?.upgrade()
+    }
+
+    fn give(&self, job: &Arc<Job>) -> bool {
+        {
+            let mut desk = lock::lock(&self.desk);
+            if !desk.takes {
+                return false;
+            }
+
+            desk.takes = false;
+            desk.next = Some(job.clone());
+        }
+
+        self.sleeper.notify();
+        true
+    }
+
+    pub fn dismiss(&self) {
+        {
+            let mut desk = lock::lock(&self.desk);
+            desk.takes = false;
+            desk.leave = true;
+        }
+
+        self.sleeper.notify();
+    }
+
+    pub async fn run(self: Arc<Self>) {
+        let next = lock::lock(&self.desk).next.take();
+        let parts = next.and_then(|job| lock::lock(&job.parts).take());
+        // Somebody stopped it while the worker was loading.
+        let Some(Parts { run, lost }) = parts else {
+            self.rest();
+            return;
         };
 
-        let worker = WorkerErr::new(name)
-            .er_save("body", report)
-            .er_add([self.exited, self.destroyed]);
+        lock::lock(&self.desk).doing = Some(lost);
+        let finish = run().await;
 
-        er_bail!(AktorThreadError::Application(error), worker);
-    }
-}
+        let free = self.clone();
+        finish(Box::new(move |left| match left {
+            LeftThere::Nothing => free.rest(),
+            LeftThere::Failed | LeftThere::Broken => free.dismiss(),
+        }));
 
-impl AktorThreadOwner {
-    pub fn close_now(&self) -> AktorThreadClosed {
-        self.thread.stop();
-        self.wait_until_closed()
-    }
-
-    pub(crate) async fn stopped(&self) {
-        self.thread.stop.stopped().await;
+        let done = lock::lock(&self.desk).doing.take();
+        drop(done);
     }
 
-    pub fn wait_until_closed(&self) -> AktorThreadClosed {
-        self.thread.closed()
+    pub fn rest(self: Arc<Self>) {
+        {
+            let mut desk = lock::lock(&self.desk);
+            if desk.leave {
+                return;
+            }
+            desk.takes = true;
+        }
+
+        let kept = self.app().is_some_and(|app| app.keep_idle(self.clone()));
+        if !kept {
+            self.dismiss();
+        }
     }
 
-    pub(crate) fn draining(&self) -> Vec<String> {
-        runtime::draining(&self.thread.worker)
-            .iter()
-            .filter_map(|name| name.as_string())
-            .collect()
+    pub fn withdraw(&self) {
+        let next = {
+            let mut desk = lock::lock(&self.desk);
+            desk.takes = false;
+            desk.next.take()
+        };
+
+        if let Some(app) = self.app() {
+            app.forget_idle(self.id);
+        }
+        if let Some(job) = next {
+            launch(job);
+        }
     }
 
-    pub(crate) fn on_error(
-        &self,
-        record: impl Fn(JsValue, bool) + 'static,
-    ) -> Closure<dyn FnMut(JsValue, bool) -> bool> {
-        let job = self.thread.job;
-        let callback =
-            Closure::<dyn FnMut(JsValue, bool) -> bool>::new(move |error, destruction| {
-                // A worker that couldn't load its script will never send a finish message.
-                if cancel(job) {
-                    return false;
+    pub fn next(&self) -> bool {
+        // Whoever started those is done, so a crash of the next one isn't theirs.
+        STARTED.guard().retain(|started| started.thread != self.id);
+        forget_over(self.id);
+        let mut until = AktorInstant::now().checked_add(IDLE);
+
+        loop {
+            let armed = self.sleeper.arm();
+            {
+                let desk = lock::lock(&self.desk);
+                if desk.next.is_some() {
+                    return true;
                 }
+                if desk.leave {
+                    break;
+                }
+            }
 
-                record(error, destruction);
-                true
-            });
-
-        runtime::on_error(&self.thread.worker, &callback);
-        callback
-    }
-
-    pub(crate) fn cancel_start(&self) {
-        if cancel(self.thread.job) {
-            runtime::cancel(&self.thread.worker);
+            if until.is_some_and(|until| until <= AktorInstant::now()) {
+                until = None;
+                if self.app().is_none_or(|app| app.let_go(self.id)) {
+                    break;
+                }
+            }
+            armed.wait(until);
         }
-    }
 
-    pub(crate) fn abort(&self) {
-        cancel(self.thread.job);
-        runtime::cancel(&self.thread.worker);
-    }
-
-    pub(crate) fn retirement_received(&self) -> bool {
-        runtime::retired(&self.thread.worker)
-    }
-}
-impl Drop for AktorThreadOwner {
-    fn drop(&mut self) {
-        self.thread.stop();
-    }
-}
-
-impl Future for AktorThreadClosed {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self { promise, wait } = self.get_mut();
-        let wait = wait.get_or_insert_with(|| JsFuture::from(promise.clone()));
-
-        match ready!(Pin::new(wait).poll(cx)) {
-            Ok(_) => Poll::Ready(()),
-            Err(error) => wasm_bindgen::throw_val(error),
-        }
-    }
-}
-impl From<AktorThreadClosed> for js_sys::Promise {
-    fn from(closed: AktorThreadClosed) -> Self {
-        closed.promise
+        SEATS.guard().remove(&self.id);
+        false
     }
 }

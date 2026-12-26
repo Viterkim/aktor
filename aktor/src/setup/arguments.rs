@@ -1,9 +1,9 @@
 mod impls;
 use core::future::Future;
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't be used as a `start` or `work` here",
+    message = "`{Self}` can't be used as a `start` here",
     label = "has to be async, like `async || ...` or `async move || ...`"
 )]
 pub trait CallStart<Args> {
@@ -12,7 +12,7 @@ pub trait CallStart<Args> {
 }
 
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't be used as a `start` or `work` here",
+    message = "`{Self}` can't be used as a `start` here",
     label = "has to be async, like `async || ...` or `async move || ...`"
 )]
 pub trait LocalStart<Args> {

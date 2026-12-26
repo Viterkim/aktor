@@ -2,23 +2,24 @@ use super::*;
 use wasm_bindgen::JsCast;
 use web_sys::{ErrorEvent, WorkerOptions, WorkerType};
 
-impl<W: AktorWorkerContract> AktorWorker<W> {
-    fn new_inner(
-        options: AktorWorkerOptions,
+impl Inner {
+    fn new(
+        capacity: usize,
         stuck: crate::AktorStuck,
         owner: (&str, crate::AktorKillSwitch),
-    ) -> Rc<Inner> {
+    ) -> Rc<Self> {
         let (ready, _) = watch::channel(None);
         let (finished, _) = watch::channel(None);
         let (retirement, _) = watch::channel(None);
-        Rc::new(Inner {
+        Rc::new(Self {
             transport: RefCell::new(None),
-            outstanding: RefCell::new(HashMap::new()),
-            queue: RefCell::new(VecDeque::new()),
+            outstanding: RefCell::default(),
+            queue: RefCell::default(),
             active: Cell::new(None),
             executing: Cell::new(false),
+            says_started: Cell::new(false),
 
-            pump_scheduled: Cell::new(false),
+            pump_held: Cell::new(false),
             shutdown_sent: Cell::new(false),
             next: Cell::new(0),
             closed: Cell::new(false),
@@ -30,15 +31,12 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
             failure: RefCell::new(None),
             init_entered: Cell::new(false),
             panic_posted: Cell::new(false),
-            count: Arc::new(Semaphore::new(options.max_outstanding_calls)),
-            bytes: Arc::new(Semaphore::new(options.max_outstanding_bytes)),
-            buffers: Buffers::new(options.max_outstanding_bytes),
-            options,
+            past_grace: Cell::new(false),
+            capacity,
             name: owner.0.into(),
             runner: owner.1.is_runner(),
             group: owner.1,
-            sessions: RefCell::new(Vec::new()),
-            prune_at: Cell::new(64),
+            sessions: Sessions::default(),
             ready,
             finished,
             retirement,
@@ -51,66 +49,56 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
 #[derive(Er)]
 pub(crate) enum OpenErr {
     Config,
-    Options,
     Registry,
     Create,
 }
 impl OpenErr {
-    pub fn public(&self) -> WorkerError {
-        let cause = match self {
+    pub fn public(&self) -> WorkerCause {
+        match self {
             Self::Config => WorkerCause::Codec,
-            Self::Options | Self::Registry | Self::Create => WorkerCause::Setup,
-        };
-        WorkerError::new(cause)
+            Self::Registry | Self::Create => WorkerCause::Setup,
+        }
     }
 }
-impl<W: AktorWorkerContract> AktorWorker<W> {
-    pub(crate) fn configured(
+impl<S: AktorWebWorkerContract> AktorWebWorker<S> {
+    pub(crate) fn configured<Role: 'static>(
         url: &str,
-        options: AktorWorkerOptions,
-        config: &W::Config,
+        capacity: usize,
+        config: &S::Config,
         stuck: crate::AktorStuck,
         owner: (&str, crate::AktorKillSwitch),
     ) -> ErResult<Self, OpenErr> {
-        let config = crate::worker::wire::codec(encode_value(config), OpenErr::config)?;
-        options.validate().er(OpenErr::options)?;
+        let config = Payload::from(encode(config).er(OpenErr::config)?);
 
-        #[cfg(feature = "wasm_browser_worker_server")]
-        warn_server_feature();
-
-        let registry =
-            registry::Registry::for_actor::<W::State, W::Role>().er(OpenErr::registry)?;
-        let expected = registry.worker_build::<W>();
+        let registry = registry::AktorRegistry::for_actor::<S, Role>().er(OpenErr::registry)?;
+        let expected = registry.worker_build::<S>();
 
         let js_options = WorkerOptions::new();
         js_options.set_type(WorkerType::Module);
 
         let worker = open_worker(url, &js_options).er(OpenErr::create)?;
+        let port = Rc::new(Port::new(&worker));
 
-        let inner = Self::new_inner(options, stuck, owner);
+        let inner = Inner::new(capacity, stuck, owner);
         let mut initialize = Some((expected, config));
 
         let opened = Rc::new(Cell::new(None));
         let stored = opened.clone();
         let weak = Rc::downgrade(&inner);
-        let message = Closure::new(move |event: MessageEvent| {
+        let received = port.clone();
+        let message = Closure::own_assert_unwind_safe(move |event: MessageEvent| {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
 
-            let (output, bytes, buffer) = match read_frame(event, Outgoing::payload) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    let cause = error.top.cause();
-                    inner.fail_error(WireFailure::from_tree(
-                        error.er(|| WorkerError::<()>::new(cause)),
-                    ));
-                    return;
-                }
-            };
-            if matches!(output, Outgoing::Answer { .. }) && inner.finished.borrow().is_none() {
-                inner.buffers.retain(buffer);
-            }
+            let (output, bytes) =
+                match read_frame(&received, &event, Outgoing::payload, worker_version) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        inner.fail_error(WireFailure::from_tree(error));
+                        return;
+                    }
+                };
 
             match output {
                 Outgoing::Configure { version, build } => {
@@ -119,43 +107,38 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                     }
 
                     let Some((expected, config)) = initialize.take() else {
-                        inner.fail(WorkerCause::Protocol);
+                        inner.fail(inner.unexpected("Configure"));
                         return;
                     };
 
                     if version != VERSION {
                         inner.fail(WorkerCause::version(VERSION, version));
                     } else if let Err(cause) = build.supports(&expected) {
-                        inner.fail_start(ReadyFailure::not_run(WireFailure::new(cause)));
-                    } else if let Err(error) = inner.post(&Incoming::Initialize {
-                        options: inner.options.clone(),
-                        config,
-                    }) {
-                        let failure = impls::inner::PostErr::failure(error);
-                        inner.fail_start(ReadyFailure::not_run(failure));
+                        inner.fail(cause);
+                    } else if let Err(error) = inner.post(&Incoming::Initialize { config }) {
+                        inner.fail_error(WireFailure::from_tree(error));
                     } else {
                         inner.accepted.set(true);
                     }
                 }
-                Outgoing::Ready { payload: _ } => {
+                Outgoing::Ready { says_started, .. } => {
                     if inner.failed.get() {
                         inner.continue_shutdown(false);
                     } else if inner.ready.borrow().is_some() || !inner.accepted.get() {
-                        inner.fail(WorkerCause::Protocol);
+                        inner.fail(inner.unexpected("Ready"));
                     } else {
                         inner.init_entered.set(true);
                         inner.group.init_evidence(crate::InitState::Entered);
-                        match decode_value(&bytes) {
+
+                        match codec(|| decode(&bytes)) {
                             Ok(value) => {
                                 inner.group.init_evidence(crate::InitState::Ready);
                                 stored.set(Some(value));
+                                inner.says_started.set(says_started);
                                 inner.ready.send_replace(Some(Ok(())));
                                 inner.pump();
                             }
-                            Err(error) => inner.fail_error(WireFailure::from_tree(er_new!(
-                                WorkerError::new(WorkerCause::Codec),
-                                crate::worker::wire::codec_tree(error)
-                            ))),
+                            Err(error) => inner.fail_error(WireFailure::from_tree(error)),
                         }
                     }
                 }
@@ -165,12 +148,24 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                 Outgoing::InitNotRun {
                     version: VERSION,
                     error,
-                } => inner.setup_failed(ReadyFailure::not_run(error)),
-                Outgoing::InitNotRun { .. } => inner.fail(WorkerCause::Protocol),
-                Outgoing::SetupFailed(error) => inner.setup_failed(ReadyFailure::entered(error)),
-                Outgoing::Panic { report, exit } => {
+                } => inner.setup_failed("InitNotRun", ReadyFailure::not_run(error)),
+                Outgoing::InitNotRun { version, error } => {
+                    inner.fail_error(WireFailure::from_tree(
+                        WorkerCause::version(VERSION, version)
+                            .er_save("what the worker reported", error.report),
+                    ))
+                }
+                Outgoing::SetupFailed { mut error, data } => {
+                    error.data = data.map(|_| bytes);
+                    inner.setup_failed("SetupFailed", ReadyFailure::entered(error));
+                }
+                Outgoing::Crashed {
+                    crash,
+                    exit,
+                    polled,
+                } => {
                     inner.panic_posted.set(true);
-                    inner.script_failed(exit, |error| error.er_save("worker panic", report));
+                    inner.script_failed(exit, polled, |error| crash.below(error));
                 }
                 Outgoing::OperationFailed(error) => inner.fail_error(error),
                 Outgoing::ReadyFailed(failure) => {
@@ -183,9 +178,11 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                     if inner.active.get() == Some(id) {
                         inner.executing.set(true);
                     } else if !inner.failed.get() {
-                        inner.fail(WorkerCause::Protocol);
+                        inner.fail(inner.wrong_call("Started", id));
                     }
                 }
+
+                Outgoing::Withdrawn { id } => inner.withdrawn(id),
 
                 Outgoing::IntervalCut => {
                     inner.record_at(crate::AktorPhase::Interval, &cut_turn());
@@ -201,42 +198,49 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                         }
                         return;
                     }
-                    let (id, output) = match frame {
-                        Outgoing::Answer { id, output } => (id, output.map(|_| bytes)),
-                        Outgoing::TurnLost { id } if inner.closed.get() => (id, Err(cut_turn())),
+                    let (message, id, output) = match frame {
+                        Outgoing::Answer { id, output } => ("Answer", id, output.map(|_| bytes)),
+                        Outgoing::TurnLost { id } if inner.closed.get() => {
+                            ("TurnLost", id, Err(cut_turn()))
+                        }
                         _ => {
-                            inner.fail(WorkerCause::Protocol);
+                            inner.fail(inner.unexpected("TurnLost"));
                             return;
                         }
                     };
                     if inner.active.get() != Some(id) {
+                        let wrong = inner.wrong_call(message, id);
                         if let Err(error) = output {
                             inner.fail_error(error);
                         }
-                        inner.fail(WorkerCause::Protocol);
+                        inner.fail(wrong);
                         return;
                     }
 
                     inner.active.set(None);
                     inner.executing.set(false);
 
-                    let work = inner.outstanding.borrow_mut().remove(&id);
+                    let work = inner.outstanding.borrow_mut().remove(id);
                     let Some(work) = work else {
-                        inner.fail(WorkerCause::Protocol);
+                        inner.fail(WorkerCause::lost_call(id));
                         return;
                     };
+                    inner.queue.borrow_mut().watch.finished();
+
+                    inner.pump_held.set(true);
                     let record = |mut error: WireFailure| {
                         let notice = inner.record_at(work.operation.phase(), &error);
                         error.failure_id = Some(notice);
                         error
                     };
-                    let failure = match (work.service, work.answer) {
-                        (Some(service), None) => service.answer(output, &record),
-                        (None, Some(answer)) => answer(output, &record),
-                        (None, None) => output.err().map(record),
-                        (Some(_), Some(_)) => {
-                            inner.fail(WorkerCause::Protocol);
-                            return;
+                    let failure = match work.job {
+                        Job::Latest(Some(service)) => service.answer(output, &record),
+                        Job::Call {
+                            answer: Some(answer),
+                            ..
+                        } => answer(output, &record),
+                        Job::Latest(None) | Job::Call { answer: None, .. } => {
+                            output.err().map(record)
                         }
                     };
 
@@ -244,16 +248,15 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                         inner.remember_failure(error);
                     }
 
+                    inner.pump_held.set(false);
                     inner.pump();
                 }
 
                 Outgoing::EndWaiting(wait) if inner.shutdown_sent.get() => {
                     inner.end.send_replace(End::Waiting(wait));
                 }
-                Outgoing::EndWaiting(_) => inner.fail(WorkerCause::Protocol),
-                Outgoing::EndReturned(error) if inner.shutdown_sent.get() => {
-                    drop(inner.end_returned(Err(error)));
-                }
+                Outgoing::EndWaiting(_) => inner.fail(inner.unexpected("EndWaiting")),
+                Outgoing::EndReturned(error) => drop(inner.end_returned(Err(error))),
                 Outgoing::Retired => {
                     let result = match &*inner.end.borrow() {
                         End::Returned(result) => Some(result.clone()),
@@ -262,33 +265,31 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
                     if let Some(result) = result {
                         inner.finish(result);
                     } else {
-                        inner.fail(WorkerCause::Protocol);
+                        inner.fail(inner.unexpected("Retired"));
                     }
                 }
-                Outgoing::EndReturned(error) => {
-                    inner.record_release(Some(&error));
-                    inner.fail(WorkerCause::Protocol);
-                }
-                Outgoing::Finished(result) => {
-                    if !inner.shutdown_sent.get() || !inner.outstanding.borrow().is_empty() {
-                        inner.record_release(result.as_ref().err());
-                        inner.fail(WorkerCause::Protocol);
-                    } else {
-                        let result = inner.end_returned(result);
-                        inner.finish(result);
-                    }
+                Outgoing::Finished { result, past_grace } => {
+                    inner.past_grace.set(past_grace);
+                    inner.worker_finished(result);
                 }
             }
         });
 
         let weak = Rc::downgrade(&inner);
         let url = url.to_owned();
-        let error = Closure::new(move |event: Event| {
-            if let Some(inner) = weak.upgrade()
-                && !inner.panic_posted.replace(false)
-            {
-                inner.script_failed(ScriptExit::Running, |error| {
-                    error.er_add(worker_error(&event, &url))
+        let error = Closure::own_assert_unwind_safe(move |event: Event| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let error = worker_error(&event, &url);
+
+            if let Some((_, said)) = error.message.split_once(WASM_IS_DEAD) {
+                inner.script_failed(ScriptExit::Aborted, Polled::Nothing, |cause| {
+                    cause.er_save("worker trap", said)
+                });
+            } else if !inner.panic_posted.replace(false) {
+                inner.script_failed(ScriptExit::Running, Polled::Nothing, |cause| {
+                    cause.er_add(error)
                 });
             }
         });
@@ -297,6 +298,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
         worker.set_onerror(Some(error.as_ref().unchecked_ref()));
         *inner.transport.borrow_mut() = Some(WorkerTransport {
             worker,
+            port,
             _message: message,
             _error: error,
         });
@@ -304,7 +306,7 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
         *inner.retained.borrow_mut() = Some(inner.clone());
 
         Ok(Self {
-            state: PhantomData,
+            role: PhantomData,
             opened,
             inner,
         })
@@ -317,8 +319,7 @@ struct OpenWorkerErr {
     exception: JsData,
 }
 fn open_worker(url: &str, options: &WorkerOptions) -> ErResult<web_sys::Worker, OpenWorkerErr> {
-    web_sys::Worker::new_with_options(url, options)
-        .er_val(|exception| OpenWorkerErr::new(url, exception))
+    web_sys::Worker::new_with_options(url, options).er_val(|exception| (url, exception))
 }
 
 #[derive(Er)]
@@ -351,28 +352,9 @@ fn worker_error(event: &Event, url: &str) -> ScriptError {
     ScriptError::new(source, line, column, message)
 }
 
-#[cfg(feature = "wasm_browser_worker_server")]
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_namespace = console, js_name = warn)]
-    fn console_warn(message: &str);
-}
-
-#[cfg(feature = "wasm_browser_worker_server")]
-fn warn_server_feature() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-
-    static WARNED: AtomicBool = AtomicBool::new(false);
-
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        console_warn(
-            "aktor: this module opens browser workers and also links server call bodies. \
-             Build the page with wasm_browser_workers in its own Cargo invocation.",
-        );
-    }
-}
-
 fn cut_turn() -> WireFailure {
-    let error = WorkerError::new(WorkerCause::Closed);
-    WireFailure::from_tree(er_new!(error, crate::report::DEPENDENCY_STOPPED))
+    WireFailure::from_tree(er_new!(
+        WorkerCause::Closed,
+        crate::report::DEPENDENCY_STOPPED
+    ))
 }

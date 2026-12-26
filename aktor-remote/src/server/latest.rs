@@ -1,21 +1,30 @@
-use super::{impls::reply, *};
+use super::{
+    impls::{ServeErr, reply},
+    *,
+};
 use aktor::{
     frame::Payload,
     latest::{SendLatest, Session},
+    message::AktorLatestResults,
 };
 
 pub struct Latest {
     pub operation: &'static str,
     pub session: [u8; 16],
     pub frames: wire::FrameReader,
-    pub errors: Failures,
+    pub errors: ClientFailures,
 }
 
-#[derive(Er)]
-pub struct ServeLatestErr {
-    pub cause: Cause,
-    pub msg: &'static str,
+struct Answers<S: 'static, Role: 'static, O> {
+    handle: Handle<S, Role>,
+    results: AktorLatestResults<O>,
 }
+impl<S: 'static, Role: 'static, O> Drop for Answers<S, Role, O> {
+    fn drop(&mut self) {
+        self.handle.cancel(&self.results);
+    }
+}
+
 pub async fn serve<S: 'static, Role: 'static>(
     mut stream: BufferedStream,
     handle: Handle<S, Role>,
@@ -24,7 +33,7 @@ pub async fn serve<S: 'static, Role: 'static>(
     options: Limits,
     output_limit: usize,
     mut stopping: watch::Receiver<bool>,
-) -> ErResult<(), ServeLatestErr> {
+) -> ErResult<(), ServeErr> {
     let Latest {
         operation,
         session,
@@ -37,12 +46,14 @@ pub async fn serve<S: 'static, Role: 'static>(
         Message::LatestReady { session },
         output_limit,
         &options,
+        "open latest session",
     )
-    .await
-    .er_with(|err| (err.cause, "open latest session"))?;
+    .await?;
 
+    let (progress, mut changes) = watch::channel(wire::Progress::default());
+    let finished = progress.clone();
     let service = registry.clone();
-    let (sender, mut results) = Session::session(
+    let (sender, results) = Session::session(
         &handle,
         AktorOperation {
             name: operation,
@@ -51,12 +62,17 @@ pub async fn serve<S: 'static, Role: 'static>(
         async move |state: &mut S, (revision, input): (u64, Payload<'static>)| {
             let output = service.dispatch(state, operation.to_owned(), input).await;
 
+            // Only wakes the writer when there's a newer value. Without one the answer itself says that it's done.
+            finished.send_if_modified(|progress| {
+                progress.done = revision;
+                progress.seen > revision
+            });
             (revision, output)
         },
     );
-    let compress = stream.get_ref().compresses();
+    let mut answers = Answers { handle, results };
+    let udp = matches!(stream.get_ref(), Stream::Udp(_));
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (seen, mut acknowledgements) = watch::channel(0);
 
     {
         let reading = async {
@@ -76,39 +92,42 @@ pub async fn serve<S: 'static, Role: 'static>(
                 };
                 let Some(message) = message.er_with(|err| (err.cause, "read latest update"))?
                 else {
-                    return ErOk::<_, ServeLatestErr>(());
+                    return ErOk::<_, ServeErr>(());
                 };
 
-                let Message::Update {
-                    session: identity,
-                    revision,
-                    input,
-                } = message
-                else {
-                    er_bail!(ServeLatestErr::new(
-                        Cause::Protocol,
-                        "expected latest update"
-                    ));
+                let (identity, revision, input) = match message {
+                    Message::Update {
+                        session,
+                        revision,
+                        input,
+                    } => (session, revision, input),
+                    other => er_bail!(
+                        (AktorRemoteCause::Protocol, "read latest update"),
+                        other.unexpected("Update")
+                    ),
                 };
 
                 if identity != session {
-                    er_bail!(ServeLatestErr::new(
-                        Cause::Protocol,
+                    er_bail!((
+                        AktorRemoteCause::Protocol,
                         "update belongs to a different latest session"
                     ));
                 }
 
                 if revision <= previous {
                     er_bail!(
-                        ServeLatestErr::new(Cause::Protocol, "latest revision did not advance"),
+                        (
+                            AktorRemoteCause::Protocol,
+                            "latest revision did not advance"
+                        ),
                         RevisionErr::new(previous, revision)
                     );
                 }
 
                 let Some(sender) = &sender else { continue };
-                sender.send((revision, input));
                 previous = revision;
-                seen.send_replace(revision);
+                progress.send_modify(|progress| progress.seen = revision);
+                sender.send((revision, input));
             }
         };
 
@@ -116,28 +135,27 @@ pub async fn serve<S: 'static, Role: 'static>(
             loop {
                 let answer = tokio::select! {
                     biased;
-                    output = results.forward() => match output {
+                    output = answers.results.forward() => match output {
                         Some(Ok((revision, output))) => Message::LatestAnswer { revision, output: service::answer(output, &errors).map(Into::into) },
-                        None => return reply(&mut writer, Message::LatestClosed, output_limit, &options)
-                            .await
-                            .er_with(|err| (err.cause, "close latest session")),
-                        Some(Err(error)) => Message::Reject(WireFailure::closed(error, Rejection::ActorClosed)),
+                        None => return reply(&mut writer, Message::LatestClosed, output_limit, &options, "close latest session").await,
+                        Some(Err(error)) => Message::Reject(WireFailure::closed(error, &errors)),
                     },
-                    changed = acknowledgements.changed() => {
-                        changed.er((Cause::Closed, "wait for latest update"))?;
-                        Message::LatestSeen { revision: *acknowledgements.borrow_and_update() }
+                    changed = changes.changed() => {
+                        changed.er((AktorRemoteCause::Closed, "wait for latest update"))?;
+                        Message::LatestProgress(*changes.borrow_and_update())
                     }
+                    () = tokio::time::sleep(crate::udp::HEARTBEAT), if udp => Message::Alive,
                 };
 
                 let (bytes, failure) = answer::encode(answer, output_limit, &errors)
-                    .er((Cause::Codec, "encode latest answer"))?;
-                let bytes = bytes.compress(compress);
+                    .er((AktorRemoteCause::Codec, "encode latest answer"))?;
+                let bytes = bytes.compress(options.compress);
 
-                wire::write_reply(&mut writer, &bytes, options.io_timeout)
+                framing::write_reply(&mut writer, &bytes, options.io_timeout)
                     .await
                     .er_with(|err| (err.cause, "send latest answer"))?;
                 if failure.is_some() {
-                    return ErOk::<_, ServeLatestErr>(());
+                    return ErOk::<_, ServeErr>(());
                 }
             }
         };
@@ -151,15 +169,16 @@ pub async fn serve<S: 'static, Role: 'static>(
 
     let stream = reader.unsplit(writer);
     match stream.get_ref() {
-        Stream::Tcp(_) | Stream::Unix(_) => {
-            timeout(options.io_timeout, crate::connection::drain(stream))
-                .await
-                .er((Cause::Timeout, "drain latest connection"))?
-                .er((Cause::Connection, "drain latest connection"))?;
-        }
-        #[cfg(feature = "udp")]
-        Stream::Udp(_) => {}
+        Stream::Udp(_) => return Ok(()),
+        #[cfg(unix)]
+        Stream::Unix(_) => {}
+        Stream::Tcp(_) => {}
     }
+
+    timeout(options.io_timeout, crate::connection::drain(stream))
+        .await
+        .er((AktorRemoteCause::Timeout, "drain latest connection"))?
+        .er((AktorRemoteCause::Connection, "drain latest connection"))?;
 
     Ok(())
 }

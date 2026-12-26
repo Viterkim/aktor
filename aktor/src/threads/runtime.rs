@@ -12,38 +12,93 @@ extern "C" {
 const threadWorker = `
 URL.revokeObjectURL(import.meta.url);
 
-const scope = self[Symbol.for('aktor.thread')] = { threads: new Set(), groups: new Set() };
+const scope = self[Symbol.for('aktor.thread')] = { asked: new Map() };
 let bindings;
-let job;
-let stopping = false;
-let startCalled = false;
+let unwinds;
 let ready = false;
 let retired = false;
 let destroy;
 let stackGate;
 let authorize;
+let inside;
+let startsBroke = false;
 const checked = new Promise(resolve => { authorize = resolve; });
+
+// The page never hears of a closed worker, and whoever waits for this thread would wait forever.
+const close = self.close.bind(self);
+self.close = () => { throw new Error('self.close() on a browser thread. Return from its body instead.'); };
+
+// A task that isn't done waits with Atomics.waitAsync, ours and wasm-bindgen's too.
+const waits = new Set();
+let oneIsDone;
+scope.waitsFor = promise => {
+    waits.add(promise);
+    promise.then(() => {
+        waits.delete(promise);
+        oneIsDone?.();
+    });
+};
+const { waitAsync } = Atomics;
+if (waitAsync) Atomics.waitAsync = (...args) => {
+    const wait = waitAsync.apply(Atomics, args);
+    if (wait.async) scope.waitsFor(wait.value);
+    return wait;
+};
+
+const turns = new MessageChannel();
+function turn() {
+    return new Promise(resolve => {
+        turns.port1.onmessage = resolve;
+        turns.port2.postMessage(null);
+    });
+}
 
 // wasm-bindgen waits on its temporary stack when two threads start or finish
 // together. Only workers may wait. The audio thread tries once and yields.
 function withTempStack(run) {
-    while (Atomics.compareExchange(stackGate, 0, 0, 1)) Atomics.wait(stackGate, 0, 1);
+    for (;;) {
+        const state = Atomics.compareExchange(stackGate, 0, 0, 1);
+        if (!state) break;
+        if (state === 2) {
+            startsBroke = true;
+            throw new Error('An earlier browser thread broke while it started, mostly because the memory was full. No new one can start until you reload the page.');
+        }
+        Atomics.wait(stackGate, 0, 1);
+    }
 
+    // When this one breaks it keeps wasm-bindgen's own lock, and everybody after it would wait there forever.
+    let after = 2;
     try {
-        return run();
+        const result = run();
+        after = 0;
+        return result;
     } finally {
-        Atomics.store(stackGate, 0, 0);
+        Atomics.store(stackGate, 0, after);
         Atomics.notify(stackGate, 0);
     }
 }
 
+// wasm-bindgen throws this one when a panic comes out of Rust.
+function unwound(error) {
+    return error?.name === 'PanicError';
+}
+
+// Rust can't go on after these. A stack overflow isn't a RuntimeError, and without the error itself we only have its text.
+function broken(error) {
+    return error instanceof WebAssembly.RuntimeError
+        || /^(Uncaught )?RuntimeError|Maximum call stack|too much recursion/.test(error?.message ?? error);
+}
+
 function exception(value) {
+    value = scope.overflow ?? value;
+
     // The panic names its Rust line, the trap's wasm stack under it is just noise.
-    if (scope.panic) return { message: scope.panic };
+    const panicked = scope.panicOf?.(value, inside?.__aktor_thread_panicking());
+    if (panicked) return panicked;
 
     const message = value?.message || (typeof value === 'string' ? value : null);
     return {
-        loading: !ready && !(value instanceof WebAssembly.RuntimeError),
+        loading: !ready && !startsBroke && !(value instanceof WebAssembly.RuntimeError),
         message: message || 'The worker failed without an error message.',
         stack: value?.stack,
         filename: value?.filename ?? value?.fileName,
@@ -72,6 +127,11 @@ async function initialize(data) {
             const instance = await instantiate(module, imports);
             const guarded = { ...instance.exports };
             const threadDestroy = guarded.__wbindgen_thread_destroy;
+            inside = instance.exports;
+
+            // On a trap wasm-bindgen sets a flag that stops the whole program, and every thread shares that word.
+            // Only this thread is broken, so its flag goes nowhere and die() stops it.
+            if (guarded.__instance_terminated) guarded.__instance_terminated = { value: NaN };
 
             for (const [name, value] of Object.entries(guarded)) {
                 if (typeof value !== 'function') continue;
@@ -80,7 +140,6 @@ async function initialize(data) {
                     if (retired) throw new Error('browser thread already stopped');
                     if (name !== '__wbindgen_start') return value(...args);
 
-                    startCalled = true;
                     const result = withTempStack(() => value(...args));
                     destroy = threadDestroy;
                     return result;
@@ -92,8 +151,7 @@ async function initialize(data) {
         };
 
         bindings = await import(data.program);
-        if (stopping) return;
-        for (const name of ['default', '__aktor_thread_start', '__aktor_thread_cancel']) {
+        for (const name of ['default', '__aktor_thread_run']) {
             if (typeof bindings[name] !== 'function') {
                 throw new Error('Worker module is missing ' + name + '.');
             }
@@ -112,141 +170,187 @@ async function initialize(data) {
     }
 }
 
-async function finish(outcome, orderly = true) {
-    if (retired) return;
+async function work(id) {
+    do {
+        await bindings.__aktor_thread_run(id);
 
-    if (!orderly) {
-        if (!scope.trapped) {
-            scope.trapped = true;
-
-            // A panic in on_result skips observedThread. We still have to wait for each worker to exit.
-            for (const thread of scope.threads) {
-                thread.ended.then(() => {
-                    if (scope.threads.delete(thread)) scope.changed();
-                });
+        // The body can leave tasks behind. They run on this thread, so the next body goes elsewhere until they're done.
+        await turn();
+        if (waits.size) {
+            bindings.__aktor_thread_withdraw(id);
+            while (waits.size) {
+                // Promise.race would leave one more callback on every wait that's still open, each time around.
+                await new Promise(resolve => { oneIsDone = resolve; });
+                await turn();
+                // When that one trapped, the browser tells us after the first turn, and asleep we wouldn't hear it.
+                await turn();
             }
+            bindings.__aktor_thread_rest(id);
         }
+    } while (bindings.__aktor_thread_next(id));
+}
 
-        scope.changed?.();
-    }
-
-    if (scope.closing) {
-        if (outcome.error) self.postMessage({ type: 'aktor-thread-outcome', outcome });
-        return;
-    }
-    scope.closing = true;
-
-    // Closing this worker can kill a nested worker while it holds a shared lock.
-    if (scope.threads.size || scope.groups.size) {
-        if (outcome.error || outcome.failed) {
-            self.postMessage({ type: 'aktor-thread-outcome', outcome });
-            outcome = {};
-        }
-
-        const drained = new Promise(resolve => {
-            scope.changed = () => {
-                if (!scope.threads.size && !scope.groups.size) return resolve();
-
-                const draining = [...scope.threads].flatMap(thread =>
-                    thread.draining.length ? thread.draining : [thread.name]
-                );
-                self.postMessage({ type: 'aktor-thread-draining', draining });
-            };
-        });
-        scope.changed();
-        for (const stop of scope.groups) stop();
-        for (const thread of scope.threads) thread.stop();
-        await drained;
-    }
+function leave() {
+    let error;
 
     // Pending Promise callbacks must never enter Wasm after this last call.
-    orderly = !scope.trapped;
     retired = true;
-
     try {
-        if (orderly && destroy) withTempStack(destroy);
-        outcome.retired = orderly && (!startCalled || !!destroy);
-    } catch (error) {
-        outcome.destruction = exception(error);
+        if (destroy) withTempStack(destroy);
+    } catch (thrown) {
+        error = exception(thrown);
     }
 
-    self.postMessage({ type: 'aktor-thread-finished', outcome });
-    self.close();
+    self.postMessage({ type: 'aktor-left', error });
+    close();
+}
+
+// Its stack is lost and maybe half of what it did, so nothing runs here anymore.
+function die(error) {
+    if (retired) return;
+    retired = true;
+    // Whoever spins on a lock this one had never gets to its event loop, so a message alone doesn't reach it.
+    if (stackGate) Atomics.add(stackGate, 1, 1);
+
+    try {
+        self.postMessage({ type: 'aktor-died', error, ready });
+    } catch {
+        // Somebody threw an object that can't leave this thread.
+        self.postMessage({ type: 'aktor-died', error: { message: String(error.message) }, ready });
+    }
+    close();
+}
+
+// With unwind Rust cleans up behind a panic and behind an exception from JS. So like on the page only
+// somebody's own task or callback is over. With abort an exception leaves everything in Rust as it was.
+function survived(error) {
+    if (unwound(error)) {
+        console.error('Aktor: a task or callback panicked on a browser thread\\n' + exception(error).message);
+    } else if (ready && unwinds && !broken(error)) {
+        console.error('Aktor: nobody caught this on a browser thread', error);
+    } else {
+        return false;
+    }
+
+    inside.__aktor_thread_nudge();
+    return true;
 }
 
 self.addEventListener('error', event => {
     event.preventDefault();
-    finish({ error: { ...exception(event.error ?? event.message), filename: event.filename, lineno: event.lineno, colno: event.colno } }, false);
+    if (survived(event.error ?? event.message)) return;
+    die({ ...exception(event.error ?? event.message), filename: event.filename, lineno: event.lineno, colno: event.colno });
 });
 self.addEventListener('unhandledrejection', event => {
     event.preventDefault();
-    finish({ error: exception(event.reason) }, false);
+    if (survived(event.reason)) return;
+    die(exception(event.reason));
 });
-self.onmessageerror = () => {
-    finish({ error: { message: 'Could not read the thread start message' } });
-};
-
 self.onmessage = async ({ data }) => {
-    if (scope.closing) return;
-
     if (data.checked) {
         authorize(data.error);
         return;
     }
-
-    if (data.cancel) {
-        stopping = true;
-
-        if (ready) {
-            bindings.__aktor_thread_cancel(job);
-        } else {
-            finish({ done: true });
-        }
-
+    if (data.ticket !== undefined) {
+        scope.asked.get(data.ticket)?.(data.port);
+        scope.asked.delete(data.ticket);
         return;
     }
 
-    job = data.job;
     stackGate = data.stackGate;
-
-    // This worker's own location is a blob URL. Use the same base for threads it starts.
-    scope.base = data.base;
-    scope.program = data.program;
-
-    let outcome = { done: true };
-    let orderly = true;
+    unwinds = data.unwinds;
+    scope.id = data.id;
 
     try {
-        // Ownership of handOver changes synchronously, even while the page
-        // is checking that the URL isn't its own application entry point.
         const error = await checked;
-        if (stopping) return;
         if (error) {
-            outcome = { error };
+            die(error);
             return;
         }
 
         await initialize(data);
-        if (stopping) return;
-
-        self.postMessage({ type: 'aktor-thread-started' });
-        outcome.failed = await bindings.__aktor_thread_start(job, data.handOver);
+        self.postMessage({ type: 'aktor-ready' });
+        await work(data.id);
+        leave();
     } catch (error) {
-        orderly = !(error instanceof WebAssembly.RuntimeError);
-        outcome = { error: exception(error) };
-    } finally {
-        finish(outcome, orderly);
+        die(exception(error));
     }
 };
 `;
 
-export function recordPanic(message) {
-    const thread = globalThis[Symbol.for('aktor.thread')] ?? globalThis[Symbol.for('aktor.audio')];
-    if (thread) thread.panic = message;
+let caught;
+
+export function recordPanic(message, file, line, column) {
+    const thread = globalThis[Symbol.for('aktor.thread')] ?? globalThis[Symbol.for('aktor.audio')] ?? caught;
+    if (!thread) return;
+
+    thread.panics = [...(thread.panics ?? []).slice(-7), { message, place: { file, line, column }, at: Date.now() }];
+    thread.panicOf = panicOf;
+}
+
+// What the panic behind this error said. One that got caught long ago has nothing to do with it.
+function panicOf(error, dying) {
+    const last = this.panics?.at(-1);
+    if (!last) return;
+
+    if (error?.name === 'PanicError') {
+        const said = error.message === 'No panic message available' ? ' without a message' : ': ' + error.message;
+        const same = this.panics.filter(({ message, place }) =>
+            message === 'panicked at ' + place.file + ':' + place.line + ':' + place.column + said);
+        // With the same words at two lines we can't tell which one it was.
+        if (new Set(same.map(panic => panic.message)).size === 1) return { ...same[0], panicked: true };
+        return { message: 'panicked' + said, panicked: true };
+    }
+    if (!dying) return;
+
+    // A destructor that panics while another panic unwinds ends the thread, and std's last words don't say what came before.
+    const dead = this.panics.filter(panic => last.at - panic.at < 50).slice(-3);
+    return { message: dead.map(panic => panic.message).join('\n'), place: dead.length === 1 ? last.place : undefined, panicked: true };
+}
+
+export function catchThrown(run) {
+    const outer = caught;
+    // A trap goes on to catchTrap, and that one wants the panics too.
+    const here = caught = outer ?? {};
+    try {
+        run();
+    } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) throw error;
+
+        const thread = globalThis[Symbol.for('aktor.thread')] ?? globalThis[Symbol.for('aktor.audio')] ?? here;
+        if (/^(Maximum call stack|too much recursion)/.test(error?.message)) {
+            // Thrown on from here Firefox runs destructors for it. Rust traps when it gets nothing back.
+            thread.overflow = error;
+            return;
+        }
+
+        const panicked = error?.name === 'PanicError' && thread.panicOf?.(error);
+        return panicked || (typeof error === 'object' && error ? error : { message: String(error) });
+    } finally {
+        caught = outer;
+    }
+}
+
+export function catchTrap(run, exports, memory) {
+    const outer = caught;
+    const here = caught = {};
+    try {
+        run();
+    } catch (error) {
+        // wasm-bindgen would end the whole program over a trap, and we caught this one.
+        const flag = exports.__instance_terminated;
+        if (flag) new Int32Array(memory.buffer, flag.value, 1)[0] = 0;
+
+        const dying = !flag || error instanceof WebAssembly.RuntimeError;
+        const { stack } = here.overflow ?? error ?? {};
+        return here.panicOf?.(error, dying) ?? { message: stack ?? String(error) };
+    } finally {
+        caught = outer;
+    }
 }
 
 export function browserProgram(url) {
-    return String(globalThis[Symbol.for('aktor.thread')]?.program ?? globalThis.aktorProgram ?? url);
+    return String(globalThis.aktorProgram ?? url);
 }
 
 function programError(program, error) {
@@ -293,14 +397,13 @@ function programUrl(program, base) {
     }
 }
 
-async function checkProgram(program, required, ended) {
+async function checkProgram(program, required) {
     let timer;
     try {
         // The template string looks pointless. With a plain variable Vite's dev server
         // adds its page client to this file, and that dies in the AudioWorklet.
         const loading = import(/* webpackIgnore: true */ /* @vite-ignore */ `${program}`);
         const pending = [loading];
-        if (ended) pending.push(ended);
 
         // Only the page's own module can be awaiting this thread at the
         // top level. An explicit URL may still need its first download.
@@ -319,8 +422,6 @@ async function checkProgram(program, required, ended) {
         }
 
         const bindings = await Promise.race(pending);
-        if (!bindings) return;
-
         for (const name of required) {
             if (typeof bindings[name] !== 'function') {
                 throw new Error('Missing export ' + name + '. This may be the bundled app entry point.');
@@ -340,18 +441,156 @@ export async function audioProgram(program) {
     ]);
 }
 
-export function openThread(name, program, module, memory, stackAddress, job, handOver) {
-    // WebKitGTK can share memory without having a SharedArrayBuffer global.
-    const allowed = globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== 'undefined';
-    if (!allowed || memory.buffer.constructor.name !== 'SharedArrayBuffer') {
-        throw new Error('Browser threads require a shared-memory Wasm build and cross-origin isolation');
+const workers = new Map();
+
+// What aktor_ticket() left with the page and nobody used yet, each one still packed in its port.
+const tickets = new Map();
+// Asked for before it got here. Messages from two workers have no order between them.
+const early = new Map();
+const swept = new Set();
+
+function keepTicket(id, port, staysOn) {
+    const ask = early.get(id);
+    early.delete(id);
+
+    if (ask) ask.give(port);
+    else tickets.set(id, { port, staysOn });
+}
+
+function pickUp(id, maker, give) {
+    const port = tickets.get(id)?.port;
+    tickets.delete(id);
+
+    if (port || swept.delete(id) || !workers.has(maker)) give(port);
+    else early.set(id, { maker, give });
+}
+
+function unpack(port) {
+    return new Promise(resolve => {
+        const done = object => {
+            port.close();
+            resolve(object);
+        };
+        port.onmessage = ({ data }) => done(data);
+        port.onmessageerror = () => done();
+    });
+}
+
+// A stream or a port stays open until somebody closes it. A canvas has nothing like that.
+function stopper(object) {
+    return object?.stop ?? object?.close ?? object?.cancel;
+}
+
+async function stop(objects = []) {
+    await Promise.all(objects.map(async object => {
+        try {
+            await stopper(object)?.call(object);
+        } catch (error) {
+            console.error('Aktor: could not stop what a dropped ticket was for', error);
+        }
+    }));
+}
+
+async function letGo(port) {
+    if (port) await stop(await unpack(port));
+}
+
+function threadGone(id) {
+    for (const [ticket, { maker, give }] of early) {
+        if (maker !== id) continue;
+
+        early.delete(ticket);
+        give();
     }
+}
 
-    const parent = globalThis[Symbol.for('aktor.thread')];
-    if (parent?.closing) throw new Error('Cannot start a thread while its parent is closing');
+function nextTurn(run) {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+        port1.close();
+        run();
+    };
+    port2.postMessage(null);
+}
 
-    const base = parent?.base ?? globalThis.location.href;
-    program = programUrl(program, base);
+// A ticket on a dead thread's stack looks like any other from here. So whoever still has
+// one for something that stays on gets a moment to use it, and then all of those go.
+export function sweepTickets(before) {
+    setTimeout(() => {
+        for (const [id, { port, staysOn }] of tickets) {
+            if (id >= before || !staysOn) continue;
+
+            tickets.delete(id);
+            swept.add(id);
+            letGo(port);
+        }
+    }, 5000);
+}
+
+export function putTicket(id, objects) {
+    const { port1, port2 } = new MessageChannel();
+    const staysOn = objects.some(object => stopper(object) !== undefined);
+    // The browser only finds out when it gets to that one, and the ones before it are gone then.
+    if (objects.some(object => object?.locked)) throw new TypeError('Somebody still reads this stream');
+    port1.postMessage(objects, objects);
+
+    if (threadId()) self.postMessage({ type: 'aktor-ticket', ticket: id, port: port2, staysOn }, [port2]);
+    else keepTicket(id, port2, staysOn);
+}
+
+export function dropTicket(id, maker) {
+    if (threadId()) self.postMessage({ type: 'aktor-ticket-drop', ticket: id, maker });
+    else pickUp(id, maker, letGo);
+}
+
+export function takeTicket(id, maker) {
+    const thread = globalThis[Symbol.for('aktor.thread')];
+    const port = new Promise(resolve => {
+        if (thread) {
+            thread.asked.set(id, resolve);
+            self.postMessage({ type: 'aktor-ticket-take', ticket: id, maker });
+        } else {
+            pickUp(id, maker, resolve);
+        }
+    });
+
+    const take = { left: false, got: undefined };
+    take.object = port.then(async port => {
+        if (port) take.got = await unpack(port);
+        if (take.left) await stop(take.got);
+        return take.got;
+    });
+
+    // Nobody waits for one that was dropped half way, but the worker can't go to sleep before it's stopped.
+    thread?.waitsFor(take.object);
+    return take;
+}
+
+export function leaveTicket(take) {
+    take.left = true;
+    stop(take.got);
+}
+
+// `flags` is the whole line to build with. Without it a build that can't have threads looks like a broken page.
+export function needsSharedMemory(what, memory, flags) {
+    if (memory.buffer.constructor.name !== 'SharedArrayBuffer') {
+        throw new Error(what + ' need shared Wasm memory, and this one was built without it. Build it with ' + flags);
+    }
+}
+
+export function needsIsolation(what) {
+    // WebKitGTK can share memory without having a SharedArrayBuffer global.
+    if (!globalThis.crossOriginIsolated && typeof SharedArrayBuffer === 'undefined') {
+        throw new Error(what + ' need a page with the headers Cross-Origin-Opener-Policy: same-origin '
+            + 'and Cross-Origin-Embedder-Policy: require-corp');
+    }
+}
+
+export function openThread(id, name, program, module, memory, stackAddress, unwinds, flags, open, died) {
+    needsSharedMemory('Browser threads', memory, flags);
+    needsIsolation('Browser threads');
+
+    program = programUrl(program, globalThis.location.href);
     const url = URL.createObjectURL(new Blob([threadWorker], { type: 'text/javascript' }));
     let worker;
 
@@ -364,8 +603,8 @@ export function openThread(name, program, module, memory, stackAddress, job, han
     }
 
     try {
-        const stackGate = new Int32Array(memory.buffer, stackAddress, 1);
-        worker.postMessage({ program, base, module, memory, stackGate, job, handOver }, handOver);
+        const stackGate = new Int32Array(memory.buffer, stackAddress, 2);
+        worker.postMessage({ id, program, module, memory, stackGate, unwinds });
     } catch (error) {
         // The worker never received our memory, so it can't hold a shared lock.
         worker.terminate();
@@ -373,176 +612,93 @@ export function openThread(name, program, module, memory, stackAddress, job, han
         throw error;
     }
 
-    const thread = { worker, name, retired: false, draining: [] };
-    thread.ended = new Promise(resolve => { thread.end = resolve; });
-    thread.closed = new Promise(resolve => { thread.close = resolve; });
-    thread.finished = new Promise((resolve, reject) => {
-        let published = false;
-        let started = false;
+    workers.set(id, worker);
+    checkProgram(program, ['default', '__aktor_thread_run']).then(
+        () => worker.postMessage({ checked: true }),
+        error => worker.postMessage({ checked: true, error }),
+    );
 
-        // A nested worker inherits the program the page already checked.
-        const checked = parent ? Promise.resolve() : checkProgram(program, [
-            'default', '__aktor_thread_start', '__aktor_thread_cancel',
-        ], thread.ended);
-        checked.then(
-            () => { if (!published) worker.postMessage({ checked: true }); },
-            error => {
-                if (!published) worker.postMessage({ checked: true, error });
-            },
-        );
+    // A slow download looks the same from here, so it goes on waiting.
+    const slow = setTimeout(() => {
+        console.warn('Aktor: ' + JSON.stringify(name) + ' still waits for its browser thread to load ' + program + ' after 10 seconds. '
+            + 'It can be a slow download, or a snippet that awaits something only a page has, like DOMContentLoaded.');
+    }, 10000);
 
-        function lateError(error, destruction = false) {
-            if (thread.onError) thread.onError(error, destruction);
-            else lateThreadError(thread, error);
+    function gone() {
+        clearTimeout(slow);
+        worker.onmessage = null;
+        worker.onerror = null;
+        workers.delete(id);
+        threadGone(id);
+    }
+
+    // Once our script runs it catches its own errors, so this one never got there.
+    worker.onerror = event => {
+        event.preventDefault();
+        URL.revokeObjectURL(url);
+        gone();
+        died(id, {
+            message: event.message || event.error?.message
+                || 'The browser could not start the worker. Check whether worker-src allows blob: URLs.',
+            stack: event.error?.stack,
+            filename: event.filename || program, lineno: event.lineno, colno: event.colno,
+        }, false);
+    };
+    worker.onmessage = ({ data }) => {
+        switch (data?.type) {
+            case 'aktor-ready':
+                clearTimeout(slow);
+                break;
+            case 'aktor-open':
+                open(data.job);
+                break;
+            case 'aktor-ticket':
+                keepTicket(data.ticket, data.port, data.staysOn);
+                break;
+            case 'aktor-ticket-take':
+                // When it crashed after it asked, its next message says so. What a dead worker gets stays open.
+                nextTurn(() => pickUp(data.ticket, data.maker, port => {
+                    if (workers.has(id)) worker.postMessage({ ticket: data.ticket, port }, port ? [port] : []);
+                    else letGo(port);
+                }));
+                break;
+            case 'aktor-ticket-drop':
+                pickUp(data.ticket, data.maker, letGo);
+                break;
+            case 'aktor-died':
+                gone();
+                died(id, data.error?.loading ? workerError(program, data.error) : data.error, data.ready);
+                break;
+            case 'aktor-left':
+                gone();
+                if (data.error) console.error(name, data.error);
+                break;
         }
-
-        function publish(outcome) {
-            const error = outcome.error?.loading ? workerError(program, outcome.error) : outcome.error;
-
-            if (published) {
-                if (error) lateError(error);
-                return;
-            }
-
-            published = true;
-            if (outcome.done) resolve();
-            else reject(error);
-        }
-
-        function end() {
-            worker.onmessage = null;
-            worker.onerror = null;
-            thread.onError = null;
-            thread.worker = null;
-            thread.end();
-        }
-
-        worker.onerror = event => {
-            event.preventDefault();
-            if (!started) URL.revokeObjectURL(url);
-
-            const message = event.message || event.error?.message || (started
-                ? 'The browser reported a worker error without details.'
-                : 'The browser could not start the worker. Check whether worker-src allows blob: URLs.');
-            const error = {
-                message, stack: event.error?.stack,
-                filename: event.filename || program, lineno: event.lineno, colno: event.colno
-            };
-
-            if (thread.onError) {
-                if (thread.onError(error, false)) return;
-            } else if (!thread.stop()) {
-                // Once the body has started, an error event doesn't mean it has exited.
-                publish({ error });
-                return;
-            }
-
-            if (!started) worker.postMessage({ cancel: true });
-            publish({ error });
-            end();
-        };
-        worker.onmessage = ({ data }) => {
-            if (data?.type === 'aktor-thread-started') {
-                started = true;
-                return;
-            }
-            if (data?.type === 'aktor-thread-draining') {
-                thread.draining = data.draining;
-                parent?.changed?.();
-                return;
-            }
-            if (data?.type === 'aktor-thread-outcome') {
-                publish(data.outcome);
-                return;
-            }
-            if (data?.type !== 'aktor-thread-finished') return;
-
-            const { outcome } = data;
-            thread.retired = outcome.retired === true;
-            thread.draining = [];
-            if (thread.taken && outcome.destruction) {
-                lateError(outcome.destruction, true);
-            } else {
-                thread.destruction = outcome.destruction;
-            }
-            publish(outcome);
-
-            end();
-        };
-    });
-
-    return thread;
+    };
 }
 
-export function superviseThread(thread, stop) {
-    thread.stop = stop;
-    globalThis[Symbol.for('aktor.thread')]?.threads.add(thread);
-}
+// The page is 0.
+export function threadId() { return globalThis[Symbol.for('aktor.thread')]?.id ?? 0; }
 
-export function observedThread(thread) {
-    thread.stop = null;
-    const parent = globalThis[Symbol.for('aktor.thread')];
-    if (!parent) return;
-
-    parent.threads.delete(thread);
-    parent.changed?.();
-}
-
-export function registerGroup(stop) {
-    const parent = globalThis[Symbol.for('aktor.thread')];
-    if (!parent) return;
-
-    parent.groups.add(stop);
-    if (parent.closing) stop();
-}
-
-export function enterGroup(stop) {
-    globalThis[Symbol.for('aktor.thread')]?.groups.delete(stop);
-}
-
-export function leaveGroup(stop) {
-    globalThis[Symbol.for('aktor.thread')]?.groups.add(stop);
-}
-
-export function groupClosed() {
-    globalThis[Symbol.for('aktor.thread')]?.changed?.();
-}
-
-export function onThreadError(thread, onError) { thread.onError = onError; }
-
-export function lateThreadError(thread, error) { console.error(thread.name, error); }
-
-export function takeThreadOutcome(thread) {
-    thread.taken = true;
-
-    thread.close(thread.ended);
-    return thread.destruction;
-}
-
-export function threadRetired(thread) {
-    return thread.retired;
-}
-
-export function finishThread(thread) {
-    return thread.finished;
-}
-
-export function endedThread(thread) { return thread.ended; }
-
-export function closedThread(thread) { return thread.closed; }
-
-export function threadDraining(thread) { return thread.draining; }
-
-export function cancelThread(thread) {
-    // Let Rust drop its work on its own thread. terminate() can strand shared locks.
-    thread.worker?.postMessage({ cancel: true });
+// The page gets it too when the body that asks never goes back to its event loop.
+export function askPage(job) {
+    self.postMessage({ type: 'aktor-open', job });
 }
 "#)]
 extern "C" {
-    pub type Thread;
-
     #[wasm_bindgen(js_name = recordPanic)]
-    pub fn record_panic(message: &str);
+    pub fn record_panic(message: &str, file: Option<&str>, line: Option<u32>, column: Option<u32>);
+
+    #[wasm_bindgen(js_name = catchTrap)]
+    pub fn catch_trap(
+        run: &mut dyn FnMut(),
+        exports: JsValue,
+        memory: JsValue,
+    ) -> Option<js_sys::Object>;
+
+    #[cfg(panic = "unwind")]
+    #[wasm_bindgen(js_name = catchThrown)]
+    pub fn catch_thrown(run: &mut dyn FnMut()) -> Option<js_sys::Object>;
 
     #[wasm_bindgen(js_name = browserProgram)]
     pub fn program(url: &js_sys::JsString) -> String;
@@ -550,59 +706,48 @@ extern "C" {
     #[wasm_bindgen(js_name = audioProgram)]
     pub fn audio_program(program: &str) -> js_sys::Promise;
 
+    #[wasm_bindgen(js_name = threadId)]
+    pub fn thread() -> u32;
+
     #[wasm_bindgen(catch, js_name = openThread)]
     pub fn open(
+        id: u32,
         name: &str,
         program: &str,
         module: JsValue,
         memory: JsValue,
         stack_address: u32,
-        job: u32,
-        hand_over: js_sys::Array,
-    ) -> Result<Thread, JsValue>;
+        unwinds: bool,
+        flags: &str,
+        open: &Closure<dyn Fn(u32)>,
+        died: &Closure<dyn Fn(u32, JsValue, bool)>,
+    ) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(js_name = superviseThread)]
-    pub fn supervise(thread: &Thread, stop: &Closure<dyn Fn() -> bool>);
+    #[wasm_bindgen(js_name = askPage)]
+    pub fn ask(job: u32);
 
-    #[wasm_bindgen(js_name = observedThread)]
-    pub fn observed(thread: &Thread);
+    #[wasm_bindgen(catch, js_name = needsSharedMemory)]
+    pub fn needs_shared_memory(what: &str, memory: &JsValue, flags: &str) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(js_name = registerGroup)]
-    pub fn register_group(stop: &Closure<dyn Fn()>);
+    #[wasm_bindgen(catch, js_name = needsIsolation)]
+    pub fn needs_isolation(what: &str) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(js_name = enterGroup)]
-    pub fn enter_group(stop: &Closure<dyn Fn()>);
+    pub type Take;
+    #[wasm_bindgen(method, getter)]
+    pub fn object(this: &Take) -> js_sys::Promise;
 
-    #[wasm_bindgen(js_name = leaveGroup)]
-    pub fn leave_group(stop: &Closure<dyn Fn()>);
+    #[wasm_bindgen(catch, js_name = putTicket)]
+    pub fn put_ticket(id: u32, objects: &js_sys::Array) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(js_name = groupClosed)]
-    pub fn group_closed();
+    #[wasm_bindgen(js_name = takeTicket)]
+    pub fn take_ticket(id: u32, maker: u32) -> Take;
 
-    #[wasm_bindgen(js_name = onThreadError)]
-    pub fn on_error(thread: &Thread, callback: &Closure<dyn FnMut(JsValue, bool) -> bool>);
+    #[wasm_bindgen(js_name = leaveTicket)]
+    pub fn leave_ticket(take: &Take);
 
-    #[wasm_bindgen(js_name = lateThreadError)]
-    pub fn late_error(thread: &Thread, report: &str);
+    #[wasm_bindgen(js_name = dropTicket)]
+    pub fn drop_ticket(id: u32, maker: u32);
 
-    #[wasm_bindgen(js_name = takeThreadOutcome)]
-    pub fn take_outcome(thread: &Thread) -> JsValue;
-
-    #[wasm_bindgen(js_name = threadRetired)]
-    pub fn retired(thread: &Thread) -> bool;
-
-    #[wasm_bindgen(js_name = finishThread)]
-    pub fn finished(thread: &Thread) -> js_sys::Promise;
-
-    #[wasm_bindgen(js_name = endedThread)]
-    pub fn ended(thread: &Thread) -> js_sys::Promise;
-
-    #[wasm_bindgen(js_name = closedThread)]
-    pub fn closed(thread: &Thread) -> js_sys::Promise;
-
-    #[wasm_bindgen(js_name = threadDraining)]
-    pub fn draining(thread: &Thread) -> js_sys::Array;
-
-    #[wasm_bindgen(js_name = cancelThread)]
-    pub fn cancel(thread: &Thread);
+    #[wasm_bindgen(js_name = sweepTickets)]
+    pub fn sweep_tickets(before: u32);
 }

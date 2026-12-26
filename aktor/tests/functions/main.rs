@@ -1,12 +1,17 @@
 use aktor::*;
 
+#[cfg(feature = "local")]
+#[path = "../support/soon.rs"]
+mod soon;
+
 mod calls;
 mod composition;
-#[cfg(any(feature = "wasm_browser_workers", all(feature = "remote", unix)))]
+#[cfg(aktor_remote_server)]
 mod data;
 #[cfg(feature = "local")]
 mod local;
 mod location;
+#[cfg(feature = "local")]
 mod outputs;
 #[cfg(feature = "testing")]
 mod presets;
@@ -19,21 +24,22 @@ where
 {
     let started = aktor_main(AktorMainSetup {
         start,
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: std::time::Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: std::time::Duration::from_secs(5),
+        process: AktorProcess::KeepRunning,
     });
 
-    let app = aktor::executor::block_on(started).unwrap();
+    let app = aktor::aktor_block_on(started).unwrap();
     (S::Value::clone(&app), app)
 }
 
 fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorMain<Aktor<S>>) {
     let actor = AktorNew {
         name: "test".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async move || state),
         end: (),
     };
@@ -43,36 +49,34 @@ fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorMain<Aktor<S>>) 
 
 #[tokio::test]
 async fn startup_context() {
-    for capacity in [0, 1] {
-        let start = aktor_main(AktorMainSetup {
-            start: async |app| {
-                app.start(
-                    AktorNew {
-                        name: "broken database".into(),
-                        kind: AktorKind::TokioThread(AktorStuck::Kill),
-                        start: AktorStart::Try(async || {
-                            Err::<(), _>(((), String::from("failed to open")))
-                        }),
-                        end: (),
-                    }
-                    .capacity(capacity),
-                    (),
-                )
-                .await
-            },
-            grace: AktorGrace {
-                duration: core::time::Duration::from_secs(1),
-                process: AktorProcess::KeepRunning,
-            },
-            on_close: |_| {},
-        });
+    let start = aktor_main(AktorMainSetup {
+        start: async |app| {
+            app.start(
+                AktorNew {
+                    name: "broken database".into(),
+                    kind: AktorKind::TokioThread {
+                        stuck: AktorStuck::Cancel,
+                    },
+                    start: AktorStart::Try(async || {
+                        Err::<(), _>(((), String::from("failed to open")))
+                    }),
+                    end: (),
+                },
+                (),
+            )
+            .await
+        },
+        grace: core::time::Duration::from_secs(1),
+        process: AktorProcess::KeepRunning,
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+    });
 
-        let (_, report) = start.await.err().unwrap();
-        assert!(
-            report.contains("broken database") && report.contains("TokioThread"),
-            "{report}"
-        );
-    }
+    let (_, report) = start.await.err().unwrap();
+    assert!(
+        report.contains("broken database") && report.contains("TokioThread"),
+        "{report}"
+    );
 }
 
 #[tokio::test]
@@ -89,7 +93,7 @@ async fn macro_block_and_fn_ptr_lifetime() {
     });
 
     #[aktor]
-    async fn inspect<'a>(_: &mut (), text: &'a str, callback: fn(&'a str) -> usize) -> usize {
+    async fn inspect(_: &mut (), text: &'static str, callback: fn(&str) -> usize) -> usize {
         callback(text)
     }
 

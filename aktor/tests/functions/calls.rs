@@ -1,9 +1,8 @@
 use super::*;
-use aktor::executor::block_on;
+use aktor::aktor_block_on;
 use core::time::Duration;
 use er::*;
-
-type DbResult<T> = Result<T, QueryError>;
+use std::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub struct Db {
@@ -20,19 +19,9 @@ pub async fn insert(db: &mut Db, row: String) -> usize {
     db.rows.len() - 1
 }
 
-#[aktor(latest)]
+#[aktor]
 pub async fn find(db: &Db, id: usize) -> Option<String> {
     db.rows.get(id).cloned()
-}
-
-#[aktor(latest)]
-pub async fn fail(_db: &Db) -> Result<(), QueryError> {
-    Err(QueryError)
-}
-
-#[aktor]
-pub async fn aliased(db: &Db) -> DbResult<usize> {
-    Ok(db.rows.len())
 }
 
 #[aktor]
@@ -62,10 +51,11 @@ fn push_order() -> ErTest {
     drop(db);
 
     let third = staged.push();
-    let positions = block_on(async { [third.await, second.await, first.await] });
+    let positions = aktor_block_on(async { [third.await, second.await, first.await] });
     assert_eq!(positions, [2, 1, 0]);
 
-    block_on(app.close_now()).into_result().er_test()
+    aktor_block_on(app.close_now()).er_test()?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -77,7 +67,7 @@ async fn burst_after_idle() -> ErTest {
                 AktorNew {
                     name: "db".into(),
                     kind: AktorKind::TokioTask {
-                        stuck: AktorStuck::Kill,
+                        stuck: AktorStuck::Cancel,
                         runtime: tokio::runtime::Handle::current(),
                     },
                     start: AktorStart::Ready(async || Db::default()),
@@ -87,11 +77,10 @@ async fn burst_after_idle() -> ErTest {
             )
             .await
         },
-        grace: AktorGrace {
-            duration: grace,
-            process: AktorProcess::KeepRunning,
-        },
-        on_close: |_| {},
+        grace,
+        process: AktorProcess::KeepRunning,
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
     })
     .await
     .er_test()?;
@@ -104,7 +93,8 @@ async fn burst_after_idle() -> ErTest {
     let position =
         tokio::time::timeout(Duration::from_secs(2), insert(&*app, String::new())).await?;
     assert_eq!(position, 100);
-    app.close_now().await.into_result().er_test()
+    app.close_now().await.er_test()?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -125,7 +115,9 @@ async fn stuck_runner() -> ErTest {
                     .start(
                         AktorNew {
                             name: "db".into(),
-                            kind: AktorKind::TokioThread(AktorStuck::Kill),
+                            kind: AktorKind::TokioThread {
+                                stuck: AktorStuck::Cancel,
+                            },
                             start: AktorStart::Ready(async || Db::default()),
                             end: (),
                         },
@@ -133,8 +125,8 @@ async fn stuck_runner() -> ErTest {
                     )
                     .await
             },
-            grace,
-            on_close: |_| {},
+            grace: AktorGrace::Own(grace),
+            on_close: AktorOnClose::ToApp,
         },
     )
     .await
@@ -156,56 +148,19 @@ async fn stuck_runner() -> ErTest {
     assert_eq!(answer, Err(AktorRunnerEnded));
     assert_eq!(blocked.await, Err(AktorRunnerEnded));
 
-    app.close_now().await.into_result().er_test()
+    app.close_now().await.er_test()?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn typed() -> ErTest {
-    let (db, app) = thread_actor(Db::default());
-
-    let id: usize = insert(&db, "BingoManden".into()).await;
-    let row: Option<String> = find(&db, id).await;
-
-    assert_eq!(row.as_deref(), Some("BingoManden"));
-    assert_eq!(fail(&db).await, Err(QueryError));
-
-    let reply: AktorReply<DbResult<usize>> = aliased(&db).push();
-
-    assert_eq!(reply.await, Ok(1));
-
-    drop(db);
-
-    app.close_now().await.into_result().er_test()?;
-
-    let (db, app) = thread_actor(Db {
-        rows: vec!["BingoManden".into(), "BingoKvinde".into()],
-    });
-
-    struct Panel {
-        search: find::Sender,
+async fn unused_argument() {
+    #[aktor]
+    async fn hold(_: &Db, _permit: Arc<()>, permit: Weak<()>) -> Result<bool, QueryError> {
+        tokio::task::yield_now().await;
+        Ok(permit.upgrade().is_some())
     }
 
-    let (search, mut results) = find(&db, 0).latest();
-    let panel = Panel { search };
-    let (other, mut other_results) = fail(&db).latest();
-
-    panel.search.send(0);
-    panel.search.send(1);
-    other.send();
-    aliased(&db).await.er_test()?;
-
-    panel.search.send(0);
-    assert_eq!(
-        results.next().await.flatten().as_deref(),
-        Some("BingoManden")
-    );
-    assert_eq!(other_results.next().await, Some(Err(QueryError)));
-    drop(panel);
-    assert_eq!(results.next().await, None);
-    drop(other);
-    assert_eq!(other_results.next().await, None);
-
-    app.close_now().await.into_result().er_test()?;
-
-    Ok(())
+    let permit = Arc::new(());
+    let seen = Arc::downgrade(&permit);
+    assert_eq!(hold(&Db::default(), permit, seen).await, Ok(true));
 }

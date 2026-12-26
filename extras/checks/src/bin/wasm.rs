@@ -1,8 +1,9 @@
 use aktor_checks::Result;
+use er::*;
 use std::{env, fs};
 use wasmi::{Engine, Linker, Module, Store};
 
-fn main() -> Result<()> {
+fn check() -> Result<()> {
     let path = env::args_os().nth(1).ok_or("usage: wasm MODULE.wasm")?;
     let engine = Engine::default();
     let module = Module::new(&engine, &fs::read(path)?)?;
@@ -34,5 +35,10 @@ fn main() -> Result<()> {
     }
 
     println!("Wasmi: 32 actor call/cleanup cycles, four instances, no host imports.");
+    Ok(())
+}
+
+fn main() -> ErMain {
+    check().er(())?;
     Ok(())
 }

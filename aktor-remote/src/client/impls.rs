@@ -1,42 +1,46 @@
 use super::*;
 use crate::connection::configure;
-use aktor::dispatch::{OwnedState, ReadState, RemoteCodec, WriteState};
+use crate::error::{keeps_connection, tries_again};
+use crate::udp;
+use aktor::dispatch::{OnHandle, OwnedState, ReadState, RemoteCodec, WriteState};
+use aktor::frame::Payload;
 use er::*;
 
-impl<S: 'static, Role> ReadState<S, Role> for &Client<S, Role> {
+impl<S: 'static, Role> ReadState<S, Role, OnHandle> for &AktorClient<S, Role> {
     type Lease = OwnedState<S>;
 }
-impl<S: 'static, Role> WriteState<S, Role> for &Client<S, Role> {
+impl<S: 'static, Role> WriteState<S, Role, OnHandle> for &AktorClient<S, Role> {
     type Lease = OwnedState<S>;
 }
 
 #[derive(Er)]
-pub enum ClientOptionsError {
+pub enum AktorClientOptionsError {
     FrameLimit,
     ZeroTimeout,
     ZeroRetryDelay,
+    TimeoutOverflow,
+    RetryDelayOverflow,
 }
-fn check(options: &ClientOptions) -> ErResult<(), ClientOptionsError> {
-    wire::validate(options.max_frame).er(ClientOptionsError::frame_limit)?;
-
-    if options.timeout.is_zero() {
-        er_bail!(ClientOptionsError::ZeroTimeout);
-    }
-
-    if options.retry_delay.is_zero() {
-        er_bail!(ClientOptionsError::ZeroRetryDelay);
-    }
-
-    Ok(())
-}
-
-impl<S: 'static, Role: 'static> Client<S, Role> {
-    /// You get option errors here. You don't connect until the first call.
+impl<S: 'static, Role: 'static> AktorClient<S, Role> {
+    /// Only checks the options, you don't connect until the first call.
     pub fn new(
-        address: Address,
-        options: ClientOptions,
-    ) -> Result<Self, (ClientOptionsError, String)> {
-        check(&options)?;
+        address: AktorAddress,
+        options: AktorClientOptions,
+    ) -> Result<Self, (AktorClientOptionsError, String)> {
+        wire::validate(options.max_frame).er(AktorClientOptionsError::frame_limit)?;
+
+        if options.timeout.is_zero() {
+            er_bail!(AktorClientOptionsError::ZeroTimeout);
+        }
+        if options.retry_delay.is_zero() {
+            er_bail!(AktorClientOptionsError::ZeroRetryDelay);
+        }
+
+        let now = Instant::now();
+        now.checked_add(options.timeout)
+            .er(AktorClientOptionsError::timeout_overflow)?;
+        now.checked_add(options.retry_delay)
+            .er(AktorClientOptionsError::retry_delay_overflow)?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -48,14 +52,20 @@ impl<S: 'static, Role: 'static> Client<S, Role> {
                 }),
                 options,
                 frames: wire::FrameReader::default(),
-                #[cfg(feature = "udp")]
-                udp: tokio::sync::OnceCell::new(),
             }),
             state: PhantomData,
         })
     }
 }
-impl<S, Role> Clone for Client<S, Role> {
+impl<S, Role> fmt::Debug for AktorClient<S, Role> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AktorClient")
+            .field("address", &self.inner.address)
+            .field("options", &self.inner.options)
+            .finish()
+    }
+}
+impl<S, Role> Clone for AktorClient<S, Role> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -64,28 +74,28 @@ impl<S, Role> Clone for Client<S, Role> {
     }
 }
 
-impl<S, Role, I: Send, O: 'static, C> Transport<S, I, O, Role, RemoteCodec<C>> for &Client<S, Role>
+impl<S, Role, I: Send, O: 'static, C> Transport<S, I, O, Role, RemoteCodec<C>>
+    for &AktorClient<S, Role>
 where
     C: Codec<I> + Codec<O>,
 {
-    type Request = Request<I, O, C>;
+    type Request = AktorRemoteRequest<I, O, C>;
 
     fn request(self, operation: AktorOperation, input: I) -> Self::Request {
-        Request::new(self.inner.clone(), operation, input)
+        AktorRemoteRequest::new(self.inner.clone(), operation, input)
     }
 }
 
-#[derive(Er)]
-pub struct AcquireIdleErr;
-
 impl Inner {
-    pub fn take_idle(&self) -> ErResult<Option<Active>, AcquireIdleErr> {
+    pub fn take_idle(&self) -> ErResult<Option<Active>, IdleDataErr> {
+        let runtime = Handle::current().id();
+
         loop {
             let Some(mut active) = self.connection.lock().idle.pop() else {
                 return Ok(None);
             };
 
-            if idle(&mut active.stream).er(())? {
+            if active.runtime == runtime && idle(&mut active.stream)? {
                 return Ok(Some(active));
             }
         }
@@ -94,7 +104,7 @@ impl Inner {
     fn keep(&self, active: Active) {
         let mut connection = self.connection.lock();
 
-        if connection.idle.len() < super::IDLE {
+        if connection.idle.len() < self.options.max_idle {
             connection.idle.push(active);
         }
     }
@@ -102,17 +112,18 @@ impl Inner {
 
 #[derive(Er)]
 pub struct OpenErr {
-    pub cause: Cause,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
     pub msg: &'static str,
     #[er(default, fmt_skip)]
-    pub rejection: Option<Rejection>,
+    pub refusal: Option<AktorRefusal>,
 }
 impl Inner {
     pub async fn open(&self) -> ErResult<Active, OpenErr> {
         let mut stream = self
             .connect()
             .await
-            .er((Cause::Connection, "connect"))?
+            .er((AktorRemoteCause::Connection, "connect"))?
             .buffered();
 
         let hello = Message::Hello {
@@ -130,69 +141,63 @@ impl Inner {
             .read_handshake(&mut stream)
             .await
             .er_with(|err| (err.cause, "read handshake"))?
-            .er((Cause::Connection, "server closed during handshake"))?;
+            .er((
+                AktorRemoteCause::Connection,
+                "server closed during handshake",
+            ))?;
 
         match answer {
             Message::Ready { max_frame } => {
-                wire::validate(max_frame as usize).er((Cause::Protocol, "server frame limit"))?;
+                wire::validate(max_frame as usize)
+                    .er((AktorRemoteCause::Protocol, "server frame limit"))?;
 
                 Ok(Active {
-                    compress: stream.get_ref().compresses(),
                     stream,
                     max_frame: max_frame as usize,
+                    runtime: Handle::current().id(),
                 })
             }
-            Message::Reject(rejected) => {
+            Message::Reject(failure) => {
                 er_bail!(
-                    OpenErr::new(
-                        rejected.cause,
+                    (
+                        failure.cause,
                         "server rejected the handshake",
-                        Some(rejected.reason)
+                        failure.refusal
                     ),
-                    rejected.received()
+                    failure.received()
                 )
             }
-            _ => er_bail!(OpenErr::new(
-                Cause::Protocol,
-                "expected remote handshake",
-                None
-            )),
+            other => er_bail!(
+                (AktorRemoteCause::Protocol, "read handshake"),
+                other.unexpected("Ready or Reject")
+            ),
         }
     }
 }
 
 #[derive(Er)]
 pub struct ConnectErr {
-    pub address: Address,
+    pub address: AktorAddress,
 }
 impl Inner {
     async fn connect(&self) -> ErResult<Stream, ConnectErr> {
         let e = |_| self.address.clone();
 
         match &self.address {
-            Address::Unix(path) => {
+            #[cfg(unix)]
+            AktorAddress::Unix(path) => {
                 let stream = tokio::net::UnixStream::connect(path).await.er(e)?;
 
                 Ok(Stream::Unix(stream))
             }
-            Address::Tcp(address) => {
+            AktorAddress::Tcp(address) => {
                 let stream = tokio::net::TcpStream::connect(address).await.er(e)?;
 
                 configure(&stream).er(e)?;
                 Ok(Stream::Tcp(stream))
             }
-            #[cfg(feature = "udp")]
-            Address::Udp(address) => {
-                let bind = match address {
-                    std::net::SocketAddr::V4(_) => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                    std::net::SocketAddr::V6(_) => std::net::SocketAddr::from(([0_u16; 8], 0)),
-                };
-                let socket = self
-                    .udp
-                    .get_or_try_init(|| crate::udp::Socket::bind(bind, 32))
-                    .await
-                    .er(e)?;
-                let stream = socket.connect(*address).await.er(e)?;
+            AktorAddress::Utp(address) => {
+                let stream = udp::Stream::connect(*address).await.er(e)?;
 
                 Ok(Stream::Udp(stream))
             }
@@ -201,12 +206,19 @@ impl Inner {
 }
 
 #[derive(Er)]
+pub struct AttemptTimeoutErr {
+    pub step: &'static str,
+    pub limit: Duration,
+}
+
+#[derive(Er)]
 pub struct SendErr {
+    pub address: ErShared<AktorAddress>,
     pub attempt: usize,
     pub outcome: AktorDeliveryOutcome,
-    pub cause: Cause,
+    pub cause: AktorRemoteCause,
     #[er(default, fmt_skip)]
-    pub rejection: Option<Rejection>,
+    pub refusal: Option<AktorRefusal>,
     #[er(default, fmt_skip)]
     pub failure_id: Option<aktor::FailureId>,
 }
@@ -215,85 +227,51 @@ impl Inner {
         &self,
         operation: &'static str,
         input: Vec<u8>,
-        mut options: watch::Receiver<AktorRetryOptions>,
+        mut max_attempts: watch::Receiver<NonZeroUsize>,
     ) -> ErResult<Payload<'static>, SendErr> {
-        let mut outcome = AktorDeliveryOutcome::NotAdmitted;
-        let mut earlier = Vec::new();
+        let mut outcome = AktorDeliveryOutcome::NeverRan;
+        let mut earlier = FailedTries::default();
         let mut attempt = 0;
-        let mut updating = true;
+        let address = &self.address;
 
-        loop {
-            let started = Instant::now();
-            let tried = {
-                let answer = self.attempt(operation, &input, &mut outcome);
+        Handle::try_current().er((address, attempt, outcome, AktorRemoteCause::Setup))?;
 
-                tokio::pin!(answer);
-
-                loop {
-                    let current = *options.borrow_and_update();
-                    let deadline = match current.deadline(started) {
-                        Ok(deadline) => deadline,
-                        Err(error) => break Tried::Options(error),
-                    };
-
-                    tokio::select! {
-                        biased;
-                        changed = options.changed(), if updating => updating = changed.is_ok(),
-                        result = &mut answer => break Tried::Answered(result),
-                        _ = sleep_until(deadline) => break Tried::Elapsed,
-                    }
-                }
-            };
+        let last = loop {
+            let mut step = "connect";
+            let tried = timeout(
+                self.options.timeout,
+                self.attempt(operation, &input, &mut outcome, &mut step),
+            )
+            .await;
 
             attempt += 1;
             let error = match tried {
-                Tried::Answered(Ok(output)) => return Ok(output),
-                Tried::Answered(Err(error)) => {
-                    let cause = error.top.cause();
-                    let rejection = match error.top {
-                        AttemptErr::Open { rejection, .. } => rejection,
-                        AttemptErr::Server { rejection, .. } => Some(rejection),
-                        _ => None,
-                    };
-                    let failure_id = match error.top {
-                        AttemptErr::Server { failure_id, .. } => failure_id,
-                        _ => None,
-                    };
-
+                Ok(Ok(output)) => return Ok(output),
+                Ok(Err(error)) => {
+                    let (cause, refusal, failure_id) = error.top.delivery();
                     er_new!(
-                        SendErr::new(attempt, outcome, cause, rejection, failure_id),
+                        SendErr::new(address, attempt, outcome, cause, refusal, failure_id),
                         error
                     )
                 }
-                Tried::Options(error) => {
-                    er_new!((attempt, outcome, Cause::Protocol), error)
-                }
-                Tried::Elapsed => {
-                    er_new!((attempt, outcome, Cause::Timeout))
-                }
+                Err(elapsed) => er_new!(
+                    (address, attempt, outcome, AktorRemoteCause::Timeout),
+                    AttemptTimeoutErr::new(step, self.options.timeout).er_add(elapsed)
+                ),
             };
 
-            let recoverable = match error.top.cause {
-                Cause::Connection | Cause::Timeout | Cause::Closed => true,
-                Cause::Protocol | Cause::Codec => false,
-            };
-
-            if attempt >= options.borrow().attempts.get()
-                || !recoverable
-                || error.top.failure_id.is_some()
-            {
-                return Err(error.er_add(earlier));
+            if !tries_again(error.top.cause, error.top.failure_id) {
+                break error;
             }
 
-            sleep(self.options.retry_delay).await;
-
-            let current = *options.borrow();
-
-            if !current.timeout.is_zero() && attempt >= current.attempts.get() {
-                return Err(error.er_add(earlier));
+            tokio::select! {
+                biased;
+                _ = max_attempts.wait_for(|limit| attempt >= limit.get()) => break error,
+                _ = sleep(self.options.retry_delay) => earlier.push(error),
             }
-            earlier.push(error);
-        }
+        };
+
+        Err(last.er_add(earlier.first).er_add(earlier.more.into_iter()))
     }
 }
 
@@ -304,8 +282,9 @@ pub enum AttemptErr {
     Encode,
     Open {
         #[er(fmt_skip)]
-        rejection: Option<Rejection>,
-        cause: Cause,
+        refusal: Option<AktorRefusal>,
+        #[er(fmt_skip)]
+        cause: AktorRemoteCause,
     },
     TooLarge {
         size: usize,
@@ -313,27 +292,45 @@ pub enum AttemptErr {
     },
     Send,
     ReadReply {
-        cause: Cause,
+        #[er(fmt_skip)]
+        cause: AktorRemoteCause,
     },
     Server {
         #[er(fmt_skip)]
-        rejection: Rejection,
-        cause: Cause,
+        refusal: Option<AktorRefusal>,
+        #[er(fmt_skip)]
+        cause: AktorRemoteCause,
         #[er(fmt_skip)]
         failure_id: Option<aktor::FailureId>,
+    },
+    WrongAnswer {
+        call: u64,
+        received: u64,
     },
     UnexpectedReply,
 }
 impl AttemptErr {
-    fn cause(&self) -> Cause {
+    fn delivery(
+        &self,
+    ) -> (
+        AktorRemoteCause,
+        Option<AktorRefusal>,
+        Option<aktor::FailureId>,
+    ) {
         match *self {
-            Self::IdsExhausted => Cause::Closed,
-            Self::IdleData | Self::UnexpectedReply => Cause::Protocol,
-            Self::TooLarge { .. } | Self::Encode => Cause::Codec,
-            Self::Send => Cause::Connection,
-            Self::Open { cause, .. } | Self::ReadReply { cause } | Self::Server { cause, .. } => {
-                cause
+            Self::IdsExhausted => (AktorRemoteCause::Closed, None, None),
+            Self::IdleData | Self::WrongAnswer { .. } | Self::UnexpectedReply => {
+                (AktorRemoteCause::Protocol, None, None)
             }
+            Self::TooLarge { .. } | Self::Encode => (AktorRemoteCause::Codec, None, None),
+            Self::Send => (AktorRemoteCause::Connection, None, None),
+            Self::Open { cause, refusal } => (cause, refusal, None),
+            Self::ReadReply { cause } => (cause, None, None),
+            Self::Server {
+                cause,
+                refusal,
+                failure_id,
+            } => (cause, refusal, failure_id),
         }
     }
 }
@@ -343,6 +340,7 @@ impl Inner {
         operation: &str,
         input: &[u8],
         outcome: &mut AktorDeliveryOutcome,
+        step: &mut &'static str,
     ) -> ErResult<Payload<'static>, AttemptErr> {
         let id = {
             let mut connection = self.connection.lock();
@@ -352,7 +350,7 @@ impl Inner {
             id
         };
 
-        // A cancelled call owns and closes its stream, leaving no stale reply for the next call.
+        // A call takes the connection with it, so a cancelled one closes it and leaves no stale reply behind.
         let cached = self.take_idle().er(AttemptErr::idle_data)?;
 
         let local_limit = self.options.max_frame;
@@ -381,7 +379,7 @@ impl Inner {
             None => self
                 .open()
                 .await
-                .er_with(|err| AttemptErr::open(err.rejection, err.cause))?,
+                .er_with(|err| AttemptErr::open(err.refusal, err.cause))?,
         };
 
         if bytes.len() > active.max_frame {
@@ -394,7 +392,7 @@ impl Inner {
             });
         }
 
-        let bytes = bytes.compress(active.compress);
+        let bytes = bytes.compress(self.options.compress);
         let earlier = *outcome;
 
         let mut exchange = Exchange {
@@ -402,21 +400,29 @@ impl Inner {
             active: None,
         };
         let active = exchange.active.insert(active);
+        *step = "send the call";
         bytes.write(&mut active.stream).await.er(AttemptErr::send)?;
 
         drop(bytes);
 
-        *outcome = AktorDeliveryOutcome::OutcomeUnknown;
+        *outcome = AktorDeliveryOutcome::MayHaveRun;
+        *step = "wait for the reply";
 
-        let reply = self
-            .frames
-            .read(&mut active.stream, self.options.max_frame)
-            .await
-            .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?;
+        let output = loop {
+            let reply = self
+                .frames
+                .read(&mut active.stream, self.options.max_frame)
+                .await
+                .er_with(|err| AttemptErr::ReadReply { cause: err.cause })?;
 
-        let output = match reply {
-            Message::Answer { id: answer, output } if answer == id => output,
-            _ => er_bail!(AttemptErr::UnexpectedReply),
+            match reply {
+                Message::Alive => continue,
+                Message::Answer { id: answer, output } if answer == id => break output,
+                Message::Answer { id: received, .. } => {
+                    er_bail!(AttemptErr::wrong_answer(id, received))
+                }
+                other => er_bail!(AttemptErr::UnexpectedReply, other.unexpected("Answer")),
+            }
         };
 
         let failure = match output {
@@ -427,18 +433,17 @@ impl Inner {
             Err(failure) => failure,
         };
 
-        if earlier != AktorDeliveryOutcome::OutcomeUnknown {
+        if earlier != AktorDeliveryOutcome::MayHaveRun {
             *outcome = failure.outcome;
         }
 
-        match failure.cause {
-            Cause::Closed | Cause::Protocol => {}
-            Cause::Connection | Cause::Timeout | Cause::Codec => exchange.keep(),
+        if keeps_connection(failure.cause) {
+            exchange.keep();
         }
 
         er_bail!(
             AttemptErr::Server {
-                rejection: failure.reason,
+                refusal: failure.refusal,
                 cause: failure.cause,
                 failure_id: failure.failure_id
             },

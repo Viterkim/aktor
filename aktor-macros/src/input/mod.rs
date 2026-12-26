@@ -1,5 +1,5 @@
-use proc_macro2::Group;
-use syn::{Ident, Pat, Path, Signature, Type};
+use proc_macro2::{Group, TokenStream};
+use syn::{Ident, Path, Signature, Type};
 
 pub mod attributes;
 pub mod impls;
@@ -11,17 +11,19 @@ pub struct Options {
     pub name: Option<syn::LitStr>,
     pub remote: bool,
     pub worker: bool,
-    pub latest: bool,
 }
 
-pub struct Argument {
-    pub pattern: Pat,
+pub enum Item {
+    Function(Function),
+    State(OwnedState),
+    Impl(syn::ItemImpl),
 }
 
-pub struct State {
-    pub pattern: Pat,
-    pub ty: Type,
-    pub mutable: bool,
+pub struct OwnedState {
+    pub attributes: Vec<syn::Attribute>,
+    pub visibility: syn::Visibility,
+    pub name: Ident,
+    pub written: TokenStream,
 }
 
 pub struct Function {
@@ -29,6 +31,4 @@ pub struct Function {
     pub visibility: syn::Visibility,
     pub signature: Signature,
     pub body: Group,
-    pub state: State,
-    pub inputs: Vec<Argument>,
 }

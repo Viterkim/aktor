@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 const MIN_SIZE: usize = 2048;
 const COMPRESSED: u8 = 255;
-// An LZ4 payload can grow to 255 times its size before we even start decoding the message.
+// LZ4 can unpack to 255 times the size, before we even start decoding the message.
 const MAX_RATIO: usize = 32;
 
 pub fn encode(frame: Frame<'_>) -> Frame<'_> {

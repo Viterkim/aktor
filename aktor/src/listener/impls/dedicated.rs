@@ -1,7 +1,5 @@
 use super::super::*;
 use crate::panic::panic_report;
-#[cfg(feature = "tokio")]
-use tokio::task;
 
 impl<T: Send + 'static> OwnerThread<T> {
     pub fn new(thread: thread::JoinHandle<T>, life: Option<ThreadLife>) -> Self {
@@ -63,11 +61,7 @@ impl<S: Send + 'static> Dedicated<S> {
 pub(crate) enum DedicatedJoinError {
     Panicked,
     MissingState,
-    #[cfg(feature = "tokio")]
-    Join,
-    #[cfg(feature = "std_thread")]
     Reaper,
-    #[cfg(feature = "std_thread")]
     ReaperGone,
 }
 impl<S> Dedicated<S> {
@@ -85,19 +79,17 @@ impl<S> Dedicated<S> {
         }
     }
 
-    #[cfg(feature = "tokio")]
     pub async fn join_async(mut self) -> ErResult<S, DedicatedJoinError>
     where
         S: Send + 'static,
     {
         self.wait().await;
+        let (done, joined) = tokio::sync::oneshot::channel();
 
-        match task::spawn_blocking(move || self.join()).await {
-            Ok(joined) => joined,
-            Err(error) => match error.try_into_panic() {
-                Ok(payload) => er_bail!(DedicatedJoinError::Panicked, panic_report(payload)),
-                Err(error) => er_bail!(DedicatedJoinError::Join, error),
-            },
-        }
+        // The thread signals `finished` before its thread local destructors run, so join can still block.
+        crate::group::start_reaper(move || drop(done.send(self.join())))
+            .er(DedicatedJoinError::reaper)?;
+
+        joined.await.er(DedicatedJoinError::reaper_gone)?
     }
 }

@@ -1,4 +1,0 @@
-error[E0277]
-can't start on main
-start it in a runner with `aktor_runner`
-!setup::starting::impls::start_one

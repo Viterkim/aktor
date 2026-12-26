@@ -1,7 +1,14 @@
 use super::*;
 #[cfg(feature = "std")]
-use crate::{AktorPhase, panic::panic_texts};
-use crate::{call::PushRequest, message::consumed};
+use crate::{AktorPhase, panic::panics_in};
+use crate::{
+    call::{PushRequest, Request, Start, Unsent},
+    message::{
+        body::{Packed, boxed_closure},
+        consumed,
+    },
+    report::Judged,
+};
 use core::{
     future::poll_fn,
     ops::AsyncFnOnce,
@@ -20,148 +27,145 @@ impl<'a, S: 'static, O: 'static, Role> AktorLocalRequest<'a, S, O, Role> {
         F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + 'static,
         I: 'static,
     {
+        let call = Packed::new(input, function);
+        Self::with(handle, operation, boxed_closure::<S, F, I, O>, call)
+    }
+
+    pub fn with<I: 'static, Member>(
+        handle: &'a AktorLocal<S, Role, Member>,
+        operation: AktorOperation,
+        run: Run<I, O>,
+        call: I,
+    ) -> Self {
         let answer = Rc::new(Call {
-            completion: handle.inner.jobs.completion.clone(),
-            result: RefCell::new(AnswerState::Waiting(None)),
-            function: Cell::new(Some((function, input))),
+            completion: handle.inner.completion.clone(),
+            result: RefCell::new(AnswerState::Waiting(Theirs::default())),
+            work: Pending {
+                call: Cell::new(Some(call)),
+                run,
+            },
         });
 
         Self {
-            inner: &handle.inner,
-            role: PhantomData,
-            call: Some(Message {
-                operation,
-                job: answer.clone(),
-            }),
+            call: Asking {
+                inner: &handle.inner,
+                message: Some(Message {
+                    operation,
+                    job: answer.clone(),
+                }),
+                place: None,
+            },
             reply: AktorLocalReply {
                 answer,
                 dead: Dead::new(operation),
             },
-            space: None,
+            role: PhantomData,
         }
     }
 
     pub fn push(mut self) -> AktorLocalReply<O> {
-        if self.space.is_some() || self.call.is_none() {
-            consumed();
-        }
-
-        if self.inner.jobs.is_open() {
-            let piled_up = self
-                .inner
-                .queue
-                .borrow_mut()
-                .push(self.call.take().unwrap_or_else(|| consumed()));
-
-            if let Some(waiting) = piled_up
-                && let Some(stuck) = self.inner.pushed(waiting)
-            {
-                let failure = er_new!(crate::AktorPhase::Runner, stuck);
-                let delivery = self.inner.jobs.completion.record_cause(failure);
-                self.inner.lost(Some(delivery.0));
-                self.inner.close();
-            } else {
-                self.inner.wake_owner();
-            }
-        } else {
-            #[cfg(all(feature = "std", not(aktor_host_producer)))]
-            self.late_call();
-        }
-
+        self.call.push();
         self.reply
     }
+}
 
-    #[cfg(all(feature = "std", not(aktor_host_producer)))]
-    fn late_call(&self) {
-        let Some((name, _, group)) = self.inner.jobs.completion.group.borrow().clone() else {
+impl Asking<'_> {
+    fn push(&mut self) {
+        let message = self.message.take().unwrap_or_else(|| consumed());
+        if !self.inner.is_open() {
+            self.inner.completion.late_call(message.operation);
+            return;
+        }
+
+        let piled_up = self.inner.queue.borrow_mut().push(message);
+        if let Some(waiting) = piled_up
+            && let Some(stuck) = self.inner.pushed(waiting)
+        {
+            self.inner.stuck(stuck);
+        } else {
+            self.inner.wake_owner();
+        }
+    }
+}
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let Some(place) = self.place else {
             return;
         };
+        let withdrawn = self.inner.queue.borrow_mut().withdraw(place);
+        drop(withdrawn);
+    }
+}
+impl Completion {
+    pub fn late_call(&self, operation: AktorOperation) -> bool {
+        let Some((name, _, group)) = self.group.borrow().clone() else {
+            return false;
+        };
 
-        let operation = self.call.as_ref().unwrap_or_else(|| consumed()).operation;
         match group {
             StopSignal::Local(kill) => kill.late_call(&name, operation),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             StopSignal::Native(kill) => kill.late_call(&name, operation),
         }
     }
 
-    fn poll_admit(&mut self, context: &mut Context<'_>, interval: bool) -> Poll<bool> {
-        if self.call.is_none() {
-            return Poll::Ready(true);
-        }
+    pub fn late_input(&self, operation: AktorOperation) {
+        let Some((name, _, group)) = self.group.borrow().clone() else {
+            return;
+        };
 
-        #[cfg(aktor_browser_local)]
-        if self
-            .inner
-            .jobs
-            .completion
-            .runner_closed(&mut self.reply.dead, context)
-        {
-            return self.refuse(interval);
-        }
-
-        if self.space.is_none() {
-            let admitted = self.try_admit(interval);
-            if admitted.is_ready() {
-                return admitted;
-            }
-        }
-
-        self.space
-            .get_or_insert_with(|| self.inner.space.listen())
-            .register(context);
-        self.try_admit(interval)
-    }
-
-    fn refuse(&mut self, _interval: bool) -> Poll<bool> {
-        #[cfg(all(feature = "std", not(aktor_host_producer)))]
-        if !_interval && self.space.is_none() {
-            self.late_call();
-        }
-
-        self.space = None;
-        self.call.take();
-        Poll::Ready(false)
-    }
-
-    fn try_admit(&mut self, interval: bool) -> Poll<bool> {
-        if !self.inner.jobs.is_open() {
-            return self.refuse(interval);
-        }
-
-        let admitted = self
-            .inner
-            .queue
-            .borrow_mut()
-            .admit(interval, || self.call.take().unwrap_or_else(|| consumed()));
-
-        if admitted {
-            self.inner.wake_owner();
-            self.space = None;
-            Poll::Ready(true)
-        } else {
-            Poll::Pending
+        match group {
+            StopSignal::Local(kill) => kill.late_input(&name, operation),
+            #[cfg(any(aktor_task, aktor_browser_local))]
+            StopSignal::Native(kill) => kill.late_input(&name, operation),
         }
     }
 }
-impl<S> Inner<S> {
+
+impl Shared {
     fn pushed(&self, waiting: usize) -> Option<crate::report::Stuck> {
-        let group = self.jobs.completion.group.borrow();
+        let group = self.completion.group.borrow();
         let (_, _, group) = group.as_ref()?;
 
-        self.queue.borrow_mut().watch.pushed(
-            waiting,
-            group.grace(),
-            #[cfg(all(
-                not(feature = "embassy"),
-                not(aktor_shared_group),
-                any(not(feature = "std"), target_family = "wasm")
-            ))]
-            group,
-        )
+        #[cfg(any(aktor_task, aktor_browser_local))]
+        if let StopSignal::Native(kill) = group {
+            let turns = kill.turns();
+            self.piled_up.set(true);
+            let (stuck, poke) = {
+                let watch = &mut self.queue.borrow_mut().watch;
+                watch.pushed_with(waiting, kill.grace(), &turns)
+            };
+            if let Some(poke) = poke {
+                poke.wake();
+            }
+            return stuck;
+        }
+
+        #[cfg(any(
+            feature = "embassy",
+            aktor_shared_group,
+            all(feature = "std", not(target_family = "wasm"))
+        ))]
+        let now = &crate::report::now();
+        #[cfg(all(
+            not(feature = "embassy"),
+            not(aktor_shared_group),
+            any(not(feature = "std"), target_family = "wasm")
+        ))]
+        let now = group;
+        let judged = {
+            let watch = &mut self.queue.borrow_mut().watch;
+            watch.pushed(waiting, group.grace(), now, self.polling.get())
+        };
+
+        match judged {
+            Judged::Fine => None,
+            Judged::Ask => {
+                self.wake(&self.closed);
+                None
+            }
+            Judged::Stuck(stuck) => Some(stuck),
+        }
     }
 }
 impl<S: 'static, O: 'static, Role> PushRequest for AktorLocalRequest<'_, S, O, Role> {
@@ -171,27 +175,62 @@ impl<S: 'static, O: 'static, Role> PushRequest for AktorLocalRequest<'_, S, O, R
         self.push()
     }
 }
+impl<S: 'static, O: 'static, Role> Request for AktorLocalRequest<'_, S, O, Role> {
+    type Call<T, Input> = Unsent<T, Input, Self>;
+    type Sent = Self;
+    type Body = ();
+}
+impl<S: 'static, O: 'static, Role> Start for AktorLocalRequest<'_, S, O, Role> {
+    fn start(self) -> Self {
+        self
+    }
+}
 impl<S: 'static, O: 'static, Role> Future for AktorLocalRequest<'_, S, O, Role> {
     type Output = O;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<O> {
         let this = self.get_mut();
+        let inner = this.call.inner;
 
-        ready!(this.poll_admit(context, false));
-        Pin::new(&mut this.reply).poll(context)
+        #[cfg(aktor_browser_local)]
+        let runner_closed = this.call.message.is_some()
+            && inner
+                .completion
+                .runner_closed(&mut this.reply.dead, context);
+        #[cfg(not(aktor_browser_local))]
+        let runner_closed = false;
+
+        if let Some(message) = this.call.message.take() {
+            if runner_closed || !inner.is_open() {
+                inner.completion.late_call(message.operation);
+            } else {
+                this.call.place = Some(inner.queue.borrow_mut().enter(message));
+                inner.wake_owner();
+            }
+        }
+
+        let output = ready!(Pin::new(&mut this.reply).poll(context));
+        this.call.place = None;
+        Poll::Ready(output)
     }
 }
 impl<'a, S: 'static, Role> AktorLocalRequest<'a, S, (), Role> {
     pub(crate) async fn run_interval(mut self) -> bool {
-        if !poll_fn(|cx| self.poll_admit(cx, true)).await {
+        let inner = self.call.inner;
+        let message = self.call.message.take().unwrap_or_else(|| consumed());
+        if !inner.is_open() {
             return false;
         }
 
-        poll_fn(|cx| self.reply.answer.poll(cx)).await.is_some()
+        inner.queue.borrow_mut().tick(message);
+        inner.wake_owner();
+
+        let answered = poll_fn(|cx| self.reply.answer.poll(cx)).await.is_some();
+        answered || inner.is_open()
     }
 }
 
-impl<O, Input: ?Sized> Call<O, Input> {
+impl<O, Work: ?Sized> Call<O, Work> {
     fn try_take(&self) -> Option<O> {
         let mut result = self.result.borrow_mut();
 
@@ -227,14 +266,8 @@ impl<O, Input: ?Sized> Call<O, Input> {
             core::mem::replace(&mut *result, settled)
         };
 
-        if let AnswerState::Waiting(Some(waker)) = previous {
-            #[cfg(feature = "std")]
-            panic::wake_each([waker], |payload| {
-                self.completion
-                    .record_background(er_new!(AktorPhase::Drop, panic_texts(payload)));
-            });
-            #[cfg(not(feature = "std"))]
-            crate::local::wake(waker);
+        if let AnswerState::Waiting(waker) = previous {
+            waker.wake(|payload| self.completion.caught(payload));
         }
     }
 
@@ -243,7 +276,7 @@ impl<O, Input: ?Sized> Call<O, Input> {
             return Poll::Ready(Some(output));
         }
 
-        let replacement = context.waker().clone();
+        let replacement = Theirs::of(context);
         let mut result = self.result.borrow_mut();
 
         match &mut *result {
@@ -264,32 +297,57 @@ impl<O, Input: ?Sized> Call<O, Input> {
     }
 }
 
-impl<S, F, I, O> Job<S> for Call<O, Cell<Option<(F, I)>>>
-where
-    F: for<'s> AsyncFnOnce(&'s mut S, I) -> O,
-{
+impl<I, O> Answers<O> for Call<O, Pending<I, O>> {
+    fn answer(&self, output: O) {
+        self.settle(AnswerState::Ready(output));
+    }
+}
+
+impl<I, O> Job for Call<O, Pending<I, O>> {
     fn close(&self) {
-        let input = self.function.take();
-        self.settle(AnswerState::Lost);
-        drop(input);
+        let Some(call) = self.work.call.take() else {
+            return self.settle(AnswerState::Lost);
+        };
+        let lose = |call| {
+            self.settle(AnswerState::Lost);
+            drop(call);
+        };
+
+        #[cfg(feature = "std")]
+        panic::run_each([call], lose, |payload| {
+            self.completion
+                .record_background(er_new!(AktorPhase::Drop, panics_in(payload)));
+        });
+        #[cfg(not(feature = "std"))]
+        lose(call);
     }
 
     fn run<'s>(
         &'s self,
-        state: &'s mut S,
-        hooks: &'s mut hooks::CallHooks<S>,
+        state: &'s mut dyn Any,
+        hooks: &'s mut hooks::CallHooks<dyn Any>,
         operation: AktorOperation,
     ) -> LocalFuture<'s, ()> {
-        Box::pin(async move {
-            if let Some((function, input)) = self.function.take() {
-                let (function, input) = hooks.before_call(state, operation, function, input);
+        self.work.run(state, hooks, operation, self)
+    }
+}
 
-                let output = function(state, input).await;
+impl<I, O> Pending<I, O> {
+    pub fn run<'a>(
+        &self,
+        state: &'a mut dyn Any,
+        hooks: &'a mut hooks::CallHooks<dyn Any>,
+        operation: AktorOperation,
+        answer: &'a dyn Answers<O>,
+    ) -> LocalFuture<'a, ()> {
+        let call = self.call.take().unwrap_or_else(|| consumed());
+        let around = Around {
+            hooks: hooks.around(),
+            operation,
+            answer: Some(answer),
+        };
 
-                let output = hooks.after_call(state, operation, output);
-                self.settle(AnswerState::Ready(output));
-            }
-        })
+        (self.run)(state, call, around)
     }
 }
 
@@ -328,4 +386,16 @@ impl<O> Drop for AktorLocalReply<O> {
         let previous = self.answer.result.replace(AnswerState::Abandoned);
         drop(previous);
     }
+}
+
+shows! {
+    ['a, S, O, Role] AktorLocalRequest<'a, S, O, Role>;
+}
+#[cfg(feature = "std")]
+shows! {
+    [O] AktorLocalReply<O> (reply => call: reply.dead.call());
+}
+#[cfg(not(feature = "std"))]
+shows! {
+    [O] AktorLocalReply<O>;
 }

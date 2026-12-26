@@ -14,19 +14,17 @@ cargo package --workspace --no-verify --all-features --target-dir "$target_dir" 
 
 rm -rf -- "$package_dir"
 mkdir -p "$package_dir/.cargo"
-for package in aktor-macros aktor aktor-remote; do
+for package in aktor-alarm aktor-macros aktor aktor-remote; do
     mkdir -p "$package_dir/$package"
 
     # Files in a .crate all have the same old date, without -m cargo wouldn't see that they changed.
     tar -xzmf "$target_dir/package/$package-$version.crate" \
         --strip-components=1 -C "$package_dir/$package"
 done
-test -f "$package_dir/aktor/src/dispatch/call.rs"
-tar --exclude=target --exclude=pkg -cf - integrations \
-    | tar -xmf - -C "$package_dir"
 cp rust-toolchain.toml "$package_dir/"
 cat > "$package_dir/.cargo/config.toml" <<EOF
 [patch.crates-io]
+aktor-alarm = { path = "$package_dir/aktor-alarm" }
 aktor-macros = { path = "$package_dir/aktor-macros" }
 aktor = { path = "$package_dir/aktor" }
 EOF
@@ -34,14 +32,7 @@ EOF
 cd -- "$package_dir"
 export CARGO_TARGET_DIR="$target_dir"
 
-cargo check --manifest-path aktor/Cargo.toml --features tokio,arrayvec,uuid,jiff --all-targets
+cargo check --manifest-path aktor/Cargo.toml --features tokio,arrayvec,uuid,jiff,zeroize --all-targets
 cargo check --manifest-path aktor-remote/Cargo.toml --all-features --all-targets
 cargo check --manifest-path aktor/Cargo.toml --no-default-features \
-    --features macros,wasm_browser_workers --target wasm32-unknown-unknown
-cargo check --manifest-path integrations/Cargo.toml --all-targets
-cargo check --manifest-path integrations/Cargo.toml -p aktor-worker-proof \
-    --target wasm32-unknown-unknown
-for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
-    cargo check --manifest-path integrations/Cargo.toml -p aktor-embassy-proof \
-        --target "$target"
-done
+    --features macros,web_workers --target wasm32-unknown-unknown

@@ -1,13 +1,21 @@
 use super::*;
 use core::future::Future;
 
+impl<S> Aktor<S> {
+    pub(crate) fn new(handle: Arc<HandleInner<Message>>, kill: AktorKillSwitch) -> Self {
+        Self {
+            handle: Handle::new(handle),
+            kill,
+        }
+    }
+}
 impl<S, Role> Aktor<S, Role> {
     #[track_caller]
     pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
-        policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, O::Err>
+        policy: crate::AktorAtStop,
+    ) -> crate::AktorJobReceipt<O::Value, O::Err>
     where
         O: crate::AktorJobOutput<Form> + 'static,
         O::Err: Send + 'static,
@@ -40,9 +48,13 @@ impl<S, R> crate::start_context::Application for Aktor<S, R> {
     }
 }
 
-#[cfg(all(feature = "remote", unix))]
+#[cfg(aktor_remote)]
 impl<S, Role> From<Aktor<S, Role>> for Handle<S, Role> {
     fn from(actor: Aktor<S, Role>) -> Self {
         actor.handle
     }
+}
+
+shows! {
+    [S, Role] Aktor<S, Role> (actor => name: actor.handle.inner.admission.name());
 }

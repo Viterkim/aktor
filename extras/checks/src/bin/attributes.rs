@@ -1,5 +1,6 @@
 use aktor_checks::{Result, process};
 use deser_value::Value;
+use er::*;
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -37,9 +38,10 @@ fn filename(name: &str, kind: &str, source: &Path) -> Result<String> {
     Ok(String::from_utf8(checked(command)?)?.trim().to_owned())
 }
 
-fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
-    let messages = args.next().ok_or("usage: attributes CARGO_ARTIFACTS")?;
+fn check() -> Result<()> {
+    let messages = env::args_os()
+        .nth(1)
+        .ok_or("usage: attributes CARGO_ARTIFACTS")?;
     let messages = fs::read_to_string(messages)?;
     let mut library = None;
     let mut er = None;
@@ -66,19 +68,13 @@ fn main() -> Result<()> {
                 dependencies.insert(parent.to_path_buf());
             }
 
-            if message["target"]["name"] == "er"
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "rlib")
-            {
-                er = Some(path.to_path_buf());
+            if path.extension().is_none_or(|extension| extension != "rlib") {
+                continue;
             }
 
-            if message["target"]["name"] == "aktor"
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "rlib")
-            {
+            if message["target"]["name"] == "er" {
+                er = Some(path.to_path_buf());
+            } else if message["target"]["name"] == "aktor" {
                 library = Some(path.to_path_buf());
             }
         }
@@ -126,13 +122,15 @@ fn main() -> Result<()> {
     let diagnostics = String::from_utf8(compiled.stderr)?;
     let deprecations: Vec<_> = diagnostics
         .lines()
-        .filter(|line| line.starts_with("warning: use of deprecated function"))
+        .filter(|line| line.starts_with("warning: use of deprecated"))
         .collect();
     if !compiled.status.success()
+        || diagnostics.contains("unfulfilled")
         || deprecations
             != [
                 "warning: use of deprecated function `old`: use fresh",
                 "warning: use of deprecated function `old_generic`: use fresh",
+                "warning: use of deprecated type alias `old_generic`: use fresh",
             ]
     {
         return Err(format!("attribute diagnostics differed:\n{diagnostics}").into());
@@ -190,5 +188,10 @@ fn main() -> Result<()> {
         println!("{}: rejected as expected", fixture.display());
     }
 
+    Ok(())
+}
+
+fn main() -> ErMain {
+    check().er(())?;
     Ok(())
 }

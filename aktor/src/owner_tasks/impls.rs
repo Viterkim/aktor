@@ -1,5 +1,5 @@
 use super::*;
-use crate::queue::JobFrom;
+use crate::{panic::catch, queue::JobFrom};
 use std::sync::Weak;
 
 impl Default for External {
@@ -7,26 +7,33 @@ impl Default for External {
         Self {
             inbox: Mutex::new(ExternalInbox::default()),
             pending: AtomicBool::new(false),
+            #[cfg(aktor_browser_threads)]
+            polling: AtomicBool::new(false),
         }
     }
 }
 
 impl External {
+    #[cfg(aktor_browser_threads)]
+    pub fn is_polling(&self) -> bool {
+        self.polling.load(Ordering::Relaxed)
+    }
+
     #[track_caller]
     pub fn spawn<O, Form: 'static>(
         external: &Weak<Self>,
         admission: &Arc<Admission>,
         work: impl Future<Output = O> + Send + 'static,
-        policy: AktorJob,
+        policy: AktorAtStop,
         from: JobFrom,
-    ) -> AktorOwnerTask<O::Value, O::Err>
+    ) -> AktorJobReceipt<O::Value, O::Err>
     where
         O: AktorJobOutput<Form> + 'static,
         O::Err: Send + 'static,
         O::Value: Send + 'static,
     {
-        let receipt = AktorOwnerTask::new(policy);
         let owner = admission.owner.get();
+        let receipt = AktorJobReceipt::new(policy, owner.cloned());
 
         if let Some(jobs) = external.upgrade()
             && let Some(owner) = owner
@@ -34,15 +41,12 @@ impl External {
             let mut wake = None;
             let enqueue = |permit| {
                 let output = receipt.output.clone();
-                let job = receipt.shared.run(
-                    work,
-                    owner.clone(),
-                    move |result| match result {
+                let job = receipt
+                    .shared
+                    .run(work, owner.clone(), move |result| match result {
                         Ok(value) => lock(&output).value = Some(value),
                         Err(error) => lock(&output).error = Some(error),
-                    },
-                    Handover::Receipt,
-                );
+                    });
 
                 let mut inbox = lock(&jobs.inbox);
                 if inbox.jobs.is_empty() {
@@ -67,7 +71,7 @@ impl External {
             }
 
             if let Some(wake) = wake {
-                wake.wake_by_ref();
+                wake.wake();
             }
         } else {
             *lock(&receipt.shared.result) = JobResult::Refused;
@@ -83,7 +87,7 @@ impl Drop for External {
 
         for job in jobs {
             let owner = job.owner.clone();
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(job))) {
+            if let Err(payload) = catch(|| drop(job)) {
                 owner.unwinding(payload, None);
             }
         }

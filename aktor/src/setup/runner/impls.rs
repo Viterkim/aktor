@@ -1,14 +1,15 @@
 use super::*;
-#[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
+#[cfg(aktor_browser_workers)]
 use crate::dispatch::Transport;
 use crate::{
-    call::PushRequest,
-    dispatch::{CallOutput, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState},
+    call::{PushRequest, Request, Start, Unsent},
+    dispatch::{OnHandle, ReadCall, ReadState, WriteCall, WriteState},
+    message::{body::Body, consumed},
     operation::AktorOperation,
-    setup::{AktorClosed, Exclusive},
+    setup::{AktorClosing, Exclusive},
 };
 use core::{
-    future::{Future, IntoFuture},
+    future::Future,
     ops::{Deref, DerefMut},
     pin::Pin,
     task::{Context, Poll},
@@ -17,7 +18,12 @@ use std::{rc::Rc, sync::Arc};
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        self.kill.stop_with(crate::StopCause::Requested);
+        match self.at_drop {
+            #[cfg(not(target_family = "wasm"))]
+            AktorAtDrop::Wait => self.kill.close_and_wait(),
+            AktorAtDrop::DontWait => self.kill.stop_with(crate::StopCause::Requested),
+        }
+        self.kill.runner_dropped();
     }
 }
 
@@ -35,15 +41,15 @@ impl<T> DerefMut for AktorRunner<T> {
 }
 
 impl<T> AktorRunner<T> {
-    pub(in crate::setup) fn new(kill: AktorKillSwitch, value: T) -> Self {
+    pub(in crate::setup) fn new(kill: AktorKillSwitch, value: T, at_drop: AktorAtDrop) -> Self {
         Self {
-            lifetime: Lifetime { kill },
+            lifetime: Lifetime { kill, at_drop },
             value,
         }
     }
 
-    /// Doesn't compile. Through `Deref` this would clone what's inside, which doesn't keep
-    /// the runner alive. Write `(*runner).clone()` for that or share the runner in `Arc` or `Rc`.
+    /// Doesn't compile. Through `Deref` this would clone what's inside, and that doesn't keep the runner alive. Write
+    /// `(*runner).clone()` for that, or share the runner in an `Arc` or `Rc`.
     #[allow(clippy::should_implement_trait)]
     pub fn clone(&self) -> Self
     where
@@ -52,85 +58,51 @@ impl<T> AktorRunner<T> {
         Clone::clone(self)
     }
 
-    pub fn close_now(&self) -> AktorClosed {
+    /// Stops it, also when you don't await this. When you do and it failed, you have the report and with `ToApp`
+    /// the app doesn't get it.
+    pub fn close_now(&self) -> AktorClosing {
+        let closed = self.closed();
         self.lifetime.kill.stop_with(crate::StopCause::Requested);
-        self.wait_until_closed()
+        closed
     }
 
-    pub fn wait_until_closed(&self) -> AktorClosed {
-        AktorClosed {
-            future: Exclusive::new(Box::pin(self.lifetime.kill.wait_until_closed())),
-        }
-    }
-}
+    /// Waits until it's over and says how that went. With `ToApp` that's yours then and the app doesn't get it.
+    pub fn closed(&self) -> AktorClosing {
+        let kill = &self.lifetime.kill;
 
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-impl<T: 'static, E: 'static> AktorWorkHandle<T, E> {
-    pub(in crate::setup) fn new(
-        kill: AktorKillSwitch,
-        slot: super::super::work::Slot<T, E>,
-    ) -> Self {
-        Self {
-            kill,
-            product: Arc::new(Mutex::new(Some(slot))),
+        AktorClosing {
+            future: Exclusive::new(Box::pin(kill.wait_until_closed())),
+            asks: Some(crate::group::telling::Asks::new(kill)),
         }
     }
 
-    /// You get the work's output when the runner closes. Calling `result()` again panics
-    /// unless you dropped the previous future before it finished.
-    #[track_caller]
-    pub fn result(&self) -> AktorRunnerResult<T, E>
-    where
-        T: crate::setup::group::SharedSend,
-        E: crate::setup::group::SharedSend,
-    {
-        let taken = lock(&self.product).take();
-        let Some(slot) = taken else {
-            panic!("the work's output was already taken by an earlier result()");
-        };
+    /// Only waits. How it went goes to its `on_close`, or ask [`closed`](Self::closed).
+    pub fn wait_until_closed(&self) -> impl Future<Output = ()> + Send + use<T> {
+        self.lifetime.kill.completion()
+    }
 
-        let closed = self.kill.wait_until_closed();
-        let mut taken = Taken {
-            slot: Some(slot),
-            product: self.product.clone(),
-        };
-
-        AktorRunnerResult {
-            future: Exclusive::new(Box::pin(async move {
-                let report = closed.await;
-                let output = taken.slot.take().and_then(|slot| lock(&slot).take());
-
-                let error = match output {
-                    Some(Ok(value)) => return Ok(value),
-                    Some(Err(error)) => AktorRunnerError::Application(error),
-                    None => AktorRunnerError::Ended,
-                };
-
-                Err((error, report.to_string()))
-            })),
-        }
+    /// True when [`closed`](Self::closed) would come right back, so it's still false while it closes. Don't ask this
+    /// before a call, that says [`AktorRunnerEnded`] anyway.
+    pub fn is_closed(&self) -> bool {
+        self.lifetime.kill.is_closed()
     }
 }
 
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-impl<T, E> Drop for Taken<T, E> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            *lock(&self.product) = Some(slot);
-        }
+#[cfg(aktor_works)]
+impl<T> crate::setup::work::AktorOwner for AktorRunner<T> {
+    fn owner(&self) -> AktorKillSwitch {
+        self.lifetime.kill.clone()
     }
 }
 
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-impl<T, E> Future for AktorRunnerResult<T, E> {
-    type Output = WorkResult<T, E>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.future).poll(cx)
+#[cfg(aktor_works)]
+impl<T> crate::setup::work::AktorOwner for &AktorRunner<T> {
+    fn owner(&self) -> AktorKillSwitch {
+        (**self).owner()
     }
 }
 
-impl<H: Clone> Clone for AktorRunnerHandle<H> {
+impl<H: Clone> Clone for AktorInRunner<H> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle.clone(),
@@ -138,14 +110,14 @@ impl<H: Clone> Clone for AktorRunnerHandle<H> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
+#[cfg(aktor_threads)]
+impl<S, Role> AktorInRunner<crate::Aktor<S, Role>> {
     #[track_caller]
     pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
-        policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, O::Err>
+        policy: crate::AktorAtStop,
+    ) -> crate::AktorJobReceipt<O::Value, O::Err>
     where
         O: crate::AktorJobOutput<Form> + 'static,
         O::Err: Send + 'static,
@@ -158,14 +130,14 @@ impl<S, Role> AktorRunnerHandle<crate::Aktor<S, Role>> {
     }
 }
 
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-impl<S, Role> AktorRunnerHandle<crate::AktorTask<S, Role>> {
+#[cfg(aktor_tokio)]
+impl<S, Role> AktorInRunner<crate::AktorOnTask<S, Role>> {
     #[track_caller]
     pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + Send + 'static,
-        policy: crate::AktorJob,
-    ) -> crate::AktorOwnerTask<O::Value, O::Err>
+        policy: crate::AktorAtStop,
+    ) -> crate::AktorJobReceipt<O::Value, O::Err>
     where
         O: crate::AktorJobOutput<Form> + 'static,
         O::Err: Send + 'static,
@@ -178,13 +150,13 @@ impl<S, Role> AktorRunnerHandle<crate::AktorTask<S, Role>> {
 }
 
 #[cfg(aktor_browser_local)]
-impl<S: 'static, Role> AktorRunnerHandle<crate::local::AktorLocal<S, Role>> {
+impl<S: 'static, Role> AktorInRunner<crate::local::AktorLocal<S, Role>> {
     #[track_caller]
     pub fn spawn<O, Form: 'static>(
         &self,
         work: impl Future<Output = O> + 'static,
-        policy: crate::AktorJob,
-    ) -> crate::local::AktorLocalJob<O::Value, O::Err>
+        policy: crate::AktorAtStop,
+    ) -> crate::local::AktorLocalJobReceipt<O::Value, O::Err>
     where
         O: crate::AktorJobOutput<Form> + 'static,
         O::Err: 'static,
@@ -201,34 +173,44 @@ impl<S: 'static, Role> AktorRunnerHandle<crate::local::AktorLocal<S, Role>> {
 
 impl<T: crate::start_context::Application> AktorApp for T {}
 
-impl<H> Target<H> for AktorRunnerHandle<H> {
+impl<H> Target<H> for AktorInRunner<H> {
     fn target(&self) -> &H {
         &self.handle
     }
 }
-impl<H> Target<H> for AktorRunner<AktorRunnerHandle<H>> {
+impl<H> Target<H> for AktorRunner<AktorInRunner<H>> {
     fn target(&self) -> &H {
         &self.value.handle
     }
 }
-impl<H> Target<H> for Arc<AktorRunner<AktorRunnerHandle<H>>> {
+impl<H> Target<H> for Arc<AktorRunner<AktorInRunner<H>>> {
     fn target(&self) -> &H {
         &self.value.handle
     }
 }
-impl<H> Target<H> for Rc<AktorRunner<AktorRunnerHandle<H>>> {
+impl<H> Target<H> for Rc<AktorRunner<AktorInRunner<H>>> {
     fn target(&self) -> &H {
         &self.value.handle
     }
 }
 
-impl<R: IntoFuture> IntoFuture for AktorRunnerRequest<R> {
-    type Output = Result<R::Output, AktorRunnerEnded>;
-    type IntoFuture = AktorRunnerAnswer<R::IntoFuture>;
-
-    fn into_future(self) -> Self::IntoFuture {
+impl<R: Request> Request for AktorRunnerRequest<R> {
+    type Call<T, I> = Unsent<T, I, Self>;
+    type Sent = AktorRunnerAnswer<R::Sent>;
+    type Body = R::Body;
+}
+impl<R: Start> Start for AktorRunnerRequest<R> {
+    fn start(self) -> Self::Sent {
         AktorRunnerAnswer {
-            future: self.0.into_future(),
+            future: self.0.start(),
+            ended: false,
+        }
+    }
+
+    fn start_polled(self, cx: &Context<'_>) -> Self::Sent {
+        AktorRunnerAnswer {
+            future: self.0.start_polled(cx),
+            ended: false,
         }
     }
 }
@@ -237,8 +219,15 @@ impl<F: Future> Future for AktorRunnerAnswer<F> {
     type Output = Result<F::Output, AktorRunnerEnded>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let future = self.project().future;
-        crate::turn::poll_answer(|| future.poll(cx)).map(|value| value.ok_or(AktorRunnerEnded))
+        let this = self.project();
+        if *this.ended {
+            consumed();
+        }
+
+        crate::turn::poll_answer(|| this.future.poll(cx)).map(|value| {
+            *this.ended = value.is_none();
+            value.ok_or(AktorRunnerEnded)
+        })
     }
 }
 
@@ -246,6 +235,7 @@ impl<F: PushRequest> AktorRunnerAnswer<F> {
     pub fn push(self) -> AktorRunnerAnswer<F::Reply> {
         AktorRunnerAnswer {
             future: self.future.push(),
+            ended: false,
         }
     }
 }
@@ -259,65 +249,51 @@ impl<F: PushRequest> PushRequest for AktorRunnerAnswer<F> {
 
 macro_rules! state {
     ($state:ident) => {
-        impl<'a, H: 'a, T: Target<H>, S: 'static, Role> $state<S, Role, RunnerDispatch<H>> for &'a T
+        impl<'a, H: 'a, T: Target<H>, S, Role> $state<S, Role, RunnerDispatch<H>> for &'a T
         where
-            &'a H: $state<S, Role>,
+            &'a H: $state<S, Role, OnHandle>,
         {
-            type Lease = <&'a H as $state<S, Role>>::Lease;
+            type Lease = <&'a H as $state<S, Role, OnHandle>>::Lease;
         }
     };
 }
+impl<H> crate::dispatch::HandleMode for RunnerDispatch<H> {}
+
 state!(ReadState);
 state!(WriteState);
 
-// Concrete impl headers avoid overlapping with the browser worker transport impl.
+// With one generic impl these would overlap with the web worker's transport impl.
 macro_rules! calls {
     ($target:ty) => {
-        calls!(@ $target, ReadCall, ReadOpaque,);
-        calls!(@ $target, WriteCall, WriteOpaque, mut);
+        calls!(@ $target, ReadCall);
+        calls!(@ $target, WriteCall);
     };
-    (@ $target:ty, $call:ident, $opaque:ident, $($mutable:tt)?) => {
-        impl<'a, S: 'static, I, O: 'static, Role, H>
-            $call<S, I, O, Role, RunnerDispatch<H>> for &'a $target
+    (@ $target:ty, $call:ident) => {
+        impl<'a, S, I, O, Role, H> $call<S, I, O, Role, RunnerDispatch<H>> for &'a $target
         where
             H: 'a,
-            &'a H: $call<S, I, O, Role>,
+            &'a H: $call<S, I, O, Role, OnHandle>,
         {
-            type Request<Fut> = AktorRunnerRequest<<&'a H as $call<S, I, O, Role>>::Request<Fut>>;
+            type Request<F, Fut> = AktorRunnerRequest<<&'a H as $call<S, I, O, Role, OnHandle>>::Request<F, Fut>>;
 
-            fn dispatch<F, Fut>(self, operation: AktorOperation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Request<Fut>
+            #[inline(always)]
+            fn dispatch<F, W, Fut>(self, operation: AktorOperation, function: F, input: I, factory: W) -> Self::Request<F, Fut>
             where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)? S, I) -> O + Send + 'static,
+                S: 'static,
+                I: 'static,
+                O: 'static,
+                F: Body<S, I, O>,
+                W: FnOnce(Self::Lease, I) -> Fut,
                 Fut: Future<Output = (Self::Lease, O)>,
             {
                 AktorRunnerRequest($call::dispatch(self.target(), operation, function, input, factory))
-            }
-        }
-
-        impl<'a, S: 'static, I, Role, H>
-            $opaque<S, I, Role, RunnerDispatch<H>> for &'a $target
-        where
-            H: 'a,
-            &'a H: $opaque<S, I, Role>,
-        {
-            type Output<Fut: Future> = AktorRunnerRequest<<&'a H as $opaque<S, I, Role>>::Output<Fut>>
-            where
-                Fut::Output: CallOutput;
-
-            fn dispatch<F, Fut, O>(self, operation: AktorOperation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Output<Fut>
-            where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)? S, I) -> O + Send + 'static,
-                O: 'static,
-                Fut: Future<Output = (Self::Lease, O)>,
-            {
-                AktorRunnerRequest($opaque::dispatch(self.target(), operation, function, input, factory))
             }
         }
     };
 }
 runner_targets!(calls);
 
-#[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
+#[cfg(aktor_browser_workers)]
 macro_rules! transport {
     ($target:ty) => {
         impl<'a, S, I, O, R, C, H> Transport<S, I, O, R, C> for &'a $target
@@ -332,5 +308,11 @@ macro_rules! transport {
         }
     };
 }
-#[cfg(all(feature = "wasm_browser_workers", target_family = "wasm"))]
+#[cfg(aktor_browser_workers)]
 runner_targets!(transport);
+
+shows! {
+    [T] AktorRunner<T>;
+    [H: core::fmt::Debug] AktorInRunner<H> (actor => handle: actor.handle);
+    [F] AktorRunnerAnswer<F>;
+}

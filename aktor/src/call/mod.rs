@@ -1,27 +1,28 @@
+// Keep this alone in its module. It names the future of the function you called, so rustc builds the whole module
+// again whenever that function's body changes.
+mod awaited;
 mod impls;
-#[cfg(feature = "remote")]
+#[cfg(aktor_remote)]
 mod retry;
 
-#[cfg(feature = "remote")]
+pub use awaited::AktorCall;
+#[cfg(aktor_remote)]
 pub use retry::Retried;
 
-// Macro output compiles in the user's crate, so this checks aktor's remote feature.
+use crate::operation::AktorOperation;
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+/// Types that only the type checker needs. It's a `dyn` because debug info otherwise describes every type in a call
+/// again for every function and module.
 #[doc(hidden)]
-#[macro_export]
-#[cfg(feature = "remote")]
-macro_rules! __aktor_remote {
-    ($($item:item)*) => { $($item)* };
-}
+pub trait Named<T: ?Sized> {}
 
 #[doc(hidden)]
-#[macro_export]
-#[cfg(not(feature = "remote"))]
-macro_rules! __aktor_remote {
-    ($($item:item)*) => {};
-}
-
-use crate::{latest::Factory, operation::AktorOperation};
-use core::future::{Future, IntoFuture};
+pub type Names<'n, T> = dyn Named<T> + Send + Sync + 'n;
 
 pub trait PushRequest: Future {
     type Reply: Future<Output = Self::Output>;
@@ -29,19 +30,60 @@ pub trait PushRequest: Future {
     fn push(self) -> Self::Reply;
 }
 
-#[cfg(feature = "remote")]
+#[doc(hidden)]
+pub trait Request: Sized {
+    type Call<T, I>: From<Built<T, I, Self>>;
+    type Sent;
+    // Keep it out of the call's own type, or rustc prints each error three times and takes longer for every caller.
+    type Body;
+}
+
+// Give every request exactly one impl of this. With two to choose from rustc can't say which bound is missing.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a call on the state itself can only be awaited",
+    label = "this is the state, `.push()` and `.latest()` need a handle"
+)]
+pub trait Start: Request<Sent: Future + Unpin> {
+    fn start(self) -> Self::Sent;
+
+    /// Poll it right after with this same `cx`.
+    #[inline(always)]
+    fn start_polled(self, _: &Context<'_>) -> Self::Sent {
+        self.start()
+    }
+}
+
+#[cfg(aktor_remote)]
 pub trait RetryRequest: Sized {
     type Options;
 
-    fn retry(self, options: Self::Options) -> Self;
+    fn attempts(self, options: Self::Options) -> Self;
 }
 
-/// You can use `.into_future()` to pin or poll the call from an `#[aktor]` function yourself.
-#[must_use = "await the call, push it, or make a latest session"]
-pub struct AktorCall<T, I, R, L = ()> {
-    target: T,
-    input: I,
-    request: fn(T, I, AktorOperation) -> R,
-    factory: L,
-    operation: AktorOperation,
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Built<T, I, R> {
+    parts: Parts<T, I>,
+    request: RequestFn<T, I, R>,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Parts<T, I> {
+    pub target: T,
+    pub input: I,
+    pub operation: AktorOperation,
+}
+
+type RequestFn<T, I, R> = fn(T, I, AktorOperation) -> R;
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum Unsent<T, I, R: Request> {
+    Built {
+        parts: Option<Parts<T, I>>,
+        request: RequestFn<T, I, R>,
+    },
+    Sent(R::Sent),
 }

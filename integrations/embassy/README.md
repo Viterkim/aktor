@@ -2,7 +2,7 @@
 
 With the `embassy` feature and an allocator (`no_std` + `alloc`), `EmbassyLocal` keeps the actor on your executor so its state can hold `Rc`.
 
-Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorLocalMainSetup.producer` so failure IDs stay unique across reboots. Leave `producer` out when you try it on your PC, the field only exists on a board.
+Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorLocalMainSetup.failure_ids` so failure IDs stay unique across reboots.
 
 ```rust
 use core::time::Duration;
@@ -15,14 +15,15 @@ async fn boot(app: &embassy::AktorMainStarting) -> AktorEmbassy<Sensor> {
 struct SpawnDriverErr;
 
 let app = aktor_main(AktorLocalMainSetup {
-    producer: boot_id,
+    on_failure: |(_, report)| log::warn!("{report}"),
+    failure_ids: boot_id,
     clock: local::clock::Embassy,
     spawn: move |driver| -> ErResult<(), SpawnDriverErr> {
         spawner.spawn(setup_driver(driver).er(())?);
         Ok(())
     },
     start: boot,
-    on_close: |report| close_application(report),
+    on_close: |closed| if let Err((_, report)) = closed { log::error!("{report}") },
     grace: Duration::from_secs(5),
 }).await.er(())?;
 

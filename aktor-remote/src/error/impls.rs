@@ -1,30 +1,51 @@
 use super::*;
 
+pub fn tries_again(cause: AktorRemoteCause, failure_id: Option<FailureId>) -> bool {
+    match cause {
+        AktorRemoteCause::Connection | AktorRemoteCause::Timeout | AktorRemoteCause::Closed => {
+            failure_id.is_none()
+        }
+        AktorRemoteCause::Protocol
+        | AktorRemoteCause::Codec
+        | AktorRemoteCause::ReplyTooLarge { .. }
+        | AktorRemoteCause::Crashed
+        | AktorRemoteCause::Setup => false,
+    }
+}
+
+/// Client and server both go by this after an answer that failed. If they don't agree, one of them waits on a
+/// connection the other one dropped.
+pub fn keeps_connection(cause: AktorRemoteCause) -> bool {
+    match cause {
+        AktorRemoteCause::Connection
+        | AktorRemoteCause::Timeout
+        | AktorRemoteCause::Codec
+        | AktorRemoteCause::ReplyTooLarge { .. } => true,
+        AktorRemoteCause::Closed
+        | AktorRemoteCause::Crashed
+        | AktorRemoteCause::Setup
+        | AktorRemoteCause::Protocol => false,
+    }
+}
+
 impl WireFailure {
-    pub fn rejected(outcome: AktorDeliveryOutcome, cause: Cause, reason: Rejection) -> Self {
+    #[cfg(feature = "server")]
+    pub fn refused(cause: AktorRemoteCause, refusal: AktorRefusal) -> Self {
         Self {
             failure_id: None,
-            outcome,
+            outcome: AktorDeliveryOutcome::NeverRan,
             cause,
-            reason,
+            refusal: Some(refusal),
             owner_report: None,
         }
     }
 
-    pub fn closed(
-        ((error, report), failure_id): aktor::message::ForwardError,
-        reason: Rejection,
-    ) -> Self {
-        Self {
-            failure_id,
-            outcome: error.outcome,
-            cause: Cause::Closed,
-            reason,
-            owner_report: Some(report),
-        }
-    }
+    pub fn received(self) -> ErTree<ReceivedErr> {
+        let error = match self.refusal {
+            Some(refusal) => ReceivedErr::Refused(refusal),
+            None => ReceivedErr::Failed(self.cause),
+        };
 
-    pub fn received(self) -> ErTree<Rejection> {
-        self.reason.er_save("remote", self.owner_report)
+        error.er_save("the server's report", self.owner_report)
     }
 }

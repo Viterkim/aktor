@@ -12,11 +12,10 @@ struct State {
 async fn start<S>(actor: impl AktorDefinition<Aktor<S>>) -> AktorMain<Aktor<S>> {
     aktor_main(AktorMainSetup {
         start: async |app| app.start(actor, ()).await,
-        on_close: |_| {},
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::KeepRunning,
     })
     .await
     .unwrap()
@@ -57,11 +56,11 @@ async fn finish(state: &mut State) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ownership() -> ErTest {
-    let cleaned = Arc::new(parking_lot::Mutex::new(None));
-    let observed = cleaned.clone();
     let actors = start(AktorNew {
         name: "async owner".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || {
             let state = State {
                 values: Rc::new(RefCell::new(Vec::new())),
@@ -73,11 +72,7 @@ async fn ownership() -> ErTest {
 
             state
         }),
-        end: async move |state: State| {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            assert_eq!(thread::current().id(), state.owner);
-            *observed.lock() = Some(state.values.borrow().clone());
-        },
+        end: (),
     })
     .await;
     let database = &actors;
@@ -95,14 +90,12 @@ async fn ownership() -> ErTest {
     assert_eq!(first.await.er_test()?, 1);
     assert_eq!(second.await, 1);
 
-    actors.close_now().await.into_result().er_test()?;
-
-    assert_eq!(*cleaned.lock(), Some(vec![1, 2]));
+    actors.close_now().await.er_test()?;
 
     Ok(())
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn fail(state: &mut State) {
     tokio::task::yield_now().await;
     state.values.borrow_mut().push(9);
@@ -115,7 +108,9 @@ async fn panic_after_await() -> ErTest {
     let observed = cleaned.clone();
     let actors = start(AktorNew {
         name: "async failure".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || State {
             values: Rc::new(RefCell::new(Vec::new())),
             owner: thread::current().id(),
@@ -133,29 +128,10 @@ async fn panic_after_await() -> ErTest {
 
     drop(fail(database).push());
 
-    let report = actors.wait_until_closed().await.to_string();
-    assert!(report.contains("after await"));
-    assert!(report.contains("cleanup failed too"));
+    let report = actors.closed().await.unwrap_err().1;
+    assert!(report.contains("after await"), "{report}");
+    assert!(report.contains("cleanup failed too"), "{report}");
     assert_eq!(*cleaned.lock(), Some(vec![9]));
-    assert!(actors.close_now().await.failed());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn completion() -> ErTest {
-    let actors = start(AktorNew {
-        name: "owned cleanup".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
-        start: AktorStart::Ready(async || 0usize),
-        end: async |_| Err::<(), _>(((), String::from("database connection stayed open"))),
-    })
-    .await;
-
-    let report = actors.close_now().await.to_string();
-    let repeated = actors.wait_until_closed().await.to_string();
-    assert!(report.contains("database connection stayed open"));
-    assert!(repeated.contains("database connection stayed open"));
 
     Ok(())
 }

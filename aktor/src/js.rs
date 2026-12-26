@@ -2,18 +2,59 @@ use core::fmt::{self, Formatter};
 use er::*;
 use wasm_bindgen::JsValue;
 
-#[derive(ErFormat)]
+#[cfg(aktor_browser_threads)]
+use crate::AktorPlace;
+#[cfg(any(aktor_browser_threads, aktor_worker_server))]
+use crate::report::Panicked;
+
+#[cfg(feature = "web_worker_server")]
+thread_local! {
+    pub static REPORT_PANIC: core::cell::Cell<Option<fn(Panicked)>> = const { core::cell::Cell::new(None) };
+}
+
+// With shared memory there's one Rust panic hook. The panic belongs to the worker that called it.
+#[cfg(any(aktor_browser_threads, aktor_worker_server))]
+pub fn hears(panic: Panicked) {
+    #[cfg(aktor_browser_threads)]
+    {
+        let place = panic.at.as_ref();
+        let file = place.map(|place| place.file.as_str());
+        let line = place.map(|place| place.line);
+        let column = place.map(|place| place.column);
+        crate::threads::record_panic(&panic.text, file, line, column);
+    }
+
+    #[cfg(aktor_worker_server)]
+    if let Some(report) = REPORT_PANIC.get() {
+        report(panic);
+    }
+}
+
+/// With `panic=abort` the console only says `unreachable`, so JS throws the message.
+#[cfg(aktor_browser_threads)]
+#[track_caller]
+pub fn refuse(message: &str) -> ! {
+    if cfg!(panic = "unwind") {
+        panic!("{message}");
+    }
+    wasm_bindgen::throw_str(message)
+}
+
+#[derive(Clone, ErFormat)]
 #[er(fmt = Self::text)]
 pub(crate) struct JsData {
-    message: String,
+    pub message: String,
     stack: Option<String>,
     file: Option<String>,
     line: Option<u32>,
     column: Option<u32>,
     property_errors: Vec<PropertyError>,
+    #[cfg(aktor_browser_threads)]
+    #[er(fmt_skip)]
+    pub panic: Option<Panicked>,
 }
 
-#[derive(ErFormat)]
+#[derive(Clone, ErFormat)]
 struct PropertyError {
     property: &'static str,
     thrown: String,
@@ -83,7 +124,28 @@ impl From<JsValue> for JsData {
             .or_else(|| property("message").as_string())
             .unwrap_or_else(|| format!("{value:?}"));
 
+        #[cfg(aktor_browser_threads)]
+        let panic = property("panicked").is_truthy().then(|| {
+            let place = property("place");
+            let part = |key: &str| js_sys::Reflect::get(&place, &key.into()).ok();
+            let number = |key| Some(part(key)?.as_f64()? as u32);
+            let at = || {
+                Some(AktorPlace {
+                    file: part("file")?.as_string()?,
+                    line: number("line")?,
+                    column: number("column")?,
+                })
+            };
+
+            Panicked {
+                text: message.clone(),
+                at: at(),
+            }
+        });
+
         Self {
+            #[cfg(aktor_browser_threads)]
+            panic,
             message,
             stack: property("stack").as_string().filter(|s| !s.is_empty()),
             file: property("filename").as_string(),

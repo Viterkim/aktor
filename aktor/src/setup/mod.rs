@@ -10,7 +10,7 @@ macro_rules! pair_start {
             capacity,
         } = $setup;
 
-        crate::AktorConfigured::<_, _, _, _, $end, _, _> {
+        crate::AktorConfigured::<_, _, _, _, $end> {
             name,
             kind,
             start: move || async move {
@@ -18,11 +18,7 @@ macro_rules! pair_start {
                 crate::AktorJobOutput::<$form>::into_job(result)
             },
             end,
-            hooks: crate::AktorHooks {
-                intervals: hooks.intervals,
-                before_each: crate::setup::closures::EachHook::boxed(hooks.before_each),
-                after_each: crate::setup::closures::EachHook::boxed(hooks.after_each),
-            },
+            hooks,
             capacity,
         }
     }};
@@ -42,42 +38,6 @@ macro_rules! actor_fields {
     };
 }
 
-macro_rules! bare {
-    ([$kind:ident, $($params:tt)*] $bare:ty => $full:ty, $this:ident => $configure:expr) => {
-        impl<Group, $kind, $($params)*> Launch<Group> for $bare
-        where
-            Group: crate::setup::group::AktorSetupGroup,
-            $kind: crate::setup::AktorMode,
-            $full: Launch<Group>,
-        {
-            type Inputs = <$full as Launch<Group>>::Inputs;
-            type Given = <$full as Launch<Group>>::Given;
-            type Err = <$full as Launch<Group>>::Err;
-            type Shape = <$full as Launch<Group>>::Shape;
-            type Ready = <$full as Launch<Group>>::Ready;
-
-            const KIND: crate::AktorExecution = <$kind as crate::setup::AktorMode>::EXECUTION;
-
-            fn actor_name(&self) -> &str {
-                &self.name
-            }
-
-            fn validate(&self) -> Result<(), crate::AktorSetupError> {
-                Ok(())
-            }
-
-            fn launch(
-                self,
-                context: AktorStartContext<Group>,
-                inputs: Self::Inputs,
-            ) -> AktorLaunch<Group, Self> {
-                let $this = self;
-                <$full as Launch<Group>>::launch($configure, context, inputs)
-            }
-        }
-    };
-}
-
 use crate::start_context::{AktorStartContext, GroupCreation, StartScope};
 
 pub mod closures;
@@ -87,12 +47,10 @@ pub mod kind;
 #[cfg(feature = "local")]
 pub(crate) mod ready;
 mod shutdown;
-mod starting;
+pub(crate) mod starting;
 
 #[cfg(feature = "bevy")]
 mod bevy;
-#[cfg(feature = "embassy_cross_core")]
-mod cross_core;
 #[cfg(feature = "local")]
 mod custom;
 mod dispatch;
@@ -100,78 +58,70 @@ mod dispatch;
 mod driven;
 mod impls;
 mod seal {
+    #[derive(Debug)]
     pub struct Token;
 }
 #[cfg(aktor_shared_group)]
 pub mod runner;
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-mod work;
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-pub use work::{AktorWorkNew, AktorWorkWithEnd};
+#[cfg(aktor_browser)]
+pub use runner::AktorBrowserLatestResults;
+#[cfg(aktor_threads)]
+pub use runner::AktorRunnerOf;
+#[cfg(aktor_shared_group)]
+pub use runner::{AktorApp, AktorInRunner, AktorRunner, AktorRunnerAnswer, AktorRunnerEnded};
+#[cfg(aktor_works)]
+pub mod work;
+#[cfg(aktor_works)]
+pub use work::*;
 #[cfg(feature = "local")]
 mod intervals;
-#[cfg(all(
-    feature = "local",
-    any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    )
-))]
+#[cfg(all(feature = "local", any(aktor_task, aktor_browser_local)))]
 mod local;
 mod role;
 pub use role::AktorRole;
-mod arguments;
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+pub mod arguments;
+#[cfg(aktor_tokio)]
 mod task;
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 mod thread;
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
 mod worker;
 
 #[cfg(feature = "std")]
-pub(crate) use crate::panic::run_cleanup;
-pub use crate::types::output::AktorAppError;
+pub(crate) use crate::panic::{drop_error, run_cleanup};
+pub use crate::types::output::AktorUserError;
 pub use crate::types::{AktorConfigured, AktorHooks, AktorInterval, AktorNew};
 pub use closures::{AktorIntervalLogic, AktorIntervalShape};
-#[cfg(any(
-    feature = "bevy",
-    all(feature = "tokio", not(target_family = "wasm")),
-    all(aktor_browser_threads, target_os = "unknown")
-))]
-pub(crate) use impls::validation_error;
-pub use initial::{
-    AktorStart, AktorStartShape, CanFail, CannotFail, InitShape, OpenedInit, ReadyInit, TryInit,
-};
+pub use initial::{AktorStart, AktorStartShape, CanFail, CannotFail, InitShape, StartedActor};
 pub use kind as AktorKind;
 pub use kind::{AktorExecution, AktorMode};
 #[cfg(aktor_shared_group)]
 pub use starting::{
-    AktorDefinition, AktorMainSetup, AktorRunnerGiven, AktorRunnerSetup, AktorRunnerStarting,
-    AktorTryDefinition, aktor_runner,
+    AktorAppSetup, AktorAtDrop, AktorDefinition, AktorEmptyRunnerSetup, AktorGrace, AktorMainSetup,
+    AktorOnClose, AktorOwnRunnerSetup, AktorRunnerSetup, AktorRunnerStarting, AktorTryDefinition,
+    aktor_app, aktor_empty_runner, aktor_own_runner, aktor_runner,
 };
 #[cfg(feature = "local")]
 pub use starting::{AktorLocalDefinition, AktorLocalMainSetup, AktorLocalTryDefinition};
-pub use starting::{AktorMainGiven, AktorMainStarting, AktorNeedList, aktor_main};
+pub use starting::{AktorMainStarting, aktor_main};
 
 #[cfg(not(feature = "std"))]
 pub(crate) fn run_cleanup<F: Future>(future: F) -> F {
     future
 }
 
+#[cfg(not(feature = "std"))]
+pub(crate) fn drop_error<T>(value: T) -> Result<(), Vec<crate::report::Panicked>> {
+    drop(value);
+    Ok(())
+}
+
 pub trait EndCallback<End, Signature> {
     type Function;
 }
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub use worker::{AktorWorkerNew, AktorWorkerNoReady, AktorWorkerOpened};
+#[cfg(aktor_browser_workers)]
+pub use worker::AktorWebWorkerNew;
 
 use crate::{AktorSetupError, AktorStartReason};
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -181,55 +131,46 @@ use group::{AktorLaunch, AktorSetupGroup, Launch};
 
 #[derive(Er)]
 pub enum AktorStartError<E> {
-    Application(#[er(fmt_skip)] E),
-    Failed,
-}
-
-pub(crate) use initial::{LaunchError, StartFailure};
-
-#[cfg(feature = "local")]
-#[derive(Er)]
-enum LocalSetupErr {
+    /// What your `start` returned. The `String` next to it has the whole report.
+    Failed(#[er(fmt_skip)] E),
+    /// An actor's own `start` never ran, or yours didn't. There was no thread or worker, or a setup is wrong, the
+    /// report says which.
+    NeverRan,
+    /// Something crashed before everything was up, also when your `start` went on after an actor's `start` failed.
+    Crashed,
+    /// Somebody closed it before everything was up. For a runner that can also be its app, whatever the reason.
     Stopped,
 }
 
-/// What your `start` returned and the app it runs in. Every clone can close the app,
-/// dropping one leaves the actors running.
+pub(crate) use initial::{LaunchError, StartAnswer, StartFailure};
+
+/// What your `start` returned and the app it runs in. Every clone can close the app, and dropping one leaves the actors
+/// running.
 #[must_use]
 pub struct AktorMain<
-    T,
-    #[cfg(aktor_shared_group)] G = crate::AktorGroup,
-    #[cfg(not(aktor_shared_group))] G,
+    #[cfg(aktor_shared_group)] T = (),
+    #[cfg(not(aktor_shared_group))] T,
+    #[cfg(aktor_shared_group)] G: AktorSetupGroup = crate::AktorGroup,
+    #[cfg(not(aktor_shared_group))] G: AktorSetupGroup,
 > {
     value: T,
-    group: G,
+    app: G::App,
 }
 
-pub struct AktorClosed<
+pub struct AktorClosing<
     #[cfg(aktor_shared_group)] G: AktorSetupGroup = crate::AktorGroup,
     #[cfg(not(aktor_shared_group))] G: AktorSetupGroup,
 > {
     future: Exclusive<G::Completion>,
+    #[cfg(aktor_shared_group)]
+    asks: Option<crate::group::telling::Asks>,
 }
 
-// Gives `Sync` without `unsafe` since the mutex is never locked, only reached via `get_mut`.
+// Only here for `Sync` without `unsafe`. The mutex is never locked, we always have it as `&mut`.
 #[cfg(feature = "std")]
 struct Exclusive<F>(parking_lot::Mutex<F>);
 #[cfg(not(feature = "std"))]
 struct Exclusive<F>(F);
 
+#[cfg(aktor_shared_group)]
 pub type AktorThreadFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
-mod shared;
-
-#[cfg(any(feature = "local", feature = "bevy", aktor_dedicated))]
-pub(crate) type Prepared<S, Start, Kind, End, Signature> = AktorConfigured<
-    S,
-    Start,
-    Kind,
-    End,
-    Signature,
-    Option<Box<<Kind as AktorMode>::Each<S>>>,
-    Option<Box<<Kind as AktorMode>::Each<S>>>,
->;

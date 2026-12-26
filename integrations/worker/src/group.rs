@@ -3,10 +3,9 @@ pub mod page;
 #[cfg(feature = "worker")]
 pub mod server;
 
-use super::options;
 use aktor::{
-    AktorWorkerContract, Pak,
-    pakke::{PakError, Reader, Writer},
+    AktorRole, AktorWebWorkerContract, AktorWebWorkerStart, Pak,
+    pakke::{Encode, PakError, Reader, Writer},
 };
 use er::*;
 use std::{cell::Cell, convert::Infallible, time::Duration};
@@ -34,12 +33,15 @@ thread_local! {
 #[derive(Clone, PartialEq, Eq, Pak, Er)]
 struct InvalidMode(u32);
 
-#[aktor::aktor(worker, latest)]
-async fn operation(_: &u32, mode: u32) -> Result<u32, InvalidMode> {
+#[aktor::aktor(worker)]
+async fn operation(_: &GroupWorker, mode: u32) -> Result<u32, InvalidMode> {
     match mode {
         0 => Err(InvalidMode(0)),
         1 => panic!("group worker died"),
-        2 => core::future::pending().await,
+        2 => {
+            server::hangs();
+            core::future::pending().await
+        }
         3 => {
             aktor::aktor_stopping().stopped().await;
             panic!("crashed during shutdown");
@@ -62,17 +64,46 @@ async fn operation(_: &u32, mode: u32) -> Result<u32, InvalidMode> {
                 .unwrap();
             Ok(mode)
         }
+        11 => {
+            wasm_bindgen_futures::spawn_local(async {
+                wasm_bindgen_futures::JsFuture::from(server::until_hanging())
+                    .await
+                    .unwrap();
+                panic!("job crashed after the answer")
+            });
+            Ok(mode)
+        }
+        12 => wasm_bindgen::throw_str("thrown inside the call"),
+        13 => {
+            server::break_worker_posts(2);
+            Ok(mode)
+        }
+        14 => {
+            let stopping = aktor::aktor_stopping();
+            let _early = stopping.on_stop(|| panic!("panicked in on_stop"));
+            stopping.stopped().await;
+            Ok(mode)
+        }
+        15 => {
+            let stopping = aktor::aktor_stopping();
+            stopping.stopped().await;
+            let _late = stopping.on_stop(|| panic!("panicked in on_stop"));
+            Ok(mode)
+        }
+        16 => {
+            server::close_itself();
+            Ok(mode)
+        }
         _ => Ok(mode),
     }
 }
 
-#[aktor::aktor(worker, latest)]
-async fn stranded(_: &u32, url: String, break_post: bool) -> u32 {
-    let role_app = group_setup::<RoleWorker>("role-app", &url);
-    let role_app = crate::open_worker(role_app, Duration::from_secs(1), |_| {})
+#[aktor::aktor(worker)]
+async fn stranded(_: &GroupWorker, url: String, break_post: bool) -> u32 {
+    let role_app = open_role("role-app", &url, Duration::from_secs(1))
         .await
         .unwrap();
-    role_app.close_now().await.into_result().unwrap();
+    role_app.close_now().await.unwrap();
 
     if break_post {
         server::break_worker_posts(1);
@@ -101,22 +132,24 @@ struct RejectedInput;
 #[derive(Er)]
 struct ReadInputErr;
 
-impl Pak for RejectedInput {
+impl Encode for RejectedInput {
     fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
         Ok(())
     }
-
+}
+impl Pak for RejectedInput {
     fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         Err(er_new!(ReadInputErr, "input refused").er_split().into())
     }
 }
 
 struct RejectedOutput;
-impl Pak for RejectedOutput {
+impl Encode for RejectedOutput {
     fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
         Ok(())
     }
-
+}
+impl Pak for RejectedOutput {
     fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         REJECTED_DECODES.with(|count| count.set(count.get() + 1));
         Err(PakError::new("output refused"))
@@ -124,24 +157,25 @@ impl Pak for RejectedOutput {
 }
 
 #[aktor::aktor(worker)]
-async fn bad_output(_: &u32) -> RejectedOutput {
+async fn bad_output(_: &GroupWorker) -> RejectedOutput {
     RejectedOutput
 }
 
 #[derive(Er)]
 struct BrokenData;
-impl Pak for BrokenData {
+impl Encode for BrokenData {
     fn encode_data(&self, _: &mut Writer) -> Result<(), PakError> {
         Err(PakError::new("cleanup data refused"))
     }
-
+}
+impl Pak for BrokenData {
     fn decode_data(_: &mut Reader<'_>) -> Result<Self, PakError> {
         Ok(Self)
     }
 }
 
 #[aktor::aktor(worker)]
-async fn roundtrip(_: &u32, value: Portable) -> Portable {
+async fn roundtrip(_: &GroupWorker, value: Portable) -> Portable {
     value
 }
 
@@ -154,58 +188,60 @@ pub(super) struct CleanupData {
 struct Other;
 
 #[aktor::aktor(worker, role = Other)]
-async fn other_operation(state: &u32) -> u32 {
-    *state
+async fn other_operation(state: &RoleWorker) -> u32 {
+    state.0
 }
 
+#[aktor::aktor(worker)]
 struct GatedWorker;
-impl AktorWorkerContract for GatedWorker {
-    type State = u32;
-    type Role = ();
+impl AktorWebWorkerContract for GatedWorker {
     type Config = u32;
-    type Ready = ();
-    type StartError = CleanupData;
+    type Start = AktorWebWorkerStart::Try<CleanupData>;
 }
 
-struct RoleWorker;
-impl AktorWorkerContract for RoleWorker {
-    type State = u32;
-    type Role = Other;
+#[aktor::aktor(worker)]
+struct RoleWorker(u32);
+impl AktorWebWorkerContract for RoleWorker {
     type Config = ();
-    type Ready = ();
-    type StartError = Infallible;
+    type Start = AktorWebWorkerStart::Ready;
 }
 
+#[aktor::aktor(worker)]
 struct BrokenWorker;
-impl AktorWorkerContract for BrokenWorker {
-    type State = u32;
-    type Role = ();
+impl AktorWebWorkerContract for BrokenWorker {
     type Config = ();
-    type Ready = ();
-    type StartError = BrokenData;
+    type Start = AktorWebWorkerStart::Try<BrokenData>;
 }
 
-struct WrongDataWorker;
-impl AktorWorkerContract for WrongDataWorker {
-    type State = u32;
-    type Role = ();
-    type Config = ();
-    type Ready = ();
-    type StartError = String;
-}
-
+#[aktor::aktor(worker)]
 pub(super) struct GroupWorker;
-impl AktorWorkerContract for GroupWorker {
-    type State = u32;
-    type Role = ();
+impl AktorWebWorkerContract for GroupWorker {
     type Config = ();
-    type Ready = ();
-    type StartError = CleanupData;
+    type Start = AktorWebWorkerStart::Try<CleanupData>;
 }
 
-fn group_setup<C>(name: &str, program: &str) -> aktor::AktorWorkerNew<C>
-where
-    C: AktorWorkerContract<Config = ()>,
-{
-    crate::worker_setup::<C>(name, program, (), options())
+fn role_setup(name: &str, program: &str) -> AktorRole<aktor::AktorWebWorkerNew<RoleWorker>, Other> {
+    AktorRole {
+        role: Other,
+        actor: crate::worker_setup(name, program, ()),
+    }
+}
+
+async fn open_role(
+    name: &str,
+    url: &str,
+    grace: Duration,
+) -> Result<
+    aktor::AktorMain<aktor::AktorWebWorker<RoleWorker, Other>>,
+    (aktor::AktorStartError<Infallible>, String),
+> {
+    let role = role_setup(name, url);
+    aktor::aktor_main(aktor::AktorMainSetup {
+        start: async |app| app.start(role, ()).await,
+        grace,
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        process: aktor::AktorProcess::KeepRunning,
+    })
+    .await
 }

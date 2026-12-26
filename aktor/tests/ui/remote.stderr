@@ -1,2 +1,6 @@
 Pak
-require_codec
+async fn read(_: &u32) -> Value
+async fn write(_: &u32, _: Input)
+`Result<u32, ParseIntError>` can't be sent back to the caller
+a worker or a server can only send your error and its report, return `Result<T, (MyError, String)>`
+aborting due to 3 previous errors

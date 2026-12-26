@@ -1,26 +1,29 @@
 use super::*;
 use crate::setup::arguments::LocalStart;
-use crate::setup::intervals::{LocalInterval, LocalIntervals};
+use crate::setup::intervals::{AktorLocalInterval, RunsOn, timers};
 use crate::{
-    AktorJob,
-    local::{self, clock::AktorGroupClock, hooks::CallHooks},
+    AktorAtStop, AktorStuck,
+    local::{
+        self,
+        clock::AktorGroupClock,
+        hooks::{CallHooks, Intervals, Turn},
+    },
     operation::AktorOperation,
 };
 
 use core::ops::AsyncFnOnce;
+#[cfg(feature = "embassy_cross_core")]
+use kind::EmbassyCrossCore;
 #[cfg(feature = "embassy")]
 use kind::EmbassyLocal;
 use kind::Local;
 
 #[cfg(feature = "embassy")]
-impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X, Before, After>
-    Launch<crate::embassy::AktorGroup>
-    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, SM), Before, After>
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X> Launch<crate::embassy::AktorGroup>
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyLocal, End, (EM, SM)>
 where
-    Before: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<EmbassyLocal as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
-    X: AktorAppError<SM> + 'static,
+    X: AktorUserError<SM> + 'static,
     X::Err: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Err: 'static,
@@ -29,7 +32,7 @@ where
     type Given = crate::embassy::AktorEmbassy<S>;
     type Err = X::Err;
     type Shape = <Start as InitShape<X::Err>>::Shape;
-    type Ready = local::LocalReady<Self::Given, X::Err>;
+    type Ready = group::Starting<Self::Given, local::LocalReady>;
 
     actor_fields!(EmbassyLocal);
 
@@ -40,28 +43,67 @@ where
     ) -> AktorLaunch<crate::embassy::AktorGroup, Self> {
         let this = pair_start!(self, inputs, local_call, EM, SM);
 
-        launch_custom(this, context, |_| local::serve)
+        launch_custom(this, context, |kind| (kind.stuck, local::every_call()))
     }
 }
 
-impl<
-    S: 'static,
-    Args: 'static,
-    Start,
-    Clock: AktorGroupClock,
-    End,
-    EM: 'static,
-    SM,
-    X,
-    Before,
-    After,
-> Launch<local::AktorGroup<Clock>>
-    for AktorConfigured<S, AktorStart<Start, Args>, Local, End, (EM, SM), Before, After>
+#[cfg(feature = "embassy_cross_core")]
+impl<S: 'static, Args: 'static, Start, End, EM: 'static, SM, X> Launch<crate::embassy::AktorGroup>
+    for AktorConfigured<S, AktorStart<Start, Args>, EmbassyCrossCore, End, (EM, SM)>
 where
-    Before: crate::setup::closures::EachHook<<Local as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<Local as crate::setup::AktorMode>::Each<S>>,
     Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
-    X: AktorAppError<SM> + 'static,
+    X: AktorUserError<SM> + 'static,
+    X::Err: 'static,
+    End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
+    End::Err: 'static,
+{
+    type Inputs = Args;
+    type Given = crate::AktorCrossCore<S>;
+    type Err = X::Err;
+    type Shape = <Start as InitShape<X::Err>>::Shape;
+    type Ready = group::Starting<Self::Given, local::LocalReady>;
+
+    actor_fields!(EmbassyCrossCore);
+
+    fn launch(
+        self,
+        mut context: AktorStartContext<crate::embassy::AktorGroup>,
+        inputs: Args,
+    ) -> AktorLaunch<crate::embassy::AktorGroup, Self> {
+        let setup = pair_start!(self, inputs, local_call, EM, SM);
+        let (handle, owner) =
+            local::cross_core_channel(setup.capacity, &context.group, &setup.name);
+        let steps = local::Steps::new(setup.start, setup.end, local::every_call());
+        let actor = (setup.name, EmbassyCrossCore::EXECUTION, setup.kind.stuck);
+        let hooks = setup.hooks;
+
+        let ticks = hooks
+            .intervals
+            .into_iter()
+            .map(|tick| tick.run.on_owner(tick.every))
+            .collect();
+        let hooks = CallHooks {
+            before_each: hooks.before_each,
+            after_each: hooks.after_each,
+            turn: hooks
+                .turn
+                .map(|run| Turn::new(run, local::clock::Embassy::wait_until)),
+            intervals: Intervals::OnOwner(ticks),
+        };
+
+        let (_, ready) = context
+            .group
+            .spawn_owner(actor, owner, hooks.untyped(), steps)?;
+        Ok(group::Starting::new(handle, ready))
+    }
+}
+
+impl<S: 'static, Args: 'static, Start, Clock: AktorGroupClock, End, EM: 'static, SM, X>
+    Launch<local::AktorGroup<Clock>>
+    for AktorConfigured<S, AktorStart<Start, Args>, Local, End, (EM, SM)>
+where
+    Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
+    X: AktorUserError<SM> + 'static,
     X::Err: 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Err: 'static,
@@ -70,7 +112,7 @@ where
     type Given = local::AktorLocal<S>;
     type Err = X::Err;
     type Shape = <Start as InitShape<X::Err>>::Shape;
-    type Ready = local::LocalReady<Self::Given, X::Err>;
+    type Ready = group::Starting<Self::Given, local::LocalReady>;
 
     actor_fields!(Local);
 
@@ -81,157 +123,62 @@ where
     ) -> AktorLaunch<local::AktorGroup<Clock>, Self> {
         let this = pair_start!(self, inputs, local_call, EM, SM);
 
-        launch_custom(this, context, |_| local::serve)
+        launch_custom(this, context, |kind| (kind.stuck, local::every_call()))
     }
 }
 
-type CustomLaunch<S, E> = Result<local::LocalReady<local::AktorLocal<S>, E>, StartFailure<E>>;
+type CustomLaunch<S> =
+    Result<group::Starting<local::AktorLocal<S>, local::LocalReady>, StartFailure>;
 
-pub fn launch_custom<
-    S: 'static,
-    Start,
-    Kind,
-    Clock: AktorGroupClock,
-    Runner,
-    RunnerOutput,
-    RunnerForm,
-    End,
-    CM,
-    E,
->(
-    setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
+pub fn launch_custom<S: 'static, Start, Kind, Clock: AktorGroupClock, End, CM: 'static, E>(
+    setup: crate::AktorConfigured<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<local::AktorGroup<Clock>>,
-    runner: impl FnOnce(Kind) -> Runner,
-) -> CustomLaunch<S, E>
+    runner: impl FnOnce(Kind) -> (AktorStuck, local::RunnerStep),
+) -> CustomLaunch<S>
 where
     Kind: AktorMode<
             Each<S> = dyn FnMut(&mut S, AktorOperation),
-            Interval<S> = dyn AktorIntervalLogic<S>,
+            Interval<S> = dyn AktorLocalInterval<S>,
         >,
     Start: AsyncFnOnce() -> Result<S, (E, String)> + 'static,
     E: 'static,
     End: crate::setup::closures::AktorEndCall<S, CM> + 'static,
     End::Err: 'static,
-    Runner: for<'a> AsyncFnOnce(local::AktorInbox<'a, S>) -> RunnerOutput + 'static,
-    RunnerOutput: crate::AktorJobOutput<RunnerForm, Value = ()>,
 {
-    let runner = runner(setup.kind);
-    let capacity = setup.capacity;
-    let start = setup.start;
-    let end = setup.end;
+    let (stuck, runner) = runner(setup.kind);
+    let (handle, owner) = local::channel(setup.capacity, context.group.producer());
+    let steps = local::Steps::new(setup.start, setup.end, runner);
+    let actor = (setup.name, Kind::EXECUTION, stuck);
     let AktorHooks {
         intervals,
         before_each,
         after_each,
+        turn,
     } = setup.hooks;
 
-    let LocalIntervals {
-        scheduled: intervals,
-        retained,
-    } = LocalIntervals::new(intervals);
-    let (sent, initialized) = super::ready::channel();
-    let kill = context.group.killswitch();
-    let ready = super::ready::startup(
-        move || kill.is_startup_aborted(),
-        move |result| sent.send(result),
-    );
-    let startup_kill = context.group.killswitch();
-    let startup_name = setup.name.clone();
-    let launched = context
+    let on = RunsOn::Owner(|every| Clock::wait(Clock::deadline(every)));
+    let (callbacks, timers) = timers(intervals, on);
+    let hooks = CallHooks {
+        before_each,
+        after_each,
+        turn: turn.map(|run| {
+            Turn::new(
+                run,
+                #[cfg(aktor_instant)]
+                Clock::wait_until,
+            )
+        }),
+        intervals: Intervals::Tasks(callbacks),
+    };
+
+    let (id, ready) = context
         .group
-        .spawn_with_custom::<_, End::Err, Kind, _, _, _, _, _>(
-            setup.name,
-            capacity,
-            async move || {
-                let result = match start().await {
-                    Ok(state) => Ok(state),
-                    Err(error) => {
-                        let mut failure = LaunchError::init(error);
-                        let primary = startup_kill.startup_error(
-                            startup_name,
-                            Kind::EXECUTION,
-                            failure.er_snapshot(),
-                        );
+        .spawn_owner(actor, owner, hooks.untyped(), steps)?;
+    let handle = handle.with_membership::<S, (), _>(id);
 
-                        failure.top.failure_id = Some(primary);
-                        Err((failure, primary))
-                    }
-                };
-
-                (result, ready)
-            },
-            async move |state| end.run_typed(state).await,
-            CallHooks {
-                before_each,
-                after_each,
-                intervals: retained,
-            },
-            runner,
-        )
-        .er_with(|error| {
-            let invalid =
-                AktorStartReason::InvalidSetup(AktorSetupError::InvalidCapacity(capacity));
-            LaunchError::new(match error {
-                crate::message::AktorStateError::Closed => AktorStartReason::Stopping,
-                crate::message::AktorStateError::ZeroCapacity => invalid,
-                #[cfg(any(aktor_dedicated, feature = "bevy"))]
-                crate::message::AktorStateError::CapacityTooLarge => invalid,
-                crate::message::AktorStateError::NotStarted => AktorStartReason::NotStarted,
-            })
-        });
-    let handle = launched?;
-
-    for interval in intervals {
-        handle.spawn(
-            schedule::<_, Clock>(interval, handle.clone()),
-            AktorJob::DropAtStop,
-        );
+    for timer in timers {
+        handle.spawn(timer(&handle), AktorAtStop::CanBeCut);
     }
 
-    let completion = handle.owner_completion();
-    let kill = context.group.killswitch();
-
-    Ok(Box::pin(async move {
-        if let Some(result) = initialized.await {
-            return result.map(|()| handle);
-        }
-        if let Some(failure) = kill.driver_loss() {
-            return Err(failure);
-        }
-
-        let failure = match completion.observe().await {
-            Err((error, report)) => er_new!(
-                LaunchError::new(
-                    if matches!(*error.cause, crate::local::OwnerError::Cancelled) {
-                        AktorStartReason::Stopping
-                    } else {
-                        AktorStartReason::Init
-                    }
-                ),
-                error.cause.without_data().er_save("owner", report)
-            ),
-            Ok(()) => er_new!(
-                LaunchError::new(AktorStartReason::Stopping),
-                LocalSetupErr::Stopped
-            ),
-        };
-        Err(failure)
-    }))
-}
-
-async fn schedule<S: 'static, Clock: AktorGroupClock>(
-    interval: LocalInterval<S>,
-    handle: local::AktorLocal<S>,
-) {
-    if handle.observe_ready().await.is_err() {
-        return;
-    }
-
-    loop {
-        Clock::wait(Clock::deadline(interval.every)).await;
-
-        if !interval.tick(&handle).await {
-            break;
-        }
-    }
+    Ok(group::Starting::new(handle, ready))
 }

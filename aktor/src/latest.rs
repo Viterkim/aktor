@@ -1,66 +1,55 @@
-use crate::operation::AktorOperation;
-use core::ops::AsyncFnOnce;
+mod impls;
+mod open;
+#[cfg(any(aktor_threads, feature = "local"))]
+pub(crate) mod slot;
 
-#[diagnostic::on_unimplemented(
-    message = "`latest` needs `#[aktor(latest)]` on this function",
-    label = "this function wasn't marked `latest`",
-    note = "in a generic helper that forwards an `AktorCall`, add `L: aktor::latest::Factory<T, I>` to the helper instead"
-)]
-pub trait Factory<T, I> {
+#[doc(hidden)]
+pub use open::Open;
+
+use crate::{dispatch::Described, message::body::Body, operation::AktorOperation};
+use core::{marker::PhantomData, ops::AsyncFnOnce};
+
+/// The sender of a `latest()`, clone it to share. Store it as `AktorLatestOf<your_function>`.
+///
+/// Some kinds have a sender of their own when they're built next to threads. For `TokioLocal` and `BevyLocal` that's
+/// `AktorLatestOf<find_users, AktorLocalLatestSender<(String,)>>` with your input in a tuple, and for a
+/// `BrowserThread` next to Web Workers put an `AktorLatestSender` in there.
+pub struct AktorLatestOf<D: Described, Inner = DefaultSender<<D as Described>::Input>> {
+    pub inner: Inner,
+    function: PhantomData<fn() -> D>,
+}
+
+#[cfg(aktor_calls_only)]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct OpenPage<D>(pub PhantomData<fn() -> D>);
+
+pub trait Factory<T, I, Fut> {
     type Sender: SendLatest<I>;
     type Results;
 
     fn create(self, target: T, operation: AktorOperation) -> (Self::Sender, Self::Results);
 }
 
+#[cfg(aktor_browser_workers)]
 #[doc(hidden)]
-pub struct AddAktorLatest;
+pub type DefaultSender<I> = crate::worker::AktorWebWorkerLatestSender<I>;
 
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`latest` needs `#[aktor(latest)]` on this function",
-    label = "this function wasn't marked `latest`"
-)]
-pub trait Marked {}
-
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-#[doc(hidden)]
-pub type DefaultSender<I> = crate::worker::AktorWorkerLatestSender<I>;
-
-#[cfg(all(
-    not(all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )),
-    any(aktor_dedicated, feature = "bevy")
-))]
+#[cfg(all(not(aktor_browser_workers), any(aktor_threads, feature = "bevy")))]
 #[doc(hidden)]
 pub type DefaultSender<I> = crate::queue::latest::AktorLatestSender<I>;
 
 #[cfg(all(
-    not(all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )),
-    not(any(aktor_dedicated, feature = "bevy")),
+    not(aktor_browser_workers),
+    not(any(aktor_threads, feature = "bevy")),
     feature = "local"
 ))]
 #[doc(hidden)]
 pub type DefaultSender<I> = crate::local::AktorLocalLatestSender<I>;
 
 #[cfg(all(
-    not(all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    )),
-    not(any(aktor_dedicated, feature = "bevy")),
+    not(aktor_browser_workers),
+    not(any(aktor_threads, feature = "bevy")),
     not(feature = "local")
 ))]
 #[doc(hidden)]
@@ -76,56 +65,64 @@ pub trait InstallSender<I>: SendLatest<I> {
     fn install(self) -> Self::Stored;
 }
 
-#[cfg(any(aktor_dedicated, feature = "local"))]
-macro_rules! installed_sender {
-    ($sender:ty) => {
-        impl<I> InstallSender<I> for $sender {
-            type Stored = Self;
-
-            fn install(self) -> Self {
-                self
-            }
-        }
-    };
-}
-
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-installed_sender!(crate::queue::latest::AktorLatestSender<I>);
-#[cfg(feature = "local")]
-installed_sender!(crate::local::AktorLocalLatestSender<I>);
-#[cfg(aktor_cross_core)]
-installed_sender!(crate::cross_core::AktorCrossCoreLatestSender<I>);
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-installed_sender!(crate::worker::AktorWorkerLatestSender<I>);
-
 pub trait Session<S, I, O, Role = (), Codec = crate::dispatch::DataCodec> {
     type Sender: SendLatest<I>;
     type Results;
 
     fn session<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static;
+        Self: Sized,
+        S: 'static,
+        I: 'static,
+        O: 'static,
+        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
+    {
+        self.open(operation, function)
+    }
+
+    /// Looks like `session` twice, but Rust only finds out a closure's types from the bound on that one.
+    #[doc(hidden)]
+    fn open<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
+    where
+        F: Body<S, I, O> + Clone;
 }
 
 #[doc(hidden)]
 pub trait TypedSession<S, I, O, Lease, Role = (), Codec = crate::dispatch::DataCodec> {
-    type Sender<Fut>;
+    type Sender<F, Fut>;
     type Results;
 
     fn session<F, Fut>(
         self,
         operation: AktorOperation,
         function: F,
-        factory: fn(Lease, I) -> Fut,
-    ) -> (Self::Sender<Fut>, Self::Results)
+    ) -> (Self::Sender<F, Fut>, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-        Fut: core::future::Future<Output = (Lease, O)>;
+        F: Body<S, I, O> + Clone;
 }
+
+#[doc(hidden)]
+pub type Opened<D, F, Lease, Fut, T> = (
+    AktorLatestOf<
+        D,
+        <T as TypedSession<
+            <D as Described>::State,
+            <D as Described>::Input,
+            <D as Described>::Output,
+            Lease,
+            <D as Described>::Role,
+            <D as Described>::Codec,
+        >>::Sender<F, Fut>,
+    >,
+    <T as TypedSession<
+        <D as Described>::State,
+        <D as Described>::Input,
+        <D as Described>::Output,
+        Lease,
+        <D as Described>::Role,
+        <D as Described>::Codec,
+    >>::Results,
+);
 
 pub trait WorkerSession<S, I, O, Role, Codec> {
     type Sender: SendLatest<I>;

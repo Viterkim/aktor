@@ -1,21 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["aktor", "aktor-macros", "aktor-remote"]
+members = ["aktor", "aktor-alarm", "aktor-macros", "aktor-remote"]
 exclude = ["integrations", "extras"]
 
 [workspace.package]
 license = "MIT-0"
 readme = "README.md"
 repository = "https://github.com/Viterkim/aktor"
-version = "0.0.19"
+version = "0.0.20"
 edition = "2024"
 rust-version = "1.95"
 publish = true
 
 [workspace.dependencies]
-pakke = { version = "0.0.1", default-features = false }
-aktor-macros = { version = "=0.0.19", path = "aktor-macros" }
-er = { version = "0.13", default-features = false, features = ["macros", "src_locations"] }
+pakke = { version = "0.0.2", default-features = false }
+aktor-alarm = { version = "=0.0.20", path = "aktor-alarm" }
+aktor-macros = { version = "=0.0.20", path = "aktor-macros" }
+er = { version = "0.14", default-features = false, features = ["macros", "src_locations"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1.0"
 quote = "1.0"
@@ -24,6 +25,7 @@ parking_lot = "0.13"
 pin-project-lite = "0.2"
 tokio = { version = "1.54", features = ["macros", "sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+slab = "0.4"
 futures-core = { version = "0.3", default-features = false }
 futures-timer = "3"
 bevy-tasks = { package = "bevy_tasks", version = "0.20" }
@@ -34,12 +36,11 @@ portable-atomic = { version = "1", default-features = false, features = ["critic
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 critical-section = "1"
 crossbeam-utils = "0.8"
-# Wasm constructor rooting uses inventory's node layout.
-inventory = "=0.3.25"
+inventory = "0.3"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
-wasm-bindgen = "0.2"
+wasm-bindgen = "0.2.127"
 wasm-bindgen-futures = "0.4"
-gloo-timers = { version = ">=0.3, <0.5", features = ["futures"] }
+gloo-timers = { version = "0.4.1", features = ["futures"] }
 web-sys = { version = "0.3", features = ["Worker", "WorkerOptions", "WorkerType", "MessageEvent", "ErrorEvent", "DedicatedWorkerGlobalScope"] }
 js-sys = "0.3"
 rustix = { version = "1.1", default-features = false, features = ["process"] }
@@ -48,7 +49,14 @@ rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 tempfile = "3"
 getrandom = "0.4"
 utp = { package = "librqbit-utp", version = "0.7" }
+librqbit-dualstack-sockets = "0.7"
+dontfrag = { version = "1.0", features = ["tokio"] }
+tracing = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
+windows-sys = "0.61"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[profile.dev.package."*"]
+debug = "line-tables-only"

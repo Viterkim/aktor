@@ -41,7 +41,9 @@ pub fn thread_actor<S: Send + 'static>(
 
     AktorNew {
         name: "test".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: aktor::AktorStart::Ready(async move || state),
         end: (),
     }
@@ -52,11 +54,10 @@ pub fn thread_actor<S: Send + 'static>(
 pub async fn runner_app() -> aktor::AktorMain<()> {
     aktor::aktor_main(aktor::AktorMainSetup {
         start: async |_| {},
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: std::time::Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: std::time::Duration::from_secs(1),
+        process: aktor::AktorProcess::KeepRunning,
     })
     .await
     .unwrap()

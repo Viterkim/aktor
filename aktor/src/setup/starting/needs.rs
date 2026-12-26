@@ -1,10 +1,9 @@
 use super::*;
 #[cfg(aktor_shared_group)]
-use crate::setup::runner::AktorRunnerHandle;
-use crate::{
-    ActorId, AktorJobOutput,
-    setup::{AktorStartReason, GroupCreation, LaunchError, StartFailure, group::AktorSetupGroup},
-};
+use crate::setup::runner::AktorInRunner;
+use crate::{ActorId, AktorJobOutput};
+#[cfg(aktor_shared_group)]
+use crate::{AktorFailureInput, AktorFailureSource};
 use er::*;
 
 #[diagnostic::on_unimplemented(
@@ -39,33 +38,39 @@ impl AktorNeedList for () {
 impl<H: AktorPlainHandle> AktorNeedList for H {
     type Args = (H,);
 }
-
 #[derive(Er)]
-struct ForeignHandle {
+pub struct ForeignHandle {
     handle: Option<String>,
     msg: &'static str,
 }
+#[cfg(aktor_shared_group)]
+#[derive(Er)]
+struct InsideErr;
+#[cfg(aktor_shared_group)]
 #[track_caller]
-pub fn check<G: AktorSetupGroup, Place, Args, E: 'static>(
-    needs: &impl AktorNeeds<Place, Args>,
-    group: &G,
-    source: crate::AktorFailureSource<()>,
-) -> Result<(), StartFailure<E>> {
-    let kill = group.killswitch(GroupCreation);
-
-    for (id, handle) in needs.homes() {
-        if G::has_actor(&kill, id) {
-            continue;
+pub fn check_inside<H: AktorPlainHandle>(
+    actor: &AktorInRunner<H>,
+    group: &crate::AktorGroup,
+) -> Result<(), AktorFailureInput> {
+    let kill = group.killswitch();
+    match foreign([actor.handle.home()], |id| kill.has_actor(id)) {
+        Some(foreign) => {
+            let wrong = er_new!(AktorFailureSource::GroupDriver, InsideErr.er_add(foreign));
+            Err(AktorFailureInput::from_tree(wrong))
         }
-
-        let error = ForeignHandle::new(handle, "it was started in another app or runner");
-        let failure = crate::AktorFailureInput::from_tree(error.er(|| source));
-        let mut start = LaunchError::new(AktorStartReason::SpawnFailed);
-        start.failure_id = Some(G::fail_startup(&kill, failure));
-        er_bail!(start);
+        None => Ok(()),
     }
+}
 
-    Ok(())
+pub fn foreign(
+    homes: impl IntoIterator<Item = (ActorId, Option<String>)>,
+    is_ours: impl Fn(ActorId) -> bool,
+) -> Option<ForeignHandle> {
+    let (_, handle) = homes.into_iter().find(|(id, _)| !is_ours(*id))?;
+    Some(ForeignHandle::new(
+        handle,
+        "it was started in another app or runner",
+    ))
 }
 
 impl<Place> AktorNeeds<Place, ()> for () {
@@ -87,7 +92,7 @@ impl<H: AktorPlainHandle> AktorNeeds<InMain, (H,)> for &H {
 }
 
 #[cfg(aktor_shared_group)]
-impl<H: AktorPlainHandle> AktorNeeds<InRunner, (H,)> for &AktorRunnerHandle<H> {
+impl<H: AktorPlainHandle> AktorNeeds<InRunner, (H,)> for &AktorInRunner<H> {
     fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
         Some(self.handle.home())
     }
@@ -117,7 +122,7 @@ macro_rules! needs {
         #[cfg(aktor_shared_group)]
         #[diagnostic::do_not_recommend]
         impl<$($handle: AktorPlainHandle),+> AktorNeeds<InRunner, ($($handle,)+)>
-            for ($(&AktorRunnerHandle<$handle>,)+)
+            for ($(&AktorInRunner<$handle>,)+)
         {
             fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
                 [$(self.$index.handle.home()),+]
@@ -150,6 +155,9 @@ macro_rules! handle {
 }
 
 macro_rules! started {
+    (tuple $($handle:ident),+) => {
+        started!(($($handle,)+), $($handle: AktorJobOutput<(), Value = $handle, Err = Infallible>),+);
+    };
     ($handle:ty, $($bound:tt)*) => {
         impl<$($bound)*> AktorJobOutput<()> for $handle {
             type Value = Self;
@@ -162,74 +170,62 @@ macro_rules! started {
     };
 }
 
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 handle!(crate::Aktor<S, R>, [S, R], |actor| actor.handle.inner.admission.home());
-#[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-handle!(crate::AktorTask<S, R>, [S, R], |actor| actor.home());
+#[cfg(aktor_task)]
+handle!(crate::AktorOnTask<S, R>, [S, R], |actor| actor.home());
 #[cfg(feature = "local")]
 handle!(local::AktorLocal<S, R>, [S, R], |actor| actor.home());
 #[cfg(aktor_cross_core)]
 handle!(crate::AktorCrossCore<S, R>, [S, R], |actor| (actor.actor_id(), None));
-#[cfg(all(feature = "testing", aktor_dedicated))]
+#[cfg(all(feature = "testing", aktor_threads))]
 handle!(crate::testing::Mock<S, R>, [S, R], |mock| mock.home());
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-handle!(crate::AktorWorker<C>, [C: crate::AktorWorkerContract], |worker| worker.home());
+#[cfg(aktor_browser_workers)]
+handle!(crate::AktorWebWorker<S, R>, [S: crate::AktorWebWorkerContract, R], |worker| worker.home());
 
-impl<H: AktorMainGiven, Ready> AktorMainGiven for (H, Ready) {}
+impl<H: AktorPlainHandle, Ready> AktorMainGiven for (H, Ready) {}
 started!((H, Ready), H: AktorPlainHandle, Ready);
+started!(tuple A, B, C);
+started!(tuple A, B, C, D);
+started!(tuple A, B, C, D, E);
+started!(tuple A, B, C, D, E, F);
+started!(tuple A, B, C, D, E, F, J);
 
 #[cfg(aktor_shared_group)]
 macro_rules! runner {
     ($handle:ty, $($bound:tt)*) => {
         impl<$($bound)*> AktorRunnerGiven for $handle {
-            type Safe = AktorRunnerHandle<Self>;
+            type Safe = AktorInRunner<Self>;
 
             fn safe(self) -> Self::Safe {
-                AktorRunnerHandle { handle: self }
+                AktorInRunner { handle: self }
             }
         }
     };
 }
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 runner!(crate::Aktor<S, R>, S, R);
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-runner!(crate::AktorTask<S, R>, S, R);
+#[cfg(aktor_tokio)]
+runner!(crate::AktorOnTask<S, R>, S, R);
 #[cfg(aktor_browser_local)]
 runner!(local::AktorLocal<S, R>, S, R);
-#[cfg(all(feature = "testing", aktor_dedicated))]
+#[cfg(all(feature = "testing", aktor_threads))]
 runner!(crate::testing::Mock<S, R>, S, R);
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-runner!(crate::AktorWorker<C>, C: crate::AktorWorkerContract);
+#[cfg(aktor_browser_workers)]
+runner!(crate::AktorWebWorker<S, R>, S: crate::AktorWebWorkerContract, R);
 
 #[cfg(aktor_shared_group)]
-started!(AktorRunnerHandle<H>, H);
+started!(AktorInRunner<H>, H);
 #[cfg(aktor_shared_group)]
-started!((AktorRunnerHandle<H>, Ready), H, Ready);
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-started!(crate::AktorWorkHandle<T, E>, T, E);
+started!((AktorInRunner<H>, Ready), H, Ready);
+#[cfg(aktor_works)]
+started!(crate::AktorWorkHandle<Left>, Left);
 
 #[cfg(aktor_shared_group)]
-impl<H: AktorRunnerGiven, Ready> AktorRunnerGiven for (H, Ready) {
-    type Safe = (H::Safe, Ready);
+impl<H: AktorRunnerGiven<Safe = AktorInRunner<H>>, Ready> AktorRunnerGiven for (H, Ready) {
+    type Safe = (AktorInRunner<H>, Ready);
 
     fn safe(self) -> Self::Safe {
         (self.0.safe(), self.1)
-    }
-}
-
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-impl<T, E> AktorRunnerGiven for crate::AktorWorkHandle<T, E> {
-    type Safe = Self;
-
-    fn safe(self) -> Self {
-        self
     }
 }

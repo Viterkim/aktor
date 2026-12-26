@@ -1,31 +1,38 @@
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 use super::arguments::CallStart;
 use super::arguments::LocalStart;
-use crate::{AktorReady, AktorStartReason};
-use alloc::string::String;
-use core::convert::Infallible;
+use crate::{AktorJobOutput, AktorOpened, AktorStartReason};
+use alloc::{boxed::Box, string::String};
+use core::{any::Any, convert::Infallible};
 use er::*;
 
-#[cfg(aktor_dedicated)]
-mod native;
+mod opened;
 
 pub struct AktorStart<F, Args = ()>(pub(crate) F, core::marker::PhantomData<fn(Args)>);
 
+#[derive(Debug)]
 pub struct OpenedInit<F, Args>(pub F, core::marker::PhantomData<fn(Args)>);
 
+#[derive(Debug)]
 pub struct ReadyInit<F>(pub F);
 
+#[derive(Debug)]
 pub struct TryInit<F>(pub F);
 
-/// What `app.start(..).await` gives you. A start that can't fail gives the handle, one that can gives a `Result`.
 pub trait AktorStartShape<E> {
-    type Started<T>;
+    type Form;
+    type Started<T: StartedActor>: AktorJobOutput<Self::Form, Value = T, Err = E>;
 
-    fn started<T>(result: Result<T, (E, String)>) -> Self::Started<T>;
+    fn started<T: StartedActor>(result: Result<T, (E, String)>) -> Self::Started<T>;
 }
 
+pub trait StartedActor: AktorJobOutput<(), Value = Self, Err = Infallible> + Sized {}
+impl<T: AktorJobOutput<(), Value = T, Err = Infallible>> StartedActor for T {}
+
+#[derive(Debug)]
 pub struct CannotFail;
 
+#[derive(Debug)]
 pub struct CanFail;
 
 pub trait InitShape<E> {
@@ -34,17 +41,17 @@ pub trait InitShape<E> {
 
 #[allow(non_snake_case)]
 impl<F> AktorStart<F> {
-    /// Return [`AktorReady`] to send a value back to whoever started the actor.
+    /// Return [`AktorOpened`] to send a value back to whoever started the actor.
     pub fn Opened<Args, S, R>(start: F) -> OpenedInit<ReadyInit<F>, Args>
     where
-        F: LocalStart<Args, Output = AktorReady<S, R>>,
+        F: LocalStart<Args, Output = AktorOpened<S, R>>,
     {
         OpenedInit(ReadyInit(start), core::marker::PhantomData)
     }
 
     pub fn TryOpened<Args, S, R, X>(start: F) -> OpenedInit<TryInit<F>, Args>
     where
-        F: LocalStart<Args, Output = Result<AktorReady<S, R>, X>>,
+        F: LocalStart<Args, Output = Result<AktorOpened<S, R>, X>>,
     {
         OpenedInit(TryInit(start), core::marker::PhantomData)
     }
@@ -64,7 +71,7 @@ impl<F> AktorStart<F> {
     }
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<F: CallStart<Args>, Args> CallStart<Args> for ReadyInit<F> {
     type Future = ReadyState<F::Future>;
 
@@ -83,7 +90,7 @@ impl<F: LocalStart<Args>, Args> LocalStart<Args> for ReadyInit<F> {
     }
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<F: CallStart<Args>, Args> CallStart<Args> for TryInit<F> {
     type Future = F::Future;
 
@@ -101,9 +108,10 @@ impl<F: LocalStart<Args>, Args> LocalStart<Args> for TryInit<F> {
 }
 
 impl AktorStartShape<Infallible> for CannotFail {
-    type Started<T> = T;
+    type Form = ();
+    type Started<T: StartedActor> = T;
 
-    fn started<T>(result: Result<T, (Infallible, String)>) -> T {
+    fn started<T: StartedActor>(result: Result<T, (Infallible, String)>) -> T {
         match result {
             Ok(value) => value,
             Err((never, _)) => match never {},
@@ -112,9 +120,10 @@ impl AktorStartShape<Infallible> for CannotFail {
 }
 
 impl<E> AktorStartShape<E> for CanFail {
-    type Started<T> = Result<T, (E, String)>;
+    type Form = (E,);
+    type Started<T: StartedActor> = Result<T, (E, String)>;
 
-    fn started<T>(result: Result<T, (E, String)>) -> Self::Started<T> {
+    fn started<T: StartedActor>(result: Result<T, (E, String)>) -> Self::Started<T> {
         result
     }
 }
@@ -127,15 +136,16 @@ impl<F, E> InitShape<E> for TryInit<F> {
     type Shape = CanFail;
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 pin_project_lite::pin_project! {
+    #[derive(Debug)]
     pub struct ReadyState<F> {
         #[pin]
         future: F,
     }
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<F: core::future::Future> core::future::Future for ReadyState<F> {
     type Output = Result<F::Output, Infallible>;
 
@@ -148,14 +158,6 @@ impl<F: core::future::Future> core::future::Future for ReadyState<F> {
 }
 
 impl<E> LaunchError<E> {
-    pub(crate) fn new(reason: AktorStartReason) -> Self {
-        Self {
-            init: None,
-            reason,
-            failure_id: None,
-        }
-    }
-
     #[cfg(feature = "local")]
     #[track_caller]
     pub(crate) fn init((data, report): (E, String)) -> StartFailure<E>
@@ -163,25 +165,23 @@ impl<E> LaunchError<E> {
         E: 'static,
     {
         let error = Self {
+            reason: AktorStartReason::Init,
+            failure_id: None,
             init: Some(data),
-            ..Self::new(AktorStartReason::Init)
         };
 
-        error.er_save("report", report)
+        error.er_save("what your `start` returned", report)
     }
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-impl<E> LaunchError<E> {
-    pub fn project<T>(
-        failure: StartFailure<E>,
-        map: impl FnOnce(Option<E>) -> Option<T>,
-    ) -> StartFailure<T> {
+#[cfg(any(aktor_threads, aktor_task))]
+impl LaunchError<Box<dyn Any + Send>> {
+    pub fn arrived(failure: StartFailure<Box<dyn Any + Send>>) -> StartFailure<Box<dyn Any>> {
         ErTree {
             top: LaunchError {
-                init: map(failure.top.init),
                 reason: failure.top.reason,
                 failure_id: failure.top.failure_id,
+                init: failure.top.init.map(|error| error as Box<dyn Any>),
             },
             sub: failure.sub,
             src_location: failure.src_location,
@@ -197,19 +197,23 @@ impl crate::AktorGroupError {
             Self::ShutdownTaken => AktorStartReason::DriverFailed,
             Self::ListenerTaken => AktorStartReason::DriverFailed,
             Self::NoDefaultRuntime => AktorStartReason::NoRuntime,
-            Self::StartFailed { .. } => AktorStartReason::DriverFailed,
         }
     }
 }
 
 #[derive(Er)]
-#[non_exhaustive]
 pub struct LaunchError<E = core::convert::Infallible> {
-    #[er(fmt_skip)]
-    pub(crate) init: Option<E>,
     pub(crate) reason: AktorStartReason,
-    #[er(fmt_skip)]
+    #[er(fmt_skip, default)]
     pub(crate) failure_id: Option<crate::FailureId>,
+    #[er(fmt_skip, default)]
+    pub(crate) init: Option<E>,
 }
 
 pub type StartFailure<E = core::convert::Infallible> = ErTree<LaunchError<E>>;
+
+pub type StartAnswer<T = ()> = Result<T, StartFailure<Box<dyn Any>>>;
+
+shows! {
+    [F, Args] AktorStart<F, Args>;
+}

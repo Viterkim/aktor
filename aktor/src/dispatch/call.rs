@@ -6,6 +6,7 @@ use core::{
 };
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct OwnedState<S>(pub S);
 impl<S> Deref for OwnedState<S> {
     type Target = S;
@@ -22,6 +23,7 @@ impl<S> DerefMut for OwnedState<S> {
 
 pin_project_lite::pin_project! {
     #[doc(hidden)]
+    #[derive(Debug)]
     pub struct Direct<F> {
         #[pin]
         future: F,
@@ -30,6 +32,17 @@ pin_project_lite::pin_project! {
 impl<F> Direct<F> {
     pub fn new(future: F) -> Self {
         Self { future }
+    }
+}
+impl<F> crate::call::Request for Direct<F> {
+    type Call<T, I> = Self;
+    type Sent = Self;
+    type Body = ();
+}
+impl<T, I, F> From<crate::call::Built<T, I, Self>> for Direct<F> {
+    #[inline(always)]
+    fn from(call: crate::call::Built<T, I, Self>) -> Self {
+        call.request()
     }
 }
 impl<F, L, O> Future for Direct<F>
@@ -45,172 +58,159 @@ where
 }
 
 #[doc(hidden)]
-pub trait ReadState<S: 'static, Role = (), Mode = ()> {
+#[derive(Debug)]
+pub enum OnHandle {}
+
+#[doc(hidden)]
+pub trait ReadState<S, Role = (), Mode = ()> {
     type Lease: Deref<Target = S>;
 }
 
 #[doc(hidden)]
-pub trait WriteState<S: 'static, Role = (), Mode = ()> {
+pub trait WriteState<S, Role = (), Mode = ()> {
     type Lease: DerefMut<Target = S>;
 }
 
 #[doc(hidden)]
-pub trait ReadCall<S: 'static, I, O: 'static, Role = (), Mode = ()>:
-    ReadState<S, Role, Mode>
-{
-    type Request<Fut>;
+pub trait ReadCall<S, I, O, Role = (), Mode = ()>: ReadState<S, Role, Mode> {
+    type Request<F, Fut>: crate::call::Request;
 
-    fn dispatch<F, Fut>(
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         function: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        factory: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        S: 'static,
+        I: 'static,
+        O: 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>;
 }
 
 #[doc(hidden)]
-pub trait WriteCall<S: 'static, I, O: 'static, Role = (), Mode = ()>:
-    WriteState<S, Role, Mode>
-{
-    type Request<Fut>;
+pub trait WriteCall<S, I, O, Role = (), Mode = ()>: WriteState<S, Role, Mode> {
+    type Request<F, Fut>: crate::call::Request;
 
-    fn dispatch<F, Fut>(
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         function: F,
         input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        factory: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        S: 'static,
+        I: 'static,
+        O: 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>;
 }
 
-impl<'a, S: 'static, Role> ReadState<S, Role> for &'a S {
+impl<'a, S, Role> ReadState<S, Role> for &'a S {
     type Lease = &'a S;
 }
-impl<'a, S: 'static, Role> ReadState<S, Role> for &'a mut S {
+impl<'a, S, Role> ReadState<S, Role> for &'a mut S {
     type Lease = &'a mut S;
 }
-impl<'a, S: 'static, Role> WriteState<S, Role> for &'a mut S {
+impl<'a, S, Role> WriteState<S, Role> for &'a mut S {
     type Lease = &'a mut S;
 }
 
-#[cfg(aktor_dedicated)]
-impl<S: 'static, Role> ReadState<S, Role> for &Handle<S, Role> {
+#[cfg(aktor_threads)]
+impl<S: 'static, Role> ReadState<S, Role, OnHandle> for &Handle<S, Role> {
     type Lease = OwnedState<S>;
 }
-#[cfg(aktor_dedicated)]
-impl<S: 'static, Role> WriteState<S, Role> for &Handle<S, Role> {
+#[cfg(aktor_threads)]
+impl<S: 'static, Role> WriteState<S, Role, OnHandle> for &Handle<S, Role> {
     type Lease = OwnedState<S>;
 }
 
-impl<S: 'static, I, O: 'static, Role> ReadCall<S, I, O, Role> for &S {
-    type Request<Fut> = Direct<Fut>;
+impl<S, I, O, Role> ReadCall<S, I, O, Role> for &S {
+    type Request<F, Fut> = Direct<Fut>;
 
-    fn dispatch<F, Fut>(
-        self,
-        _: AktorOperation,
-        _: F,
-        input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Direct<Fut>
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(self, _: AktorOperation, _: F, input: I, factory: W) -> Direct<Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
         Direct::new(factory(self, input))
     }
 }
-impl<S: 'static, I, O: 'static, Role> ReadCall<S, I, O, Role> for &mut S {
-    type Request<Fut> = Direct<Fut>;
+impl<S, I, O, Role> ReadCall<S, I, O, Role> for &mut S {
+    type Request<F, Fut> = Direct<Fut>;
 
-    fn dispatch<F, Fut>(
-        self,
-        _: AktorOperation,
-        _: F,
-        input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Direct<Fut>
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(self, _: AktorOperation, _: F, input: I, factory: W) -> Direct<Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
         Direct::new(factory(self, input))
     }
 }
-impl<S: 'static, I, O: 'static, Role> WriteCall<S, I, O, Role> for &mut S {
-    type Request<Fut> = Direct<Fut>;
+impl<S, I, O, Role> WriteCall<S, I, O, Role> for &mut S {
+    type Request<F, Fut> = Direct<Fut>;
 
-    fn dispatch<F, Fut>(
-        self,
-        _: AktorOperation,
-        _: F,
-        input: I,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Direct<Fut>
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(self, _: AktorOperation, _: F, input: I, factory: W) -> Direct<Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
         Direct::new(factory(self, input))
     }
 }
 
-#[cfg(aktor_dedicated)]
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role>
+#[cfg(aktor_threads)]
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> ReadCall<S, I, O, Role, OnHandle>
     for &Handle<S, Role>
 {
-    type Request<Fut> = AktorRequest<S, O>;
+    type Request<F, Fut> = AktorRequest<S, O>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         function: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        call_async(
-            self,
-            operation,
-            async move |state: &mut S, input| function(state, input).await,
-            input,
-        )
+        message::call(self, operation, function, input)
     }
 }
-#[cfg(aktor_dedicated)]
-impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role>
+#[cfg(aktor_threads)]
+impl<S: 'static, I: Send + 'static, O: Send + 'static, Role> WriteCall<S, I, O, Role, OnHandle>
     for &Handle<S, Role>
 {
-    type Request<Fut> = AktorRequest<S, O>;
+    type Request<F, Fut> = AktorRequest<S, O>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         function: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        call_async(self, operation, function, input)
+        message::call(self, operation, function, input)
     }
-}
-
-#[doc(hidden)]
-pub trait CallOutput {
-    type Output: 'static;
-}
-impl<L, O: 'static> CallOutput for (L, O) {
-    type Output = O;
 }

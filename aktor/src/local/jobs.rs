@@ -1,35 +1,32 @@
 use super::*;
 use crate::{
-    AktorJob, AktorJobError, AktorJobOutput, Delivery, message::consumed, report::JobStopped,
+    AktorAtStop, AktorJobError, AktorJobOutput, Delivery,
+    message::consumed,
+    report::{JobCut, JobStopped},
     types::output::JobFailed,
 };
-use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use crate::{
+    panic::{dispose_with, panics_in},
+    turn::Turn,
+};
 use core::{
     convert::Infallible,
     future::poll_fn,
+    mem,
     pin::Pin,
     task::{Context, ready},
 };
 
-pub struct Jobs {
-    pub(super) queued: RefCell<Vec<Work>>,
-    pub(super) completion: Rc<Completed>,
-    pub(super) closed: Event,
-    #[cfg(not(feature = "std"))]
-    pub(super) open: Cell<bool>,
-    #[cfg(feature = "std")]
-    pub stop: alloc::sync::Arc<crate::stopping::LocalStop>,
-}
-
 type Cut = Box<dyn FnOnce(Option<Delivery>)>;
 
 pub(super) struct Work {
-    policy: AktorJob,
+    policy: AktorAtStop,
     future: LocalFuture<'static, ()>,
     cut: Option<Cut>,
     caller: &'static core::panic::Location<'static>,
     #[cfg(feature = "std")]
-    turn: crate::turn::Turn,
+    turn: Turn,
 }
 
 #[derive(Clone, Copy)]
@@ -41,37 +38,55 @@ pub enum JobFrom {
 
 enum JobResult<T, E> {
     Returned(T),
-    Failed(AktorJobError<E>, Delivery),
+    Failed {
+        error: E,
+        delivery: Delivery,
+        #[cfg(feature = "std")]
+        quit: bool,
+    },
+    Crashed(Delivery),
     Stopped(JobStopped),
+    Taken,
 }
 
 /// Dropping the receipt leaves the job running on its actor.
-pub struct AktorLocalJob<T, E = Infallible>(Rc<JobState<T, E>>);
+pub struct AktorLocalJobReceipt<T, E = Infallible>(Rc<JobState<T, E>>);
 
 struct JobState<T, E> {
+    policy: AktorAtStop,
     caller: &'static core::panic::Location<'static>,
     result: RefCell<Option<JobResult<T, E>>>,
-    joiner: RefCell<Option<Waker>>,
+    joiner: RefCell<Theirs>,
     aborted: Cell<bool>,
-    job: RefCell<Option<Waker>>,
+    job: RefCell<Theirs>,
+    #[cfg(feature = "std")]
+    owner: Rc<Completion>,
 }
 
 impl<T, E> JobState<T, E> {
     fn finish(&self, result: JobResult<T, E>) {
-        // A joiner's waker can panic after we stored the result.
+        // The joiner's waker can panic after we stored the result, and then we get here again.
         if self.aborted.get() || self.result.borrow().is_some() {
             return;
         }
 
         self.publish(result);
+        drop(self.job.take());
     }
 
     fn publish(&self, result: JobResult<T, E>) {
         *self.result.borrow_mut() = Some(result);
 
-        if let Some(joiner) = self.joiner.take() {
-            super::wake(joiner);
-        }
+        self.wake(&self.joiner);
+    }
+
+    fn wake(&self, waiting: &RefCell<Theirs>) {
+        waiting.take().wake(|payload| {
+            #[cfg(feature = "std")]
+            self.owner.caught(payload);
+            #[cfg(not(feature = "std"))]
+            let () = payload;
+        });
     }
 
     fn stopped(&self, cx: &Context<'_>) -> bool {
@@ -81,7 +96,7 @@ impl<T, E> JobState<T, E> {
 
         event::register(&self.job, cx.waker());
         if self.aborted.get() {
-            // The job can be aborted from inside clone, before we store the waker.
+            // Cloning the waker can abort the job, before we store the waker.
             drop(self.job.take());
             return true;
         }
@@ -90,17 +105,8 @@ impl<T, E> JobState<T, E> {
     }
 }
 
-struct WakeJob(Option<Waker>);
-impl Drop for WakeJob {
-    fn drop(&mut self) {
-        if let Some(job) = self.0.take() {
-            super::wake(job);
-        }
-    }
-}
-
-impl<T, E> AktorLocalJob<T, E> {
-    /// You keep the result if the job already finished. Otherwise you get `AktorJobError::Unfinished` when you await it.
+impl<T, E> AktorLocalJobReceipt<T, E> {
+    /// You keep the result if the job already finished. Otherwise you get `AktorJobError::Stopped` when you await it.
     pub fn abort(&self) {
         let state = &self.0;
         if state.aborted.get() || state.result.borrow().is_some() {
@@ -109,27 +115,44 @@ impl<T, E> AktorLocalJob<T, E> {
 
         state.aborted.set(true);
 
-        // A parked job needs its wake even if the joiner's waker panics.
-        let _wake = WakeJob(state.job.take());
-        state.publish(JobResult::Stopped(JobStopped::Cancelled));
+        state.publish(JobResult::Stopped(JobStopped::Aborted));
+        state.wake(&state.job);
     }
 }
-impl<T, E: 'static> Future for AktorLocalJob<T, E> {
+impl<T, E> Drop for AktorLocalJobReceipt<T, E> {
+    fn drop(&mut self) {
+        drop(self.0.joiner.take());
+    }
+}
+impl<T, E: 'static> Future for AktorLocalJobReceipt<T, E> {
     type Output = Result<T, (AktorJobError<E>, String)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let state = &self.0;
 
-        // Registered before the check, cloning the waker can drive the actor and finish the job.
+        // Register before the check, cloning the waker can drive the actor and finish the job.
         event::register(&state.joiner, cx.waker());
-        let Some(result) = state.result.borrow_mut().take() else {
-            return Poll::Pending;
+        let result = match &mut *state.result.borrow_mut() {
+            Some(result) => mem::replace(result, JobResult::Taken),
+            None => return Poll::Pending,
         };
+        drop(state.joiner.take());
+
+        #[cfg(feature = "std")]
+        match &result {
+            JobResult::Stopped(_) | JobResult::Crashed(_) => state.owner.mark_quit(),
+            JobResult::Failed { quit: true, .. } => Turn::mark_quit(),
+            JobResult::Failed { quit: false, .. } | JobResult::Returned(_) | JobResult::Taken => {}
+        }
 
         Poll::Ready(match result {
             JobResult::Returned(value) => Ok(value),
-            JobResult::Failed(error, delivery) => Err((error, delivery.report())),
-            JobResult::Stopped(reason) => Err(reason.report(state.caller)),
+            JobResult::Failed {
+                error, delivery, ..
+            } => Err((AktorJobError::Failed(error), delivery.report())),
+            JobResult::Crashed(delivery) => Err((AktorJobError::Crashed, delivery.report())),
+            JobResult::Stopped(reason) => Err(reason.report(state.policy, state.caller)),
+            JobResult::Taken => consumed(),
         })
     }
 }
@@ -141,8 +164,8 @@ impl<S: 'static, Role, Member> AktorLocal<S, Role, Member> {
     pub fn spawn<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         job: impl Future<Output = O> + 'static,
-        policy: AktorJob,
-    ) -> AktorLocalJob<O::Value, O::Err>
+        policy: AktorAtStop,
+    ) -> AktorLocalJobReceipt<O::Value, O::Err>
     where
         O::Value: 'static,
         O::Err: 'static,
@@ -158,101 +181,105 @@ impl<S: 'static, Role, Member> AktorLocal<S, Role, Member> {
     pub(crate) fn admit_job<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         job: impl Future<Output = O> + 'static,
-        policy: AktorJob,
+        policy: AktorAtStop,
         caller: &'static core::panic::Location<'static>,
         from: JobFrom,
-    ) -> AktorLocalJob<O::Value, O::Err>
+    ) -> AktorLocalJobReceipt<O::Value, O::Err>
     where
         O::Value: 'static,
         O::Err: 'static,
     {
-        let receipt = Rc::new(JobState {
-            caller,
-            result: RefCell::new(None),
-            joiner: RefCell::new(None),
-            aborted: Cell::new(false),
-            job: RefCell::new(None),
-        });
-
-        let state = receipt.clone();
-        let output = move |owner: &Completed, returned| match returned {
-            Ok(value) => state.finish(JobResult::Returned(value)),
-            Err((data, failure)) => {
-                let delivery = owner.record_cause(failure);
-                let error = AktorJobError::Application(data);
-                state.finish(JobResult::Failed(error, delivery));
-            }
-        };
-
-        self.inner
-            .jobs
-            .queue_job(job, policy, caller, from, Some(receipt.clone()), output);
-        AktorLocalJob(receipt)
-    }
-
-    #[cfg(aktor_browser_local)]
-    pub(crate) fn admit_work<O: AktorJobOutput<Form> + 'static, Form: 'static, L>(
-        &self,
-        work: impl Future<Output = O> + 'static,
-        policy: AktorJob,
-        caller: &'static core::panic::Location<'static>,
-        save: impl FnOnce(Result<O::Value, O::Err>) -> L + 'static,
-    ) where
-        O::Value: 'static,
-        O::Err: 'static,
-    {
-        let output = move |owner: &Completed, returned| match returned {
-            Ok(value) => drop(save(Ok(value))),
-            Err((data, failure)) => drop(owner.record_keeping(failure, move || save(Err(data)))),
-        };
-
-        self.inner
-            .jobs
-            .queue_job(work, policy, caller, JobFrom::Member, None, output);
+        self.inner.admit_job(job, policy, caller, from)
     }
 }
 
-impl Jobs {
+impl Shared {
     pub fn is_open(&self) -> bool {
         #[cfg(feature = "std")]
-        return !self.stop.flag.is_stopping();
+        return !self.stop.flag.is_stopping() && !self.group_closed();
         #[cfg(not(feature = "std"))]
         self.open.get()
     }
 
-    pub fn wake(&self, event: &Event) {
-        #[cfg(feature = "std")]
-        event.notify(|payload| self.save_panic(crate::AktorPhase::Drop, payload));
-        #[cfg(not(feature = "std"))]
-        event.notify();
+    fn group_closed(&self) -> bool {
+        #[cfg(any(aktor_task, aktor_browser_local))]
+        if let Some((_, _, StopSignal::Native(group))) = self.completion.group.borrow().as_ref() {
+            return group.is_stopping() && group.is_closed();
+        }
+
+        false
     }
 
-    #[cfg(any(aktor_dedicated, feature = "bevy"))]
+    pub fn wake(&self, event: &Event) {
+        event.notify(|payload| self.caught(payload));
+    }
+
+    #[cfg(any(aktor_threads, feature = "bevy"))]
     pub fn spawn<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         work: impl Future<Output = O> + 'static,
-        policy: AktorJob,
+        policy: AktorAtStop,
         caller: &'static core::panic::Location<'static>,
     ) where
         O::Value: 'static,
         O::Err: 'static,
     {
-        let output = |owner: &Completed, returned| {
+        let output = |owner: &Completion, returned| {
             if let Err((_, failure)) = returned {
-                owner.record_cause(failure);
+                owner.record_returned(failure);
             }
         };
         self.queue_job(work, policy, caller, JobFrom::Member, None, output);
     }
 
+    fn admit_job<O: AktorJobOutput<Form> + 'static, Form: 'static>(
+        &self,
+        job: impl Future<Output = O> + 'static,
+        policy: AktorAtStop,
+        caller: &'static core::panic::Location<'static>,
+        from: JobFrom,
+    ) -> AktorLocalJobReceipt<O::Value, O::Err>
+    where
+        O::Value: 'static,
+        O::Err: 'static,
+    {
+        let receipt = Rc::new(JobState {
+            policy,
+            caller,
+            result: RefCell::new(None),
+            joiner: RefCell::default(),
+            aborted: Cell::new(false),
+            job: RefCell::default(),
+            #[cfg(feature = "std")]
+            owner: self.completion.clone(),
+        });
+
+        let state = receipt.clone();
+        let output = move |owner: &Completion, returned| match returned {
+            Ok(value) => state.finish(JobResult::Returned(value)),
+            Err((data, failure)) => {
+                let delivery = owner.record_returned(failure);
+                state.finish(JobResult::Failed {
+                    error: data,
+                    delivery,
+                    #[cfg(feature = "std")]
+                    quit: Turn::got_quit(),
+                });
+            }
+        };
+
+        self.queue_job(job, policy, caller, from, Some(receipt.clone()), output);
+        AktorLocalJobReceipt(receipt)
+    }
+
     fn queue_job<O: AktorJobOutput<Form> + 'static, Form: 'static>(
         &self,
         job: impl Future<Output = O> + 'static,
-        policy: AktorJob,
+        policy: AktorAtStop,
         caller: &'static core::panic::Location<'static>,
         from: JobFrom,
         receipt: Option<Rc<JobState<O::Value, O::Err>>>,
-        output: impl FnOnce(&Completed, Returned<O::Value, O::Err>) + 'static,
+        output: impl FnOnce(&Completion, Returned<O::Value, O::Err>) + 'static,
     ) where
         O::Value: 'static,
         O::Err: 'static,
@@ -262,11 +289,17 @@ impl Jobs {
             #[cfg(aktor_browser_local)]
             JobFrom::Runner => self.completion.runner_closing(),
         };
-        if runner_closing || !self.is_open() {
+        let too_late = match policy {
+            AktorAtStop::MustFinish => self.jobs_over.get() || self.group_closed(),
+            AktorAtStop::CanBeCut | AktorAtStop::CantStop => {
+                self.jobs_over.get() || runner_closing || !self.is_open()
+            }
+        };
+        if too_late {
             match (receipt, policy) {
                 (Some(state), _) => state.finish(JobResult::Stopped(JobStopped::Refused)),
-                (None, AktorJob::FinishBeforeEnd) => self.completion.refused(caller),
-                (None, AktorJob::DropAtStop) => {}
+                (None, AktorAtStop::MustFinish) => self.completion.refused(caller),
+                (None, AktorAtStop::CanBeCut | AktorAtStop::CantStop) => {}
             }
 
             drop(job);
@@ -277,8 +310,8 @@ impl Jobs {
         let cut = receipt.clone().map(|state| -> Cut {
             Box::new(move |delivery| {
                 state.finish(match delivery {
-                    Some(delivery) => JobResult::Failed(AktorJobError::Unfinished, delivery),
-                    None => JobResult::Stopped(JobStopped::Cancelled),
+                    Some(delivery) => JobResult::Crashed(delivery),
+                    None => JobResult::Stopped(JobStopped::ActorClosed),
                 })
             })
         });
@@ -301,13 +334,15 @@ impl Jobs {
                         };
                         let failure = er_new!(
                             crate::AktorPhase::Background,
-                            failed.er_save("job", report).er_at(caller)
+                            failed
+                                .er_save("what your job returned", report)
+                                .er_at(caller)
                         );
                         Err((data, failure.er_at(caller)))
                     }
                 };
 
-                // Save the result while the job is still pinned. Dropping it can panic too.
+                // Save the result while the job is still pinned, dropping the job can panic too.
                 let finish = output.take().unwrap_or_else(|| consumed());
                 finish(completed, result);
                 Poll::Ready(())
@@ -321,17 +356,17 @@ impl Jobs {
                     } else {
                         crate::AktorPhase::Background
                     };
-                    let failure = er_new!(phase, crate::panic::panic_texts(payload));
+                    let failure = er_new!(phase, crate::panic::panics_in(payload));
                     let delivery = owner.record_cause(failure.er_at(caller));
                     if !dropped && let Some(state) = &failed {
-                        state.finish(JobResult::Failed(AktorJobError::Unfinished, delivery));
+                        state.finish(JobResult::Crashed(delivery));
                     }
                 })
                 .await
             {
                 crate::panic::dispose_with(payload, |payload| {
                     let failure =
-                        er_new!(crate::AktorPhase::Drop, crate::panic::panic_texts(payload));
+                        er_new!(crate::AktorPhase::Drop, crate::panic::panics_in(payload));
                     owner.record_cause(failure.er_at(caller));
                 });
             }
@@ -339,7 +374,7 @@ impl Jobs {
             work.await;
         });
 
-        self.queued.borrow_mut().push(Work {
+        self.jobs.borrow_mut().push(Work {
             policy,
             future,
             cut,
@@ -359,100 +394,119 @@ impl Drop for Work {
     }
 }
 
-impl<S> Inner<S> {
+impl Shared {
     pub fn jobs_finished(&self) -> bool {
-        self.jobs.queued.borrow().is_empty()
+        self.jobs.borrow().is_empty()
+    }
+
+    pub fn jobs_over(&self) -> bool {
+        if self.jobs_finished() {
+            self.jobs_over.set(true);
+        }
+        self.jobs_over.get()
     }
 
     pub(in crate::local) fn discard_jobs(&self) {
-        let jobs = core::mem::take(&mut *self.jobs.queued.borrow_mut());
+        self.jobs_over.set(true);
+        let jobs = core::mem::take(&mut *self.jobs.borrow_mut());
         self.dispose_jobs(jobs);
     }
 
     fn dispose_jobs(&self, jobs: impl IntoIterator<Item = Work>) {
-        #[cfg(feature = "std")]
-        if let Some(payload) = super::panic::capture_each(
-            jobs,
-            |mut job| {
-                let cut = job.cut.take();
-                super::hooks::keep_during(job, || {
-                    if let Some(cut) = cut {
-                        cut(None);
-                    }
-                });
-            },
-            |payload| self.jobs.save_panic(crate::AktorPhase::Drop, payload),
-        ) {
-            std::panic::resume_unwind(payload);
-        }
-        #[cfg(not(feature = "std"))]
-        for job in jobs {
-            drop(job);
+        for mut job in jobs {
+            let cut = job.cut.take();
+            let panicked = self.drop_caught(job.caller, job);
+
+            if let Some(cut) = cut {
+                cut(panicked);
+            }
         }
     }
 
-    pub(super) fn poll_jobs(&self, cx: &mut Context<'_>) {
+    fn drop_caught(
+        &self,
+        caller: &'static core::panic::Location<'static>,
+        value: impl Sized,
+    ) -> Option<Delivery> {
+        #[cfg(feature = "std")]
+        {
+            let payload = crate::panic::catch(|| drop(value)).err()?;
+            let record = |payload: &_| {
+                let failure = er_new!(crate::AktorPhase::Drop, panics_in(payload));
+                self.completion.record_background(failure.er_at(caller))
+            };
+
+            let delivery = record(&payload);
+            dispose_with(payload, |payload| drop(record(payload)));
+            Some(delivery)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = caller;
+            drop(value);
+            None
+        }
+    }
+
+    pub(super) fn poll_jobs(&self, cx: &mut Context<'_>, cut: bool) {
         if self.jobs_finished() {
             return;
         }
 
-        let mut jobs = core::mem::take(&mut *self.jobs.queued.borrow_mut());
+        let mut jobs = core::mem::take(&mut *self.jobs.borrow_mut());
 
         let finished = jobs.extract_if(.., |job| {
-            if self.cancelled.get() && job.policy == AktorJob::FinishBeforeEnd {
-                self.jobs.completion.cut_call.set(true);
-                let failure = er_new!(crate::AktorPhase::Background, crate::report::JobCut);
-                let delivery = self
-                    .jobs
+            if cut && job.policy == AktorAtStop::MustFinish {
+                self.completion.cut_call.set(true);
+                let grace = self
                     .completion
-                    .record_background(failure.er_at(job.caller));
+                    .group
+                    .borrow()
+                    .as_ref()
+                    .map(|(_, _, stop)| stop.grace());
+                let failure = er_new!(crate::AktorPhase::Background, JobCut { grace });
+                let delivery = self.completion.record_background(failure.er_at(job.caller));
                 if let Some(cut) = job.cut.take() {
                     cut(Some(delivery));
                 }
-            } else if self.jobs.is_open() || job.policy == AktorJob::FinishBeforeEnd {
+            } else if self.is_open() || job.policy == AktorAtStop::MustFinish {
                 #[cfg(feature = "std")]
                 let polled = crate::turn::poll_turn(
                     cx,
                     core::pin::Pin::new(&mut job.future),
                     &mut job.turn,
-                    || !self.jobs.is_open(),
+                    || self.is_stopping(),
                 );
                 #[cfg(not(feature = "std"))]
-                let polled = job.future.as_mut().poll(cx).map(Some);
+                let polled = super::turn::poll_turn(cx, job.future.as_mut(), || self.is_stopping());
 
                 match polled {
                     Poll::Pending => return false,
                     Poll::Ready(Some(())) => {
-                        job.cut.take();
+                        self.drop_caught(job.caller, job.cut.take());
                     }
-                    Poll::Ready(None) => {
-                        #[cfg(feature = "std")]
+                    Poll::Ready(None) if job.policy == AktorAtStop::MustFinish => {
                         let failure = er_new!(
                             crate::AktorPhase::Background,
                             crate::report::DEPENDENCY_STOPPED
                         );
-                        #[cfg(feature = "std")]
-                        let delivery = self
-                            .jobs
-                            .completion
-                            .record_background(failure.er_at(job.caller));
-                        #[cfg(feature = "std")]
+                        let delivery = self.completion.record_background(failure.er_at(job.caller));
                         if let Some(cut) = job.cut.take() {
                             cut(Some(delivery));
                         }
                     }
+                    Poll::Ready(None) => {}
                 }
             }
             true
         });
 
         #[cfg(feature = "std")]
-        let disposed =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispose_jobs(finished)));
+        let disposed = crate::panic::catch(|| self.dispose_jobs(finished));
         #[cfg(not(feature = "std"))]
         self.dispose_jobs(finished);
 
-        let mut queued = self.jobs.queued.borrow_mut();
+        let mut queued = self.jobs.borrow_mut();
         if queued.is_empty() {
             *queued = jobs;
         } else {
@@ -462,14 +516,20 @@ impl<S> Inner<S> {
 
         #[cfg(feature = "std")]
         if let Err(payload) = disposed {
-            std::panic::resume_unwind(payload);
+            crate::panic::resume(payload);
         }
     }
 }
 
-#[cfg(all(test, feature = "tokio", not(target_family = "wasm")))]
+shows! {
+    [T, E] AktorLocalJobReceipt<T, E> (receipt => job: format_args!("{}", receipt.0.caller));
+}
+
+#[cfg(all(test, aktor_tokio))]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
+    use core::task::Waker;
 
     struct Broken(&'static str);
     impl Future for Broken {
@@ -487,27 +547,28 @@ mod tests {
 
     #[test]
     fn discard_panicking_jobs() {
-        let (handle, owner) = channel::<()>(1).unwrap();
-        let completion = handle.owner_completion();
+        let (handle, owner) = channel(1, core::num::NonZeroU128::MIN);
+        let completion = &handle.inner.completion;
 
-        handle.spawn(Broken("first destructor"), AktorJob::DropAtStop);
-        handle.spawn(Broken("second destructor"), AktorJob::DropAtStop);
-        drop(handle.shutdown());
+        handle.spawn(Broken("first destructor"), AktorAtStop::CanBeCut);
+        handle.spawn(Broken("second destructor"), AktorAtStop::CanBeCut);
+        handle.inner.close();
 
-        let panic =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner))).unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"first destructor"));
-
-        let report = futures_util::FutureExt::now_or_never(completion.into_future())
+        drop(owner);
+        let report = futures_util::FutureExt::now_or_never(completion.observe())
             .unwrap()
             .unwrap_err()
             .1;
-        assert!(report.contains("second destructor"), "{report}");
+        let report = crate::report::text(report);
+
+        for text in ["first destructor", "second destructor"] {
+            assert!(report.contains(text), "{report}");
+        }
     }
 
     #[test]
     fn reentrant_spawn_order() {
-        let (handle, owner) = channel::<()>(1).unwrap();
+        let (handle, owner) = channel(1, core::num::NonZeroU128::MIN);
         let order = Rc::new(RefCell::new(Vec::new()));
         let record = order.clone();
         let mut spawn = Some(handle.clone());
@@ -517,7 +578,7 @@ mod tests {
                     let record = record.clone();
                     handle.spawn(
                         async move { record.borrow_mut().push(1) },
-                        AktorJob::DropAtStop,
+                        AktorAtStop::CanBeCut,
                     );
                     Poll::Pending
                 } else {
@@ -525,64 +586,31 @@ mod tests {
                     Poll::Ready(())
                 }
             }),
-            AktorJob::DropAtStop,
+            AktorAtStop::CanBeCut,
         );
 
         let mut cx = Context::from_waker(Waker::noop());
-        owner.inner.poll_jobs(&mut cx);
-        owner.inner.poll_jobs(&mut cx);
+        owner.inner.poll_jobs(&mut cx, false);
+        owner.inner.poll_jobs(&mut cx, false);
         assert_eq!(*order.borrow(), [1, 2]);
     }
 
     #[tokio::test]
-    async fn job_panics() -> ErTest {
-        let executor = tokio::task::LocalSet::new();
-        let text = executor
-            .run_until(async {
-                let jobs = crate::AktorNew {
-                    name: "jobs".into(),
-                    kind: crate::AktorKind::Local,
-                    start: crate::AktorStart::Ready(async || ()),
-                    end: (),
-                };
-                let app = crate::aktor_main(crate::AktorLocalMainSetup {
-                    clock: clock::Tokio,
-                    spawn: |future| {
-                        tokio::task::spawn_local(future);
-                    },
-                    start: async |app| app.start(jobs, ()).await,
-                    on_close: |_| {},
-                    grace: core::time::Duration::from_secs(1),
-                })
-                .await
-                .er_test()?;
-
-                app.spawn(Broken("job destructor sentinel"), AktorJob::FinishBeforeEnd);
-                let report = tokio::time::timeout(
-                    core::time::Duration::from_secs(2),
-                    app.wait_until_closed(),
-                )
-                .await?;
-                ErTest::Ok(report.to_string())
-            })
-            .await?;
-        assert_eq!(text.matches("job poll sentinel").count(), 1);
-        assert_eq!(text.matches("job destructor sentinel").count(), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn job_outlives_owner() -> ErTest {
-        let mut group = AktorGroup::<clock::Tokio>::with_grace(core::time::Duration::from_secs(1));
+        let mut group = AktorGroup::<clock::Tokio>::with_grace(
+            core::time::Duration::from_secs(1),
+            |_| {},
+            core::num::NonZeroU128::MIN,
+        );
         let closing = group.listen().er_test()?;
-        let (handle, owner) = channel::<()>(1).er_test()?;
+        let (handle, owner) = channel(1, core::num::NonZeroU128::MIN);
         owner.inner.set_group(
             "jobs",
             crate::AktorExecution::Local,
             group.killswitch().into(),
         );
-        handle.spawn(Broken("job destructor sentinel"), AktorJob::FinishBeforeEnd);
-        let mut work = owner.inner.jobs.queued.borrow_mut().pop().unwrap();
+        handle.spawn(Broken("job destructor sentinel"), AktorAtStop::MustFinish);
+        let mut work = owner.inner.jobs.borrow_mut().pop().unwrap();
         let mailbox = handle.downgrade();
         drop((handle, owner));
         assert!(mailbox.upgrade().is_none());

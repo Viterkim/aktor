@@ -1,11 +1,39 @@
 use alloc::{borrow::Cow, vec::Vec};
 use core::{cell::Cell, ops::Deref};
-use pakke::{Pak, PakError, Reader, Writer};
+use er::*;
+#[cfg(aktor_browser_workers)]
+use pakke::same_program::Sent;
+use pakke::{Encode, Pak, PakError, Reader, Writer};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Payload<'a> {
     bytes: Cow<'a, [u8]>,
     start: usize,
+    #[cfg(aktor_browser_workers)]
+    secret: bool,
+}
+#[cfg(aktor_browser_workers)]
+impl Payload<'_> {
+    pub fn secret(mut self, secret: bool) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+}
+#[cfg(aktor_browser_workers)]
+impl Drop for Payload<'_> {
+    fn drop(&mut self) {
+        if self.secret
+            && let Cow::Owned(bytes) = &mut self.bytes
+        {
+            bytes.fill(0);
+            // Nobody reads the bytes after this, so rustc would leave the `fill` out.
+            core::hint::black_box(bytes);
+        }
+    }
 }
 impl Deref for Payload<'_> {
     type Target = [u8];
@@ -18,20 +46,26 @@ impl<'a> From<&'a [u8]> for Payload<'a> {
     fn from(bytes: &'a [u8]) -> Self {
         Self {
             bytes: Cow::Borrowed(bytes),
-            start: 0,
+            ..Self::default()
         }
+    }
+}
+#[cfg(aktor_browser_workers)]
+impl From<Sent> for Payload<'_> {
+    fn from(sent: Sent) -> Self {
+        Self::from(sent.bytes).secret(sent.secret)
     }
 }
 impl From<Vec<u8>> for Payload<'_> {
     fn from(bytes: Vec<u8>) -> Self {
         Self {
             bytes: Cow::Owned(bytes),
-            start: 0,
+            ..Self::default()
         }
     }
 }
 
-impl Pak for Payload<'_> {
+impl Encode for Payload<'_> {
     const INLINE: usize = Vec::<u8>::INLINE;
     const MEMORY: usize = Vec::<u8>::MEMORY;
 
@@ -39,22 +73,20 @@ impl Pak for Payload<'_> {
         writer.slice(self);
         Ok(())
     }
-
+}
+impl Pak for Payload<'_> {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         Ok(reader.slice()?.to_vec().into())
     }
 }
 
+#[derive(Debug)]
 pub struct PayloadRange {
     start: Cell<usize>,
     len: usize,
 }
 impl PayloadRange {
-    #[cfg(all(
-        feature = "wasm_browser_worker_server",
-        target_family = "wasm",
-        target_os = "unknown"
-    ))]
+    #[cfg(aktor_browser_workers)]
     pub(crate) fn for_header(len: usize) -> Self {
         Self {
             start: Cell::new(0),
@@ -65,22 +97,29 @@ impl PayloadRange {
     pub(crate) fn start(&self) -> usize {
         self.start.get()
     }
+}
 
+#[derive(Er)]
+struct PayloadRangeErr {
+    start: usize,
+    len: usize,
+    frame: usize,
+}
+impl PayloadRange {
     pub fn own(&self, mut frame: Vec<u8>) -> Result<Payload<'static>, PakError> {
         let start = self.start();
         let end = start
             .checked_add(self.len)
             .filter(|end| *end <= frame.len())
-            .ok_or_else(|| PakError::new("truncated payload"))?;
+            .ok_or_else(|| PakError::new(PayloadRangeErr::new(start, self.len, frame.len())))?;
         frame.truncate(end);
 
-        Ok(Payload {
-            bytes: Cow::Owned(frame),
-            start,
-        })
+        let mut payload = Payload::from(frame);
+        payload.start = start;
+        Ok(payload)
     }
 }
-impl Pak for PayloadRange {
+impl Encode for PayloadRange {
     const INLINE: usize = Vec::<u8>::INLINE;
     const MEMORY: usize = Vec::<u8>::MEMORY;
 
@@ -89,7 +128,8 @@ impl Pak for PayloadRange {
         self.start.set(writer.position());
         Ok(())
     }
-
+}
+impl Pak for PayloadRange {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         let len = reader.slice()?.len();
         let start = reader.position() - len;
@@ -98,4 +138,8 @@ impl Pak for PayloadRange {
             len,
         })
     }
+}
+
+shows! {
+    ['a] Payload<'a> (payload => len: payload.len());
 }

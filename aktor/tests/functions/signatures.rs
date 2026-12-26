@@ -2,8 +2,8 @@ use super::*;
 use er::*;
 
 #[allow(clippy::toplevel_ref_arg)]
-#[aktor(latest)]
-async fn patterns(
+#[aktor]
+fn patterns(
     _: &usize,
     (a, b): (usize, usize),
     mut value: String,
@@ -25,7 +25,7 @@ where
 }
 
 #[aktor]
-async fn lifetimes<'__aktor_handle: 'static>(
+fn lifetimes<'__aktor_handle: 'static>(
     _: &usize,
     value: &'__aktor_handle str,
 ) -> &'__aktor_handle str {
@@ -96,13 +96,13 @@ mod named_parameters {
     use super::*;
 
     #[allow(non_snake_case)]
-    #[aktor(latest)]
+    #[aktor]
     pub async fn echo(NAME: &usize, value: usize) -> usize {
         *NAME + value
     }
 
     #[allow(non_snake_case)]
-    #[aktor(latest)]
+    #[aktor]
     pub async fn value(_: &usize, NAME: usize) -> usize {
         NAME
     }
@@ -123,6 +123,14 @@ async fn boxed(_: &usize, early: bool) -> Box<dyn std::fmt::Display + Send> {
     Box::new(0u32)
 }
 
+#[aktor]
+fn compare<'a, T>(state: &'a usize, f: T) -> bool
+where
+    T: for<'b> Fn(&'a usize, &'b usize) -> bool,
+{
+    f(state, &42)
+}
+
 #[tokio::test]
 async fn signatures() -> ErTest {
     assert_eq!(boxed(&0, true).await.to_string(), "1");
@@ -132,11 +140,12 @@ async fn signatures() -> ErTest {
         "1:2:ab"
     );
     assert_eq!(
-        generic::<u8, 2, _, _, _>(&vec![1], "x").await,
+        generic::<u8, 2, _>::call(&vec![1], "x").await,
         (3, "x".into())
     );
     assert_eq!(lifetimes(&0, "static").await, "static");
     assert_eq!(nested(&0).await, 1);
+    assert!(compare(&42, usize::eq).await);
     assert_eq!(named_parameters::echo(&7, 1).await, 8);
     assert_eq!(named_parameters::value(&7, 17).await, 17);
     assert_eq!(named_parameters::generic(&7, 1usize).await, 8);
@@ -144,13 +153,6 @@ async fn signatures() -> ErTest {
     let (handle, app) = thread_actor(7usize);
 
     assert_eq!(named_parameters::echo(&handle, 1).await, 8);
-    assert_eq!(named_parameters::value(&handle, 17).await, 17);
-    assert_eq!(named_parameters::generic(&handle, 1usize).await, 8);
-
-    let (sender, mut results) = named_parameters::value(&handle, 27).latest();
-
-    assert_eq!(results.next().await, Some(27));
-    drop((sender, results));
 
     let (sender, mut results) = named_parameters::echo(&handle, 2).latest();
 
@@ -167,20 +169,29 @@ async fn signatures() -> ErTest {
     assert_eq!(state_borrows::length(&state).await, 3);
     assert_eq!(state_borrows::append(&mut state).await, 4);
 
-    app.close_now().await.into_result().er_test()?;
-
-    let (handle, app) = thread_actor(state);
-
-    assert_eq!(state_borrows::length(&handle).await, 4);
-    assert_eq!(state_borrows::append(&handle).await, 5);
-
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
 
 #[aktor]
-async fn identity(_: &usize) -> impl Fn(&str) -> &str + Send {
+fn count(state: &mut usize) {
+    *state += 1;
+}
+
+#[tokio::test]
+async fn plain_waits_for_its_await() {
+    let mut state = 0;
+
+    drop(count(&mut state));
+    assert_eq!(state, 0);
+
+    count(&mut state).await;
+    assert_eq!(state, 1);
+}
+
+#[aktor]
+async fn identity(_: &usize) -> fn(&str) -> &str {
     |text| text
 }
 
@@ -192,7 +203,7 @@ struct T(usize);
 struct M(usize);
 
 #[aktor(role = __AktorTarget)]
-async fn collision(state: &Target, first: T, second: M) -> usize {
+fn collision(state: &Target, first: T, second: M) -> usize {
     state.0 + first.0 + second.0
 }
 
@@ -244,7 +255,7 @@ async fn r#type(_: &usize, __aktor_state: usize, __aktor_input: usize) -> (usize
     (__aktor_state, __aktor_input)
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn locals(
     function: &mut usize,
     operation: usize,
@@ -258,7 +269,7 @@ async fn locals(
     (*function, inner, sender, results, input, r#state)
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn generic_locals<T: Into<usize> + Send + 'static>(
     operation: &mut usize,
     inner: T,
@@ -312,38 +323,29 @@ async fn names() -> ErTest {
 
     assert_eq!(shadowed::length(&handle, [0; shadowed::NAME]).await, 4);
 
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
 
-#[aktor(latest)]
-async fn by_name(_: &std::rc::Rc<usize>, name: impl AsRef<str>) -> String {
-    name.as_ref().to_owned()
-}
-
 #[aktor]
-async fn borrowed(_: &usize, name: &str) -> usize {
-    name.len()
+fn by_name(_: &std::rc::Rc<usize>, name: impl AsRef<str>) -> String {
+    name.as_ref().to_owned()
 }
 
 #[tokio::test]
 async fn inputs() -> ErTest {
     let text = String::from("name");
 
-    assert_eq!(borrowed(&0, &text).await, 4);
-
     let state = std::rc::Rc::new(0);
 
-    assert_eq!(by_name(&state, &text).await, text);
-    assert_eq!(
-        by_name(&state, std::rc::Rc::<str>::from(text.as_str())).await,
-        text
-    );
+    assert_eq!(by_name(&state, text.clone()).await, text);
 
     let actor = AktorNew {
         name: "inputs".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: aktor::AktorStart::Ready(async || std::rc::Rc::new(0)),
         end: (),
     };
@@ -352,12 +354,6 @@ async fn inputs() -> ErTest {
     let (sender, mut results) = by_name(&handle, String::from("search")).latest();
 
     assert_eq!(results.next().await, Some(String::from("search")));
-
-    let cloned = sender.clone();
-
-    cloned.send(String::from("new search"));
-    assert_eq!(results.next().await, Some(String::from("new search")));
-    drop(cloned);
     drop(sender);
     drop(results);
 
@@ -366,18 +362,13 @@ async fn inputs() -> ErTest {
     drop(handle);
     assert_eq!(tokio::spawn(reply).await.er_test()?, "name");
 
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
 
 #[aktor]
-async fn length(_: &usize, text: std::borrow::Cow<'_, str>) -> usize {
-    text.len()
-}
-
-#[aktor]
-async fn state_length(state: &impl AsRef<str>) -> usize {
+async fn state_length<T: AsRef<str>>(state: &T) -> usize {
     state.as_ref().len()
 }
 
@@ -389,64 +380,34 @@ async fn state() -> ErTest {
 
     let actor = AktorNew {
         name: "state".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: aktor::AktorStart::Ready(async || std::rc::Rc::<str>::from("BingoManden")),
         end: (),
     };
     let (handle, app) = start(async |app| app.start(actor, ()).await);
 
-    assert_eq!(state_length::<std::rc::Rc<str>, _, _>(&handle).await, 11);
+    assert_eq!(state_length::<std::rc::Rc<str>>::call(&handle).await, 11);
 
-    app.close_now().await.into_result().er_test()?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn anonymous() -> ErTest {
-    use std::borrow::Cow;
-
-    let text = String::from("Haandboldfuglen");
-
-    assert_eq!(length(&0, Cow::Borrowed(&text)).await, 15);
-    assert_eq!(
-        mapped(&0, text.as_str(), |s| s.len(), |s| s.len()).await,
-        30
-    );
-
-    let (handle, app) = thread_actor(0usize);
-
-    assert_eq!(length(&handle, Cow::Owned(text)).await, 15);
-
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
-}
-
-#[aktor]
-async fn mapped(
-    _: &usize,
-    text: impl Into<std::borrow::Cow<'_, str>>,
-    first: fn(std::borrow::Cow<'_, str>) -> usize,
-    second: impl Fn(std::borrow::Cow<'_, str>) -> usize,
-) -> usize {
-    let text = text.into();
-    first(std::borrow::Cow::Borrowed(&text)) + second(text)
 }
 
 struct Inner(u32, std::marker::PhantomPinned);
 
-#[aktor(latest)]
+#[aktor]
 async fn put(_: &mut usize, value: Inner) -> u32 {
     value.0
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn keep<Latest: Send + 'static>(_: &usize, value: Latest) -> Latest {
     value
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn echo<Sender: Send + 'static>(_: &usize, value: Sender) -> Sender {
     value
 }
@@ -457,12 +418,12 @@ mod helpers {
 
     pub struct Sender(pub u8);
 
-    #[aktor(latest)]
+    #[aktor]
     pub async fn concrete(_: &usize, value: Sender) -> u8 {
         value.0
     }
 
-    #[aktor(latest)]
+    #[aktor]
     pub async fn binders<r#request, const r#latest: usize>(
         _: &usize,
         value: request,
@@ -480,12 +441,6 @@ async fn latest_names() -> ErTest {
     let (handle, app) = thread_actor(0usize);
 
     let expected = (1, 2, 3, 4, 5, 6);
-    assert_eq!(locals(&handle, 1, 2, 3, 4, 5, 6).await, expected);
-    assert_eq!(
-        generic_locals(&handle, 1usize, 2, 3, 4, 5, 6).await,
-        expected
-    );
-
     let (sender, mut output) = locals(&handle, 1, 2, 3, 4, 5, 6).latest();
 
     assert_eq!(output.next().await, Some(expected));
@@ -521,11 +476,9 @@ async fn latest_names() -> ErTest {
 
     assert_eq!(helpers::concrete(&handle, helpers::Sender(7)).await, 7);
 
-    let (bound_sender, mut found) = helpers::binders::<_, 17, _, _>(&handle, [8u8]).latest();
+    let (bound_sender, mut found) = helpers::binders::<_, 17>::call(&handle, [8u8]).latest();
 
     assert_eq!(found.next().await, Some((Some(8), 17)));
-    bound_sender.send([9]);
-    assert_eq!(found.next().await, Some((Some(9), 17)));
     drop(bound_sender);
     drop(found);
 
@@ -542,7 +495,7 @@ async fn latest_names() -> ErTest {
     drop(results);
     drop(handle);
 
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }

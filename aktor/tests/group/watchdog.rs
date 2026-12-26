@@ -6,10 +6,9 @@ async fn end_process() -> ErTest {
     let Ok(case) = std::env::var("AKTOR_TEST_CASE") else {
         for (case, code, report_failed) in [
             ("quit", 0, false),
-            ("slow callback", 0, false),
             ("callback panic", 1, false),
-            ("crash", 1, true),
             ("awaited crash", 1, true),
+            ("app error", 1, true),
         ] {
             let output = support::process::run_process("watchdog::end_process", case);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -20,48 +19,54 @@ async fn end_process() -> ErTest {
                 stdout.ends_with(&format!("on_close failed: {report_failed}")),
                 "{stdout}"
             );
-            assert!(
-                !stderr.contains("ShutdownDeadlineReached"),
-                "{case}: {stderr}"
-            );
         }
 
         return Ok(());
     };
 
-    let delay = if case == "slow callback" { 350 } else { 20 };
     let panics = case == "callback panic";
     let app = aktor_main(AktorMainSetup {
         start: async |app| app.start(support::thread_actor((), 1), ()).await,
-        on_close: async move |report| {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            print!("on_close failed: {}", report.failed());
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(move |closed| {
+            print!("on_close failed: {}", closed.is_err());
             if panics {
                 panic!("on_close panicked after the clean report");
             }
-        },
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(2),
-            process: aktor::AktorProcess::End,
-        },
+        }),
+        grace: Duration::from_secs(2),
+        process: aktor::AktorProcess::Exit,
     })
     .await
     .er_test()?;
 
     match case.as_str() {
-        "quit" | "slow callback" | "callback panic" => {
-            app.close_now().await;
+        "quit" | "callback panic" => {
+            drop(app.close_now().await);
             panic!("the close wait returned before the process exited");
         }
-        "crash" => drop(call(&app, async |_| panic!("actor crashed")).push()),
         "awaited crash" => {
             call(&app, async |_| panic!("actor crashed")).await;
             panic!("the crashed call returned");
         }
+        "app error" => {
+            let error = std::io::Error::other("disk full");
+            drop(app.close_with(Err::<(), _>(error)).await);
+            panic!("the close wait returned before the process exited");
+        }
         _ => panic!("unknown case: {case}"),
     }
+}
 
-    core::future::pending().await
+struct KillOnDrop(Option<std::process::Child>);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0
+            && let Err(error) = child.kill().and_then(|()| child.wait().map(drop))
+        {
+            eprintln!("a watchdog process stayed: {error}");
+        }
+    }
 }
 
 #[test]
@@ -80,24 +85,15 @@ fn shutdown() -> ErTest {
 
             // The callback has static lifetime and the C calling convention.
             assert_eq!(unsafe { atexit(wait_forever) }, 0);
-        }
 
-        #[cfg(unix)]
-        if mode == "abort handler" {
-            unsafe extern "C" {
-                fn signal(
-                    number: core::ffi::c_int,
-                    handler: extern "C" fn(core::ffi::c_int),
-                ) -> usize;
-            }
-            extern "C" fn wait_forever(_: core::ffi::c_int) {
-                loop {
-                    std::hint::spin_loop();
-                }
-            }
-
-            // The handler only spins, without calling anything unsafe in a signal.
-            assert_ne!(unsafe { signal(6, wait_forever) }, usize::MAX);
+            let app = aktor::aktor_app(aktor::AktorAppSetup {
+                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                on_close: Box::new(|_| {}),
+                grace: Duration::from_secs(2),
+                process: aktor::AktorProcess::Exit,
+            });
+            drop(aktor::aktor_block_on(app.close_now()));
+            panic!("the close wait returned before the process exited");
         }
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -109,74 +105,71 @@ fn shutdown() -> ErTest {
             return runtime.block_on(async {
                 let app = aktor_main(AktorMainSetup {
                     start: async |_| {},
-                    on_close: |_| {
+                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                    on_close: Box::new(|_| {
                         println!("on_close blocked");
-                        std::thread::sleep(Duration::from_secs(10));
-                    },
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_millis(300),
-                        process: aktor::AktorProcess::End,
-                    },
+                        std::thread::sleep(Duration::from_secs(60));
+                    }),
+                    grace: Duration::from_secs(5),
+                    process: aktor::AktorProcess::Exit,
                 })
                 .await
                 .er_test()?;
 
-                app.close_now().await;
+                drop(app.close_now().await);
                 panic!("the blocked callback's close wait returned");
             });
         }
 
-        if mode == "formatter panic" {
-            struct Broken;
-            impl std::fmt::Display for Broken {
-                fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    panic!("error display broke");
-                }
-            }
-            impl std::fmt::Debug for Broken {
-                fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    panic!("error debug broke");
-                }
-            }
-            impl std::error::Error for Broken {}
-
-            return runtime.block_on(async {
-                let group = aktor_main(AktorMainSetup {
-                    start: async |app| {
-                        app.start(
-                            AktorNew {
-                                name: "broken formatter".into(),
-                                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                                start: aktor::AktorStart::Ready(async || ()),
-                                end: |_| Err::<(), _>(((), format!("{broken}", broken = Broken))),
-                            },
-                            (),
-                        )
-                        .await
-                    },
-                    on_close: |report| println!("{report}"),
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_millis(200),
-                        process: aktor::AktorProcess::End,
-                    },
-                })
-                .await
-                .er_test()?;
-                group.close_now().await;
-                panic!("the failed close wait returned");
-            });
+        if mode == "stuck start" {
+            let started = runtime.block_on(aktor_main(AktorMainSetup {
+                start: async |app| {
+                    let actor = app.start(support::thread_actor((), 1), ()).await;
+                    drop(call(&actor, async |_| panic!("actor crashed")).push());
+                    std::thread::sleep(Duration::from_secs(60));
+                },
+                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                on_close: Box::new(|closed| println!("{}", closed.unwrap_err().1)),
+                grace: Duration::from_secs(2),
+                process: aktor::AktorProcess::Exit,
+            }));
+            panic!("the blocked start came back: {}", started.is_ok());
         }
 
-        if mode == "runtime exit" || mode == "runtime exit actor" {
-            let ready = Arc::new(Notify::new());
-            let runtime_gone = ready.clone();
-            let completed = runtime.block_on(async {
+        #[cfg(target_os = "linux")]
+        if mode == "no threads" {
+            use rustix::process::{Resource, Rlimit, setrlimit};
+
+            let app = aktor::aktor_app(aktor::AktorAppSetup {
+                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                on_close: Box::new(|closed| println!("{}", closed.unwrap_err().1)),
+                grace: Duration::from_secs(2),
+                process: aktor::AktorProcess::Exit,
+            });
+            let none = Some(0);
+            setrlimit(
+                Resource::Nproc,
+                Rlimit {
+                    current: none,
+                    maximum: none,
+                },
+            )
+            .unwrap();
+            drop(aktor::aktor_block_on(app.close_now()));
+            panic!("the close wait returned before the process exited");
+        }
+
+        if mode == "runtime exit" {
+            let (ready, runtime_gone) = std::sync::mpsc::channel();
+            let _closing = runtime.block_on(async {
                 let started = aktor_main(AktorMainSetup {
                     start: async |app| {
                         app.start(
                             AktorNew {
                                 name: "abandoned".into(),
-                                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                                kind: AktorKind::TokioThread {
+                                    stuck: AktorStuck::Cancel,
+                                },
                                 start: aktor::AktorStart::Ready(async move || 7_u32),
                                 end: (),
                             },
@@ -184,32 +177,26 @@ fn shutdown() -> ErTest {
                         )
                         .await
                     },
-                    on_close: async move |report| {
-                        runtime_gone.notified().await;
-                        println!("{report}");
-                    },
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_millis(200),
-                        process: aktor::AktorProcess::End,
-                    },
+                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                    on_close: Box::new(move |closed| {
+                        runtime_gone.recv().unwrap();
+                        println!("closed fine: {}", closed.is_ok());
+                    }),
+                    grace: Duration::from_secs(5),
+                    process: aktor::AktorProcess::Exit,
                 })
                 .await
                 .er_test()?;
                 ErTest::Ok(started.close_now())
             })?;
 
-            if mode == "runtime exit" {
-                ready.notify_one();
-                runtime.block_on(completed);
-                panic!("the close wait returned on the caller's runtime");
-            }
             drop(runtime);
-            ready.notify_one();
-            std::thread::sleep(Duration::from_secs(10));
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
             panic!("the app stayed alive after the caller's runtime went away");
         }
 
-        if mode == "stderr failure" || mode == "stderr callback" {
+        if mode == "stderr failure" {
             std::panic::set_hook(Box::new(|_| {}));
             return runtime.block_on(async {
                 let started = aktor_main(AktorMainSetup {
@@ -217,57 +204,36 @@ fn shutdown() -> ErTest {
                         app.start(
                             AktorNew {
                                 name: "reporting".into(),
-                                kind: AktorKind::TokioThread(AktorStuck::Kill),
-                                start: aktor::AktorStart::Ready(async move || 0usize),
-                                end: {
-                                    let panic = mode == "stderr failure";
-                                    move |_| {
-                                        if panic {
-                                            panic!("report failure");
-                                        }
-                                    }
+                                kind: AktorKind::TokioThread {
+                                    stuck: AktorStuck::Cancel,
                                 },
+                                start: aktor::AktorStart::Ready(async move || 0usize),
+                                end: |_| -> () { panic!("report failure") },
                             },
                             (),
                         )
                         .await
                     },
-                    on_close: {
-                        let overrun = mode == "stderr callback";
-                        async move |report| {
-                            println!("{report}");
-                            if overrun {
-                                core::future::pending::<()>().await;
-                            }
-                        }
-                    },
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_millis(200),
-                        process: aktor::AktorProcess::End,
-                    },
+                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                    on_close: Box::new(|closed| println!("{}", closed.unwrap_err().1)),
+                    grace: Duration::from_secs(5),
+                    process: aktor::AktorProcess::Exit,
                 })
                 .await
                 .er_test()?;
                 let (ready, acquired) = std::sync::mpsc::channel();
 
-                let fill_pipe = mode == "stderr callback";
                 std::thread::spawn(move || {
-                    use std::io::Write;
-
                     let stderr = std::io::stderr();
-                    let mut locked = stderr.lock();
-                    ready.send(()).unwrap();
+                    let _locked = stderr.lock();
 
-                    if fill_pipe {
-                        locked.write_all(&vec![b' '; 1024 * 1024]).unwrap();
-                    } else {
-                        std::thread::sleep(Duration::from_secs(10));
-                    }
+                    ready.send(()).unwrap();
+                    std::thread::sleep(Duration::from_secs(60));
                 });
 
                 acquired.recv().er_test()?;
 
-                started.close_now().await;
+                drop(started.close_now().await);
                 panic!("the close wait returned with stderr locked");
             });
         }
@@ -293,7 +259,9 @@ fn shutdown() -> ErTest {
                         app.start(
                             AktorNew {
                                 name: "settling".into(),
-                                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                                kind: AktorKind::TokioThread {
+                                    stuck: AktorStuck::Cancel,
+                                },
                                 start: aktor::AktorStart::Ready(async move || {
                                     EXIT.set(Some(exit));
                                 }),
@@ -303,36 +271,31 @@ fn shutdown() -> ErTest {
                         )
                         .await
                     },
-                    on_close: move |_| {
+                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                    on_close: Box::new(move |_| {
                         println!("thread settled: {}", finished.load(Ordering::SeqCst));
-                    },
-                    grace: aktor::AktorGrace {
-                        duration: Duration::from_millis(200),
-                        process: aktor::AktorProcess::End,
-                    },
+                    }),
+                    grace: Duration::from_secs(5),
+                    process: aktor::AktorProcess::Exit,
                 })
                 .await
                 .er_test()?;
 
-                started.close_now().await;
+                drop(started.close_now().await);
                 panic!("the close wait returned after the thread settled");
             });
         }
 
-        if matches!(&*mode, "zero grace" | "tiny grace") {
+        if mode == "zero grace" {
             runtime.block_on(async {
-                let grace = if mode == "zero grace" {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(1)
-                };
-
                 let started = aktor_main(AktorMainSetup {
                     start: async |app| {
                         app.start(
                             AktorNew {
                                 name: "late".into(),
-                                kind: AktorKind::TokioThread(AktorStuck::Kill),
+                                kind: AktorKind::TokioThread {
+                                    stuck: AktorStuck::Cancel,
+                                },
                                 start: aktor::AktorStart::Ready(async || ()),
                                 end: |_| std::thread::sleep(Duration::from_secs(2)),
                             },
@@ -340,15 +303,14 @@ fn shutdown() -> ErTest {
                         )
                         .await
                     },
-                    on_close: |_| {},
-                    grace: aktor::AktorGrace {
-                        duration: grace,
-                        process: aktor::AktorProcess::End,
-                    },
+                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                    on_close: Box::new(|_| {}),
+                    grace: Duration::ZERO,
+                    process: aktor::AktorProcess::Exit,
                 })
                 .await
                 .er_test()?;
-                assert!(started.close_now().await.failed());
+                assert!(started.close_now().await.is_err());
 
                 core::future::pending::<()>().await;
 
@@ -367,75 +329,33 @@ fn shutdown() -> ErTest {
                     let _locked = stderr.lock();
 
                     ready.send(()).unwrap();
-                    std::thread::sleep(Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_secs(60));
                 });
 
                 acquired.recv().er_test()?;
             }
 
-            let actor_blocks = matches!(
-                &*mode,
-                "actor" | "leave" | "stderr" | "exit handler" | "abort handler"
-            );
-            let setup_blocks = mode == "setup";
-
-            let (entered, entering) = tokio::sync::oneshot::channel();
-            let (told, closed) = tokio::sync::oneshot::channel();
-            let mut started = Box::pin(aktor_main(AktorMainSetup {
+            let started = aktor_main(AktorMainSetup {
                 start: async |app| {
-                    app.start(
-                        AktorNew {
-                            name: "blocking cleanup".into(),
-                            kind: AktorKind::TokioThread(if mode == "leave" {
-                                AktorStuck::Leave
-                            } else {
-                                AktorStuck::Kill
-                            }),
-                            start: aktor::AktorStart::Ready(async move || {
-                                if setup_blocks {
-                                    entered.send(()).unwrap();
-                                    loop {
-                                        std::thread::sleep(Duration::from_secs(10));
-                                    }
-                                }
-                            }),
-                            end: move |_| {
-                                if actor_blocks {
-                                    loop {
-                                        std::thread::sleep(Duration::from_secs(10));
-                                    }
-                                }
-                            },
+                    let actor = AktorNew {
+                        name: "blocking cleanup".into(),
+                        kind: AktorKind::TokioThread {
+                            stuck: AktorStuck::Cancel,
                         },
-                        (),
-                    )
-                    .await
+                        start: aktor::AktorStart::Ready(async || ()),
+                        end: |_| std::thread::sleep(Duration::from_secs(60)),
+                    };
+                    app.start(actor, ()).await
                 },
-                grace: aktor::AktorGrace {
-                    duration: Duration::from_millis(200),
-                    process: aktor::AktorProcess::End,
-                },
-                on_close: move |report| {
-                    if setup_blocks {
-                        told.send(report).unwrap();
-                    } else {
-                        eprintln!("on_close: {report}");
-                    }
-                },
-            }));
-
-            if setup_blocks {
-                tokio::select! {
-                    _ = &mut started => panic!("the blocked start finished"),
-                    entered = entering => entered.er_test()?,
-                }
-                drop(started);
-                println!("after cancellation: {}", closed.await.er_test()?);
-            } else {
-                let app = started.await.er_test()?;
-                app.close_now();
-                std::thread::sleep(Duration::from_secs(10));
-            }
+                grace: Duration::from_secs(5),
+                process: aktor::AktorProcess::Exit,
+                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                on_close: Box::new(|closed| eprintln!("on_close: {}", closed.unwrap_err().1)),
+            })
+            .await
+            .er_test()?;
+            started.close_now();
+            std::thread::sleep(Duration::from_secs(60));
 
             ErTest::Ok(())
         })?;
@@ -443,52 +363,45 @@ fn shutdown() -> ErTest {
         return Ok(());
     }
 
+    let mut children = Vec::new();
     for (mode, code, report) in [
-        ("runtime exit", Some(0), "Shutdown complete"),
-        ("runtime exit actor", Some(0), "Shutdown complete"),
-        ("formatter panic", Some(1), "error display broke"),
+        ("runtime exit", Some(0), "closed fine: true"),
+        ("stuck start", Some(1), "`start` was still running"),
+        #[cfg(target_os = "linux")]
+        ("no threads", Some(1), "StartWatchdogErr"),
         ("actor", None, ""),
-        ("leave", None, ""),
         ("application", Some(1), "on_close blocked"),
-        (
-            "setup",
-            Some(0),
-            "left running at shutdown for blocking cleanup",
-        ),
         ("settling thread", Some(1), "thread settled: true"),
         ("zero grace", None, ""),
-        ("tiny grace", None, ""),
         ("stderr", None, ""),
         ("stderr failure", Some(1), "report failure"),
-        ("stderr callback", Some(1), "Shutdown complete"),
         ("exit handler", None, ""),
-        #[cfg(unix)]
-        ("abort handler", None, ""),
     ] {
-        let mut process = support::process::test_command("watchdog::shutdown")
+        let process = support::process::test_command("watchdog::shutdown")
             .env("AKTOR_GROUP_BLOCKING_PROOF", mode)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .er_test()?;
+        children.push((mode, code, report, KillOnDrop(Some(process))));
+    }
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    for (mode, code, report, mut child) in children {
+        let process = child.0.as_mut().unwrap();
         loop {
             if process.try_wait().er_test()?.is_some() {
                 break;
             }
 
             if std::time::Instant::now() >= deadline {
-                process.kill().er_test()?;
-                process.wait().er_test()?;
                 panic!("shutdown watchdog did not stop blocking {mode}");
             }
 
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        let output = process.wait_with_output().er_test()?;
+        let output = child.0.take().unwrap().wait_with_output().er_test()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -506,7 +419,7 @@ fn shutdown() -> ErTest {
         } else {
             assert!(!output.status.success());
             // With next to no grace the app can exit with 1 before the kill.
-            if matches!(mode, "zero grace" | "tiny grace") {
+            if mode == "zero grace" {
                 continue;
             }
 
@@ -516,7 +429,7 @@ fn shutdown() -> ErTest {
                 assert_eq!(output.status.signal(), Some(9), "{mode}: {stderr}");
             }
 
-            if mode != "stderr" {
+            if mode == "actor" {
                 assert!(
                     stderr.contains("on_close:") && stderr.contains("blocking cleanup"),
                     "{mode}: {stderr}"
@@ -546,14 +459,13 @@ async fn default_callback() -> ErTest {
     let (release, released) = std::sync::mpsc::channel();
     let started = aktor_main(AktorMainSetup {
         start: async |app| app.start(support::thread_actor((), 1), ()).await,
-        on_close: async move |_| {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(move |_| {
             entered.send(()).unwrap();
             released.recv().unwrap();
-        },
-        grace: aktor::AktorGrace {
-            duration: Duration::from_millis(200),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+        }),
+        grace: Duration::from_millis(200),
+        process: aktor::AktorProcess::KeepRunning,
     })
     .await
     .er_test()?;
@@ -563,13 +475,12 @@ async fn default_callback() -> ErTest {
     let (cleaned, cleaning) = tokio::sync::oneshot::channel();
     let sibling = aktor_main(AktorMainSetup {
         start: async |app| app.start(support::thread_actor((), 1), ()).await,
-        on_close: move |_| {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(move |_| {
             cleaned.send(()).unwrap();
-        },
-        grace: aktor::AktorGrace {
-            duration: Duration::from_secs(1),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+        }),
+        grace: Duration::from_secs(1),
+        process: aktor::AktorProcess::KeepRunning,
     })
     .await
     .er_test()?;
@@ -579,8 +490,9 @@ async fn default_callback() -> ErTest {
         .er_test()?
         .er_test()?;
 
-    let report = tokio::time::timeout(Duration::from_secs(1), closing).await?;
-    report.into_result().er_test()?;
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await?
+        .er_test()?;
     release.send(()).er_test()?;
 
     Ok(())

@@ -9,7 +9,7 @@ let cat = get::cat(&database, id).await?;
 
 Go to `post::cat` and find the SQL. That's the bit i care about. Now try using that same insert inside a transaction.
 
-With tokio-rusqlite you send a closure with [`call`](https://docs.rs/tokio-rusqlite/0.9.0/tokio_rusqlite/struct.Connection.html#method.call). Either the query can fail or the thread can already be closed.
+With tokio-rusqlite you send a closure with [`call`](https://docs.rs/tokio-rusqlite/0.11.0/tokio_rusqlite/struct.Connection.html#method.call). Either the query can fail or the thread can already be closed.
 
 ```rust
 pub async fn cat(
@@ -29,7 +29,7 @@ With Aktor, the function itself takes the SQLite connection.
 
 ```rust
 #[aktor]
-pub async fn cat(connection: &Connection, name: String) -> rusqlite::Result<i64> {
+pub fn cat(connection: &Connection, name: String) -> rusqlite::Result<i64> {
     connection.execute("INSERT INTO cat (name) VALUES (?)", [name])?;
 
     Ok(connection.last_insert_rowid())

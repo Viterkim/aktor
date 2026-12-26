@@ -7,6 +7,10 @@ impl crate::serve::Mail for Message {
         self.operation
     }
 
+    fn any(state: &mut Self::State) -> &mut dyn Any {
+        &mut **state
+    }
+
     async fn run<'a>(
         &'a mut self,
         state: &'a mut Self::State,
@@ -17,6 +21,25 @@ impl crate::serve::Mail for Message {
             .await;
         self.finished = true;
     }
+
+    fn discard(mut self) {
+        self.finished = true;
+        self.job.close(self.reply);
+    }
+
+    fn leaves(queued: &crate::queue::mailbox::Queued<Self>) {
+        queued.withdraw();
+    }
+
+    #[cfg(aktor_browser_threads)]
+    fn twin(&self) -> Self {
+        Self {
+            operation: self.operation,
+            job: self.job.clone(),
+            finished: true,
+            reply: self.reply,
+        }
+    }
 }
 
 impl Drop for Message {
@@ -25,19 +48,15 @@ impl Drop for Message {
             return;
         }
 
-        // If the caller's waker panics while we're already unwinding, the process aborts.
+        // If the input's drop panics while we're already unwinding, the process aborts.
         if !std::thread::panicking() {
             self.job.close(self.reply);
-        } else if let Err(secondary) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.job.close(self.reply)))
-        {
-            if let Some(active) = crate::owner_tasks::native_stopping() {
-                active
-                    .owner
-                    .unwinding(secondary, Some(self.operation.caller));
-            } else {
-                crate::panic::dispose_secondary(secondary);
-            }
+        } else if let Err(secondary) = crate::panic::catch(|| self.job.close(self.reply)) {
+            crate::owner_tasks::unwinding(secondary, Some(self.operation.caller));
         }
     }
+}
+
+shows! {
+    [] Message (message => call: message.operation.name);
 }

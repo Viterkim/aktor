@@ -2,10 +2,10 @@
 mod cli;
 
 use aktor::{
-    Aktor, AktorGrace, AktorKind, AktorMainSetup, AktorMainStarting, AktorNew, AktorProcess,
-    AktorRole, AktorStart, AktorStuck, aktor_main,
+    Aktor, AktorKind, AktorMainSetup, AktorMainStarting, AktorNew, AktorProcess, AktorRole,
+    AktorStart, AktorStuck, aktor_main,
 };
-use aktor_remote::{Address, ServerOptions, UnixListenerOptions, listen};
+use aktor_remote::{AktorListenAddress, AktorListenOptions, listen};
 use cli::Report;
 use er::*;
 use power_api::{PowerManager, PowerRemote};
@@ -27,29 +27,32 @@ async fn boot(app: &AktorMainStarting, path: &str) -> ErResult<(), BootErr> {
         role: PowerRemote,
         actor: AktorNew {
             name: "power".into(),
-            kind: AktorKind::TokioThread(AktorStuck::Kill),
+            kind: AktorKind::TokioThread {
+                stuck: AktorStuck::Cancel,
+            },
             start: AktorStart::Ready(async || PowerManager::open()),
             end: async |power: PowerManager| power.close(),
         },
     };
     let power = app.start(power, ()).await;
 
-    let address = Address::Unix(UnixListenerOptions {
+    let address = AktorListenAddress::Unix {
         path: path.into(),
         permissions: 0o600,
-    });
+    };
     let socket = AktorNew {
         name: "power socket".into(),
         kind: AktorKind::TokioTask {
-            stuck: AktorStuck::Kill,
+            stuck: AktorStuck::Cancel,
             runtime: Handle::current(),
         },
         start: AktorStart::Try(async move |power: Aktor<PowerManager, PowerRemote>| {
-            let options = ServerOptions {
-                max_frame: 4 * 1024 * 1024,
+            let options = AktorListenOptions {
+                max_frame: aktor_remote::MAX_FRAME,
                 max_connections: NonZeroUsize::new(32).unwrap(),
                 io_timeout: Duration::from_secs(5),
-                on_client_error: |report| eprintln!("{report}"),
+                compress: false,
+                on_client_error: |(_, report)| eprintln!("{report}"),
             };
 
             listen(address, &power, options).await
@@ -69,15 +72,14 @@ async fn run() -> Result<(), Report> {
 
     let app = aktor_main(AktorMainSetup {
         start: async |app| boot(app, &path).await,
-        on_close: |report| {
-            if report.failed() {
-                eprintln!("{report}");
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|closed| {
+            if let Err((_, report)) = closed {
+                eprintln!("{report}")
             }
-        },
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::End,
-        },
+        }),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::Exit,
     })
     .await?;
     println!("power service listening on {path}");
@@ -87,6 +89,6 @@ async fn run() -> Result<(), Report> {
         _ = terminate.recv() => Ok(()),
     };
 
-    app.close_with(stopped).await;
+    app.close_with(stopped).await?;
     Ok(())
 }

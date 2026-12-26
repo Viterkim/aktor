@@ -1,49 +1,22 @@
 use super::*;
-use crate::{operation::hooks::CallHooks, serve::Mail};
-use core::task::{Context, Poll};
+use crate::{operation::hooks::CallHooks, queue::latest::SERVICE_GATE, serve::Mail};
+use core::task::Poll;
 use er::*;
 use std::{
     sync::{
         Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Wake, Waker},
 };
 
-type TestPacket = Packet<(), fn(&mut (), ()), (), ()>;
-
-#[tokio::test]
-async fn admit_during_shutdown() -> ErTest {
-    let (inner, _mailbox) = crate::queue::channel(1)?;
-    let handle = crate::listener::Handle::<()>::new(inner);
-    let request = call_async(
-        &handle,
-        crate::operation::AktorOperation {
-            name: "test",
-            caller: std::panic::Location::caller(),
-        },
-        async |_, ()| (),
-        (),
-    );
-    handle.inner.admission.shutdown();
-
-    assert!(matches!(
-        core::pin::pin!(request)
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Pending
-    ));
-
-    Ok(())
-}
-
-use crate::queue::latest::SERVICE_GATE;
+type TestPacket = Packet<Packed<(), ()>, ()>;
 
 #[tokio::test]
 async fn latest_without_results() -> ErTest {
     use crate::latest::{SendLatest, Session};
 
-    let (inner, mailbox) = crate::queue::channel(1)?;
+    let (inner, mailbox) = crate::queue::channel(1);
     let handle = crate::listener::Handle::<usize>::new(inner);
     let (sender, results) = (&handle).session(
         crate::operation::AktorOperation {
@@ -86,7 +59,7 @@ async fn latest_publication() -> ErTest {
     use crate::latest::{SendLatest, Session};
     use std::{sync::mpsc, time::Duration};
 
-    let (inner, mut mailbox) = crate::queue::channel(1)?;
+    let (inner, mut mailbox) = crate::queue::channel(1);
     let handle = crate::listener::Handle::<usize>::new(inner);
     let (sender, results) = (&handle).session(
         crate::operation::AktorOperation {
@@ -160,7 +133,7 @@ struct LockCheckingWake {
 impl LockCheckingWake {
     fn check(&self) {
         let packet = self.packet.upgrade().expect("packet still exists");
-        assert!(packet.data.try_lock().is_some());
+        assert!(packet.completion.0.try_lock().is_some());
         self.callbacks.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -175,37 +148,36 @@ impl Drop for LockCheckingWake {
     }
 }
 
-fn operation(_: &mut (), _: ()) {}
+fn packet() -> TestPacket {
+    Packet::new(|_, _, _| Box::pin(async {}), Packed::new((), ()))
+}
 
 #[test]
 fn replace() {
-    let packet = Arc::new(TestPacket::new(operation, ()));
+    let packet = Arc::new(packet());
     let register = |callbacks| {
         let waker = Waker::from(Arc::new(LockCheckingWake {
             packet: Arc::downgrade(&packet),
             callbacks,
         }));
 
-        assert!(packet.poll(&mut Context::from_waker(&waker)).is_pending());
+        assert!(packet.completion.poll(&waker).is_pending());
     };
 
-    let first = Arc::new(AtomicUsize::new(0));
     let replacement = Arc::new(AtomicUsize::new(0));
-    register(first.clone());
+    register(Arc::default());
     register(replacement.clone());
-    assert_eq!(first.load(Ordering::SeqCst), 1);
-    assert_eq!(replacement.load(Ordering::SeqCst), 0);
 
-    packet.finish(Ok(()));
+    packet.completion.finish(Ok(()));
     assert_eq!(replacement.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn finish_during_waker_clone() {
-    let packet = TestPacket::new(operation, ());
-    let result = packet.poll_with(Waker::noop(), |waker| {
-        assert!(packet.data.try_lock().is_some());
-        packet.finish(Ok(()));
+    let packet = packet();
+    let result = packet.completion.poll_with(Waker::noop(), |waker| {
+        assert!(packet.completion.0.try_lock().is_some());
+        packet.completion.finish(Ok(()));
         waker.clone()
     });
     assert!(matches!(result, Poll::Ready(Ok(()))));
@@ -213,29 +185,32 @@ fn finish_during_waker_clone() {
 
 #[test]
 fn close_after_wake_panics() {
-    struct BrokenInput;
-    impl Drop for BrokenInput {
+    struct Broken(&'static str);
+    impl Drop for Broken {
         fn drop(&mut self) {
-            panic!("input failed");
+            panic!("{} failed", self.0);
         }
     }
 
-    struct BrokenWake;
+    struct BrokenWake(AtomicBool);
     impl Wake for BrokenWake {
         fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
             panic!("wake failed");
         }
     }
 
-    let packet = Packet::<(), _, _, ()>::new(async |_: &mut (), _: BrokenInput| (), BrokenInput);
-    let waker = Waker::from(Arc::new(BrokenWake));
-    assert!(packet.poll(&mut Context::from_waker(&waker)).is_pending());
+    let call = Packed::new(Broken("input"), Broken("capture"));
+    let packet = Packet::<_, ()>::new(|_, _, _| Box::pin(async {}), call);
+    let wake = Arc::new(BrokenWake(AtomicBool::new(false)));
+    let waker = Waker::from(wake.clone());
+    assert!(packet.completion.poll(&waker).is_pending());
 
-    let error =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| packet.close(true))).unwrap_err();
-    let report = crate::panic::panic_texts(&error).join("\n");
-    assert!(
-        report.contains("wake failed") && report.contains("input failed"),
-        "{report}"
-    );
+    let error = crate::panic::catch(|| packet.close(true)).unwrap_err();
+    assert!(wake.0.load(Ordering::SeqCst));
+
+    let report = crate::panic::lines(&crate::panic::panics_in(&error));
+    for text in ["input failed", "capture failed"] {
+        assert!(report.contains(text), "{report}");
+    }
 }

@@ -23,7 +23,9 @@ pub enum Payload {
     Rows(Vec<Row>),
 }
 
+pub struct Echo;
+
 #[aktor]
-pub async fn echo(_: &(), value: Payload) -> Payload {
+pub async fn echo(_: &Echo, value: Payload) -> Payload {
     value
 }

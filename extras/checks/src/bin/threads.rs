@@ -3,9 +3,10 @@ use aktor_checks::{
     browser::{Browser, executable},
     server::Server,
 };
+use er::*;
 use std::{env, path::PathBuf};
 
-fn main() -> Result<()> {
+fn check() -> Result<()> {
     let root = PathBuf::from(env::args_os().nth(1).ok_or("usage: threads AKTOR_ROOT")?)
         .canonicalize()?
         .join("integrations/threads/web");
@@ -19,28 +20,38 @@ fn main() -> Result<()> {
             const actor = await import(program);
             await actor.default();
 
+            let step;
+            const next = (name, ...args) => {
+                step = name;
+                console.log(`threads page: ${name}`);
+                return actor[name](...args);
+            };
             const run = async () => {
-                const result = await actor.check(program);
-                await actor.failures();
-                await actor.controls();
-                await actor.teardown_probe();
-                await actor.bootstrap(new URL('/slow.js', location.href).href);
+                const result = await next('check', program);
+                await next('bootstrap', new URL('/slow.js', location.href).href);
+                await next('failures');
+                await next('controls');
+                await next('runners');
+                await next('tasks');
 
+                step = 'audio';
                 const audio = await window.checkAudio();
                 return result + '. ' + audio;
             };
 
             return Promise.race([
                 run(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('shared actor timed out')), 30000)),
+                new Promise((_, reject) => setTimeout(() => reject(new Error(`the threads page timed out in ${step}`)), 300000)),
             ]);
         })()
-    "#).map_err(|error| format!("{error}\nworker errors: {:?}", browser.errors))?;
-
-    if !browser.errors.is_empty() {
-        return Err(format!("shared worker errors: {:?}", browser.errors).into());
-    }
+    "#)?;
+    browser.wait_for_late_errors()?;
 
     println!("Chromium: {}", deser_json::to_string(&result)?);
+    Ok(())
+}
+
+fn main() -> ErMain {
+    check().er(())?;
     Ok(())
 }

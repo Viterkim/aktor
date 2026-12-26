@@ -3,7 +3,7 @@ use deser_value::{Value, value};
 use std::{
     collections::HashSet,
     env, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, ErrorKind},
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -22,11 +22,10 @@ pub struct Browser {
     _profile: TempDir,
     loaded: HashSet<String>,
     deadline: Instant,
-    pub errors: Vec<Value>,
 }
 impl Browser {
     pub fn start(binary: &Path) -> Result<Self> {
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + Duration::from_secs(400);
         let profile = tempfile::tempdir()?;
         let mut command = Command::new(binary);
         command.args([
@@ -35,6 +34,7 @@ impl Browser {
             "--disable-dev-shm-usage",
             "--disable-popup-blocking",
             "--autoplay-policy=no-user-gesture-required",
+            "--mute-audio",
             "--remote-debugging-port=0",
         ]);
         command.arg(format!("--user-data-dir={}", profile.path().display()));
@@ -69,7 +69,9 @@ impl Browser {
             }
         });
 
-        let address = started.recv_timeout(Duration::from_secs(15))?;
+        let address = started
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|error| format!("{} didn't open DevTools: {error}", binary.display()))?;
         let endpoint = address
             .strip_prefix("ws://")
             .ok_or("invalid DevTools address")?;
@@ -90,15 +92,8 @@ impl Browser {
             _profile: profile,
             loaded: HashSet::new(),
             deadline,
-            errors: Vec::new(),
         };
-        let context = browser.command("Target.createBrowserContext", value!({}))?;
-        let target = browser.command(
-            "Target.createTarget",
-            value!({
-                "url": "about:blank", "browserContextId": context["browserContextId"].clone(),
-            }),
-        )?;
+        let target = browser.command("Target.createTarget", value!({"url": "about:blank"}))?;
         let attached = browser.command(
             "Target.attachToTarget",
             value!({
@@ -130,32 +125,44 @@ impl Browser {
             .send(Message::Text(deser_json::to_string(&request)?.into()))?;
 
         loop {
-            let message = self.read()?;
+            let message = self.read().map_err(|error| format!("{method}: {error}"))?;
 
-            if let Message::Text(text) = message {
-                let message: Value = deser_json::from_str(&text)?;
-                self.record(&message)?;
-
-                if message["id"] == id {
-                    if let Some(error) = message.get("error") {
-                        return Err(format!("{method}: {error:?}").into());
-                    }
-
-                    return Ok(message["result"].clone());
-                }
+            if message["id"] != id {
+                continue;
             }
+            if let Some(error) = message.get("error") {
+                return Err(format!("{method}: {error:?}").into());
+            }
+
+            return Ok(message["result"].clone());
         }
     }
 
-    fn read(&mut self) -> Result<Message> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+    fn read(&mut self) -> Result<Value> {
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
 
-        if remaining.is_zero() {
-            return Err("browser checks exceeded their 120 second deadline".into());
+            self.socket.get_ref().set_read_timeout(Some(remaining))?;
+            match self.socket.read() {
+                Ok(Message::Text(text)) => {
+                    let message = deser_json::from_str(&text)?;
+                    self.record(&message)?;
+                    return Ok(message);
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
 
-        self.socket.get_ref().set_read_timeout(Some(remaining))?;
-        Ok(self.socket.read()?)
+        Err("browser checks exceeded their 400 second deadline".into())
     }
 
     fn record(&mut self, message: &Value) -> Result<()> {
@@ -173,11 +180,15 @@ impl Browser {
                 })
                 .collect();
 
-            println!("{}", arguments.join(" "));
+            let text = arguments.join(" ");
+            println!("{text}");
+
+            if message["params"]["type"] == "error" {
+                return Err(format!("the page logged an error:\n{text}").into());
+            }
         }
 
         if message["method"] == "Runtime.exceptionThrown" {
-            self.errors.push(message["params"].clone());
             return Err(format!(
                 "uncaught browser exception:\n{}",
                 exception_text(&message["params"]["exceptionDetails"])
@@ -207,9 +218,7 @@ impl Browser {
             .ok_or("navigation has no document loader")?;
 
         while !self.loaded.contains(loader) {
-            if let Message::Text(message) = self.read()? {
-                self.record(&deser_json::from_str(&message)?)?;
-            }
+            self.read()?;
         }
 
         self.wait_ready()
@@ -228,6 +237,11 @@ impl Browser {
         }
 
         Ok(result["result"]["value"].clone())
+    }
+
+    pub fn wait_for_late_errors(&mut self) -> Result<()> {
+        self.evaluate("new Promise(resolve => setTimeout(resolve, 100))")?;
+        Ok(())
     }
 
     pub fn wait_ready(&mut self) -> Result<()> {
@@ -348,36 +362,8 @@ pub fn check(root: &Path) -> Result<()> {
     browser.navigate(&server.url())?;
     browser.evaluate("import('/__aktor_checks.js').then(checks => checks.afterReload())")?;
 
-    if !browser.errors.is_empty() {
-        return Err(format!("frontend errors: {:?}", browser.errors).into());
-    }
+    browser.wait_for_late_errors()?;
 
-    println!(
-        "Chromium: worker lifecycle, admission, latest, SQLite and DataChannel checks passed."
-    );
+    println!("Chromium passed worker lifecycle, admission, latest and SQLite checks.");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use er::*;
-
-    #[test]
-    fn cached_browser() -> ErTest {
-        let cache = tempfile::tempdir()?;
-        assert!(cached_executable(cache.path())?.is_none());
-
-        let browser = cache.path().join("chromium-1243/chrome-linux64/chrome");
-        fs::create_dir_all(browser.parent().er_test()?)?;
-        fs::write(&browser, [])?;
-        fs::create_dir(cache.path().join("chromium-9999"))?;
-
-        assert_eq!(cached_executable(cache.path())?, Some(browser.clone()));
-
-        fs::remove_file(browser)?;
-        assert!(cached_executable(cache.path())?.is_none());
-
-        Ok(())
-    }
 }

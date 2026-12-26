@@ -1,16 +1,15 @@
-use crate::AktorFailureInput;
-#[cfg(all(feature = "std", not(aktor_host_producer)))]
-use crate::AktorOperation;
+#[cfg(any(aktor_task, aktor_browser_local))]
+use crate::group::shutdown::bounded_by;
+#[cfg(any(aktor_task, aktor_browser_local))]
+use crate::group::turns::Asks;
+use crate::{AktorFailureInput, AktorOperation};
 use alloc::boxed::Box;
 use core::{task::Poll, time::Duration};
 
 #[derive(Clone)]
 pub(crate) enum StopSignal {
     Local(alloc::rc::Rc<dyn LocalStop>),
-    #[cfg(any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    ))]
+    #[cfg(any(aktor_task, aktor_browser_local))]
     Native(crate::AktorKillSwitch),
 }
 impl StopSignal {
@@ -24,36 +23,26 @@ impl StopSignal {
         kill.past_grace(grace)
     }
 
-    pub fn grace(&self) -> Duration {
+    #[cfg(any(aktor_task, aktor_browser_local))]
+    pub fn stop_asking(&self) {
         match self {
-            Self::Local(kill) => kill.grace(),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
-            Self::Native(kill) => kill.grace(),
+            Self::Local(_) => {}
+            Self::Native(kill) => kill.turns().stop_asking(Asks::PushesPileUp),
         }
     }
 
-    #[cfg(aktor_cross_core)]
-    pub(crate) fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery> {
+    pub fn grace(&self) -> Duration {
         match self {
-            Self::Local(kill) => kill.delivery(id),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
-            Self::Native(kill) => kill.delivery(id),
+            Self::Local(kill) => kill.grace(),
+            #[cfg(any(aktor_task, aktor_browser_local))]
+            Self::Native(kill) => kill.grace(),
         }
     }
 
     pub(crate) fn driver_failure(&self) -> Option<crate::FailureId> {
         match self {
             Self::Local(kill) => kill.driver_failure(),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             Self::Native(_) => None,
         }
     }
@@ -61,10 +50,7 @@ impl StopSignal {
     pub(crate) fn init_evidence(&self, init: crate::InitState) {
         match self {
             Self::Local(kill) => kill.init_evidence(init),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             Self::Native(kill) => kill.init_evidence(init),
         }
     }
@@ -72,28 +58,27 @@ impl StopSignal {
     pub fn is_stopping(&self) -> bool {
         match self {
             Self::Local(kill) => kill.is_stopping(),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             Self::Native(kill) => kill.is_stopping(),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub fn closed_by_quit(&self) -> bool {
+        match self {
+            Self::Local(kill) => kill.closed_by_quit(),
+            #[cfg(any(aktor_task, aktor_browser_local))]
+            Self::Native(kill) => kill.closed_by_quit(),
         }
     }
 
     pub async fn end_within<F: Future>(&self, end: F) -> Option<F::Output> {
         match self {
             Self::Local(kill) => within(end, kill.cleanup_turn().await?).await,
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             Self::Native(kill) => {
-                crate::group::shutdown::end_within(
-                    kill.local_cleanup_turn().await?,
-                    crate::AktorStuck::Kill,
-                    end,
-                )
-                .await
+                let until = kill.local_cleanup_turn().await?;
+                bounded_by(until, || kill.ends_by(until), end).await
             }
         }
     }
@@ -101,21 +86,23 @@ impl StopSignal {
     pub async fn wait_stopping(&self) {
         match self {
             Self::Local(kill) => kill.stopping().await,
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             Self::Native(kill) => kill.wait_stopping().await,
+        }
+    }
+
+    pub fn tell(&self, told: (crate::AktorFailure, alloc::string::String)) {
+        match self {
+            Self::Local(kill) => kill.tell(told),
+            #[cfg(any(aktor_task, aktor_browser_local))]
+            Self::Native(kill) => kill.tell(told),
         }
     }
 
     pub fn record(&self, failure: AktorFailureInput, startup: bool) -> crate::Delivery {
         match self {
             Self::Local(kill) => kill.record_failure(failure, startup),
-            #[cfg(any(
-                all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-                aktor_browser_local
-            ))]
+            #[cfg(any(aktor_task, aktor_browser_local))]
             Self::Native(kill) => kill.record_failure(failure, startup, |_| {}),
         }
     }
@@ -137,8 +124,9 @@ pub async fn within<F: Future>(
 }
 
 pub(crate) trait LocalStop {
-    #[cfg(all(feature = "std", not(aktor_host_producer)))]
-    fn late_call(&self, name: &str, operation: AktorOperation);
+    fn late_call(&self, name: &str, operation: AktorOperation) -> bool;
+    fn late_input(&self, name: &str, operation: AktorOperation);
+    fn tell(&self, told: (crate::AktorFailure, alloc::string::String));
     #[cfg(all(
         not(feature = "embassy"),
         not(aktor_shared_group),
@@ -146,21 +134,29 @@ pub(crate) trait LocalStop {
     ))]
     fn past_grace(&self, grace: Duration) -> Box<dyn Fn() -> bool>;
     fn grace(&self) -> Duration;
-    #[cfg(aktor_cross_core)]
-    fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery>;
+    fn tick(&self) -> crate::message::LocalFuture<'static, ()>;
     fn driver_failure(&self) -> Option<crate::FailureId>;
     fn init_evidence(&self, init: crate::InitState);
     fn is_stopping(&self) -> bool;
     fn stopping(&self) -> crate::message::LocalFuture<'static, ()>;
+    #[cfg(feature = "std")]
+    fn closed_by_quit(&self) -> bool;
     fn cleanup_turn(
         &self,
     ) -> crate::message::LocalFuture<'_, Option<crate::message::LocalFuture<'static, ()>>>;
     fn record_failure(&self, failure: AktorFailureInput, startup: bool) -> crate::Delivery;
 }
 impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKillSwitch<Clock> {
-    #[cfg(all(feature = "std", not(aktor_host_producer)))]
-    fn late_call(&self, name: &str, operation: AktorOperation) {
-        self.late_call(name, operation);
+    fn late_call(&self, name: &str, operation: AktorOperation) -> bool {
+        self.late_call(name, operation)
+    }
+
+    fn late_input(&self, name: &str, operation: AktorOperation) {
+        self.late_input(name, operation);
+    }
+
+    fn tell(&self, told: (crate::AktorFailure, alloc::string::String)) {
+        self.tell(told);
     }
 
     #[cfg(all(
@@ -177,9 +173,8 @@ impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKill
         self.grace()
     }
 
-    #[cfg(aktor_cross_core)]
-    fn delivery(&self, id: crate::FailureId) -> Option<crate::Delivery> {
-        self.delivery(id)
+    fn tick(&self) -> crate::message::LocalFuture<'static, ()> {
+        Clock::wait(Clock::deadline(self.grace() / crate::report::TICKS))
     }
 
     fn driver_failure(&self) -> Option<crate::FailureId> {
@@ -198,6 +193,11 @@ impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKill
         let kill = self.clone();
 
         Box::pin(async move { kill.wait_stopping().await })
+    }
+
+    #[cfg(feature = "std")]
+    fn closed_by_quit(&self) -> bool {
+        self.closed_by_quit()
     }
 
     fn cleanup_turn(

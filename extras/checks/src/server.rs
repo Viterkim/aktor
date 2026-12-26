@@ -1,7 +1,7 @@
-use std::io;
+use er::ErPanicTextExt;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -21,15 +21,15 @@ pub struct Server {
     serving: Option<JoinHandle<Vec<String>>>,
 }
 impl Server {
-    pub fn start(root: &Path, checks: &Path) -> std::io::Result<Self> {
+    pub fn start(root: &Path, checks: &Path) -> io::Result<Self> {
         Self::start_with(root, checks, false)
     }
 
-    pub fn isolated(root: &Path, checks: &Path) -> std::io::Result<Self> {
+    pub fn isolated(root: &Path, checks: &Path) -> io::Result<Self> {
         Self::start_with(root, checks, true)
     }
 
-    fn start_with(root: &Path, checks: &Path, isolated: bool) -> std::io::Result<Self> {
+    fn start_with(root: &Path, checks: &Path, isolated: bool) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let token = format!(
@@ -72,9 +72,7 @@ impl Server {
                 match request.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => errors.push(format!("HTTP: {error}")),
-                    Err(panic) => {
-                        errors.push(format!("HTTP request panicked: {}", panic_message(&panic)))
-                    }
+                    Err(panic) => errors.push(format!("HTTP request {}", panic.er_panic_text())),
                 }
             }
             errors
@@ -105,9 +103,7 @@ impl Drop for Server {
         {
             match serving.join() {
                 Ok(requests) => errors.extend(requests),
-                Err(panic) => {
-                    errors.push(format!("HTTP server panicked: {}", panic_message(&panic)))
-                }
+                Err(panic) => errors.push(format!("HTTP server {}", panic.er_panic_text())),
             }
         }
 
@@ -117,29 +113,15 @@ impl Drop for Server {
     }
 }
 
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> &str {
-    if let Some(message) = panic.downcast_ref::<String>() {
-        message
-    } else {
-        panic
-            .downcast_ref::<&str>()
-            .copied()
-            .unwrap_or("non-string panic")
-    }
-}
-
-fn asset(root: &Path, path: &str) -> std::io::Result<Option<PathBuf>> {
-    let path = if path == "/" {
-        "index.html"
-    } else {
-        let Some(path) = path.strip_prefix('/') else {
-            return Ok(None);
-        };
-        path
+fn asset(root: &Path, path: &str) -> io::Result<Option<PathBuf>> {
+    let path = match path.strip_prefix('/') {
+        Some("") => "index.html",
+        Some(path) => path,
+        None => return Ok(None),
     };
     let file = match root.join(path).canonicalize() {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
 
@@ -154,13 +136,28 @@ fn serve(
     isolated: bool,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let mut request = String::new();
     let mut reader = BufReader::new((&stream).take(8192));
-    if reader.read_line(&mut request)? == 0 {
-        return Ok(());
+    match reader.read_line(&mut request) {
+        Ok(0) => return Ok(()),
+        // Chromium opens connections ahead and never asks for anything on some of them.
+        Err(error)
+            if request.is_empty()
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+        {
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error),
     }
+
+    // A real request, on a busy computer the rest can take its time.
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
 
     loop {
         let mut header = String::new();

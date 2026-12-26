@@ -1,68 +1,73 @@
-use proc_macro2::{Group, Span, TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::HashSet;
-use syn::{Ident, Signature};
+use syn::{Ident, Lifetime, Signature, ext::IdentExt};
 
 pub struct Names {
     pub state: Ident,
-    pub input: Ident,
-    pub operation: Ident,
-    pub inner: Ident,
-    pub results: Ident,
-    pub sender: Ident,
-    pub function: Ident,
     pub target: Ident,
-    pub body: Ident,
-    pub arguments: Vec<Ident>,
+    pub mode: Ident,
+    pub role: Ident,
+    pub export: Ident,
+    pub any_role: Ident,
+    pub future: Lifetime,
     pub reserved: HashSet<String>,
 }
 impl Names {
-    pub fn new(signature: &Signature, body: &Group, extra: TokenStream) -> Self {
+    pub fn new(signature: &Signature, extra: TokenStream) -> Self {
         let mut reserved = HashSet::new();
 
         collect(signature.to_token_stream(), &mut reserved);
-        collect(body.stream(), &mut reserved);
         collect(extra, &mut reserved);
+
+        let export = format!("__aktor_{}", signature.ident.unraw());
+        let any_role = format!("__AktorFn_{}", signature.ident.unraw());
 
         Self {
             state: binding(&mut reserved, "__aktor_state"),
-            input: binding(&mut reserved, "__aktor_input"),
-            operation: binding(&mut reserved, "__aktor_operation"),
-            inner: binding(&mut reserved, "__aktor_inner"),
-            results: binding(&mut reserved, "__aktor_results"),
-            sender: binding(&mut reserved, "__aktor_sender"),
-            function: binding(&mut reserved, "__aktor_function"),
             target: binding(&mut reserved, "__AktorTarget"),
-            body: binding(
-                &mut reserved,
-                &format!(
-                    "__aktor_{}_body",
-                    signature.ident.to_string().trim_start_matches("r#")
-                ),
-            ),
-            arguments: (1..signature.inputs.len())
-                .map(|n| binding(&mut reserved, &format!("__aktor_arg_{n}")))
-                .collect(),
+            mode: binding(&mut reserved, "__AktorMode"),
+            role: binding(&mut reserved, "__AktorRole"),
+            export: binding(&mut reserved, &export),
+            any_role: binding(&mut reserved, &any_role),
+            future: Lifetime {
+                apostrophe: Span::mixed_site(),
+                ident: binding(&mut reserved, "__aktor_future"),
+            },
             reserved,
         }
     }
 }
 
-pub fn collect(tokens: TokenStream, reserved: &mut HashSet<String>) -> bool {
-    let mut macro_syntax = false;
+/// `str::latest(..)` needs a type called `str`, and then every `&str` below the function means that one.
+pub fn free_of_types(name: &Ident) -> syn::Result<()> {
+    const PRIMITIVES: [&str; 17] = [
+        "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32",
+        "i64", "i128", "isize", "f32", "f64",
+    ];
 
+    if PRIMITIVES.iter().any(|primitive| name.unraw() == primitive) {
+        return Err(syn::Error::new_spanned(
+            name,
+            format!(
+                "`{name}` is a type, and this function would replace it in the whole module. Give it another name"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn collect(tokens: TokenStream, reserved: &mut HashSet<String>) {
     for token in tokens {
         match token {
             TokenTree::Ident(ident) => {
-                reserved.insert(ident.to_string().trim_start_matches("r#").to_owned());
+                reserved.insert(ident.unraw().to_string());
             }
-            TokenTree::Group(group) => macro_syntax |= collect(group.stream(), reserved),
-            TokenTree::Punct(punct) => macro_syntax |= punct.as_char() == '!',
-            _ => {}
+            TokenTree::Group(group) => collect(group.stream(), reserved),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
     }
-
-    macro_syntax
 }
 
 pub fn binding(reserved: &mut HashSet<String>, base: &str) -> Ident {
@@ -72,6 +77,8 @@ pub fn binding(reserved: &mut HashSet<String>, base: &str) -> Ident {
         name.insert(0, '_');
     }
 
-    reserved.insert(name.clone());
-    Ident::new(&name, Span::mixed_site())
+    let ident = Ident::new(&name, Span::mixed_site());
+
+    reserved.insert(name);
+    ident
 }

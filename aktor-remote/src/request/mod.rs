@@ -1,37 +1,30 @@
 mod impls;
 
-pub use impls::{RequestErr, RetryOptionsErr};
+pub use impls::RequestErr;
 
-use crate::{AktorDeliveryOutcome, Cause, client::Inner};
+use crate::{AktorDeliveryError, AktorDeliveryOutcome, AktorRemoteCause, client::Inner};
 use aktor::{AktorOperation, frame::Payload, worker::Codec};
 use er::*;
 use std::{
+    fmt,
     future::Future,
     marker::PhantomData,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, Debug)]
-pub struct AktorRetryOptions {
-    /// Total attempts, including the first one.
-    pub attempts: core::num::NonZeroUsize,
-    /// Budget for each attempt, including connection and queueing.
-    pub timeout: Duration,
-}
-
 type Answer = Pin<Box<dyn Future<Output = ErResult<Payload<'static>, RequestErr>> + Send>>;
 
-/// With `.retry(..)` a lost reply can mean running the same call twice.
+/// With `.attempts(..)` a lost reply can mean running the same call twice.
 #[must_use = "await the request"]
-pub struct Request<I, O, C> {
+pub struct AktorRemoteRequest<I, O, C> {
     inner: Arc<Inner>,
     operation: AktorOperation,
     input: Option<I>,
-    options: watch::Sender<AktorRetryOptions>,
+    max_attempts: watch::Sender<NonZeroUsize>,
     running: Option<Answer>,
     codec: PhantomData<fn() -> (C, O)>,
 }

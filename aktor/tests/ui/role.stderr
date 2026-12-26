@@ -1,2 +1,5 @@
-Check the actor's state type and role.
-read(audio)
+this function has the role `Database` and this actor has the role `Audio`
+this function has no role and this actor has the role `Audio`
+this function has the role `Database` and this actor has the role `()`
+`&aktor::Aktor<String, Audio>` can't run this function
+Check the actor's state type.

@@ -6,7 +6,7 @@ use std::time::Duration;
 #[derive(Er)]
 struct AddNoteErr;
 #[aktor]
-async fn add_note(db: &Connection, body: String) -> ErResult<(), AddNoteErr> {
+fn add_note(db: &Connection, body: String) -> ErResult<(), AddNoteErr> {
     db.execute("INSERT INTO notes(body) VALUES (?1)", [body])
         .er(())?;
     Ok(())
@@ -15,7 +15,7 @@ async fn add_note(db: &Connection, body: String) -> ErResult<(), AddNoteErr> {
 #[derive(Er)]
 struct CountErr;
 #[aktor]
-async fn count(db: &Connection) -> ErResult<i64, CountErr> {
+fn count(db: &Connection) -> ErResult<i64, CountErr> {
     db.query_row("SELECT count(*) FROM notes", [], |row| row.get(0))
         .er(())
 }
@@ -23,9 +23,8 @@ async fn count(db: &Connection) -> ErResult<i64, CountErr> {
 #[derive(Er)]
 struct StartDbErr;
 async fn start_db() -> ErResult<Connection, StartDbErr> {
-    let db = Connection::open("tiny.db").er(())?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS notes(body TEXT)")
-        .er(())?;
+    let db = Connection::open_in_memory().er(())?;
+    db.execute_batch("CREATE TABLE notes(body TEXT)").er(())?;
 
     Ok(db)
 }
@@ -45,22 +44,29 @@ struct BootErr;
 async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
     let db = AktorNew {
         name: "db".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Leave,
+        },
         start: AktorStart::Try(start_db),
         end: end_db,
     };
     app.start(db, ()).await.er(())
 }
 
+fn closed(closed: AktorClosed) {
+    if let Err((_, report)) = closed {
+        eprintln!("{report}");
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
     let app = aktor_main(AktorMainSetup {
         start: boot,
-        grace: AktorGrace {
-            duration: Duration::from_secs(2),
-            process: AktorProcess::End,
-        },
-        on_close: |report| eprintln!("{report}"),
+        grace: Duration::from_secs(2),
+        process: AktorProcess::Exit,
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(closed),
     })
     .await
     .er(())?;
@@ -70,14 +76,14 @@ async fn main() -> ErMain {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    app.close_with(play(&app).await).await;
+    app.close_with(play(&app).await).await.er(())?;
     Ok(())
 }
 
 struct Player(u32);
 
 #[aktor]
-async fn next_frame(player: &mut Player) -> u32 {
+fn next_frame(player: &mut Player) -> u32 {
     player.0 += 1;
     player.0
 }
@@ -88,7 +94,7 @@ async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
     let player = AktorNew {
         name: "player".into(),
         kind: AktorKind::TokioTask {
-            stuck: AktorStuck::Kill,
+            stuck: AktorStuck::Cancel,
             runtime: tokio::runtime::Handle::current(),
         },
         start: AktorStart::Ready(async || Player(0)),
@@ -98,20 +104,14 @@ async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
         db,
         AktorRunnerSetup {
             start: async |runner| runner.start(player, ()).await,
-            grace: Duration::from_secs(1),
-            on_close: |report| {
-                if report.failed() {
-                    eprintln!("{report}");
-                }
-            },
+            on_close: AktorOnClose::Tell(Box::new(closed)),
+            grace: AktorGrace::LikeApp,
         },
     )
     .await
     .er(())?;
 
-    let Ok(frame) = next_frame(&player).await else {
-        return Ok(());
-    };
+    let frame = next_frame(&player).await.er(())?;
 
     add_note(db, format!("frame {frame}")).await.er(())?;
     println!("notes: {}", count(db).await.er(())?);

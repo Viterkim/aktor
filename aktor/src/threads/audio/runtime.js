@@ -21,6 +21,8 @@ const processor = `
 const scope = globalThis[Symbol.for('aktor.audio')] = {};
 const players = new Set();
 let control;
+let crashes;
+let unwinds;
 let wasm;
 let retired = false;
 
@@ -44,8 +46,18 @@ function retire(outcome) {
     control = null;
 }
 
+// With unwind Rust cleans up behind an exception from JS too, so only this player is over.
+function unwound(error) {
+    if (error?.name === 'PanicError') return true;
+
+    const broken = error instanceof WebAssembly.RuntimeError
+        || /^(Maximum call stack|too much recursion)/.test(error?.message);
+    return unwinds && !broken;
+}
+
 function failure(error) {
-    if (scope.panic) return { message: scope.panic };
+    const panicked = scope.panicOf?.(error, wasm?.__aktor_thread_panicking());
+    if (panicked) return panicked;
 
     return {
         message: String(error?.message ?? error), stack: error?.stack,
@@ -54,12 +66,17 @@ function failure(error) {
 }
 
 function trap(error, first) {
+    if (crashes) Atomics.add(crashes, 1, 1);
     retire({ type: 'trapped', error: failure(error), first });
 }
 
-function boot({ module, memory, gate }) {
+function boot({ module, memory, gate, unwinds: caught }) {
+    crashes = gate;
+    unwinds = caught;
     // A worker might be on wasm-bindgen's temporary stack. Only a worker may wait.
-    if (Atomics.compareExchange(gate, 0, 0, 1)) {
+    const state = Atomics.compareExchange(gate, 0, 0, 1);
+    if (state === 2) throw new Error('An earlier browser thread broke while it started, so nothing new can start until you reload the page.');
+    if (state) {
         control.postMessage({ type: 'busy' });
         return;
     }
@@ -73,6 +90,8 @@ function boot({ module, memory, gate }) {
                 super(code, imports);
                 if (code === module) {
                     wasm = { ...this.exports };
+                    // Every thread shares wasm-bindgen's flag for a trap, and only this one would be broken.
+                    if (wasm.__instance_terminated) wasm.__instance_terminated = { value: NaN };
                     Object.defineProperty(this, 'exports', { value: wasm });
                 }
             }
@@ -180,7 +199,8 @@ class AktorProcessor extends AudioWorkletProcessor {
             }
             return true;
         } catch (error) {
-            trap(error);
+            if (unwound(error)) this.finish(failure(error));
+            else trap(error);
             return false;
         }
     }
@@ -241,14 +261,10 @@ function moduleError(program, error) {
 // Two copies of the bindings on a page still share one processor registry per context.
 const engineKey = Symbol.for('aktor.audio.engine');
 
-export async function registerAudio(context, program, module, memory, leader, stackAddress) {
+export async function registerAudio(context, program, module, memory, leader, stackAddress, unwinds) {
     const url = await program;
 
-    // WebKitGTK can share memory without having a SharedArrayBuffer global.
-    const allowed = globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== 'undefined';
-    if (!globalThis.isSecureContext || !allowed || memory.buffer.constructor.name !== 'SharedArrayBuffer') {
-        throw new Error('Audio worklets require HTTPS or localhost, a shared-memory Wasm build and cross-origin isolation');
-    }
+    if (!globalThis.isSecureContext) throw new Error('Audio worklets need HTTPS or localhost');
     if (!context.audioWorklet) throw new Error('This browser does not support AudioWorklet');
     if (context.state === 'closed') throw new Error('AudioContext already closed');
     if (!leader.__wbindgen_thread_destroy || !leader.__tls_base || !leader.__stack_alloc) {
@@ -257,8 +273,8 @@ export async function registerAudio(context, program, module, memory, leader, st
 
     let engine = context[engineKey];
     if (!engine) {
-        const gate = new Int32Array(memory.buffer, stackAddress, 1);
-        engine = new Engine(context, url, module, memory, leader, gate);
+        const gate = new Int32Array(memory.buffer, stackAddress, 2);
+        engine = new Engine(context, url, module, memory, leader, gate, unwinds);
         context[engineKey] = engine;
     }
 
@@ -271,7 +287,7 @@ export async function registerAudio(context, program, module, memory, leader, st
 }
 
 class Engine {
-    constructor(context, program, module, memory, leader, gate) {
+    constructor(context, program, module, memory, leader, gate, unwinds) {
         this.context = context;
         this.program = program;
         this.memory = memory;
@@ -292,13 +308,13 @@ class Engine {
             .finally(release);
         context.close = shutdown;
 
-        this.ready = this.boot(module, memory, leader, gate).catch(error => {
+        this.ready = this.boot(module, memory, leader, gate, unwinds).catch(error => {
             if (!this.owner && !this.closing) release();
             throw error;
         });
     }
 
-    async boot(module, memory, leader, gate) {
+    async boot(module, memory, leader, gate, unwinds) {
         const codec = script(codecs);
         const url = script(`
             import ${JSON.stringify(codec)};
@@ -318,7 +334,7 @@ class Engine {
             // This port stays open even when the last player has stopped.
             owner = new AudioWorkletNode(this.context, 'aktor-audio', {
                 numberOfInputs: 0,
-                processorOptions: { module, memory, gate },
+                processorOptions: { module, memory, gate, unwinds },
             });
         } catch (error) {
             if (this.closing || this.context.state === 'closed') throw error;
@@ -391,7 +407,10 @@ class Engine {
 export class AudioControl {
     constructor(engine, id, inputs, outputs) {
         if (engine.closing) throw new Error('AudioContext is closing');
-        if (engine.failure) throw engine.failure;
+        if (engine.failure) {
+            throw new Error('Something broke the audio thread of this AudioContext, so the next player needs a new one. '
+                + engine.failure.message);
+        }
 
         const node = new AudioWorkletNode(engine.context, 'aktor-audio', {
             numberOfInputs: inputs ? 1 : 0,
@@ -407,7 +426,6 @@ export class AudioControl {
 
         let complete;
         this.done = new Promise(resolve => { complete = resolve; });
-        this.closed = new Promise(resolve => { this.observed = resolve; });
         this.ready = new Promise((resolve, reject) => {
             let started = false;
             this.finish = (error, first) => {

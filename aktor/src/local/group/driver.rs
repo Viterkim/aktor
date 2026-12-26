@@ -1,72 +1,38 @@
 use super::*;
 #[cfg(feature = "std")]
-use crate::panic::{dispose_with, panic_texts};
+use crate::panic::{dispose_with, panics_in};
 
 impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
     fn drop(&mut self) {
-        if self.control.published.get() {
+        let control = &self.kill.control;
+        if control.published.get() {
             return;
         }
 
-        let kill = AktorKillSwitch {
-            control: self.control.clone(),
-            startup_failure: crate::start_context::Registration::new(self.control.root),
-        };
-
-        let message = if self.control.shutdown_hook.borrow().is_some() {
+        let message = if control.shutdown_hook.borrow().is_some() {
             "The local shutdown driver was dropped. A pending shutdown callback can only finish while a caller waits for the report."
         } else {
             crate::report::LOST_REPORT
         };
-        let loss = kill.fail(AktorFailureInput::from_tree(er_new!(
+        let loss = self.kill.fail(AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::GroupDriver,
             message
         )));
 
-        self.control.driver_loss.set(Some(loss));
+        control.driver_loss.set(Some(loss));
 
         let entries = core::mem::take(&mut *self.owners.borrow_mut());
 
         for entry in entries.into_iter().rev() {
-            let record = |error| {
-                kill.owner_failure(
-                    entry.id,
-                    AktorFailureInput::from_tree(er_new!(
-                        crate::AktorFailureSource::Actor {
-                            id: (),
-                            name: entry.name.clone(),
-                            kind: entry.kind,
-                            phase: crate::AktorPhase::Drop,
-                        },
-                        error
-                    )),
-                );
-            };
-            contain(entry.shutdown, record);
-            contain(|| drop(entry.owner), record);
-
-            if !entry.finished {
-                let status = (entry.status)();
-                let retirement = status.retirement();
-                self.control
-                    .report
-                    .borrow_mut()
-                    .actor_mut(entry.id)
-                    .expect("registered actor")
-                    .owner_outcome(OwnerOutcome {
-                        retirement,
-                        init: status.init,
-                        ran_past_grace: status.ran_past_grace,
-                    });
-            }
+            shutdown::drop_owner(&self.kill, entry);
         }
 
-        finish_without_driver(&self.control);
+        finish_without_driver(control);
     }
 }
 
 pub fn finish_without_driver<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
-    // The executor's queue may still be borrowed. If on_close is pending, whoever waits for the report polls it again.
+    // The executor's queue may still be borrowed, so poll without a waker. Whoever waits for the report polls it again.
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     if poll_final_hook(control, &mut cx).is_ready() {
         control.publish();
@@ -81,20 +47,7 @@ pub fn prepare_callback<Clock: AktorGroupClock>(control: &Rc<Control<Clock>>) {
     };
 
     let report = control.freeze().clone();
-    let now = Clock::deadline(Duration::ZERO);
-    let window = Clock::deadline(crate::report::callback_budget(control.grace));
-
-    let until = match control.deadline.get() {
-        Some(deadlines) if now < deadlines.close => {
-            if deadlines.close < window {
-                deadlines.close
-            } else {
-                window
-            }
-        }
-        Some(deadlines) => deadlines.callback,
-        None => window,
-    };
+    let until = Clock::deadline(crate::report::callback_time(control.grace));
     let mut timer = Clock::wait(until);
     let mut hook = run(report);
     let recording = Rc::downgrade(control);
@@ -177,34 +130,24 @@ pub fn poll_final_hook<Clock: AktorGroupClock>(
     polled
 }
 
-impl OwnerStatus {
-    pub fn retirement(&self) -> OwnerExit {
-        match self.cleanup {
-            CleanupStatus::Returned => OwnerExit::Released,
-            CleanupStatus::Interrupted => OwnerExit::Terminated,
-        }
-    }
-}
-
-pub fn contain(action: impl FnOnce(), mut record: impl FnMut(Vec<String>)) {
+pub fn contain(action: impl FnOnce(), mut record: impl FnMut(Vec<crate::report::Panicked>)) {
     capture(action, |_, error| record(error));
 }
 
 pub(super) fn capture<T>(
     action: impl FnOnce() -> T,
-    record: impl FnMut(bool, Vec<String>),
+    record: impl FnMut(bool, Vec<crate::report::Panicked>),
 ) -> Option<T> {
     #[cfg(feature = "std")]
     {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        match catch_unwind(AssertUnwindSafe(action)) {
+        match crate::panic::catch(action) {
             Ok(output) => Some(output),
             Err(payload) => {
                 let mut record = record;
                 if !payload.is::<crate::local::panic::Reported>() {
-                    record(false, panic_texts(&payload));
+                    record(false, panics_in(&payload));
                 }
-                dispose_with(payload, |nested| record(true, panic_texts(nested)));
+                dispose_with(payload, |nested| record(true, panics_in(nested)));
                 None
             }
         }
@@ -217,10 +160,11 @@ pub(super) fn capture<T>(
 }
 
 pub fn poll_owners<Clock: AktorGroupClock>(
-    owners: &RefCell<Vec<Entry>>,
+    driver: &Driver<Clock>,
     cx: &mut core::task::Context<'_>,
-    control: &Rc<Control<Clock>>,
 ) {
+    let Driver { kill, owners } = driver;
+    let control = &kill.control;
     let mut entries = core::mem::take(&mut *owners.borrow_mut());
 
     for entry in entries.iter_mut() {
@@ -228,12 +172,8 @@ pub fn poll_owners<Clock: AktorGroupClock>(
             continue;
         }
 
-        let kill = || AktorKillSwitch {
-            control: control.clone(),
-            startup_failure: crate::start_context::Registration::new(entry.id),
-        };
         let record = |phase, error| {
-            kill().owner_failure(
+            kill.owner_failure(
                 entry.id,
                 AktorFailureInput::from_tree(er_new!(
                     crate::AktorFailureSource::Actor {
@@ -246,6 +186,15 @@ pub fn poll_owners<Clock: AktorGroupClock>(
                 )),
             );
         };
+        // When the driver gets polled late that isn't the actor's fault, so the grace starts now.
+        let current = || control.turn.get().filter(|turn| turn.actor == entry.id);
+        if let Some(mut turn) = current()
+            && Clock::deadline(Duration::ZERO) > turn.grace
+        {
+            turn.grace = Clock::deadline(control.grace);
+            control.turn.set(Some(turn));
+        }
+
         let polled = capture(
             || entry.owner.as_mut().poll(cx),
             |dropped, error| {
@@ -259,13 +208,9 @@ pub fn poll_owners<Clock: AktorGroupClock>(
         );
         match polled {
             Some(Poll::Pending) => continue,
-            Some(Poll::Ready(error)) => {
-                if let Some(error) = error {
-                    kill().owner_failure(entry.id, error);
-                }
-            }
+            Some(Poll::Ready(())) => {}
             None => {
-                let owner = core::mem::replace(&mut entry.owner, Box::pin(async { None }));
+                let owner = core::mem::replace(&mut entry.owner, Box::pin(async {}));
                 contain(
                     || drop(owner),
                     |error| record(crate::AktorPhase::Drop, error),
@@ -273,20 +218,18 @@ pub fn poll_owners<Clock: AktorGroupClock>(
             }
         };
 
+        let mut outcome = entry.shared.outcome();
+        outcome.ran_past_grace |= !control.grace.is_zero()
+            && current().is_some_and(|turn| Clock::deadline(Duration::ZERO) > turn.grace);
+
+        control
+            .report
+            .borrow_mut()
+            .attempt(entry.id, &entry.name, entry.kind, outcome.init)
+            .owner_outcome(outcome);
+
         entry.finished = true;
         control.wake();
-        let status = (entry.status)();
-        let retirement = status.retirement();
-        let mut report = control.report.borrow_mut();
-
-        report
-            .actor_mut(entry.id)
-            .expect("registered actor")
-            .owner_outcome(OwnerOutcome {
-                retirement,
-                init: status.init,
-                ran_past_grace: status.ran_past_grace,
-            });
     }
 
     let registered = core::mem::take(&mut *owners.borrow_mut());

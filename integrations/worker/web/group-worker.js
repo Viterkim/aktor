@@ -12,7 +12,7 @@ const parameters = new URL(location.href).searchParams;
 if (parameters.has('bootstrap_result')) {
     const result = new BroadcastChannel('aktor-bootstrap');
     try {
-        await start_group_worker(true, false, false);
+        await start_group_worker(true, false);
         result.postMessage('cleanup succeeded');
     } catch (report) {
         result.postMessage(String(report));
@@ -28,7 +28,6 @@ if (parameters.has('bootstrap_result')) {
 } else {
     await start_group_worker(
         parameters.get('fail_cleanup') === 'true',
-        parameters.get('wrong_data') === 'true',
         parameters.get('fail_data') === 'true'
     );
 }

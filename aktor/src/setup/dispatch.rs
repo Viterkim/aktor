@@ -1,78 +1,76 @@
-use super::AktorMain;
-use crate::dispatch::{
-    CallOutput, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState,
-};
+use super::{AktorMain, group::AktorSetupGroup};
+use crate::dispatch::{OnHandle, ReadCall, ReadState, WriteCall, WriteState};
 use crate::latest::TypedSession;
+use crate::message::body::Body;
 use crate::operation::AktorOperation;
 use core::future::Future;
 
 macro_rules! dispatch {
-    ($access:ident, $call:ident, $opaque:ident, [$($mutable:tt)*]) => {
-        impl<'a, G, H, S: 'static, R> $access<S, R, AktorMain<H, G>> for &'a AktorMain<H, G>
+    ($access:ident, $call:ident) => {
+        impl<'a, G: AktorSetupGroup, H, S, R> $access<S, R, AktorMain<H, G>> for &'a AktorMain<H, G>
         where
-            &'a H: $access<S, R>,
+            &'a H: $access<S, R, OnHandle>,
         {
-            type Lease = <&'a H as $access<S, R>>::Lease;
+            type Lease = <&'a H as $access<S, R, OnHandle>>::Lease;
         }
 
-        impl<'a, G, I, O: 'static, H, S: 'static, R> $call<S, I, O, R, AktorMain<H, G>> for &'a AktorMain<H, G>
+        impl<'a, G: AktorSetupGroup, I, O, H, S, R> $call<S, I, O, R, AktorMain<H, G>>
+            for &'a AktorMain<H, G>
         where
-            &'a H: $call<S, I, O, R>,
+            &'a H: $call<S, I, O, R, OnHandle>,
         {
-            type Request<Fut> = <&'a H as $call<S, I, O, R>>::Request<Fut>;
+            type Request<F, Fut> = <&'a H as $call<S, I, O, R, OnHandle>>::Request<F, Fut>;
 
-            fn dispatch<F, Fut>(self, operation: AktorOperation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Request<Fut>
+            #[inline(always)]
+            fn dispatch<F, W, Fut>(
+                self,
+                operation: AktorOperation,
+                function: F,
+                input: I,
+                factory: W,
+            ) -> Self::Request<F, Fut>
             where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)* S, I) -> O + Send + 'static,
+                S: 'static,
+                I: 'static,
+                O: 'static,
+                F: Body<S, I, O>,
+                W: FnOnce(Self::Lease, I) -> Fut,
                 Fut: Future<Output = (Self::Lease, O)>,
             {
                 $call::dispatch(&**self, operation, function, input, factory)
             }
         }
-
-        impl<'a, G, I, H, S: 'static, R> $opaque<S, I, R, AktorMain<H, G>> for &'a AktorMain<H, G>
-        where
-            &'a H: $opaque<S, I, R>,
-        {
-            type Output<Fut: Future> = <&'a H as $opaque<S, I, R>>::Output<Fut> where Fut::Output: CallOutput;
-
-            fn dispatch<F, Fut, O: 'static>(self, operation: AktorOperation, function: F, input: I, factory: fn(Self::Lease, I) -> Fut) -> Self::Output<Fut>
-            where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)* S, I) -> O + Send + 'static,
-                Fut: Future<Output = (Self::Lease, O)>,
-            {
-                $opaque::dispatch(&**self, operation, function, input, factory)
-            }
-        }
     };
 }
 
-dispatch!(ReadState, ReadCall, ReadOpaque, []);
-dispatch!(WriteState, WriteCall, WriteOpaque, [mut]);
+impl<H, G: AktorSetupGroup> crate::dispatch::HandleMode for AktorMain<H, G> {}
 
-impl<'a, G, H, S, I, O, L, R, C> TypedSession<S, I, O, L, R, C> for &'a AktorMain<H, G>
+dispatch!(ReadState, ReadCall);
+dispatch!(WriteState, WriteCall);
+
+impl<'a, G: AktorSetupGroup, H, S, I, O, L, R, C> TypedSession<S, I, O, L, R, C>
+    for &'a AktorMain<H, G>
 where
     &'a H: TypedSession<S, I, O, L, R, C>,
 {
-    type Sender<Fut> = <&'a H as TypedSession<S, I, O, L, R, C>>::Sender<Fut>;
+    type Sender<F, Fut> = <&'a H as TypedSession<S, I, O, L, R, C>>::Sender<F, Fut>;
     type Results = <&'a H as TypedSession<S, I, O, L, R, C>>::Results;
 
+    #[inline(always)]
     fn session<F, Fut>(
         self,
         operation: AktorOperation,
         function: F,
-        factory: fn(L, I) -> Fut,
-    ) -> (Self::Sender<Fut>, Self::Results)
+    ) -> (Self::Sender<F, Fut>, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-        Fut: Future<Output = (L, O)>,
+        F: Body<S, I, O> + Clone,
     {
-        TypedSession::session(&**self, operation, function, factory)
+        TypedSession::session(&**self, operation, function)
     }
 }
 
-impl<'a, H, G, S, I, O, Role, Codec> crate::dispatch::Transport<S, I, O, Role, Codec>
-    for &'a AktorMain<H, G>
+impl<'a, H, G: AktorSetupGroup, S, I, O, Role, Codec>
+    crate::dispatch::Transport<S, I, O, Role, Codec> for &'a AktorMain<H, G>
 where
     &'a H: crate::dispatch::Transport<S, I, O, Role, Codec>,
 {
@@ -83,7 +81,7 @@ where
     }
 }
 
-impl<'a, H, G, S, I, O, Role, C> crate::latest::WorkerSession<S, I, O, Role, C>
+impl<'a, H, G: AktorSetupGroup, S, I, O, Role, C> crate::latest::WorkerSession<S, I, O, Role, C>
     for &'a AktorMain<H, G>
 where
     &'a H: crate::latest::WorkerSession<S, I, O, Role, C>,

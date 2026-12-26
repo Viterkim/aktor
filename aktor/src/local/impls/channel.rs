@@ -1,79 +1,80 @@
 use super::super::*;
+use core::num::NonZeroU128;
 
-pub fn channel<S>(
-    capacity: usize,
-    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> crate::message::AktorStateResult<Channel<S>> {
-    if capacity == 0 {
-        return Err(crate::message::AktorStateError::ZeroCapacity);
-    }
+pub fn channel(capacity: usize, producer: NonZeroU128) -> Channel {
+    let owner = open(shared(capacity, producer));
+    let handle = AktorLocal {
+        membership: (),
+        inner: owner.inner.clone(),
+        role: PhantomData,
+    };
 
-    Ok(build(
-        capacity,
-        #[cfg(aktor_host_producer)]
-        producer,
-    ))
+    handle.inner.hold();
+    (handle, owner)
 }
 
-fn build<S>(
+#[cfg(aktor_cross_core)]
+pub fn cross_core_channel<S>(
     capacity: usize,
-    #[cfg(aktor_host_producer)] producer: core::num::NonZeroU128,
-) -> Channel<S> {
-    let inner = Rc::new(Inner {
+    group: &crate::embassy::AktorGroup,
+    name: &str,
+) -> (crate::AktorCrossCore<S>, Owner) {
+    let (handle, inbox) = crate::cross_core::channel::<()>(capacity, Some((group, name)));
+    let owner = channel_with_inbox(group.producer(), inbox);
+
+    (handle.with_membership(group.killswitch().actor_id()), owner)
+}
+
+#[cfg(aktor_cross_core)]
+pub fn channel_with_inbox(producer: NonZeroU128, inbox: crate::cross_core::Inbox) -> Owner {
+    let mut shared = shared(0, producer);
+    shared.cross_core = Some(inbox);
+    open(shared)
+}
+
+fn open(shared: Shared) -> Owner {
+    Owner {
+        inner: Rc::new(shared),
+        hooks: hooks::CallHooks::NONE,
+        #[cfg(aktor_browser_local)]
+        page: false,
+    }
+}
+
+fn shared(capacity: usize, producer: NonZeroU128) -> Shared {
+    Shared {
+        #[cfg(aktor_cross_core)]
+        cross_core: None,
         queue: RefCell::new(Calls::new(capacity)),
-        services: Default::default(),
-        prefer_service: Cell::new(false),
-        sessions: RefCell::new(alloc::vec::Vec::new()),
-        prune_at: Cell::new(64),
-        cancelled: Cell::new(false),
-        handles: Cell::new(1),
-        jobs: Rc::new(jobs::Jobs {
-            queued: Default::default(),
-            closed: Event::default(),
-            #[cfg(not(feature = "std"))]
-            open: Cell::new(true),
-            #[cfg(feature = "std")]
-            stop: Default::default(),
-            completion: Rc::new(Completed {
-                #[cfg(aktor_host_producer)]
-                producer,
-                group: RefCell::new(None),
-                #[cfg(aktor_shared_group)]
-                runner: Cell::new(false),
-                lost: Default::default(),
-                cleanup_completed: Cell::new(false),
-                init: Cell::new(crate::InitState::NeverEntered),
-                ready: RefCell::new(None),
-
-                diagnostics: Rc::new(RefCell::new(alloc::vec::Vec::new())),
-                cut_call: Cell::new(false),
-                ran_out: Cell::new(false),
-                changed: Event::default(),
-            }),
-        }),
+        jobs: Default::default(),
+        jobs_over: Cell::new(false),
+        closed: Event::default(),
+        #[cfg(any(aktor_task, aktor_browser_local))]
+        piled_up: Cell::new(false),
+        polling: Cell::new(false),
+        #[cfg(not(feature = "std"))]
+        open: Cell::new(true),
+        #[cfg(feature = "std")]
+        stop: Default::default(),
+        sessions: Sessions::default(),
+        cut: Cell::new(None),
+        handles: Cell::new(0),
         owner_waker: Cell::new(None),
-        space: Event::default(),
-    });
-
-    let result = Rc::new(Published {
-        outcome: RefCell::new(None),
-        later: RefCell::new(alloc::vec::Vec::new()),
-    });
-    (
-        AktorLocal {
-            membership: (),
-            result: result.clone(),
-            inner: inner.clone(),
-            role: PhantomData,
-        },
-        Owner {
-            inner: Rc::new(OwnerState {
-                mailbox: inner,
-                result,
-            }),
-            hooks: hooks::CallHooks::NONE,
-            #[cfg(aktor_browser_local)]
-            page: false,
-        },
-    )
+        completion: Rc::new(Completion {
+            producer,
+            group: RefCell::new(None),
+            #[cfg(aktor_shared_group)]
+            runner: Cell::new(false),
+            lost: Default::default(),
+            stopped: Default::default(),
+            exit: Cell::new(crate::OwnerExit::Terminated),
+            init: Cell::new(crate::InitState::NeverEntered),
+            ready: Cell::new(None),
+            result: Default::default(),
+            diagnostics: RefCell::default(),
+            cut_call: Cell::new(false),
+            ran_out: Cell::new(false),
+            changed: Event::default(),
+        }),
+    }
 }

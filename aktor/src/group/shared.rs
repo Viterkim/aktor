@@ -1,7 +1,7 @@
-use crate::{aktor_slot, lock::Mutex};
+use crate::lock::Mutex;
 use er::*;
+use std::sync::mpsc;
 
-#[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
 #[derive(Er)]
 pub(crate) enum RuntimeError {
     Thread,
@@ -9,7 +9,6 @@ pub(crate) enum RuntimeError {
     Stopped,
 }
 
-#[cfg(any(feature = "tokio", feature = "wasm_browser_workers"))]
 pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
     static SHARED: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
 
@@ -19,7 +18,8 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
         return Ok(handle.clone());
     }
 
-    let (mut started, mut ready) = aktor_slot();
+    // No `aktor_slot` in here, its `wait()` gives up in a thread that's being cut and this can run in one.
+    let (started, ready) = mpsc::channel();
 
     crate::impls::spawn_thread(
         "aktor",
@@ -30,7 +30,7 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
                 .er(RuntimeError::runtime)
             {
                 Ok(runtime) => {
-                    if started.send(Ok(runtime.handle().clone())).is_none() {
+                    if started.send(Ok(runtime.handle().clone())).is_ok() {
                         drop(started);
                         runtime.block_on(core::future::pending::<()>());
                     }
@@ -43,11 +43,7 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
     )
     .er(RuntimeError::thread)?;
 
-    let started = ready
-        .wait()
-        .ok_or(std::sync::mpsc::RecvError)
-        .er(RuntimeError::stopped)?;
-    let handle = started?;
+    let handle = ready.recv().er(RuntimeError::stopped)??;
 
     *shared = Some(handle.clone());
     Ok(handle)

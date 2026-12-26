@@ -41,9 +41,11 @@ impl Drop for Turn {
 pub async fn yield_now() {
     let ready = Rc::new(Notify::new());
     let signal = ready.clone();
-    let turn = Turn(Closure::once(move || signal.notify_one()));
+    let turn = Turn(Closure::once_assert_unwind_safe(move || {
+        signal.notify_one()
+    }));
 
-    // Nested setTimeout(0) calls can cost 4 ms each, longer than a frame on a fast screen.
+    // Never use setTimeout(0) here, nested ones can cost 4 ms each and that's longer than a frame on a fast screen.
     on_turn(&turn.0);
     ready.notified().await;
 }

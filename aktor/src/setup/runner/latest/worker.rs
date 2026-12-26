@@ -10,7 +10,7 @@ macro_rules! session {
             T: RunnerStream<Item = O>,
         {
             type Sender = <&'a H as WorkerSession<S, I, O, Role, Codec>>::Sender;
-            type Results = AktorLatestResults<Result<O, AktorRunnerEnded>>;
+            type Results = T::Results;
 
             fn open_session(self, operation: AktorOperation) -> (Self::Sender, Self::Results) {
                 let (sender, results) = WorkerSession::open_session(self.target(), operation);

@@ -3,37 +3,63 @@ use socket2::{SockRef, TcpKeepalive};
 use std::{
     fmt, io,
     net::SocketAddr,
-    path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader, ReadBuf},
-    net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    net::TcpStream,
 };
 
-#[derive(Clone, Debug)]
-pub enum Address<U = PathBuf> {
-    Unix(U),
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AktorAddress {
+    #[cfg(unix)]
+    Unix(PathBuf),
     Tcp(SocketAddr),
-    #[cfg(feature = "udp")]
-    Udp(SocketAddr),
+    Utp(SocketAddr),
 }
 
-/// Use `permissions` to set the mode of both the socket and its lock file when you bind.
+#[cfg(feature = "server")]
 #[derive(Clone, Debug)]
-pub struct UnixListenerOptions {
-    pub path: PathBuf,
-    pub permissions: u32,
+pub enum AktorListenAddress {
+    #[cfg(unix)]
+    Unix {
+        path: PathBuf,
+        /// The mode of both the socket and its lock file.
+        permissions: u32,
+    },
+    /// Nothing is encrypted, and everybody who can reach the port can call every `#[aktor(remote)]` function
+    /// of the actor. On the internet, listen on `127.0.0.1` and let people in through SSH, or listen on your
+    /// WireGuard address.
+    Tcp(SocketAddr),
+    /// As open as `Tcp`, and somebody with made up addresses can keep it full.
+    Utp(SocketAddr),
 }
 
-pub type ListenAddress = Address<UnixListenerOptions>;
+/// Which client it was. Unix sockets have no address for that, so you get the process,
+/// and `None` where the system doesn't tell its `pid`.
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AktorPeer {
+    #[cfg(unix)]
+    Unix {
+        pid: Option<i32>,
+        uid: u32,
+    },
+    Tcp(SocketAddr),
+    Utp(SocketAddr),
+}
 
 pub enum Stream {
+    #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
-    #[cfg(feature = "udp")]
     Udp(crate::udp::Stream),
 }
 
@@ -56,42 +82,55 @@ pub fn configure(stream: &TcpStream) -> io::Result<()> {
         .with_interval(Duration::from_secs(5))
         .with_retries(3);
 
-    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+    let socket = SockRef::from(stream);
+
+    // Keepalive says nothing while a reply still waits for its ACK, and Linux tries that one for 15 minutes.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket.set_tcp_user_timeout(Some(Duration::from_secs(30)))?;
+
+    socket.set_tcp_keepalive(&keepalive)
 }
 
-pub enum Listener {
-    Unix(UnixListener),
-    Tcp(TcpListener),
-    #[cfg(feature = "udp")]
-    Udp(crate::udp::Socket),
-}
-
-impl fmt::Display for Address {
+impl fmt::Display for AktorAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(unix)]
             Self::Unix(path) => write!(f, "{}", path.display()),
             Self::Tcp(address) => write!(f, "{address}"),
-            #[cfg(feature = "udp")]
-            Self::Udp(address) => write!(f, "udp://{address}"),
+            Self::Utp(address) => write!(f, "utp://{address}"),
         }
     }
 }
-impl From<PathBuf> for Address {
+#[cfg(feature = "server")]
+impl From<&AktorListenAddress> for AktorAddress {
+    fn from(address: &AktorListenAddress) -> Self {
+        match address {
+            #[cfg(unix)]
+            AktorListenAddress::Unix { path, .. } => Self::Unix(path.clone()),
+            AktorListenAddress::Tcp(address) => Self::Tcp(*address),
+            AktorListenAddress::Utp(address) => Self::Utp(*address),
+        }
+    }
+}
+#[cfg(unix)]
+impl From<PathBuf> for AktorAddress {
     fn from(path: PathBuf) -> Self {
         Self::Unix(path)
     }
 }
-impl From<&Path> for Address {
+#[cfg(unix)]
+impl From<&Path> for AktorAddress {
     fn from(path: &Path) -> Self {
         Self::Unix(path.to_owned())
     }
 }
-impl From<&PathBuf> for Address {
+#[cfg(unix)]
+impl From<&PathBuf> for AktorAddress {
     fn from(path: &PathBuf) -> Self {
         Self::Unix(path.clone())
     }
 }
-impl From<SocketAddr> for Address {
+impl From<SocketAddr> for AktorAddress {
     fn from(address: SocketAddr) -> Self {
         Self::Tcp(address)
     }
@@ -123,38 +162,31 @@ impl Stream {
     pub fn buffered(self) -> BufferedStream {
         BufReader::with_capacity(4 * 1024, self)
     }
-
-    pub fn compresses(&self) -> bool {
-        match self {
-            Self::Unix(_) => false,
-            Self::Tcp(stream) => stream
-                .peer_addr()
-                .is_ok_and(|peer| !peer.ip().is_loopback()),
-            #[cfg(feature = "udp")]
-            Self::Udp(_) => true,
-        }
-    }
 }
 
 #[derive(Er)]
-pub struct IdleDataErr;
+pub struct IdleDataErr {
+    pub received: Vec<u8>,
+}
 pub fn idle(stream: &mut BufferedStream) -> ErResult<bool, IdleDataErr> {
-    if !stream.buffer().is_empty() {
-        er_bail!(());
+    let buffered = stream.buffer();
+    if !buffered.is_empty() {
+        er_bail!(&buffered[..buffered.len().min(16)]);
     }
 
     let mut byte = [0];
     let result = match stream.get_ref() {
+        #[cfg(unix)]
         Stream::Unix(stream) => Some(stream.try_read(&mut byte)),
         Stream::Tcp(stream) => Some(stream.try_read(&mut byte)),
-        #[cfg(feature = "udp")]
+        Stream::Udp(stream) if stream.is_stale() => return Ok(false),
         Stream::Udp(_) => None,
     };
     if let Some(result) = result {
         return match result {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
             Err(_) | Ok(0) => Ok(false),
-            Ok(_) => er_bail!(()),
+            Ok(_) => er_bail!(byte),
         };
     }
 
@@ -165,87 +197,10 @@ pub fn idle(stream: &mut BufferedStream) -> ErResult<bool, IdleDataErr> {
         Poll::Pending => Ok(true),
         Poll::Ready(Err(_)) => Ok(false),
         Poll::Ready(Ok(())) if buffer.filled().is_empty() => Ok(false),
-        Poll::Ready(Ok(())) => er_bail!(()),
+        Poll::Ready(Ok(())) => er_bail!(buffer.filled()),
     }
 }
 
-#[derive(Er)]
-pub enum AcceptStreamErr {
-    Retry,
-    Backoff,
-    Fatal,
-}
-impl Listener {
-    pub async fn accept(&self) -> ErResult<Stream, AcceptStreamErr> {
-        match self {
-            Self::Unix(listener) => {
-                let (stream, _) = listener
-                    .accept()
-                    .await
-                    .er_with(|error| self.accept_error(error))?;
-                Ok(Stream::Unix(stream))
-            }
-            Self::Tcp(listener) => {
-                let (stream, _) = listener
-                    .accept()
-                    .await
-                    .er_with(|error| self.accept_error(error))?;
-                configure(&stream).er(AcceptStreamErr::retry)?;
-
-                Ok(Stream::Tcp(stream))
-            }
-            #[cfg(feature = "udp")]
-            Self::Udp(listener) => {
-                let stream = listener.accept().await.er(AcceptStreamErr::fatal)?;
-                Ok(Stream::Udp(stream))
-            }
-        }
-    }
-
-    fn accept_error(&self, error: &io::Error) -> AcceptStreamErr {
-        use io::ErrorKind;
-        use rustix::io::Errno;
-
-        let errno = error.raw_os_error().map(Errno::from_raw_os_error);
-        if error.kind() == ErrorKind::OutOfMemory
-            || matches!(
-                errno,
-                Some(Errno::MFILE | Errno::NFILE | Errno::NOMEM | Errno::NOBUFS)
-            )
-        {
-            return AcceptStreamErr::Backoff;
-        }
-
-        #[cfg(target_os = "linux")]
-        if matches!(self, Self::Tcp(_))
-            && matches!(
-                errno,
-                Some(
-                    Errno::PROTO
-                        | Errno::NETDOWN
-                        | Errno::NOPROTOOPT
-                        | Errno::HOSTDOWN
-                        | Errno::NONET
-                        | Errno::HOSTUNREACH
-                        | Errno::OPNOTSUPP
-                        | Errno::NETUNREACH
-                )
-            )
-        {
-            // Linux can return a pending connection's network error from accept().
-            return AcceptStreamErr::Retry;
-        }
-
-        match error.kind() {
-            ErrorKind::Interrupted
-            | ErrorKind::WouldBlock
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::TimedOut => AcceptStreamErr::Retry,
-            _ => AcceptStreamErr::Fatal,
-        }
-    }
-}
 impl AsyncRead for Stream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -253,9 +208,9 @@ impl AsyncRead for Stream {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             Self::Unix(stream) => Pin::new(stream).poll_read(cx, buffer),
             Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buffer),
-            #[cfg(feature = "udp")]
             Self::Udp(stream) => Pin::new(stream).poll_read(cx, buffer),
         }
     }
@@ -263,9 +218,9 @@ impl AsyncRead for Stream {
 impl AsyncWrite for Stream {
     fn is_write_vectored(&self) -> bool {
         match self {
+            #[cfg(unix)]
             Self::Unix(stream) => stream.is_write_vectored(),
             Self::Tcp(stream) => stream.is_write_vectored(),
-            #[cfg(feature = "udp")]
             Self::Udp(stream) => stream.is_write_vectored(),
         }
     }
@@ -276,9 +231,9 @@ impl AsyncWrite for Stream {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
+            #[cfg(unix)]
             Self::Unix(stream) => Pin::new(stream).poll_write(cx, bytes),
             Self::Tcp(stream) => Pin::new(stream).poll_write(cx, bytes),
-            #[cfg(feature = "udp")]
             Self::Udp(stream) => Pin::new(stream).poll_write(cx, bytes),
         }
     }
@@ -289,27 +244,27 @@ impl AsyncWrite for Stream {
         buffers: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
+            #[cfg(unix)]
             Self::Unix(stream) => Pin::new(stream).poll_write_vectored(cx, buffers),
             Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, buffers),
-            #[cfg(feature = "udp")]
             Self::Udp(stream) => Pin::new(stream).poll_write_vectored(cx, buffers),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
             Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
-            #[cfg(feature = "udp")]
             Self::Udp(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
-            #[cfg(feature = "udp")]
             Self::Udp(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }

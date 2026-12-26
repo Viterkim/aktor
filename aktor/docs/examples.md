@@ -1,8 +1,8 @@
 # Examples / Patterns
 
-You can call the same `#[aktor]` function through a handle or directly on the state. The native examples use the `tokio` feature.
+The native examples use the `tokio` feature. When you're new, the [README](https://github.com/Viterkim/aktor#readme) has a whole program to copy.
 
-Run the [full notes and player example](https://github.com/Viterkim/aktor/blob/main/aktor/examples/tiny.rs) with `cargo run -p aktor --features tokio --example tiny`. It plays one frame through a runner, writes it to `tiny.db` and closes.
+Run the [full notes and player example](https://github.com/Viterkim/aktor/blob/main/aktor/examples/tiny.rs) with `cargo run -p aktor --features tokio --example tiny`.
 
 ## Calling your functions
 
@@ -10,24 +10,22 @@ Write a function on the thing your actor owns, here a SQLite connection, and put
 
 ```rust
 #[aktor]
-pub async fn insert_user(db: &Connection, name: String) -> rusqlite::Result<i64> {
+pub fn insert_user(db: &Connection, name: String) -> rusqlite::Result<i64> {
     db.execute("INSERT INTO user (name) VALUES (?)", [&name])?;
 
     Ok(db.last_insert_rowid())
 }
 
-#[aktor]
-pub async fn count_users(db: &Connection) -> rusqlite::Result<i64> {
-    db.query_row("SELECT COUNT(*) FROM user", [], |row| row.get(0))
-}
+let id = insert_user(&app, "Katten".into()).await?;
 ```
+
+Pass the [handle](#starting-your-app) and it runs on the actor, pass a connection or transaction and it runs right there. An `Err` is yours, it doesn't close anything. Handles are cheap to clone.
+
+A call borrows the handle, so in `tokio::spawn` it needs `.into_future()`.
 
 ```rust
-let id = insert_user(&app.users, "Katten".into()).await?;
-let count = count_users(&app.users).await?;
+tokio::spawn(insert_user(&app, "Katten".into()).into_future());
 ```
-
-It's a normal call, pass the handle and it runs on the actor, pass a connection or transaction and it runs right there. You can call it from anywhere you have the handle, and you get back what the function returns. Handles are cheap to clone, so you can move them into other tasks.
 
 ## Calling another query (transactions)
 
@@ -58,17 +56,25 @@ let reply = insert_user(&app, "Katten".into()).push();
 let id = reply.await?;
 ```
 
-Dropping the reply leaves the call running. With `let mut reply` you can use `tokio::time::timeout(duration, &mut reply).await` and still await the reply after a timeout. In the browser use `select!` with `&mut reply` and `aktor_browser_sleep(duration)`.
+Dropping the reply leaves the call running. When you draw every frame anyway, use `let mut reply` and check `reply.try_take()` in the draw loop.
 
-`.push()` queues even when the mailbox is full. If an actor hangs while pushed calls keep piling up, the app closes (or just the runner). To keep at most `n` calls in flight, use `.buffered(n)` on a stream of `call.into_future()`.
+`.push()` queues even when the mailbox is full. With over 64 calls waiting (or your capacity if that's higher) and none done for a whole `grace`, the next push closes the app or just its runner. So split up a long import that others push behind.
+
+## Timeout
+
+```rust
+let result = timeout(Duration::from_secs(3), kick(&lobby, peer)).await;
+```
+
+A call you drop before the actor got to it never runs. One that already started runs to its end and only the answer is lost, and after a timeout you don't know which of the two it was. Use `.push()` for what has to happen.
 
 ## Latest input
 
-For search boxes or sliders where only the newest input matters, mark the function `#[aktor(latest)]` and call `.latest()`. New inputs replace pending calls and drop unread results.
+For search boxes or sliders where only the newest input matters, call `.latest()`. New inputs replace pending calls and drop unread results.
 
 ```rust
-#[aktor(latest)]
-async fn find_users(db: &mut Connection, text: String) -> rusqlite::Result<Vec<User>> {
+#[aktor]
+fn find_users(db: &mut Connection, text: String) -> rusqlite::Result<Vec<User>> {
     // ...
 }
 
@@ -80,20 +86,56 @@ while let Some(rows) = results.next().await {
 }
 ```
 
-Store the sender in a UI struct as `find_users::Sender`, or open a session before you have the first input with `find_users::latest(&app)`. On a `TokioTask` you can use `.stored()` to get the same sender type. Dropping the sender ends the loop after the last result. Through a runner handle, the stream yields `Err(AktorRunnerEnded)` if the runner stops.
+With an empty search box, start with `find_users::latest(&app)` to get the same pair. Store the sender in your window as `AktorLatestOf<find_users>`. On a `TokioTask` use `search.stored()` to get the same type.
+
+Dropping the last sender ends the loop after the last result. Through a runner handle, the stream yields `Err(AktorRunnerEnded)` if the runner stops.
+
+## Saving
+
+For [one save on quit](https://github.com/Viterkim/aktor/blob/main/aktor/docs/threads-and-tasks.md#save) a thread is enough. Here `settle` hands the newest state to the disk actor after every call, so nobody waits for it.
+
+Start the disk actor first so it closes last. Put the sender from `save::latest(&disk)` in `lobby.disk`. The last edit still gets there when you send it right before quit. When the disk actor crashes or hangs first, the close report says so.
+
+```rust
+#[aktor]
+fn ban(lobby: &mut Lobby, name: String) {
+    lobby.saved.bans.insert(name);
+}
+
+fn settle(lobby: &mut Lobby) -> AktorNext {
+    if lobby.saved != lobby.sent {
+        lobby.sent = lobby.saved.clone();
+        lobby.save += 1;
+        lobby.disk.send(lobby.save, lobby.saved.clone());
+    }
+
+    AktorNext::AfterCall
+}
+
+let lobby = AktorNew { .. }.hooks(AktorHooks {
+    turn: Some(settle),
+    ..AktorHooks::NONE
+});
+```
+
+`.latest()` can throw away the reply, even an `Err`. So [the disk actor](https://github.com/Viterkim/aktor/blob/main/aktor/examples/lobby.rs) sends the number it saved or the error back through a [slot](#slots). It retries a failed write in its `end`.
+
+Return `AktorNext::At(time)` to run `settle` again then, like for a retry. With a time that's already over it keeps a core busy.
+
+`settle` doesn't run after a call that crashed or got cut at the grace. To keep even those changes, send them from the lobby's `end`.
 
 ## Background work
 
-Inside a call you can use `aktor_spawn(work, policy)` to run work alongside the actor (or `aktor_spawn_local` on a dedicated thread for `!Send` futures). Use `AktorJob::DropAtStop` for work like a refresh that can be dropped on stop, and `AktorJob::FinishBeforeEnd` for a write that has to finish before `end` closes the files. Work spawned while closing is dropped, and for a `FinishBeforeEnd` that came too late you get that in the report. From outside you only get it from the receipt.
+Inside a call you can use `aktor_spawn(work, policy)` to run work alongside the actor (or `aktor_spawn_local` on a dedicated thread for `!Send` futures). Use `AktorAtStop::CanBeCut` for work like a refresh that can be dropped on stop, and `AktorAtStop::MustFinish` for a write that has to finish before `end` closes the files.
 
-From outside, you can drop the `AktorOwnerTask` receipt to leave the job running, or await it for the result.
+From outside, you can drop the receipt to leave the job running. After `end` it's too late to start a save and only the receipt says so.
 
 ```rust
-let receipt = storage.spawn(write_body(file, bytes), AktorJob::FinishBeforeEnd);
+let receipt = storage.spawn(write_body(file, bytes), AktorAtStop::MustFinish);
 let written = receipt.await.er(())?;
 ```
 
-You get `AktorJobError::Unfinished` for a job dropped on close. Start any actors the job still needs before this one so they stay open.
+A job that panics or returns an error closes its app or runner, even when nobody holds the receipt. Start any actors the job needs before this one so they stay open.
 
 You can wake a blocking device loop on stop with a guard.
 
@@ -104,53 +146,75 @@ device.wait();
 
 The callback runs when the actor stops, or right away if it's already stopping.
 
-## Runners (things that come and go)
+## Runners
 
-A server connection can go down while your database stays up, so it fits best as a runner.
+For something that starts and ends while your app stays up, like the connection to somebody's server.
 
 ```rust
 let connection = aktor_runner(&app, AktorRunnerSetup {
     start: async |runner| runner.start(connection_actor, ()).await,
-    grace: Duration::from_secs(2),
-    on_close: |report| eprintln!("{report}"),
+    // The app's `on_failure` hears it when this one fails. With `Tell(Box::new(|closed| ..))` only you do.
+    on_close: AktorOnClose::ToApp,
+    // `Own(duration)` when something in here takes longer to close than the rest of your app.
+    grace: AktorGrace::LikeApp,
 }).await.er(())?;
 
+// `Err(AktorRunnerEnded)` ends the loop. In the `Ok` is what `read_message` returned.
 while let Ok(message) = read_message(&connection).await {
     show(message.er(())?);
 }
 ```
 
-Through a runner you get `Result<_, AktorRunnerEnded>` around the result of `read_message`, so the loop ends when the connection does.
+Dropping `connection` closes it. Reconnecting is just starting a new runner (if you're replacing a live one, await `connection.close_now()` first).
 
-It starts just like main, with several actors you pass a function that gets `&AktorRunnerStarting`. Keep what you get back in a struct as `AktorRunner<Server>`, where `Server` is what your function returned, and a thread actor like the connection above as `AktorRunnerOf<Connection>`.
+A failed runner doesn't close the app. Use `??` or er's `.er_flat()` when you don't care which of the two results failed.
 
-Dropping a runner closes it and you get its own report in `on_close`. Reconnecting is just starting a new runner (if you're replacing a live one, close and await it first).
+Don't make everything a runner because it feels safer. That puts `Result<_, AktorRunnerEnded>` on every call again, for failures nobody can do anything about anyway.
 
-Making everything a runner because it feels safer puts `Result<_, AktorRunnerEnded>` on every call again, for failures nobody can do anything about anyway.
-
-## Finite work
-
-You can use `AktorWorkNew` for a capture loop that returns its recording at EOF.
+### In a struct
 
 ```rust
-let recording = AktorWorkNew {
-    name: "capture".into(),
-    kind: AktorKind::TokioThread(AktorStuck::Kill),
-    work: async move || device.record_until_eof().await,
-    job: AktorJob::DropAtStop,
-};
-let capture = aktor_runner(&app, AktorRunnerSetup {
-    start: async |runner| runner.start(recording, ()).await,
-    grace: Duration::from_secs(5),
-    on_close: |report| log(report),
-}).await.er(())?;
-
-let frames = capture.result().await.er(())?;
+struct Client {
+    // For an actor on a thread.
+    connection: AktorRunnerOf<Connection>,
+    // For one on a `TokioTask`.
+    lobby: AktorRunner<AktorInRunner<AktorOnTask<Lobby>>>,
+}
 ```
 
-Wait for `result()` outside `boot`. It waits for the runner to close, and even a recording that finished early keeps the runner open until `boot` returns. You can take the recording once. On failure you get the close report alongside `AktorRunnerError::Application(error)` for your own error or `AktorRunnerError::Ended` for an early stop.
+### Several actors
 
-Use `FinishBeforeEnd` to finish saving on stop.
+Return a struct with their handles from `start`, and you get an `AktorRunner<Server>`. When one of them crashes the whole runner closes.
+
+```rust
+struct Server {
+    database: AktorInRunner<Aktor<Connection>>,
+    lobby: AktorInRunner<Aktor<Lobby>>,
+}
+
+async fn start_server(runner: &AktorRunnerStarting) -> ErResult<Server, ServerErr> {
+    let database = runner.start(database_actor(), ()).await.er(())?;
+    // `&database` is what the lobby needs, it gets the handle in its own `start`.
+    let lobby = runner.start(lobby_actor(), &database).await.er(())?;
+
+    Ok(Server { database, lobby })
+}
+```
+
+`runner.start` only takes handles from the same runner. When an actor in there needs your app's database, move a clone into its `start` closure.
+
+### A task next to an actor
+
+In the same `start`, `runner.inside` gives you a handle without the `AktorRunnerEnded` around every call.
+
+```rust
+let inside = runner.inside(&database);
+aktor_task(runner, http_setup, async move |stop| serve_http(inside, stop).await, |_| {});
+```
+
+Give HTTP `AktorLife::OwnerNeedsIt` so the runner hears when it fails, and `AktorAtStop::MustFinish` so it can still call the database for the last requests. Don't let that handle out of the runner, a call through it panics when the runner is closed.
+
+For threads and tasks without an actor use [`aktor_empty_runner`](https://github.com/Viterkim/aktor/blob/main/aktor/docs/threads-and-tasks.md#several-that-stop-together).
 
 ## Slots
 
@@ -163,13 +227,15 @@ let old = slot.send(frame);
 
 You can send without waiting and get the unread frame back in `old` so you can pick where to drop it. With the reader gone, `slot.is_finished()` is true and you get back the frame you just sent.
 
-Use `newest.take()` to pick up a frame if there's one, or `newest.next().await` to wait for it. On a native thread or a `Blocking` worker you can block with `newest.wait()`. Blocking on the page or in `EventLoop` throws a JS exception. Both waits return `None` after the last frame when the sender is gone, or when you stop the worker.
+`newest.take()` gives you `Some(frame)` or `None` right away.
+
+To wait for one, use `newest.next().await` or `newest.wait()` on a thread that may block. You get `AktorWait::Ready(frame)`, `WriterGone` after the last frame when the sender is gone, or `Stopped` when your thread or task is stopped.
 
 For things that pile up between reads, like how far you scrolled, you can use `scroll.change(|total| *total.get_or_insert(0) += delta)`.
 
 ### Waiting on several slots
 
-You can share a bell. Dropping a sender rings it too, so check `is_finished()` to know when you're done. You only get `false` from `bell.next().await` or `bell.wait()` when you stop the worker.
+You can share a bell. It says `true` when it rang and `false` when your thread or task is stopped. Dropping a sender rings it too, so check `is_finished()` to know when you're done.
 
 ```rust
 let mut bell = AktorBell::new();
@@ -194,13 +260,11 @@ while bell.next().await {
 }
 ```
 
-For your own queue, call `ring()` on a `bell.ringer()` after queuing something and when you drop the last sender. You can also use `Waker::from(bell.ringer())` to poll a future.
+For your own queue, call `ring()` on a `bell.ringer()` after queuing something and when you drop the last sender.
 
-For a timeout use `wait_for(duration)` or `next_for(duration).await` on the reader or bell. You get `AktorWait::Ready(frame)` (`Ready(())` for the bell), `TimedOut` or `Stopped`. Pass `Duration::MAX` to wait without a timer. Async timeouts need `tokio`, `std_thread`, the browser or Embassy.
+With `wait_for(duration)` or `next_for(duration).await` the bell gives you `AktorRang::Yes`, `TimedOut` or `Stopped`. When you're pacing frames use `wait_until(next)` with an `AktorInstant`, so the time you spent drawing doesn't add up.
 
 If a native sound callback sends to your slot or rings your bell, use `wait()` or `wait_for()` on the other end because waking an async task can run executor code in the callback.
-
-With `no_std` you need a critical section that covers all the cores using the slot. Without a clock you can still await `next()`.
 
 ## Test responses (presets)
 
@@ -212,22 +276,21 @@ use aktor::testing::{Preset, drive};
 let users = Preset::new([insert_user::handler(async |_| Ok(7))]);
 let app = aktor_main(AktorMainSetup {
     start: async |app| app.start(users, ()).await,
-    on_close: |_| {},
-    grace: AktorGrace {
-        duration: Duration::from_secs(5),
-        process: AktorProcess::KeepRunning,
-    },
+    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+    on_close: Box::new(|_| {}),
+    grace: Duration::from_secs(5),
+    process: AktorProcess::KeepRunning,
 }).await.er_test()?;
 
 let id = drive(&app, insert_user(&app, "Katten".into())).await?;
 assert_eq!(id, 7);
 
-app.close_now().await.into_result().er_test()?;
+app.close_now().await.er_test()?;
 ```
 
 If a handler is missing or panics, `drive` fails the test with the close report instead of hanging.
 
-Presets work right next to real actors, and adding a handler again overrides the old one.
+Presets work right next to real actors. The handle is a `Mock<Connection>`, so a struct that holds your database needs a `type Database` with a `cfg(test)`, the app below does that.
 
 [App with test presets](https://github.com/Viterkim/aktor/blob/main/aktor/examples/presets.rs)
 
@@ -237,7 +300,7 @@ Presets work right next to real actors, and adding a handler again overrides the
 
 ## Starting your app
 
-Main is for things that stay up with your app, like your database. You start them once at boot, and every field on `AktorNew` is required so you don't accidentally skip `end`.
+Start what stays up as long as your app in `boot`, like your database.
 
 ```rust
 use aktor::*;
@@ -245,50 +308,48 @@ use er::*;
 use rusqlite::Connection;
 use std::time::Duration;
 
-fn end_db(db: Connection) -> rusqlite::Result<()> {
-    db.execute_batch("PRAGMA optimize")
-}
-
 #[derive(Er)]
 struct BootErr;
 async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
     let users = AktorNew {
         name: "users".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread { stuck: AktorStuck::Cancel },
+        // `Ready(async || state)` when it can't fail, then `app.start` needs no `?`.
         start: AktorStart::Try(start_db),
-        end: end_db,
+        // `()` for nothing.
+        end: |db: Connection| db.execute_batch("PRAGMA optimize"),
     };
     app.start(users, ()).await.er(())
 }
 
-let app = aktor_main(AktorMainSetup {
-    start: boot,
-    on_close: |report| eprintln!("{report}"),
-    grace: AktorGrace {
-        duration: Duration::from_secs(5),
-        process: AktorProcess::End,
-    },
-}).await.er(())?;
-```
+async fn start_db() -> rusqlite::Result<Connection> {
+    let db = Connection::open("users.db")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS user(name TEXT)")?;
 
-You get back what `boot` returns, here the database. Calls on `app` return the SQLite result directly. Use `start: AktorStart::Ready(async || state)` when startup can't fail, then `app.start` gives you the handle without a `Result`.
-
-Use `.capacity(n)` on `AktorNew` to change the queue size (64 by default) and `.hooks(..)` to run code on a timer or around each call.
-
-```rust
-async fn optimize(db: &mut Connection) {
-    // ...
+    Ok(db)
 }
 
-.hooks(AktorHooks {
-    intervals: vec![AktorInterval::new(Duration::from_secs(3600), optimize)],
-    ..AktorHooks::NONE
-})
+let setup = AktorMainSetup {
+    start: boot,
+    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+    on_close: Box::new(|closed| if let Err((_, report)) = closed { eprintln!("{report}") }),
+    // How long the app waits for somebody who hangs. Each `end` gets all of it.
+    grace: Duration::from_secs(5),
+    process: AktorProcess::Exit,
+};
+let app = aktor_main(setup).await.er(())?;
+
+let inserted = insert_user(&app, "Katten".into()).await;
+app.close_with(inserted).await.er(())?;
 ```
 
-## Multiple actors
+`app` is an `AktorMain<Aktor<Connection>>`, so you can call the database and [close the app](#closing-the-app) with the same handle. A `?` on the insert in `main` would skip the close on error.
 
-You start them one at a time and return the ones you want to call.
+An app without actors is `aktor_app`, for [threads and tasks](https://github.com/Viterkim/aktor/blob/main/aktor/docs/threads-and-tasks.md) and runners.
+
+### Multiple actors
+
+Start the one that others call first. They close in reverse start order.
 
 ```rust
 #[derive(Clone)]
@@ -301,32 +362,64 @@ struct App {
 struct BootErr(&'static str);
 async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
     let users = app.start(users_actor(), ()).await.er("open the users")?;
-    let archive = app.start(archive_actor(), &users).await.er("open the archive")?;
+
+    // It's your own function, so migrations go right here.
+    migrate(&users).await.er("migrate")?;
+
+    // What it needs, `&users` or `(&users, &files)`.
+    let archive = app.start(archive_actor(), &users).await;
 
     Ok(App { users, archive })
 }
 
-let app = aktor_main(AktorMainSetup { start: boot, on_close, grace }).await.er(())?;
-
-let id = insert_user(&app.users, "Katten".into()).await.er(())?;
-```
-
-The second argument is what an actor needs, `()`, `&users` or `(&users, &files)`. You get the handle as a parameter in its own start, like `async fn start_archive(users: Aktor<Connection>)`. It can still query `users` in `end` too, because actors close in reverse start order.
-
-It's your own function, so you can run the migrations between two starts. With a `?` in there everything that's up closes before you get the error back.
-
-Derive `Clone` on `App` so you can clone the whole app for a Ctrl+C handler.
-
-A helper that returns one actor is `impl AktorDefinition<Aktor<Connection>>`, or `impl AktorTryDefinition<Aktor<Connection>, rusqlite::Error>` when its start can fail. When a helper starts more than one, let it take `app`.
-
-```rust
-async fn start_storage(app: &AktorMainStarting) -> ErResult<Storage, StorageErr> {
-    let users = app.start(users_actor(), ()).await.er(())?;
-    let files = app.start(files_actor(), &users).await.er(())?;
-
-    Ok(Storage { users, files })
+// The `start` of the archive gets that handle, and can still call it in `end`.
+async fn start_archive(users: Aktor<Connection>) -> Archive {
+    // ...
 }
 ```
+
+Here you get an `AktorMain<App>`, so it's `insert_user(&app.users, name).await`.
+
+### In a function
+
+```rust
+// Its start can't fail.
+fn cache_actor() -> impl AktorDefinition<Aktor<Cache>> { .. }
+
+// Its start can fail.
+fn users_actor() -> impl AktorTryDefinition<Aktor<Connection>, rusqlite::Error> { .. }
+
+// It needs the users.
+fn archive_actor() -> impl AktorDefinition<Aktor<Archive>, Aktor<Connection>> { .. }
+```
+
+### Queue size and hooks
+
+```rust
+let users = AktorNew { .. }
+    // How many calls can wait, 64 without it.
+    .capacity(128)
+    .hooks(AktorHooks {
+        intervals: vec![AktorInterval::new(Duration::from_secs(3600), optimize)],
+        after_each: Some(Box::new(|_, operation| println!("{} is done", operation.name))),
+        ..AktorHooks::NONE
+    });
+```
+
+Here `optimize` is an `async fn` that takes `&mut Connection`. For the `turn` hook see [Saving](#saving).
+
+### Without async
+
+Use `aktor_block_on` to wait in plain code. With `AktorKind::StdThread { stuck: AktorStuck::Cancel }` in `boot` you need only the `std_thread` feature and you never see tokio.
+
+```rust
+let app = aktor_block_on(aktor_main(setup)).er(())?;
+
+let inserted = aktor_block_on(insert_user(&app, "Katten".into()));
+aktor_block_on(app.close_with(inserted)).er(())?;
+```
+
+For Ctrl+C the `ctrlc` crate works, call `app.close_now()` in its handler. Don't use `aktor_block_on` in async code, it blocks the thread.
 
 ## Roles
 
@@ -336,7 +429,7 @@ If two actors share a state type (like two SQLite `Connection`s), you can tag on
 pub struct MainDb;
 
 #[aktor(role = MainDb)]
-pub async fn main_count(db: &Connection) -> rusqlite::Result<u32> {
+pub fn main_count(db: &Connection) -> rusqlite::Result<u32> {
     // ...
 }
 
@@ -348,17 +441,9 @@ let count = main_count(&main_db).await.er(())?;
 
 ## Setup and cleanup errors
 
-You can use your normal `Result` with `start`, `end`, `work` and `close_with`. Any std error works (including thiserror), and so does anyhow. You see its sources in the report too. You can also use `ErResult` or `(E, String)`, your typed error and its report.
+You can use your normal `Result` in an actor's `start` and `end`, in a thread or a task and with `close_with`. Any std error works (including thiserror), and so does anyhow. You can also use `ErResult` or `(E, String)`, your typed error and its report.
 
-Without er, a `boot` that starts one actor can return the pair directly.
-
-```rust
-async fn boot(app: &AktorMainStarting) -> Result<Aktor<Connection>, (rusqlite::Error, String)> {
-    app.start(users_actor(), ()).await
-}
-```
-
-On startup failure `aktor_main` gives you `(AktorStartError<E>, String)`, the error and its report. You can log the report and pass the error on.
+On startup failure `aktor_main` gives you `(AktorStartError<E>, String)`. Log the report before you pass the error on, on its own that only says `AktorStartError::Failed`.
 
 ```rust
 let app = aktor_main(setup).await.map_err(|(err, report)| {
@@ -367,59 +452,93 @@ let app = aktor_main(setup).await.map_err(|(err, report)| {
 })?;
 ```
 
-Match `AktorStartError::Application(error)` for what your `boot` returned. You get `Failed` when an actor crashed while you were still starting, and the report says which one. Inside `boot` a failed start gives you the actor's own error as `(OpenErr, String)`.
+`AktorStartError::Failed(error)` has what your `boot` returned. You get `Crashed` when an actor panicked while starting, `Stopped` when somebody quit by then, and `NeverRan` when it never got its thread or its setup is wrong.
 
-To get something back at startup on native threads, Tokio tasks or browser workers, use `AktorStart::Opened` or `TryOpened`. Return `AktorReady { state, ready }` from `start` and you get `(handle, ready)`. For a worker, start `worker.opened()` on the page.
+Inside `boot` a failed `app.start` gives you the actor's own error, here `(rusqlite::Error, String)`. The app is closing by then, so a fallback like an in memory database goes in the actor's own `start`.
+
+With `AktorStart::Opened` return `AktorOpened { state, opened: ready }` from `start` and `app.start` gives you `(handle, ready)`. With `TryOpened` both come in a `Result`. For a browser worker see the [SQLite worker](https://github.com/Viterkim/aktor/blob/main/integrations/worker/README.md).
+
+## Who hears it when something breaks
+
+`on_close` hears why the app closed and gets an `Err` when something went wrong.
+
+- You closed it with `close_with(Err(..))`. When somebody quit first, `on_failure` gets that error instead
+- An actor crashed, its `end` failed or one of its jobs failed. An `Err` from a query is yours
+- A thread or a task with `EndsOwner` or `OwnerNeedsIt` failed. In a runner that only closes the runner
+- A `MustFinish` failed while the app was closing, or something still hung when the `grace` was over
+
+`on_failure` hears what broke while the app goes on.
+
+- A thread or a task with `|went| went` or `|went| went.into_result()`, when nobody asks for its `result()` within a second of the failure
+- A runner with `AktorOnClose::ToApp`, unless you await its `closed()` or `close_now()`
+- An `end` of a thread or a task that panicked
+- A call to a closed actor
+
+Any other `end` and `AktorOnClose::Tell(..)` are yours. The failures that close the app still go to `on_close`.
+
+`on_failure` gets the report, and an `AktorFailure` for when you want to say it in your own words.
+
+```rust
+on_failure: Box::new(move |(failure, report)| {
+    if failure.what == AktorWhat::Thread && failure.how == AktorHow::Crashed {
+        popup(format!("The thread {} crashed", failure.name));
+    }
+
+    log(report);
+}),
+```
+
+Don't wait for the close in there, the close waits for it. Set your own panic hook before the app starts or the report can't say where it panicked.
 
 ## Closing the app
 
 Dropping `app` doesn't close anything. Calling `close_with` starts the close right away, so the Ctrl+C handler can just call it and return. In `main` always await it or the process can exit halfway through a save.
 
-Put this right after `aktor_main` so both ways out do the same thing.
-
 ```rust
+// Right after `aktor_main`
 let signal_app = app.clone();
 tokio::spawn(async move {
     signal_app.close_with(tokio::signal::ctrl_c().await);
 });
+
+// At the end of `main`
+app.close_with(run(&app).await).await.er(())?;
 ```
 
-On quit or a crash, live runners stop first on their own grace, then main actors run `end` in reverse start order. You get one report in `on_close`, including any error you passed to `close_with`.
+On a server you want the same for SIGTERM. Let your web server finish first, like with axum's `with_graceful_shutdown`, or a request can sit there waiting for a database that's gone.
 
-Quitting ends your runners and jobs too, so whatever you're waiting for gets `AktorRunnerEnded`, `AktorRunnerError::Ended` or `AktorJobError::Unfinished`. Return `Ok` for those, if they get up to `close_with` a normal Ctrl+C exits with 1.
+On quit or a crash, live runners, threads and tasks stop first, then main actors run `end` in reverse start order. So an export can still ask the database for its last rows. Calls that already wait in the queue still run before the `end` of their actor.
 
-If the database crashed, a call to it from `end` will never return. Put a timeout around just that call so you still have time to save your settings before the actor runs out of grace.
+Use `?` on calls to a runner and on jobs. After a normal Ctrl+C a job that ends with `AktorRunnerEnded` is no failure and the app exits with 0.
 
-With `AktorProcess::End` the process ends right after `on_close`, exit code 0 for a clean close and 1 if something failed, even when `main` is stuck in a call to an actor that crashed.
+`grace` is how long the app waits for somebody who hangs, so take what the slowest save needs. After that `Cancel` drops the call and runs `end`. `Leave` is for a writer that calls a database in its `end`, that one gets as long as the close can wait. You can't drop code that blocks, so that keeps running and the report says so.
 
-Use `AktorProcess::KeepRunning` in tests or when you have work to do after the actors close. A call to main after that waits forever, and you get a line on stderr that says which one.
+With `AktorProcess::Exit` the process ends after `on_close`, exit code 0 for a clean close and 1 if something failed. When a thread still hangs by then it may have to kill itself, that is 137 in a Linux shell.
 
-```rust
-let report = app.close_now().await;
-report.into_result().er(())?;
-```
+Use `AktorProcess::KeepRunning` to get past the `.await` on `close_with` or `close_now`, like in tests. A call to a crashed main actor still waits forever.
 
-Use `Kill` to cut stuck work at the actor's grace, or `Leave` to wait up to the group's hard deadline. With `End` the process dies if work is still stuck then. With `KeepRunning` you see what's still running in the report.
+If the database crashed, a call to it from another actor's `end` never returns, so put a timeout around that one.
+
+A read that can sit on a socket forever should give up on `aktor_stopping().stopped()`, or it gets cut at the grace and that's a failure.
 
 ## Other executors
 
-`TokioThread`, `StdThread`, `TokioTask` and [Web Workers](https://github.com/Viterkim/aktor/blob/main/integrations/worker/README.md) support runners. Closing a browser tab can kill every worker without running `end`, so save edits when they're made.
+`TokioThread` and `TokioTask` come with the `tokio` feature, `StdThread` with `std_thread`, `BrowserThread` with `browser_threads`, `BrowserLocal` with `browser_local` and [Web Workers](https://github.com/Viterkim/aktor/blob/main/integrations/worker/README.md) with `web_workers`. All of these can be a runner. Closing a browser tab can kill every worker without running `end`, so save edits when they're made.
 
 - `TokioLocal` keeps state on a Tokio `LocalSet` (keep driving it through close)
 - [`Local`](https://github.com/Viterkim/aktor/blob/main/integrations/wasm/README.md) runs on the clock and spawner you supply
-- `BrowserLocal` runs on the page's event loop, even for runners
-- `BrowserThread` shares Wasm memory across threads (inputs must be `Send`)
+- `BrowserLocal` stays on the page or worker where you started it
+- `BrowserThread` is a thread like on desktop, on [shared Wasm memory](https://github.com/Viterkim/aktor/blob/main/integrations/threads/README.md). The `kind` is the only line that needs a cfg
 - [`EmbassyLocal`](https://github.com/Viterkim/aktor/blob/main/integrations/embassy/README.md) runs on the board's local executor
 - With `EmbassyCrossCore` you can call the actor from another core over a shared queue
-- `BevyLocal` runs on the local Bevy executor and `BevyTask` on a Bevy task pool. Keep ticking the pools yourself while the app starts and closes, Bevy only does it between the first and the last frame
-- With `Custom` you can use your own loop. Start with `local::serve` (a plain `while let` over the inbox never gives the executor a turn)
+- `BevyLocal` runs on the local Bevy executor and `BevyTask` on a Bevy task pool. Keep ticking the pools yourself while the app starts and closes
+- With `Custom` you can use your own loop, start with `local::serve`
 
-For `Local`, `Custom`, `EmbassyLocal` and `EmbassyCrossCore` use `AktorLocalMainSetup`, where you also give it a `clock` and a `spawn`. They all run in one future, so you only say it once.
-
-With the `local` and `tokio` features you can run your own loop on a `LocalSet`. Pin `serve` once outside the loop so a tick can't cancel a running call.
+For `Local`, `Custom`, `EmbassyLocal` and `EmbassyCrossCore` use `AktorLocalMainSetup`, that one also wants a `clock` and a `spawn`. Here's a loop of your own on a `LocalSet`, with the `local` and `tokio` features.
 
 ```rust
 async fn monitor(inbox: AktorInbox<'_, Meter>) {
+    // Pin it once outside the loop so a tick can't cancel a running call
     let mut serving = pin!(local::serve(inbox));
     let mut tick = interval(Duration::from_secs(1));
 
@@ -433,169 +552,19 @@ async fn monitor(inbox: AktorInbox<'_, Meter>) {
 
 let meter = AktorNew {
     name: "meter".into(),
-    kind: AktorKind::Custom(monitor),
+    kind: AktorKind::Custom { stuck: AktorStuck::Cancel, serve: monitor },
     start: AktorStart::Ready(async || Meter(0)),
     end: (),
 };
 let app = aktor_main(AktorLocalMainSetup {
+    failure_ids: aktor_failure_ids(),
+    on_failure: |(_, report)| eprintln!("{report}"),
     clock: local::clock::Tokio,
     spawn: |driver| {
         spawn_local(driver);
     },
     start: async |app| app.start(meter, ()).await,
-    on_close: |report| eprintln!("{report}"),
+    on_close: |closed| if let Err((_, report)) = closed { eprintln!("{report}") },
     grace: Duration::from_secs(5),
 }).await.er(())?;
 ```
-
-Local handles return what the function declares too. Only the cross core ones, `BrowserThread` and `EmbassyCrossCore`, wrap the output in a delivery result.
-
-## Browser threads without an actor
-
-You can run a loop on a Web Worker with the same [shared Wasm memory](https://github.com/Viterkim/aktor/blob/main/integrations/threads/README.md) (`wasm_threads`). Start a drawing worker from the page with `EventLoop`. Chromium can refuse animation frames in a nested worker.
-
-```rust
-struct PaintView {
-    canvas: HtmlCanvasElement,
-    painter: AktorThreadOwner,
-}
-
-let painter = aktor_browser_thread(AktorBrowserThread {
-    name: "painter".into(),
-    hand_over: (offscreen, port),
-    body: AktorThreadBody::EventLoop(async |(canvas, port), _| {
-        paint_loop(canvas, port).await
-    }),
-    on_result: |result| {
-        if let Err((_, report)) = result {
-            show_error(&report);
-        }
-    },
-}).er(())?;
-
-let view = PaintView { canvas, painter };
-```
-
-Keep the `AktorThreadOwner` in the view. Dropping it asks the worker to stop, so with `let _ =` you'd stop it right away. If you need the view in `on_result`, use a `Weak` or you'll keep it alive with its own callback.
-
-Hand over an `OffscreenCanvas` and a `MessagePort` and you get those types in the worker too. Use `(port,)` for just the port and `()` for nothing.
-
-In `paint_loop` we draw inside the animation callback. If you `.await` the frame and draw afterwards, Chromium can show it a whole refresh late.
-
-```rust
-let (frames, mut newest) = aktor_slot::<Frame>();
-aktor_browser_thread_tied(decoder(port, frames)).er(())?;
-
-aktor_browser_frames(move |time| {
-    if let Some(frame) = newest.take() {
-        paint(&canvas, frame, time);
-    }
-})
-.await;
-```
-
-Calling `view.painter.close_now()` ends the frame loop. Because we started the decoder with `aktor_browser_thread_tied` inside the painter's `EventLoop`, the painter asks the decoder to stop when `paint_loop` returns. To stop the decoder earlier, start it with `aktor_browser_thread` and keep its owner.
-
-A decoder stuck in an `.await` can keep both workers open forever. Wait with `stop.until_stopped(port_message).await` instead, you get `None` when it's time to stop. Between chunks of work, `aktor_browser_yield().await` gives the browser a turn and returns `AktorThreadState::Stopping` on stop, just like `aktor_browser_sleep(interval).await`.
-
-`on_result` runs where you started the thread, even after you drop the owner. You get `Ok(())` once both workers stop. Errors arrive right away (`AktorThreadError::Application(error)` for your own error or `Failed` for a crash). To wait for both workers to close, use `view.painter.close_now().await` or await `js_sys::Promise::from(view.painter.close_now())` in JS.
-
-In `AktorThreadBody::Blocking(|handed, stop| ...)` use `while bell.wait()` or check `stop.is_stopping()`. With your own `Atomics.wait` you still need something to wake you up.
-
-A panic in shared Wasm memory is a trap and can leave a lock locked forever. Reload the page.
-
-## Audio in the browser
-
-In an `AudioWorklet` you can keep playing sound while the page is busy. With the same `wasm_threads` build you can play samples straight from a worker's ring buffer.
-
-Create or resume the `AudioContext` in the click handler for Play or the browser can keep it silent.
-
-```rust
-let room = AktorBell::new();
-let (writer, mut samples) = aktor_samples(2_400, 2, &room);
-let decoder = start_decoder(writer, room)?;
-
-let player: AktorAudioWorkletOwner = aktor_browser_audio_worklet(AktorBrowserAudioWorklet {
-    name: "voices".into(),
-    context: &context,
-    input_channels: 0,
-    output_channels: 2,
-    start: move |_| {
-        move |_: &[f32], output: &mut [f32], _frame: u64| {
-            let block = samples.read(output);
-
-            if block.missing != 0 {
-                gaps.fetch_add(block.missing, Ordering::Relaxed);
-            }
-        }
-    },
-    on_result: |result| {
-        if let Err((_, report)) = result {
-            show_error(&report);
-        }
-    },
-}).await.er_report()?;
-
-player.node.connect_with_audio_node(&context.destination())?;
-```
-
-Keep both owners while you play. A crashed decoder leaves you with silence, so check its own `on_result` too. Dropping `player` stops just that player. Use `player.close_now().await` to wait for it to disconnect. Closing the context stops all its players.
-
-`start` gets the sample rate. The callback gets interleaved samples (left, right, left, right) and the context's frame number for the first frame in the block. With nothing connected the input is empty. The output starts at zero so the rest is silent when you run out of samples.
-
-The callback has to be `Send` because it's dropped on the page. You have about 3 ms for 128 frames at 48 kHz. Never wait, allocate, free memory or take a lock in the callback.
-
-### How much to queue
-
-`aktor_samples` works natively too. In a `Blocking` decoder or on a native thread you can wait before the first push. The bell has rung already because there's room.
-
-```rust
-fn play_song(mut writer: AktorSampleWriter, mut room: AktorBell, mut rest: &[f32]) {
-    while !rest.is_empty() && room.wait() && !writer.is_finished() {
-        rest = writer.push(rest);
-    }
-}
-```
-
-`push` gives you back the slice that didn't fit. A partial stereo frame stays in the buffer until you push the other channel.
-
-Filling those 2,400 frames adds 50 ms of delay at 48 kHz. For a call, queue at least one device request and a little more if you see `block.missing` while there's sound to play. Both `queued()` and `block.missing` count frames, even in stereo.
-
-An empty read won't wake the decoder. Give the packet sender a `room.ringer()` and call `ring()` after queuing a packet.
-
-When you change speakers, call `writer.clear()` and throw away the unsent samples in `rest` too. A block already being copied can finish. You get `block.cut` at the change so you can fade. A cut doesn't count as missing sound.
-
-For a mic you can put the writer in the callback and wait on the bell in the encoder.
-
-### Settings and meters
-
-```rust
-let (mut volume, mut gains) = aktor_audio_settings::<Vec<f32>>();
-let (mut levels, mut meter) = aktor_slot::<f32>();
-
-// On the page
-volume.send(vec![0.5, 0.8]);
-
-// In the callback
-if let Some(gains) = gains.borrow() {
-    apply_gains(output, gains);
-}
-
-levels.send(peak(output));
-```
-
-You get the same settings on every block until someone sends new ones. The old ones go back to the writer to be dropped.
-
-For the meter you can use an ordinary slot because the old `f32` you get back from `send` has nothing to free. On the page you can wait for `meter.next().await`.
-
-## Links
-
-[Good and bad](https://github.com/Viterkim/aktor/blob/main/aktor/docs/good-and-bad.md)
-
-[The same SQLite query with tokio-rusqlite and Aktor](https://github.com/Viterkim/aktor/blob/main/aktor/docs/compare-libs.md)
-
-[Remote services](https://github.com/Viterkim/aktor/blob/main/aktor-remote/README.md)
-
-[Performance](https://github.com/Viterkim/aktor/blob/main/aktor/docs/performance.md)
-
-[Changelog](https://github.com/Viterkim/aktor/blob/main/changelog.md)

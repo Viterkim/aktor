@@ -3,14 +3,24 @@ use alloc::collections::VecDeque;
 
 pub struct Calls<M> {
     slots: VecDeque<Slot<M>>,
-    admitted: usize,
+    waiting: VecDeque<(u64, M)>,
+    pub services: VecDeque<M>,
+    first: First,
+    places_taken: usize,
+    last: u64,
     intervals: usize,
     capacity: usize,
     pub watch: PushWatch,
 }
 
+enum First {
+    Call,
+    Service,
+    Interval,
+}
+
 enum Slot<M> {
-    Call(M),
+    Call(u64, M),
     Interval(M),
     Pushed(M),
 }
@@ -19,7 +29,11 @@ impl<M> Calls<M> {
     pub fn new(capacity: usize) -> Self {
         Self {
             slots: VecDeque::new(),
-            admitted: 0,
+            waiting: VecDeque::new(),
+            services: VecDeque::new(),
+            first: First::Call,
+            places_taken: 0,
+            last: 0,
             intervals: 0,
             capacity,
             watch: Default::default(),
@@ -27,56 +41,114 @@ impl<M> Calls<M> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.slots.is_empty() && self.services.is_empty()
     }
 
-    pub fn admit(&mut self, interval: bool, message: impl FnOnce() -> M) -> bool {
-        if self.admitted == self.capacity {
-            return false;
-        }
+    pub fn enter(&mut self, message: M) -> u64 {
+        self.last += 1;
 
-        let message = message();
-        if interval {
-            self.intervals += 1;
-            self.slots.push_back(Slot::Interval(message));
+        if self.places_taken == self.capacity {
+            self.waiting.push_back((self.last, message));
         } else {
-            self.slots.push_back(Slot::Call(message));
+            self.places_taken += 1;
+            self.slots.push_back(Slot::Call(self.last, message));
+        }
+        self.last
+    }
+
+    pub fn tick(&mut self, message: M) {
+        self.intervals += 1;
+        self.slots.push_back(Slot::Interval(message));
+    }
+
+    pub fn withdraw(&mut self, id: u64) -> Option<M> {
+        if let Ok(at) = self.waiting.binary_search_by_key(&id, |(call, _)| *call) {
+            return self.waiting.remove(at).map(|(_, message)| message);
         }
 
-        self.admitted += 1;
-        true
+        let at = self.slots.iter().position(|slot| match slot {
+            Slot::Call(call, _) => *call == id,
+            Slot::Interval(_) | Slot::Pushed(_) => false,
+        })?;
+        let (Slot::Call(_, message) | Slot::Interval(message) | Slot::Pushed(message)) =
+            self.slots.remove(at)?;
+
+        self.gives_place_back();
+        Some(message)
+    }
+
+    fn gives_place_back(&mut self) {
+        match self.waiting.pop_front() {
+            Some((id, message)) => self.slots.push_back(Slot::Call(id, message)),
+            None => self.places_taken -= 1,
+        }
     }
 
     pub fn push(&mut self, message: M) -> Option<usize> {
         self.slots.push_back(Slot::Pushed(message));
+        self.piled_up()
+    }
+
+    pub fn pushes(&self) -> impl Iterator<Item = &M> {
+        self.slots.iter().filter_map(|slot| match slot {
+            Slot::Pushed(message) => Some(message),
+            Slot::Call(..) | Slot::Interval(_) => None,
+        })
+    }
+
+    pub fn piled_up(&self) -> Option<usize> {
         let waiting = self.slots.len() - self.intervals;
+
         piled_up(waiting, self.capacity).then_some(waiting)
     }
 
-    pub fn pop_front(&mut self) -> (Option<M>, bool) {
-        let message = match self.slots.pop_front() {
-            Some(Slot::Call(message)) => message,
-            Some(Slot::Interval(message)) => {
-                self.intervals -= 1;
-                message
-            }
-            Some(Slot::Pushed(message)) => return (Some(message), false),
-            None => return (None, false),
-        };
+    #[cfg(aktor_cross_core)]
+    pub fn take_interval_turn(&mut self) -> bool {
+        match self.first {
+            First::Call if !self.is_empty() => return false,
+            First::Service if !self.services.is_empty() => return false,
+            _ => {}
+        }
 
-        let was_full = self.admitted == self.capacity;
-        self.admitted -= 1;
-        (Some(message), was_full)
+        self.first = First::Call;
+        true
     }
 
-    pub fn take(&mut self) -> impl Iterator<Item = M> + use<M> {
-        self.admitted = 0;
-        self.intervals = 0;
+    pub fn pop_front(&mut self) -> Option<M> {
+        if (matches!(self.first, First::Service) || self.slots.is_empty())
+            && let Some(message) = self.services.pop_front()
+        {
+            self.first = First::Interval;
+            return Some(message);
+        }
 
-        core::mem::take(&mut self.slots)
+        let next = self.slots.pop_front()?;
+        self.first = First::Service;
+        match next {
+            Slot::Call(_, message) => {
+                self.gives_place_back();
+                Some(message)
+            }
+            Slot::Interval(message) => {
+                self.intervals -= 1;
+                Some(message)
+            }
+            Slot::Pushed(message) => Some(message),
+        }
+    }
+
+    pub fn take(&mut self) -> Self {
+        let empty = Self::new(self.capacity);
+        core::mem::replace(self, empty)
+    }
+
+    pub fn into_messages(self) -> impl Iterator<Item = M> {
+        self.slots
             .into_iter()
             .map(|slot| match slot {
-                Slot::Call(message) | Slot::Interval(message) | Slot::Pushed(message) => message,
+                Slot::Call(_, message) | Slot::Interval(message) | Slot::Pushed(message) => message,
             })
+            .chain(self.waiting.into_iter().map(|(_, message)| message))
+            .chain(self.services)
     }
 }

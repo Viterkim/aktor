@@ -5,45 +5,44 @@ mod latest;
 mod tests;
 
 pub use crate::queue::latest::{AktorLatestResults, AktorLatestSender};
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+#[cfg(aktor_remote)]
 pub use call::call_async;
-#[cfg(not(all(feature = "remote", unix, not(target_family = "wasm"))))]
+#[cfg(all(not(aktor_remote), any(feature = "testing", test)))]
 pub(crate) use call::call_async;
-pub(crate) use call::detached;
+pub(crate) use call::{call, detached};
 
-use super::*;
+use super::{
+    body::{Answers, Around, Body, Packed, Run},
+    completion::{Answer, Completion},
+    *,
+};
 use crate::{lock::Mutex, queue::submit::Submission};
 use core::{
     any::Any,
     future::Future,
     marker::PhantomData,
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 use std::sync::Arc;
 
 #[must_use = "await the request or push it"]
 pub struct AktorRequest<S, O> {
     state: PhantomData<fn(S) -> S>,
-    submission: Submission<Message>,
+    // The reply has to drop first, or the call that leaves the line wakes whoever just dropped it.
     reply: AktorReply<O>,
+    submission: Submission<Message>,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct AktorReply<O> {
     admission: Arc<crate::queue::Admission>,
-    answer: Option<Arc<dyn Answer<O>>>,
-    status: crate::turn::ReplyStatus,
+    answer: Option<Arc<dyn Answer<O, CallLoss>>>,
+    status: ReplyStatus,
     dead: crate::turn::DeadCall,
 }
 
-trait Answer<O>: Send + Sync {
-    fn try_take(&self) -> Option<Result<O, CallLoss>>;
-    fn poll(&self, context: &mut Context<'_>) -> Poll<Result<O, CallLoss>>;
-    fn abandon(&self);
-}
-
-pub(crate) struct Message {
+pub struct Message {
     pub operation: crate::operation::AktorOperation,
     job: Arc<dyn Job>,
     finished: bool,
@@ -59,28 +58,21 @@ trait Job: Send + Sync {
         reply: bool,
     ) -> LocalFuture<'a, ()>;
     fn close(&self, reply: bool);
+    #[cfg(aktor_remote)]
+    fn belongs_to(&self, _session: *const ()) -> bool {
+        false
+    }
 }
 
-struct Packet<S, F, I, O> {
-    state: PhantomData<fn(S) -> S>,
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+struct Packet<Call, O> {
+    run: Run<Call, O>,
+    #[cfg(aktor_remote)]
     admission: Option<Arc<crate::queue::Admission>>,
-    data: Mutex<Data<F, I, O>>,
+    call: Mutex<Option<Call>>,
+    completion: Completion<O, CallLoss>,
 }
 
-struct Data<F, I, O> {
-    function: Option<(F, I)>,
-    completion: Completion<O>,
-}
-
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+#[cfg(aktor_remote)]
 type CallLoss = crate::queue::CallLoss;
-#[cfg(not(all(feature = "remote", unix, not(target_family = "wasm"))))]
+#[cfg(not(aktor_remote))]
 type CallLoss = ();
-
-enum Completion<O> {
-    Waiting(Option<Waker>),
-    Ready(Result<O, CallLoss>),
-    Abandoned,
-    Consumed,
-}

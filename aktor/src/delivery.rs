@@ -1,79 +1,9 @@
-#[cfg(any(
-    aktor_dedicated,
-    feature = "bevy",
-    aktor_cross_core,
-    all(feature = "remote", unix, not(target_family = "wasm"))
-))]
 use er::*;
 
-#[cfg(any(
-    aktor_dedicated,
-    feature = "bevy",
-    all(feature = "remote", unix, not(target_family = "wasm"))
-))]
 #[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Copy, Er, PartialEq, Eq)]
-pub enum RemoteOutcome {
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-    /// The call did not enter the queue.
-    NotAdmitted,
-    /// The call was dropped before its operation ran.
-    Discarded,
-    /// You can't tell whether the operation ran.
-    OutcomeUnknown,
+pub enum AktorDeliveryOutcome {
+    NeverRan,
+    /// The answer got lost, so we can't tell whether it ran.
+    MayHaveRun,
 }
-
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-#[cfg_attr(feature = "transport", derive(pakke::Pak))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoteCause {
-    Connection,
-    Timeout,
-    Protocol,
-    Codec,
-    Closed,
-}
-
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-#[derive(pakke::Pak, Clone, Copy, PartialEq, Eq, Er)]
-pub enum RemoteRejection {
-    ExpectedHello,
-    InvalidFrameLimit { limit: u32 },
-    ProtocolMismatch { received: u32, expected: u32 },
-    UnsupportedOperation,
-    SessionIdentity,
-    SessionGeneration { received: u64, previous: u64 },
-    ConnectionLimit,
-    UnknownOperation,
-    AdmissionRefused,
-    ActorClosed,
-    Dispatch,
-    ReplyTooLarge { size: u64, limit: u32 },
-    ReplyEncoding,
-    UnadvertisedOperation,
-}
-
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RemoteDeliveryCause {
-    Local,
-    Remote {
-        cause: RemoteCause,
-        rejection: Option<RemoteRejection>,
-    },
-}
-
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-#[derive(Clone, Er, PartialEq, Eq)]
-pub struct RemoteDeliveryError {
-    pub outcome: RemoteOutcome,
-    pub cause: RemoteDeliveryCause,
-}
-
-#[cfg(any(
-    aktor_cross_core,
-    all(feature = "remote", unix, not(target_family = "wasm"))
-))]
-/// The call could not be delivered or its reply was lost.
-#[derive(Clone, Copy, Er, PartialEq, Eq)]
-pub struct AktorDeliveryError;

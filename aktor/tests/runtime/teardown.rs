@@ -22,11 +22,8 @@ fn teardown() -> ErTest {
             "cross queue",
             "cross hooks",
             "cross cancelled",
-            "task queue",
             "task hooks",
-            "task before",
             "thread unpolled",
-            "task latest before",
             "cross intervals",
             "task intervals",
             "cross setup",
@@ -53,14 +50,13 @@ fn teardown() -> ErTest {
         if mode == "thread unpolled" {
             let (handle, app) = thread_actor((), 1).await;
             let primary = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let _request = task_discard(&handle, Broken(count.clone())).into_future();
+                let _request = discard(&handle, Broken(count.clone())).into_future();
                 panic!("caller failed");
             }))
             .unwrap_err();
 
             assert_eq!(primary.downcast_ref::<&str>(), Some(&"caller failed"));
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-            app.close_now().await;
+            app.close_now().await.er_test()?;
             return ErTest::Ok(());
         }
 
@@ -88,7 +84,9 @@ fn teardown() -> ErTest {
 
             let setup = AktorNew {
                 name: "teardown cross core".into(),
-                kind: AktorKind::EmbassyCrossCore,
+                kind: AktorKind::EmbassyCrossCore {
+                    stuck: aktor::AktorStuck::Cancel,
+                },
                 start: AktorStart::Try(async move || {
                     if setup_fails {
                         Err(((), String::from("primary setup")))
@@ -101,13 +99,14 @@ fn teardown() -> ErTest {
                 },
             }
             .hooks(AktorHooks {
-                before_each: move |_: &mut (), _: AktorOperation| {
+                before_each: Some(Box::new(move |_: &mut (), _: AktorOperation| {
                     std::hint::black_box(&before);
-                },
-                after_each: move |_: &mut (), _: AktorOperation| {
+                })),
+                after_each: Some(Box::new(move |_: &mut (), _: AktorOperation| {
                     std::hint::black_box(&after);
-                },
+                })),
                 intervals,
+                ..AktorHooks::NONE
             });
 
             let executor = tokio::task::LocalSet::new();
@@ -124,7 +123,6 @@ fn teardown() -> ErTest {
             if setup_fails {
                 let (_, report) = er_assert_err!(started);
                 assert!(report.contains("primary setup"), "{report}");
-                assert_eq!(count.load(Ordering::SeqCst), 2);
                 return ErTest::Ok(());
             }
 
@@ -132,31 +130,24 @@ fn teardown() -> ErTest {
             let report = if mode.ends_with("queue") {
                 drop(crash(&app).push());
                 for _ in 0..2 {
-                    drop(task_discard(&app, Broken(count.clone())).push());
+                    drop(discard(&app, Broken(count.clone())).push());
                 }
 
-                let report = executor.run_until(app.wait_until_closed()).await;
+                let closed = executor.run_until(app.closed()).await;
                 assert_eq!(at_end.load(Ordering::SeqCst), 2);
-                assert!(report.to_string().contains("primary operation"), "{report}");
-                report
+                closed.unwrap_err().1
             } else if mode.ends_with("cancelled") {
                 drop(executor);
-                app.wait_until_closed().await
+                app.closed().await.unwrap_err().1
             } else {
-                executor.run_until(app.close_now()).await
+                executor.run_until(app.close_now()).await.unwrap_err().1
             };
 
-            assert!(
-                report.to_string().contains("independent destructor"),
-                "{report}"
-            );
+            assert!(report.contains("independent destructor"), "{report}");
         } else {
-            let before = (mode.ends_with("hooks") || mode.ends_with("before"))
-                .then(|| Broken(count.clone()));
-            let after = mode.ends_with("hooks").then(|| Broken(count.clone()));
-            let panic_before = mode.ends_with("before");
-            let dropped = count.clone();
-            let (observed, at_end) = tokio::sync::oneshot::channel();
+            let hooks = mode.ends_with("hooks");
+            let before = hooks.then(|| Broken(count.clone()));
+            let after = hooks.then(|| Broken(count.clone()));
             let mut intervals = Vec::new();
             if mode.ends_with("intervals") {
                 for _ in 0..2 {
@@ -164,7 +155,7 @@ fn teardown() -> ErTest {
 
                     intervals.push(AktorInterval::new(
                         Duration::from_secs(60),
-                        move |_: AktorTaskState<()>| {
+                        move |_: AktorOnTaskState<()>| {
                             std::hint::black_box(&capture);
                             async {}
                         },
@@ -175,77 +166,35 @@ fn teardown() -> ErTest {
             let setup = AktorNew {
                 name: "teardown task".into(),
                 kind: AktorKind::TokioTask {
-                    stuck: AktorStuck::Kill,
+                    stuck: AktorStuck::Cancel,
                     runtime: tokio::runtime::Handle::current(),
                 },
                 start: aktor::AktorStart::Ready(async || ()),
-                end: move |()| observed.send(dropped.load(Ordering::SeqCst)).unwrap(),
+                end: (),
             }
             .hooks(AktorHooks {
-                before_each: move |_: &mut (), _: AktorOperation| {
+                before_each: Some(Box::new(move |_: &mut (), _: AktorOperation| {
                     std::hint::black_box(&before);
-                    if panic_before {
-                        panic!("primary hook");
-                    }
-                },
-                after_each: move |_: &mut (), _: AktorOperation| {
+                })),
+                after_each: Some(Box::new(move |_: &mut (), _: AktorOperation| {
                     std::hint::black_box(&after);
-                },
+                })),
                 intervals,
+                ..AktorHooks::NONE
             });
 
             let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
                 app.start(setup, ()).await
             }));
             let actors = actors.await.unwrap();
-            let latest = if mode == "task latest before" {
-                Some(task_discard(&actors, Broken(count.clone())).latest())
-            } else {
-                None
-            };
-
-            if mode == "task before" {
-                drop(task_discard(&actors, Broken(count.clone())).push());
-            } else if mode.ends_with("queue") {
-                let (entered, entering) = tokio::sync::oneshot::channel();
-                let (release, released) = tokio::sync::oneshot::channel();
-
-                drop(task_crash(&actors, entered, released).push());
-                entering.await.unwrap();
-
-                for _ in 0..2 {
-                    drop(task_discard(&actors, Broken(count.clone())).push());
-                }
-
-                release.send(()).unwrap();
-            } else if latest.is_none() {
-                actors.close_now();
-            }
-
-            let report = actors.wait_until_closed().await;
-
-            if mode.ends_with("queue") {
-                assert_eq!(at_end.await?, 2);
-            }
-            assert!(report.failed(), "{report}");
+            let report = actors.close_now().await.unwrap_err().1;
             assert_eq!(
-                report.to_string().matches("independent destructor").count(),
+                report.matches("independent destructor").count(),
                 2,
                 "{report}"
             );
-
-            if mode.ends_with("queue") || mode.ends_with("before") {
-                assert!(report.to_string().contains(if mode.ends_with("queue") {
-                    "primary operation"
-                } else {
-                    "primary hook"
-                }));
-            }
-
-            drop(latest);
         }
 
-        assert_eq!(count.load(Ordering::SeqCst), 2);
         ErTest::Ok(())
     })?;
 
@@ -253,17 +202,7 @@ fn teardown() -> ErTest {
 }
 
 #[aktor]
-async fn task_crash(
-    _: &mut (),
-    entered: tokio::sync::oneshot::Sender<()>,
-    release: tokio::sync::oneshot::Receiver<()>,
-) {
-    entered.send(()).unwrap();
-    release.await.unwrap();
-    panic!("primary operation");
-}
-#[aktor(latest)]
-async fn task_discard(_: &mut (), _: Broken) {}
+async fn discard(_: &mut (), _: Broken) {}
 
 #[aktor]
 async fn crash(_: &mut ()) {

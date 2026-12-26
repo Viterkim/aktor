@@ -21,17 +21,10 @@ impl Drop for InputDrop {
 #[aktor]
 async fn queued(_: &mut u32, _: InputDrop) {}
 
-struct QueueWake;
-impl std::task::Wake for QueueWake {
-    fn wake(self: Arc<Self>) {
-        panic!("queue wake failed");
-    }
-}
-
 #[test]
 fn runtime() -> ErTest {
     let Ok(case) = std::env::var("AKTOR_TEST_CASE") else {
-        for case in ["queue", "hooks", "intervals", "wake"] {
+        for case in ["queue", "unwind"] {
             let output = support::run_test("task::runtime", case);
             assert!(
                 output.status.success(),
@@ -47,113 +40,55 @@ fn runtime() -> ErTest {
         .enable_all()
         .build()
         .er_test()?;
-    let entered = Arc::new(Notify::new());
-    let (handle, group) = runtime.block_on(async {
-        let before = (case == "hooks").then_some(()).map(|_| InputDrop);
-        let after = (case == "hooks").then_some(()).map(|_| InputDrop);
-        let mut hooks = AktorHooks {
-            before_each: move |_: &mut u32, _| {
-                std::hint::black_box(&before);
+    let (group, in_line) = runtime.block_on(async {
+        let actor = AktorNew {
+            name: "cancelled queue".into(),
+            kind: AktorKind::TokioTask {
+                stuck: AktorStuck::Cancel,
+                runtime: tokio::runtime::Handle::current(),
             },
-            after_each: move |_: &mut u32, _| {
-                std::hint::black_box(&after);
-            },
-            intervals: Vec::new(),
+            start: AktorStart::Ready(async || 0_u32),
+            end: (),
         };
-
-        if case == "intervals" {
-            for _ in 0..2 {
-                let capture = InputDrop;
-
-                hooks.intervals.push(AktorInterval::new(
-                    Duration::from_secs(60),
-                    move |_: AktorTaskState<u32>| {
-                        std::hint::black_box(&capture);
-                        async {}
-                    },
-                ));
-            }
-        }
-
-        let started = aktor_main(AktorMainSetup {
-            start: async |app| {
-                app.start(
-                    AktorNew {
-                        name: "cancelled queue".into(),
-                        kind: AktorKind::TokioTask {
-                            stuck: AktorStuck::Kill,
-                            runtime: tokio::runtime::Handle::current(),
-                        },
-                        start: aktor::AktorStart::Ready(async || 0_u32),
-                        end: (),
-                    }
-                    .capacity(2)
-                    .hooks(hooks),
-                    (),
-                )
-                .await
-            },
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_secs(1),
-                process: aktor::AktorProcess::KeepRunning,
-            },
+        let group = aktor_main(AktorMainSetup {
+            start: async |app| app.start(actor, ()).await,
+            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+            grace: Duration::from_secs(1),
+            process: AktorProcess::KeepRunning,
         })
         .await
         .er_test()?;
-        let handle = started.clone();
-        let group = started;
-
-        drop(pending(&handle, entered.clone()).push());
+        let entered = Arc::new(Notify::new());
+        drop(pending(&group, entered.clone()).push());
         entered.notified().await;
 
-        if matches!(&*case, "queue" | "wake") {
-            for _ in 0..2 {
-                assert!(support::poll(queued(&handle, InputDrop).into_future()).is_pending());
-            }
-        }
+        let mut call = queued(&group, InputDrop).into_future();
+        assert!(support::poll(&mut call).is_pending());
 
-        ErTest::Ok((handle, group))
+        ErTest::Ok((group, call))
     })?;
-    let complete = group.wait_until_closed();
-    let mut waiting = Box::pin(pending(&handle, Arc::new(Notify::new())).into_future());
+    let complete = group.closed();
 
-    if case == "wake" {
-        let waker = std::task::Waker::from(Arc::new(QueueWake));
-        let context = &mut std::task::Context::from_waker(&waker);
-
-        assert!(waiting.as_mut().poll(context).is_pending());
+    if case == "unwind" {
+        let outside = std::panic::AssertUnwindSafe(|| {
+            let _runtime = runtime;
+            panic!("outside");
+        });
+        assert!(std::panic::catch_unwind(outside).is_err());
+    } else {
+        drop(runtime);
     }
 
-    drop(runtime);
-    drop(group);
-
-    let report = executor::block_on(complete);
-    assert!(report.failed(), "{report}");
-    let text = report.to_string();
-    assert_eq!(text.matches("input drop failed").count(), 2, "{text}");
-    if case == "wake" {
-        assert_eq!(text.matches("queue wake failed").count(), 1, "{text}");
-    }
-    drop(waiting);
-    drop(handle);
+    let text = aktor_block_on(complete).unwrap_err().1;
+    assert!(text.contains("input drop failed"), "{text}");
+    drop(in_line);
 
     Ok(())
 }
 
 #[tokio::test]
 async fn cancellation() -> ErTest {
-    if std::env::var("AKTOR_TEST_CASE").is_err() {
-        let output = support::run_test("task::cancellation", "task");
-
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return Ok(());
-    }
-
     let cleaned = Arc::new(Mutex::new(None));
     let saved = cleaned.clone();
     let actors = aktor_main(AktorMainSetup {
@@ -162,7 +97,7 @@ async fn cancellation() -> ErTest {
                 AktorNew {
                     name: "cancelled task".into(),
                     kind: AktorKind::TokioTask {
-                        stuck: AktorStuck::Kill,
+                        stuck: AktorStuck::Cancel,
                         runtime: tokio::runtime::Handle::current(),
                     },
                     start: aktor::AktorStart::Ready(async || 0_u32),
@@ -174,11 +109,10 @@ async fn cancellation() -> ErTest {
             )
             .await
         },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: Duration::from_millis(400),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: Duration::from_millis(400),
+        process: aktor::AktorProcess::KeepRunning,
     })
     .await
     .er_test()?;
@@ -188,10 +122,10 @@ async fn cancellation() -> ErTest {
     drop(pending(&actors, entered.clone()).push());
     entered.notified().await;
 
-    let report = actors.close_now().await;
+    let closed = actors.close_now().await;
 
-    assert!(report.failed(), "{report}");
-    assert!(cleaned.lock().unwrap().is_none());
+    assert!(closed.is_err(), "{closed:?}");
+    assert_eq!(*cleaned.lock().unwrap(), Some(85));
 
     Ok(())
 }

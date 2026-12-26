@@ -1,25 +1,36 @@
-#[cfg(any(aktor_shared_group, feature = "local"))]
-mod error;
-#[cfg(aktor_dedicated)]
+#[doc(hidden)]
+pub mod body;
+#[cfg(any(aktor_threads, aktor_task))]
+#[doc(hidden)]
+pub mod completion;
+#[cfg(aktor_threads)]
 mod native;
 
-#[cfg(any(aktor_shared_group, feature = "local"))]
-pub(crate) use error::{AktorStateError, AktorStateResult, consumed};
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_threads)]
 pub use native::*;
 
 use alloc::boxed::Box;
 use core::{future::Future, pin::Pin};
 
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-pub use crate::delivery::{
-    RemoteCause, RemoteDeliveryCause, RemoteDeliveryError, RemoteOutcome, RemoteRejection,
-};
+#[cfg(aktor_remote)]
+pub use crate::delivery::AktorDeliveryOutcome;
 
 pub type LocalFuture<'a, O> = Pin<Box<dyn Future<Output = O> + 'a>>;
 
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+#[cfg(any(aktor_main_turn, aktor_cross_core))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyStatus {
+    Waiting,
+    Lost,
+    Taken,
+}
+
+#[cfg(aktor_remote)]
 pub type ForwardError = (
-    (crate::delivery::RemoteDeliveryError, alloc::string::String),
+    (AktorDeliveryOutcome, alloc::string::String),
     Option<crate::FailureId>,
 );
+
+pub(crate) fn consumed() -> ! {
+    panic!("actor request output already consumed")
+}

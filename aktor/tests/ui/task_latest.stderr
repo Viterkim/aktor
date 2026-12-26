@@ -1,1 +1,3 @@
-Rc<usize>: Send
+future is not `Send`
+Rc<usize>
+aborting due to 1 previous error

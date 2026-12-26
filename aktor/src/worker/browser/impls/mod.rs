@@ -1,40 +1,43 @@
-pub mod inner;
-
+mod admission;
+mod inner;
 mod reply;
 mod request;
 
 use super::*;
-use crate::dispatch::{OwnedState, ReadState, Transport, WriteState};
+use crate::{
+    AktorStartReason,
+    dispatch::{OnHandle, OwnedState, ReadState, Transport, WriteState},
+    setup::{StartAnswer, group::awaited},
+};
 
-pub fn opened<W: AktorWorkerContract>(
-    worker: &AktorWorker<W>,
-) -> Result<W::Ready, crate::setup::StartFailure<W::StartError>> {
-    use crate::{AktorStartReason, setup::LaunchError};
-
+pub fn opened<S: AktorWebWorkerContract>(
+    worker: &AktorWebWorker<S>,
+) -> StartAnswer<<S::Start as Start>::Ready> {
     if worker.inner.closed.get() {
-        let mut error = LaunchError::new(AktorStartReason::Stopping);
-        error.failure_id = worker
-            .inner
-            .failure
-            .borrow()
-            .as_ref()
-            .and_then(|failure| failure.failure_id);
-        return Err(er_new!(error));
+        er_bail!(|_| AktorStartReason::Stopping);
     }
 
-    worker
-        .opened
-        .take()
-        .er(|| LaunchError::new(AktorStartReason::WorkerHandshake))
+    worker.opened.take().er(AktorStartReason::WorkerHandshake)
 }
 
-impl<W: AktorWorkerContract> AktorWorker<W> {
-    pub(crate) async fn observe_ready(
-        &self,
-    ) -> Result<(), crate::setup::StartFailure<W::StartError>> {
-        match observe(self.inner.ready.subscribe()).await {
+impl<S: AktorWebWorkerContract> AktorWebWorker<S> {
+    pub fn bind_role<R>(self) -> AktorWebWorker<S, R> {
+        AktorWebWorker {
+            role: PhantomData,
+            opened: self.opened,
+            inner: self.inner,
+        }
+    }
+}
+impl<S: AktorWebWorkerContract, R> AktorWebWorker<S, R> {
+    pub(crate) async fn observe_ready(&self) -> StartAnswer {
+        let ready = observe(self.inner.ready.subscribe());
+        match awaited(self.inner.group.clone(), ready).await {
             Ok(()) => Ok(()),
-            Err(failure) => Err(failure.startup()),
+            Err(failure) => {
+                self.inner.forget_start_error();
+                Err(failure.startup::<<S::Start as Start>::Error>(&self.inner))
+            }
         }
     }
 
@@ -54,48 +57,46 @@ impl<W: AktorWorkerContract> AktorWorker<W> {
         self.inner.executing.get()
     }
 
+    /// The calls in line and the one that's running, without the ones that wait for a place.
     #[cfg(feature = "testing")]
-    pub fn outstanding(&self) -> (usize, usize) {
-        (
-            self.inner.outstanding.borrow().len(),
-            self.inner.options.max_outstanding_bytes - self.inner.bytes.available_permits(),
-        )
+    pub fn outstanding(&self) -> usize {
+        self.inner.queue.borrow().line.len() + usize::from(self.inner.active.get().is_some())
     }
 }
-impl<W: AktorWorkerContract> Clone for AktorWorker<W> {
+impl<S: AktorWebWorkerContract, R> Clone for AktorWebWorker<S, R> {
     fn clone(&self) -> Self {
         Self {
-            state: PhantomData,
+            role: PhantomData,
             opened: self.opened.clone(),
             inner: self.inner.clone(),
         }
     }
 }
 
-impl<S, I, O: 'static, Role, W: AktorWorkerContract<State = S, Role = Role>, C>
-    Transport<S, I, O, Role, C> for &AktorWorker<W>
+impl<S: AktorWebWorkerContract, I, O: 'static, Role, C> Transport<S, I, O, Role, C>
+    for &AktorWebWorker<S, Role>
 where
     C: Codec<I> + Codec<O>,
 {
-    type Request = AktorWorkerRequest<S, I, O, Role>;
+    type Request = AktorWebWorkerRequest<S, I, O, Role>;
 
     fn request(self, operation: AktorOperation, input: I) -> Self::Request {
-        AktorWorkerRequest {
-            sender: Some(self.inner.clone()),
-            runner: self
-                .inner
-                .runner
-                .then(|| (self.inner.group.clone(), self.inner.name.clone())),
-            dead: crate::turn::DeadCall::new(operation),
+        AktorWebWorkerRequest {
             state: PhantomData,
             operation,
-            input: Some(input),
-            encoded: None,
-            encoder: <C as Codec<I>>::encode,
+            pending: Some((self.inner.clone(), input)),
+            encoder: <C as Codec<I>>::encode_same_program,
             decoder: decode_output::<C, O>,
-            admission: None,
-            reply: None,
-            stopped: false,
+            reply: AktorWebWorkerReply {
+                response: None,
+                inner: Rc::downgrade(&self.inner),
+                runner: self
+                    .inner
+                    .runner
+                    .then(|| (self.inner.group.clone(), self.inner.name.clone())),
+                status: ReplyStatus::Waiting,
+                dead: crate::turn::DeadCall::new(operation),
+            },
         }
     }
 }
@@ -113,13 +114,9 @@ impl WorkerControl {
         self.inner.abandon();
     }
 
-    pub(crate) fn give_up(&self, stuck: crate::AktorStuck) -> bool {
-        if stuck == crate::AktorStuck::Kill {
-            let lost_call = self.inner.active.get().is_some();
-            self.inner
-                .close_with_error(WireFailure::new(WorkerCause::Closed), lost_call);
-            self.inner.continue_shutdown(true);
-        }
+    pub(crate) fn give_up(&self) -> bool {
+        self.inner.cut();
+        self.inner.continue_shutdown(true);
 
         *self.inner.retirement.borrow() == Some(OwnerExit::Terminated)
     }
@@ -131,7 +128,7 @@ impl WorkerControl {
                 if let Some(inner) = self.0
                     && let End::Waiting(Some(message)) = &*inner.end.borrow()
                 {
-                    inner.record_release(Some(&WireFailure::cleanup(message)));
+                    inner.record_release(&WireFailure::cleanup(message));
                 }
             }
         }
@@ -150,6 +147,10 @@ impl WorkerControl {
         }
     }
 
+    pub fn past_grace(&self) -> bool {
+        self.inner.past_grace.get()
+    }
+
     pub(crate) fn init(&self) -> crate::InitState {
         match self.inner.ready.borrow().as_ref() {
             Some(Ok(())) => crate::InitState::Ready,
@@ -159,20 +160,24 @@ impl WorkerControl {
     }
 }
 
-#[cfg(feature = "wasm_browser_worker_server")]
+#[cfg(aktor_worker_server)]
 pub fn fatal(error: WireFailure) -> ! {
     wasm_bindgen::throw_str(&error.report)
 }
 
-impl<S: 'static, W: AktorWorkerContract<State = S>> ReadState<S, W::Role> for &AktorWorker<W, S> {
-    type Lease = OwnedState<W::State>;
+impl<S: AktorWebWorkerContract, R> ReadState<S, R, OnHandle> for &AktorWebWorker<S, R> {
+    type Lease = OwnedState<S>;
 }
-impl<S: 'static, W: AktorWorkerContract<State = S>> WriteState<S, W::Role> for &AktorWorker<W, S> {
-    type Lease = OwnedState<W::State>;
+impl<S: AktorWebWorkerContract, R> WriteState<S, R, OnHandle> for &AktorWebWorker<S, R> {
+    type Lease = OwnedState<S>;
 }
 
-impl<C: AktorWorkerContract> crate::start_context::Application for AktorWorker<C> {
+impl<S: AktorWebWorkerContract, R> crate::start_context::Application for AktorWebWorker<S, R> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
         self.inner.group.clone()
     }
+}
+
+shows! {
+    [S: AktorWebWorkerContract, R] AktorWebWorker<S, R> (worker => name: worker.inner.name);
 }

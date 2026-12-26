@@ -1,182 +1,300 @@
 #![deny(unsafe_code)]
+#![deny(missing_debug_implementations)]
 #![cfg_attr(not(feature = "std"), no_std)]
+#![doc = include_str!("../docs/threads-and-tasks.md")]
 #![doc = include_str!("../docs/examples.md")]
 #![doc = include_str!("../docs/good-and-bad.md")]
+#![doc = include_str!("../docs/browser.md")]
 
 extern crate alloc;
 extern crate self as aktor;
 
+#[macro_use]
+mod shows;
+
+#[doc(hidden)]
+pub mod call;
+#[doc(hidden)]
+pub mod dispatch;
+#[doc(hidden)]
+#[cfg(feature = "transport")]
+pub mod frame;
+#[doc(hidden)]
+pub mod latest;
+#[doc(hidden)]
+#[cfg(aktor_threads)]
+pub mod listener;
+#[doc(hidden)]
+pub mod message;
+#[doc(hidden)]
+pub mod operation;
+#[doc(hidden)]
+#[cfg(feature = "transport")]
+pub mod worker;
+
+#[cfg(feature = "embassy")]
+pub mod embassy;
+#[cfg(feature = "local")]
+pub mod local;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+#[cfg(aktor_dedicated)]
+mod after;
+#[cfg(aktor_cross_core)]
+mod cross_core;
+#[cfg(any(aktor_threads, feature = "bevy", aktor_remote))]
+mod delivery;
+#[cfg(aktor_dedicated)]
+mod executor;
+#[cfg(any(aktor_shared_group, aktor_stopping))]
+mod few;
+#[cfg(aktor_shared_group)]
+mod group;
 mod impls;
-#[cfg(all(
-    target_family = "wasm",
-    target_os = "unknown",
-    any(feature = "wasm_browser_workers", aktor_browser_threads)
-))]
+#[cfg(any(aktor_browser_workers, aktor_browser_threads))]
 mod js;
+#[cfg(all(aktor_shared_group, target_family = "wasm"))]
+mod kept;
 mod lock;
+#[cfg(aktor_threads)]
+mod owner;
+#[cfg(any(aktor_threads, feature = "bevy"))]
+mod owner_tasks;
 #[cfg(all(feature = "std", any(aktor_shared_group, feature = "local")))]
 mod panic;
+#[cfg(any(aktor_threads, feature = "bevy"))]
+mod queue;
 mod report;
+mod samples;
+#[cfg(any(aktor_threads, feature = "bevy"))]
+mod serve;
 #[cfg(any(aktor_shared_group, feature = "local"))]
-pub(crate) use report::{AktorFailureInput, AktorStartReason};
-pub mod types;
-pub use types::*;
+mod setup;
+mod slot;
+#[cfg(any(aktor_shared_group, feature = "local"))]
+mod start_context;
+#[cfg(aktor_stopping)]
+mod stopping;
+#[cfg(aktor_task)]
+mod task;
+#[cfg(aktor_browser_threads)]
+mod threads;
+#[cfg(any(aktor_browser, feature = "embassy", all(test, aktor_tokio)))]
+mod timeout;
+#[cfg(all(feature = "std", any(aktor_main_turn, feature = "local")))]
+#[path = "call/turn.rs"]
+mod turn;
+mod types;
+mod waker;
+#[cfg(aktor_works)]
+mod work;
 
 pub mod prelude {
     pub use crate::*;
 }
 
-#[cfg(any(aktor_browser, feature = "embassy", all(test, feature = "tokio")))]
-pub mod timeout;
-#[cfg(aktor_browser)]
-pub use timeout::{
-    AktorThreadState, aktor_browser_frames, aktor_browser_sleep, aktor_browser_yield,
-};
-
-#[cfg(aktor_shared_group)]
-pub mod group;
-#[cfg(aktor_shared_group)]
-pub use group::AktorGroup;
-#[cfg(aktor_shared_group)]
-pub(crate) use group::AktorKillSwitch;
-
-#[cfg(all(feature = "std", any(aktor_main_turn, feature = "local")))]
-#[path = "call/turn.rs"]
-mod turn;
-
-pub mod call;
+// rustc prints these cfgs when a feature is missing, so they're written out.
+// It only shows the first lines of a long one.
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm"))
+))]
+pub use after::{AktorAfter, aktor_after};
 pub use call::AktorCall;
 #[cfg(aktor_cross_core)]
-pub mod cross_core;
-#[cfg(aktor_cross_core)]
-pub use cross_core::{
-    AktorCrossCore, AktorCrossCoreLatestResults, AktorCrossCoreLatestSender, AktorCrossCoreReply,
-    AktorCrossCoreRequest,
-};
-#[doc(hidden)]
-#[cfg(feature = "transport")]
-pub mod frame;
-pub use pakke::{self, Pak};
+pub use cross_core::{AktorCrossCore, AktorCrossCoreLatestResults, AktorCrossCoreReply};
 #[cfg(feature = "embassy")]
-pub mod embassy;
-#[cfg(feature = "embassy")]
-pub use embassy::{AktorEmbassy, AktorEmbassyReply, AktorEmbassyRequest};
-#[cfg(aktor_dedicated)]
-pub mod executor;
-#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
-pub mod threads;
-#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
-pub use threads::{
-    AktorBrowserThread, AktorBrowserThreadError, AktorHandOver, AktorThreadBody, AktorThreadClosed,
-    AktorThreadError, AktorThreadOwner, AktorThreadStop, aktor_browser_thread,
-    aktor_browser_thread_tied,
-    audio::{
-        AktorAudioWorkletError, AktorAudioWorkletOwner, AktorBrowserAudioWorklet,
-        aktor_browser_audio_worklet,
-    },
-};
-
-pub mod latest;
-pub mod samples;
-pub mod slot;
-pub use samples::{AktorSampleRead, AktorSampleReader, AktorSampleWriter, aktor_samples};
-#[cfg(aktor_browser)]
-pub use setup::runner::AktorLatestResults;
-#[cfg(aktor_dedicated)]
-pub use setup::runner::AktorRunnerOf;
-#[cfg(aktor_shared_group)]
-pub use setup::runner::{
-    AktorApp, AktorRunner, AktorRunnerAnswer, AktorRunnerEnded, AktorRunnerError,
-    AktorRunnerHandle, AktorRunnerRequest,
-};
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-pub use setup::runner::{AktorRunnerResult, AktorWorkHandle};
-#[cfg(any(aktor_dedicated, aktor_browser_local))]
-pub use setup::{AktorWorkNew, AktorWorkWithEnd};
-pub use slot::{
-    AktorAudioSettings, AktorBell, AktorNewest, AktorRinger, AktorSlot, AktorWait,
-    aktor_audio_settings, aktor_slot, aktor_slot_with,
-};
-
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-mod owner_tasks;
-#[cfg(aktor_dedicated)]
-pub use owner_tasks::aktor_spawn_local;
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-pub use owner_tasks::{AktorOwnerTask, aktor_spawn};
-#[cfg(aktor_stopping)]
-mod stopping;
-#[cfg(aktor_stopping)]
-pub use stopping::{AktorStopGuard, AktorStopping, aktor_stopping};
-#[cfg(aktor_dedicated)]
-pub mod listener;
-#[cfg(feature = "local")]
-pub mod local;
+pub use embassy::{AktorEmbassy, AktorEmbassyReply};
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm"))
+))]
+pub use executor::{AktorWaited, aktor_block_for, aktor_block_on};
+pub use latest::AktorLatestOf;
 #[cfg(feature = "local")]
 pub use local::{
-    AktorCustomCall, AktorInbox, AktorLocal, AktorLocalJob, AktorLocalLatestResults,
-    AktorLocalLatestSender, AktorLocalReply, AktorLocalRequest,
+    AktorCustomCall, AktorInbox, AktorLocal, AktorLocalJobReceipt, AktorLocalLatestResults,
+    AktorLocalReply,
 };
 #[cfg(any(
-    feature = "local",
-    feature = "tokio",
-    feature = "std_thread",
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(test, feature = "transport")
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    all(feature = "browser_threads", target_family = "wasm")
 ))]
-mod delivery;
-pub mod dispatch;
-pub mod message;
-#[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
-pub use delivery::AktorDeliveryError;
-#[cfg(aktor_dedicated)]
-pub use message::{AktorLatestResults, AktorLatestSender, AktorReply, AktorRequest};
-pub mod operation;
+pub use message::AktorReply;
 pub use operation::AktorOperation;
-#[cfg(aktor_dedicated)]
-mod owner;
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-mod queue;
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
-mod serve;
-#[cfg(any(aktor_shared_group, feature = "local"))]
-pub mod setup;
-#[cfg(any(aktor_shared_group, feature = "local"))]
-mod start_context;
-#[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-pub mod task;
-#[cfg(feature = "testing")]
-pub mod testing;
-#[cfg(any(aktor_shared_group, feature = "local"))]
-pub use setup::{AktorClosed, AktorMainGiven, AktorMainStarting, AktorRole, aktor_main};
-#[cfg(aktor_shared_group)]
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    all(feature = "browser_threads", target_family = "wasm")
+))]
+#[doc(inline)]
+pub use owner::Aktor;
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    all(feature = "browser_threads", target_family = "wasm")
+))]
+pub use owner_tasks::aktor_spawn_local;
+#[cfg(any(aktor_threads, feature = "bevy"))]
+pub use owner_tasks::{AktorJobReceipt, aktor_spawn};
+#[cfg(feature = "transport")]
+pub use pakke::{self, Pak};
+#[cfg(any(aktor_threads, feature = "bevy"))]
+pub use queue::latest::AktorLatestResults;
+pub use samples::{AktorSampleRead, AktorSampleReader, AktorSampleWriter, aktor_samples};
+#[cfg(aktor_browser)]
+pub use setup::AktorBrowserLatestResults;
+#[cfg(aktor_browser_workers)]
+pub use setup::AktorWebWorkerNew;
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    all(
+        target_family = "wasm",
+        any(
+            feature = "browser_local",
+            feature = "web_workers",
+            feature = "web_worker_server"
+        )
+    )
+))]
 pub use setup::{
-    AktorDefinition, AktorMainSetup, AktorRunnerGiven, AktorRunnerSetup, AktorRunnerStarting,
-    AktorTryDefinition, aktor_runner,
+    AktorApp, AktorAppSetup, AktorAtDrop, AktorDefinition, AktorEmptyRunnerSetup, AktorGrace,
+    AktorInRunner, AktorMainSetup, AktorOnClose, AktorOwnRunnerSetup, AktorRunner,
+    AktorRunnerAnswer, AktorRunnerEnded, AktorRunnerSetup, AktorRunnerStarting, AktorTryDefinition,
+    aktor_app, aktor_empty_runner, aktor_own_runner, aktor_runner,
+};
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    feature = "local",
+    all(
+        target_family = "wasm",
+        any(feature = "web_workers", feature = "web_worker_server")
+    )
+))]
+pub use setup::{
+    AktorClosing, AktorKind, AktorMain, AktorMainStarting, AktorRole, AktorStart, AktorStartError,
+    aktor_main,
+};
+#[cfg(aktor_works)]
+pub use setup::{
+    AktorGone, AktorLife, AktorOwner, AktorWent, AktorWorkClosed, AktorWorkHandle, AktorWorkReply,
 };
 #[cfg(feature = "local")]
 pub use setup::{AktorLocalDefinition, AktorLocalMainSetup, AktorLocalTryDefinition};
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    all(feature = "browser_threads", target_family = "wasm")
+))]
+pub use setup::{AktorRunnerOf, AktorThreadKind, AktorThreadSetup, aktor_beside, aktor_thread};
+#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+pub use setup::{
+    AktorTaskKind, AktorTaskSetup, AktorThreadAsyncKind, AktorThreadAsyncSetup, aktor_task,
+    aktor_thread_async,
+};
+#[cfg(all(feature = "browser_threads", target_family = "wasm"))]
+pub use setup::{
+    AktorTaskKind, AktorTaskSetup, AktorThreadAsyncKind, AktorThreadAsyncSetup, aktor_task,
+    aktor_thread_async,
+};
+#[cfg(all(feature = "browser_local", target_family = "wasm"))]
+pub use setup::{AktorTaskLocalKind, AktorTaskLocalSetup, aktor_task_local};
+#[cfg(any(aktor_browser, aktor_native_slots, feature = "embassy"))]
+pub use slot::AktorInstant;
+pub use slot::{
+    AktorAudioSettings, AktorBell, AktorRang, AktorRinger, AktorSlotReader, AktorSlotWriter,
+    AktorWait, aktor_audio_settings, aktor_slot, aktor_slot_with,
+};
+#[cfg(aktor_stopping)]
+pub use stopping::{AktorStopGuard, AktorStopping, aktor_stopping};
 #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-pub use task::{AktorTask, AktorTaskReply, AktorTaskRequest, AktorTaskState};
-mod waker;
+pub use task::{AktorOnTask, AktorOnTaskReply, AktorOnTaskState};
+#[cfg(all(feature = "browser_threads", target_family = "wasm"))]
+pub use threads::{
+    AktorTicket, AktorTicketError, aktor_ticket,
+    audio::{
+        AktorAudioWorkletError, AktorAudioWorkletHandle, AktorBrowserAudioWorkletSetup,
+        aktor_browser_audio_worklet,
+    },
+};
+#[cfg(aktor_browser)]
+pub use timeout::{aktor_browser_frames, aktor_browser_sleep, aktor_browser_yield};
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    all(
+        target_family = "wasm",
+        any(
+            feature = "browser_local",
+            feature = "web_workers",
+            feature = "web_worker_server"
+        )
+    )
+))]
+pub use types::AktorProcess;
+#[cfg(aktor_works)]
+pub use types::AktorWentError;
+#[cfg(feature = "std")]
+pub use types::aktor_failure_ids;
+pub use types::{AktorAtStop, AktorCloseError, AktorClosed, AktorJobError, AktorMsg, AktorStuck};
+#[cfg(any(aktor_shared_group, feature = "local"))]
+pub use types::{AktorFailure, AktorHow, AktorPlace, AktorWhat};
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    feature = "local",
+    all(
+        target_family = "wasm",
+        any(feature = "web_workers", feature = "web_worker_server")
+    )
+))]
+pub use types::{AktorHooks, AktorInterval, AktorNew, AktorNext, AktorOpened};
 #[cfg(feature = "transport")]
-pub mod worker;
-#[cfg(feature = "transport")]
-pub use worker::AktorWorkerOptions;
+pub use types::{AktorWebWorkerContract, AktorWebWorkerStart};
+#[cfg(aktor_worker_server)]
+pub use worker::{AktorServe, AktorServeError, aktor_serve};
+#[cfg(aktor_browser_workers)]
+pub use worker::{AktorWebWorker, AktorWebWorkerReply};
 
-#[cfg(feature = "testing")]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __aktor_testing {
-    ($($item:item)*) => { $($item)* };
-}
+#[cfg(feature = "macros")]
+#[doc(inline)]
+pub use aktor_macros::aktor;
 
-#[cfg(not(feature = "testing"))]
+#[cfg(aktor_cross_core)]
 #[doc(hidden)]
-#[macro_export]
-macro_rules! __aktor_testing {
-    ($($item:tt)*) => {};
-}
+pub use cross_core::AktorCrossCoreLatestSender;
+#[cfg(aktor_shared_group)]
+#[doc(hidden)]
+pub use group::AktorGroup;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use local::{AktorLocalLatestSender, AktorLocalRequest};
+#[cfg(aktor_threads)]
+#[doc(hidden)]
+pub use message::AktorLatestSender;
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[doc(hidden)]
+pub use setup::starting::AktorMainGiven;
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[doc(hidden)]
+pub use types::AktorCloseOutput;
+#[doc(hidden)]
+pub use types::AktorJobOutput;
+#[cfg(aktor_remote)]
+#[doc(hidden)]
+pub use types::FailureId;
+pub use types::output::AktorDone;
+
+#[cfg(aktor_shared_group)]
+use group::AktorKillSwitch;
+#[cfg(any(aktor_shared_group, feature = "local"))]
+use report::{AktorFailureInput, AktorStartReason};
+#[cfg(any(aktor_shared_group, feature = "local"))]
+use types::*;
 
 #[cfg(not(feature = "transport"))]
 #[doc(hidden)]
@@ -185,52 +303,30 @@ macro_rules! __aktor_register {
     ($($operation:tt)*) => {};
 }
 
-#[cfg(not(all(
-    target_family = "wasm",
-    feature = "wasm_browser_workers",
-    not(feature = "wasm_browser_worker_server")
-)))]
+#[cfg(not(aktor_worker_page))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __aktor_body {
     (body { $($body:tt)* } page { $($page:tt)* }) => { $($body)* };
-    ($($body:tt)*) => { $($body)* };
 }
 
-#[cfg(all(
-    target_family = "wasm",
-    feature = "wasm_browser_workers",
-    not(feature = "wasm_browser_worker_server")
-))]
+#[cfg(aktor_worker_page)]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __aktor_body {
     (body { $($body:tt)* } page { $($page:tt)* }) => { $($page)* };
-    ($($body:tt)*) => {};
 }
 
-#[cfg(feature = "macros")]
-#[doc(inline)]
-pub use aktor_macros::aktor;
-#[cfg(aktor_dedicated)]
-#[doc(inline)]
-pub use owner::Aktor;
+#[cfg(not(aktor_remote_client))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __aktor_remote_body {
+    (body { $($body:tt)* } page { $($page:tt)* }) => { $($body)* };
+}
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub use setup::{AktorWorkerNew, AktorWorkerOpened};
-#[cfg(all(
-    feature = "wasm_browser_worker_server",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub use worker::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub use worker::{AktorWorker, AktorWorkerLatestSender, AktorWorkerReply, AktorWorkerRequest};
+#[cfg(aktor_remote_client)]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __aktor_remote_body {
+    (body { $($body:tt)* } page { $($page:tt)* }) => { $($page)* };
+}

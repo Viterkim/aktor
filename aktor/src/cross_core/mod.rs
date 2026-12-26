@@ -1,74 +1,47 @@
-pub use crate::delivery::AktorDeliveryError;
-
-pub(crate) mod event;
-
 mod dispatch;
+mod event;
 mod impls;
 mod latest;
 mod request;
+#[cfg(all(test, feature = "std"))]
+mod tests;
 
-pub(crate) use impls::RunErr;
-#[cfg(aktor_browser_threads)]
-pub(crate) use impls::browser_channel;
-#[cfg(any(feature = "embassy_cross_core", test))]
 pub(crate) use impls::channel;
 pub use latest::{AktorCrossCoreLatestResults, AktorCrossCoreLatestSender};
 
-#[cfg(aktor_browser_threads)]
-use crate::lock::Mutex;
 use crate::{
-    local::{Calls, hooks::CallHooks},
-    message::LocalFuture,
+    local::{Calls, Dead, Job, OwnerFailure, hooks::CallHooks},
+    lock::{self, Lock},
+    message::{LocalFuture, ReplyStatus},
     operation::AktorOperation,
+    waker::{Payload, Theirs, Waiter},
 };
-use alloc::{boxed::Box, collections::VecDeque, rc::Rc, string::String, vec::Vec};
-use core::{cell::RefCell, marker::PhantomData, task::Waker};
-#[cfg(not(aktor_browser_threads))]
-use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::{any::Any, marker::PhantomData};
 use er::*;
 use event::{Event, Listener};
 use portable_atomic::{AtomicBool, Ordering};
 use portable_atomic_util::{Arc, Weak};
 
-#[cfg(not(aktor_browser_threads))]
-pub(crate) type Lock<T> = Mutex<CriticalSectionRawMutex, RefCell<T>>;
-#[cfg(aktor_browser_threads)]
-type Lock<T> = Mutex<RefCell<T>>;
-
 pub struct AktorCrossCore<S, Role = (), Member = crate::ActorId> {
     membership: Member,
-    inner: Arc<Inner<S>>,
-    role: PhantomData<fn() -> Role>,
+    inner: Arc<Inner>,
+    role: PhantomData<fn(S) -> (S, Role)>,
 }
 
 pub struct WeakHandle<S, Role = (), Member = crate::ActorId> {
     membership: Member,
-    inner: Weak<Inner<S>>,
-    role: PhantomData<fn() -> Role>,
+    inner: Weak<Inner>,
+    role: PhantomData<fn(S) -> (S, Role)>,
 }
 
-pub(crate) struct Control<S> {
-    inner: Arc<Inner<S>>,
-}
-
-pub struct Owner<S> {
-    pub hooks: CallHooks<S>,
-    inner: Arc<Inner<S>>,
-    supervisor: Option<Supervisor>,
-    local: PhantomData<Rc<()>>,
-    intervals: Vec<Interval>,
-    interval_cursor: usize,
-    work_cursor: usize,
-    armed: bool,
-}
+pub(crate) type Inbox = Arc<Inner>;
 
 #[derive(Clone, Copy, Er)]
 pub enum OwnerError {
     Setup,
     Completion,
 }
-
-type OwnerFailure = crate::report::Stored<impls::RunErr>;
 
 #[derive(Clone)]
 pub struct Completion {
@@ -77,95 +50,75 @@ pub struct Completion {
 
 #[must_use = "await the request or push it"]
 pub struct AktorCrossCoreRequest<'a, S, I, O, Role = ()> {
-    inner: &'a Inner<S>,
-    role: PhantomData<fn() -> Role>,
+    role: PhantomData<fn(S, I) -> Role>,
     operation: AktorOperation,
-    pending: Option<Box<request::Call<S, I, O>>>,
+    pending: Option<Box<dyn Job + Send>>,
+    // Drop the reply first, otherwise the call that leaves the line wakes the caller who's just dropping this.
     reply: AktorCrossCoreReply<O>,
-    changed: Option<Listener>,
+    place: Place<'a>,
+}
+
+struct Place<'a> {
+    inner: &'a Inner,
+    id: Option<u64>,
 }
 
 #[must_use = "await the reply to receive the operation's result"]
 pub struct AktorCrossCoreReply<O> {
     closed: Option<Listener>,
     answer: Arc<Answer<O>>,
-    taken: bool,
+    status: ReplyStatus,
+    dead: Dead,
 }
 
-struct Inner<S> {
-    #[cfg(aktor_host_producer)]
-    producer: core::num::NonZeroU128,
-    queue: Lock<Queue<S>>,
+pub(crate) struct Inner {
+    queue: Lock<Queue>,
     completed: AtomicBool,
-    space: Arc<Event>,
+    polling: AtomicBool,
     status: Arc<Status>,
 }
 
-struct Queue<S> {
-    owner: Option<Waker>,
+struct Queue {
+    owner: Theirs,
+    idle: bool,
     open: bool,
-    cancelled: bool,
     handles: usize,
     grace: Option<core::time::Duration>,
     stuck: Option<crate::report::Stuck>,
-    #[cfg(aktor_browser_threads)]
-    thread: Option<(String, crate::AktorKillSwitch)>,
-    ordinary: Calls<Message<S>>,
-    services: VecDeque<Message<S>>,
-}
-
-#[derive(Clone)]
-struct Supervisor {
-    name: String,
-    kind: crate::AktorExecution,
-    kill: crate::local::StopSignal,
+    calls: Calls<Message>,
 }
 
 struct Status {
-    state: Lock<State>,
+    state: Lock<Progress>,
     changed: Arc<Event>,
 }
 
-struct State {
-    returned: Vec<crate::Delivery>,
-    lost: Option<crate::Delivery>,
-    refused: Option<crate::Delivery>,
-    cut_call: bool,
-    ran_out: bool,
-    init: crate::InitState,
-    cleanup_completed: bool,
-    group_stopped: bool,
-    ready: Option<Result<(), OwnerFailure>>,
+struct EmbassyCalls {
+    name: String,
+    on_failure: fn((crate::AktorFailure, String)),
+    warned: alloc::collections::BTreeSet<&'static core::panic::Location<'static>>,
+}
+
+#[derive(Default)]
+struct Progress {
+    lost: bool,
+    embassy: Option<EmbassyCalls>,
+    // `completed` can be an error over somebody's waker or a dropped input while the actor itself closed fine.
+    stopped: bool,
     completed: Option<Result<(), OwnerFailure>>,
     diagnostics: Vec<OwnerFailure>,
-    #[cfg(feature = "std")]
-    pending_drops: Option<Vec<OwnerFailure>>,
-    #[cfg(feature = "std")]
-    saved: Vec<OwnerFailure>,
-    #[cfg(feature = "std")]
-    phase: Option<Activity>,
-    cleanup_failed: bool,
+    lost_inputs: Vec<AktorOperation>,
 }
 
-#[cfg(feature = "std")]
-#[derive(Clone)]
-enum Activity {
-    Phase(crate::AktorPhase),
-    Call(AktorOperation),
+pub(crate) struct Message {
+    pub operation: AktorOperation,
+    pub job: Box<dyn Job + Send>,
 }
 
-struct Message<S> {
-    operation: AktorOperation,
-    job: Box<dyn Job<S>>,
-}
-
-trait Job<S>: Send {
-    fn run<'a>(
-        &'a mut self,
-        state: &'a mut S,
-        hooks: &'a mut CallHooks<S>,
-        operation: AktorOperation,
-    ) -> LocalFuture<'a, ()>;
+pub(crate) enum Received<T> {
+    Call(Message),
+    Interval(T),
+    Closed,
 }
 
 struct Answer<O> {
@@ -174,33 +127,8 @@ struct Answer<O> {
 }
 
 enum AnswerState<O> {
-    Waiting(Option<Waker>),
-    Ready(Result<O, Option<crate::Delivery>>),
+    Waiting(Theirs),
+    Ready(Option<O>),
     Abandoned,
     Consumed,
-}
-
-struct Interval {
-    every: core::time::Duration,
-    callback: usize,
-    ready: bool,
-    timer: Option<LocalFuture<'static, ()>>,
-}
-
-enum Work<S> {
-    Message(Message<S>),
-    Interval(usize),
-}
-
-impl<S, Role, Member> AktorCrossCore<S, Role, Member> {
-    fn with_membership<T>(&self, membership: T) -> AktorCrossCore<S, Role, T> {
-        self.inner
-            .queue
-            .lock(|queue| queue.borrow_mut().handles += 1);
-        AktorCrossCore {
-            inner: self.inner.clone(),
-            membership,
-            role: PhantomData,
-        }
-    }
 }

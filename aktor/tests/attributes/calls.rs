@@ -1,8 +1,12 @@
 use aktor::{Aktor, AktorKind, AktorMainSetup, AktorNew, AktorStuck, aktor, aktor_main};
 use er::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-static VISITS: AtomicUsize = AtomicUsize::new(0);
+static VISITS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+fn visits() -> Vec<&'static str> {
+    std::mem::take(&mut VISITS.lock().unwrap())
+}
 
 #[probe::trace]
 #[aktor(crate = aktor)]
@@ -13,7 +17,7 @@ async fn outer(state: &mut u32) -> u32 {
 
 #[aktor(crate = aktor)]
 #[probe::trace]
-async fn inner(state: &mut u32) -> u32 {
+fn inner(state: &mut u32) -> u32 {
     *state += 1;
     *state
 }
@@ -23,6 +27,12 @@ async fn inner(state: &mut u32) -> u32 {
 async fn conditional<T: Send + 'static>(state: &mut u32, _: T) -> u32 {
     *state += 1;
     *state
+}
+
+pub fn spawned(handle: &Aktor<u32>) {
+    fn spawn(_: impl Future + Send + 'static) {}
+
+    spawn(conditional(handle, "text").into_future());
 }
 
 #[aktor(crate = aktor)]
@@ -39,6 +49,12 @@ async fn old_generic<T: Send + 'static>(state: &mut u32, _: T) -> u32 {
     *state
 }
 
+#[aktor(crate = aktor)]
+#[expect(non_snake_case, unused_variables)]
+pub fn Loud(state: &mut u32, one: u32) -> u32 {
+    *state
+}
+
 #[cfg_attr(all(), aktor(crate = aktor))]
 #[cfg(any())]
 async fn absent(_: &Missing) -> Missing {
@@ -48,6 +64,12 @@ async fn absent(_: &Missing) -> Missing {
 #[aktor(crate = aktor)]
 #[cfg(any())]
 async fn also_absent(_: &Missing) -> Missing {
+    missing()
+}
+
+#[aktor(crate = aktor, worker)]
+#[cfg(any())]
+async fn absent_worker(_: &Missing, _: Missing) -> Missing {
     missing()
 }
 
@@ -67,7 +89,9 @@ async fn counter() -> (
             app.start(
                 AktorNew {
                     name: "attribute probe".into(),
-                    kind: AktorKind::TokioThread(AktorStuck::Kill),
+                    kind: AktorKind::TokioThread {
+                        stuck: AktorStuck::Cancel,
+                    },
                     start: aktor::AktorStart::Ready(async || 0_u32),
                     end: (),
                 },
@@ -75,11 +99,10 @@ async fn counter() -> (
             )
             .await
         },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: std::time::Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+        grace: std::time::Duration::from_secs(5),
+        process: aktor::AktorProcess::KeepRunning,
     });
 
     let app = started.await.unwrap();
@@ -91,20 +114,19 @@ async fn counter() -> (
 
 #[test]
 fn composition() -> ErTest {
-    aktor::executor::block_on(async {
+    aktor::aktor_block_on(async {
         macro_rules! check {
             ($function:ident $(, $input:expr)?) => {
-                VISITS.store(0, Ordering::Relaxed);
                 assert_eq!($function(&mut 0 $(, $input)?).await, 1);
-                assert_eq!(VISITS.swap(0, Ordering::Relaxed), 1, "direct {}", stringify!($function));
+                assert_eq!(visits(), [stringify!($function)]);
 
                 let (handle, group, release) = counter().await;
                 let reply = $function(&handle $(, $input)?).push();
-                assert_eq!(VISITS.load(Ordering::Relaxed), 0, "hook ran on submission");
+                assert!(visits().is_empty(), "hook ran on submission");
                 release.send(()).unwrap();
                 assert_eq!(reply.await, 1);
-                assert_eq!(VISITS.swap(0, Ordering::Relaxed), 1, "queued {}", stringify!($function));
-                group.close_now().await.into_result().er_test()?;
+                assert_eq!(visits(), [stringify!($function)]);
+                group.close_now().await.er_test()?;
             };
         }
 
@@ -116,7 +138,8 @@ fn composition() -> ErTest {
 
             release.send(()).er_test()?;
             assert_eq!(reply.await, 1);
-            group.close_now().await.into_result().er_test()?;
+            assert_eq!(old_generic::<()>::call(&handle, ()).await, 2);
+            group.close_now().await.er_test()?;
         }
 
         check!(outer);

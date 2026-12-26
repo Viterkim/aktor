@@ -1,22 +1,24 @@
 use super::*;
-use crate::setup::{CanFail, group::SharedReady};
+use crate::{
+    setup::{group::SharedReady, impls::DEFAULT_CAPACITY},
+    types::worker_start::Start,
+};
 
-impl<C: AktorWorkerContract> AktorWorkerNew<C> {
-    /// For a contract with a `Ready` value. Its start gives you `(worker, ready)`.
-    pub fn opened(self) -> AktorWorkerOpened<C> {
-        AktorWorkerOpened(self)
+impl<S: AktorWebWorkerContract> AktorWebWorkerNew<S> {
+    /// How many awaited calls can wait in line, 64 when you don't say. The next one waits before it gets in line.
+    pub fn capacity(self, capacity: usize) -> AktorWebWorkerConfigured<S> {
+        AktorWebWorkerConfigured {
+            setup: self,
+            capacity,
+        }
     }
 }
-
-impl<C> Launch<AktorGroup> for AktorWorkerNew<C>
-where
-    C: AktorWorkerContract<Ready: AktorWorkerNoReady>,
-{
+impl<S: AktorWebWorkerContract> Launch<AktorGroup> for AktorWebWorkerNew<S> {
     type Inputs = ();
-    type Given = AktorWorker<C>;
-    type Err = C::StartError;
-    type Shape = CanFail;
-    type Ready = SharedReady<Self::Given, C::StartError>;
+    type Given = <S::Start as Start>::Given<AktorWebWorker<S>>;
+    type Err = <S::Start as Start>::Error;
+    type Shape = <S::Start as Start>::Shape;
+    type Ready = SharedReady<Self::Given>;
 
     const KIND: AktorExecution = AktorExecution::BrowserWebWorker;
 
@@ -25,7 +27,7 @@ where
     }
 
     fn validate(&self) -> Result<(), AktorSetupError> {
-        self.options.validate()
+        Ok(())
     }
 
     fn launch(
@@ -33,30 +35,34 @@ where
         context: AktorStartContext<AktorGroup>,
         (): (),
     ) -> AktorLaunch<AktorGroup, Self> {
-        let opened = self.opened().launch(context, ())?;
+        self.launch_role::<()>(context, ())
+    }
 
-        Ok(Box::pin(async move {
-            let (worker, _) = opened.await?;
-            Ok(worker)
-        }))
+    fn launch_role<R: 'static>(
+        self,
+        context: AktorStartContext<AktorGroup>,
+        (): (),
+    ) -> AktorLaunch<AktorGroup, Self> {
+        self.capacity(DEFAULT_CAPACITY)
+            .launch_role::<R>(context, ())
     }
 }
 
-impl<C: AktorWorkerContract> Launch<AktorGroup> for AktorWorkerOpened<C> {
+impl<S: AktorWebWorkerContract> Launch<AktorGroup> for AktorWebWorkerConfigured<S> {
     type Inputs = ();
-    type Given = (AktorWorker<C>, C::Ready);
-    type Err = C::StartError;
-    type Shape = CanFail;
-    type Ready = SharedReady<Self::Given, C::StartError>;
+    type Given = <S::Start as Start>::Given<AktorWebWorker<S>>;
+    type Err = <S::Start as Start>::Error;
+    type Shape = <S::Start as Start>::Shape;
+    type Ready = SharedReady<Self::Given>;
 
     const KIND: AktorExecution = AktorExecution::BrowserWebWorker;
 
     fn actor_name(&self) -> &str {
-        &self.0.name
+        &self.setup.name
     }
 
     fn validate(&self) -> Result<(), AktorSetupError> {
-        self.0.options.validate()
+        crate::impls::validate_capacity(self.capacity, usize::MAX)
     }
 
     fn launch(
@@ -64,13 +70,35 @@ impl<C: AktorWorkerContract> Launch<AktorGroup> for AktorWorkerOpened<C> {
         context: AktorStartContext<AktorGroup>,
         (): (),
     ) -> AktorLaunch<AktorGroup, Self> {
-        let worker = launch_worker(self.0, context)?;
+        self.launch_role::<()>(context, ())
+    }
+
+    fn launch_role<R: 'static>(
+        self,
+        context: AktorStartContext<AktorGroup>,
+        (): (),
+    ) -> AktorLaunch<AktorGroup, Self> {
+        let worker = launch_worker::<S, R>(self, context)?;
 
         Ok(Box::pin(async move {
             worker.observe_ready().await?;
-            let value = opened(&worker)?;
+            let ready = opened(&worker)?;
 
-            Ok((worker, value))
+            Ok(S::Start::give(worker, ready))
         }))
     }
+}
+
+shows! {
+    [S: AktorWebWorkerContract] AktorWebWorkerNew<S> (actor =>
+        name: actor.name,
+        program: actor.program,
+        stuck: actor.stuck
+    );
+    [S: AktorWebWorkerContract] AktorWebWorkerConfigured<S> (actor =>
+        name: actor.setup.name,
+        program: actor.setup.program,
+        stuck: actor.setup.stuck,
+        capacity: actor.capacity
+    );
 }

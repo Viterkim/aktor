@@ -5,17 +5,25 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 cargo test --manifest-path integrations/Cargo.toml
 cargo clippy --manifest-path integrations/Cargo.toml --workspace --all-targets -- -D warnings
 
-for backend in standard bevy; do
-    feature=bevy
-    if [[ $backend == standard ]]; then
-        feature=std_thread
-    fi
+integrations_target=${CARGO_TARGET_DIR:-integrations/target}/debug
+cargo build --manifest-path integrations/Cargo.toml -p aktor-remote-proof --bin server
+rg -aFq 'cutting the GNSS power' "$integrations_target/server"
+cargo build --manifest-path integrations/Cargo.toml -p aktor-remote-proof --no-default-features --bin client
+cargo clippy --manifest-path integrations/Cargo.toml -p aktor-remote-proof --no-default-features --lib --bin client -- -D warnings
+if rg -aFq 'cutting the GNSS power' "$integrations_target/client"; then
+    echo "The remote client linked the body of a server function" >&2
+    exit 1
+fi
+
+for build in 'standard std_thread' 'bevy bevy'; do
+    read -r backend feature <<< "$build"
     cargo run --manifest-path integrations/Cargo.toml -p aktor-native-proof \
         --no-default-features --features "$feature" --bin "$backend"
 
     tree=$(cargo tree --manifest-path integrations/Cargo.toml -p aktor-native-proof \
-        --no-default-features --features "$feature" -e normal,build,features)
-    if rg -q 'tokio feature "(rt|rt-multi-thread|time|net)"' <<< "$tree"; then
+        --no-default-features --features "$feature" -e normal,build -f '{p} {f}')
+    rg -q ' tokio v' <<< "$tree"
+    if rg -q ' tokio v\S+ (\S+,)?(rt|rt-multi-thread|time|net)(,|\s|$)' <<< "$tree"; then
         printf '%s\n' "$tree"
         exit 1
     fi
@@ -31,9 +39,3 @@ for feature in page worker; do
     cargo clippy --manifest-path extras/workers/Cargo.toml --target wasm32-unknown-unknown \
         --no-default-features --features "$feature" -- -D warnings
 done
-
-# The macro crates rebuild whenever RUSTC_BOOTSTRAP changes, so this one gets its own folder.
-RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals' \
-    cargo clippy -Zbuild-std=std,panic_abort --manifest-path extras/workers/Cargo.toml \
-    --target wasm32-unknown-unknown --no-default-features --features shared \
-    --target-dir "${CARGO_TARGET_DIR:-extras/workers/target}/shared" -- -D warnings

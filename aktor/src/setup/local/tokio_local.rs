@@ -1,20 +1,22 @@
-use super::{launch_local, readiness};
+use super::launch_local;
 use crate::setup::arguments::LocalStart;
-use crate::setup::{AktorAppError, InitShape, group::Launch};
+use crate::setup::{
+    AktorUserError, InitShape,
+    group::{Launch, Starting},
+    intervals::Sleep,
+};
 use crate::{
     AktorConfigured, AktorExecution, AktorSetupError, AktorStart,
-    local::AktorLocal,
+    local::{AktorLocal, hooks::WaitUntil},
     setup::{AktorLaunch, AktorStartContext, kind::TokioLocal},
 };
 
-impl<'a, S, Args: 'static, Start, End, EM: 'static, SM, X, Before, After> Launch<crate::AktorGroup>
-    for AktorConfigured<S, AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, SM), Before, After>
+impl<'a, S, Args: 'static, Start, End, EM: 'static, SM, X> Launch<crate::AktorGroup>
+    for AktorConfigured<S, AktorStart<Start, Args>, TokioLocal<'a>, End, (EM, SM)>
 where
-    Before: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
-    After: crate::setup::closures::EachHook<<TokioLocal<'a> as crate::setup::AktorMode>::Each<S>>,
     S: 'static,
     Start: LocalStart<Args, Output = Result<S, X>> + InitShape<X::Err> + 'static,
-    X: AktorAppError<SM> + 'static,
+    X: AktorUserError<SM> + 'static,
     X::Err: Send + 'static,
     End: crate::setup::closures::AktorEndCall<S, EM> + 'static,
     End::Err: 'static,
@@ -23,7 +25,7 @@ where
     type Given = AktorLocal<S>;
     type Err = X::Err;
     type Shape = <Start as InitShape<X::Err>>::Shape;
-    type Ready = crate::local::LocalReady<Self::Given, X::Err>;
+    type Ready = Starting<Self::Given, crate::local::LocalReady>;
 
     actor_fields!(TokioLocal<'a>);
 
@@ -39,11 +41,11 @@ where
             executor.spawn_local(future);
         };
 
-        let completion = crate::group::shutdown::wait_rollback(&context.group.killswitch());
-        let (handle, ready) = launch_local(this, context, spawn, |duration| {
-            crate::group::shutdown::timer(duration)
-        })?;
+        let clock: (Sleep, WaitUntil) = (
+            |duration| crate::group::shutdown::timer(duration),
+            |at| crate::group::shutdown::timer_at_instant(at),
+        );
 
-        Ok(readiness(handle, ready, completion))
+        launch_local(this.kind.stuck, this, context, spawn, clock)
     }
 }

@@ -1,6 +1,6 @@
-use aktor::{AktorGrace, AktorMain, AktorMainSetup, AktorProcess, aktor, aktor_main};
 #[cfg(not(test))]
 use aktor::{AktorKind, AktorMainStarting, AktorNew, AktorStart, AktorStuck};
+use aktor::{AktorMain, AktorMainSetup, AktorProcess, aktor, aktor_main};
 use er::*;
 use rusqlite::Connection;
 use std::time::Duration;
@@ -27,13 +27,13 @@ impl App {
 }
 
 #[aktor]
-async fn insert(database: &Connection, name: String) -> rusqlite::Result<i64> {
+fn insert(database: &Connection, name: String) -> rusqlite::Result<i64> {
     database.execute("INSERT INTO user (name) VALUES (?)", [name])?;
     Ok(database.last_insert_rowid())
 }
 
 #[aktor]
-async fn load(database: &Connection, id: i64) -> rusqlite::Result<String> {
+fn load(database: &Connection, id: i64) -> rusqlite::Result<String> {
     database.query_row("SELECT name FROM user WHERE rowid = ?", [id], |row| {
         row.get(0)
     })
@@ -46,7 +46,9 @@ struct BootErr;
 async fn boot(app: &AktorMainStarting) -> ErResult<Database, BootErr> {
     let sqlite = AktorNew {
         name: "sqlite".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Try(async || open()),
         end: (),
     };
@@ -58,11 +60,14 @@ async fn boot(app: &AktorMainStarting) -> ErResult<Database, BootErr> {
 async fn main() -> ErMain {
     let database = aktor_main(AktorMainSetup {
         start: boot,
-        on_close: |report| eprintln!("{report}"),
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::End,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|closed| {
+            if let Err((_, report)) = closed {
+                eprintln!("{report}")
+            }
+        }),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::Exit,
     })
     .await
     .er(())?;
@@ -73,7 +78,7 @@ async fn main() -> ErMain {
         println!("{name}");
     }
 
-    app.database.close_with(added).await;
+    app.database.close_with(added).await.er(())?;
 
     Ok(())
 }
@@ -107,11 +112,10 @@ mod tests {
         ]);
         let database = aktor_main(AktorMainSetup {
             start: async |app| app.start(handlers, ()).await,
-            on_close: |_| {},
-            grace: AktorGrace {
-                duration: Duration::from_secs(5),
-                process: AktorProcess::KeepRunning,
-            },
+            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+            grace: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
         })
         .await
         .er_test()?;
@@ -119,7 +123,7 @@ mod tests {
 
         let result = drive(&app.database, app.add_user("Katten".into())).await;
         er_assert_err!(result, AddUserErr::Load);
-        app.database.close_now().await.into_result().er_test()?;
+        app.database.close_now().await.er_test()?;
 
         Ok(())
     }

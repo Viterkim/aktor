@@ -184,3 +184,8 @@ impl Ring {
         self.samples[start..].iter().chain(&self.samples[..start])
     }
 }
+
+shows! {
+    [] AktorSampleWriter (writer => channels: writer.ring.channels);
+    [] AktorSampleReader (reader => channels: reader.ring.channels);
+}

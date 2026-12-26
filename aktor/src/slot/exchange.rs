@@ -1,4 +1,5 @@
 use super::Entry;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crossbeam_utils::atomic::AtomicCell;
 
 // Each end has a box to trade for the one in the middle. A reader
@@ -7,6 +8,7 @@ pub struct Exchange<T> {
     middle: Spare<T>,
     writer: Spare<T>,
     reader: Spare<T>,
+    fresh: AtomicBool,
 }
 
 type Spare<T> = AtomicCell<Option<Box<Entry<T>>>>;
@@ -21,6 +23,7 @@ impl<T> Default for Exchange<T> {
             middle: AtomicCell::new(Some(Box::new(Entry::new(None)))),
             writer: AtomicCell::new(Some(Box::new(Entry::new(None)))),
             reader: AtomicCell::new(Some(Box::new(Entry::new(None)))),
+            fresh: AtomicBool::new(false),
         }
     }
 }
@@ -37,6 +40,8 @@ impl<T> Exchange<T> {
             .middle
             .swap(Some(outgoing))
             .or_else(|| self.middle.take());
+        self.fresh.store(true, Ordering::Release);
+
         let previous = incoming
             .as_deref_mut()
             .map(|entry| core::mem::replace(entry, Entry::new(None)));
@@ -45,9 +50,18 @@ impl<T> Exchange<T> {
     }
 
     pub fn update(&self, current: &mut Option<T>) {
+        if !self.fresh.load(Ordering::Relaxed) || !self.fresh.swap(false, Ordering::Acquire) {
+            return;
+        }
+
         let mut incoming = self.middle.swap(self.reader.take());
         if let Some(entry) = &mut incoming {
             entry.update(current);
+
+            // The reader's next look puts them in the middle. Otherwise the writer only gets them back a send later.
+            if entry.value.is_some() {
+                self.fresh.swap(true, Ordering::Acquire);
+            }
         }
 
         self.reader.store(incoming);

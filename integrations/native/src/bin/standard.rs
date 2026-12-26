@@ -3,13 +3,11 @@ mod cli;
 
 use aktor::*;
 use cli::Report;
-use std::{
-    cell::Cell, convert::Infallible, process::ExitCode, rc::Rc, sync::mpsc, thread, time::Duration,
-};
+use std::{cell::Cell, process::ExitCode, rc::Rc, sync::mpsc, thread, time::Duration};
 
 struct Counter(Rc<Cell<u32>>);
 
-#[aktor(latest)]
+#[aktor]
 async fn add(counter: &mut Counter, by: u32) -> Result<u32, &'static str> {
     if by == 0 {
         return Err("give me something");
@@ -30,14 +28,16 @@ struct App {
 }
 
 struct Source {
-    source: AktorRunnerHandle<Aktor<u32>>,
+    source: AktorInRunner<Aktor<u32>>,
     opened: u32,
 }
 
-async fn boot(runner: &AktorRunnerStarting) -> Result<Source, (Infallible, String)> {
+async fn boot(runner: &AktorRunnerStarting) -> AktorDone<Source> {
     let source = AktorNew {
         name: "source".into(),
-        kind: AktorKind::StdThread(AktorStuck::Kill),
+        kind: AktorKind::StdThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Ready(async || 17_u32),
         end: (),
     };
@@ -45,26 +45,30 @@ async fn boot(runner: &AktorRunnerStarting) -> Result<Source, (Infallible, Strin
 
     let reader = AktorNew {
         name: "reader".into(),
-        kind: AktorKind::StdThread(AktorStuck::Kill),
+        kind: AktorKind::StdThread {
+            stuck: AktorStuck::Cancel,
+        },
         start: AktorStart::Opened(async |source: Aktor<u32>| {
             let initial = read(&source).await;
-            AktorReady {
+            AktorOpened {
                 state: (),
-                ready: initial,
+                opened: initial,
             }
         }),
         end: (),
     };
     let (_, opened) = runner.start(reader, &source).await;
 
-    Ok(Source { source, opened })
+    AktorDone(Source { source, opened })
 }
 
 fn check() -> Result<(), Report> {
-    executor::block_on(async {
+    aktor_block_on(async {
         let refused = AktorNew {
             name: "typed startup".into(),
-            kind: AktorKind::StdThread(AktorStuck::Kill),
+            kind: AktorKind::StdThread {
+                stuck: AktorStuck::Cancel,
+            },
             start: AktorStart::Try(async || {
                 Err::<Counter, _>(((), String::from("storage refused")))
             }),
@@ -72,17 +76,14 @@ fn check() -> Result<(), Report> {
         };
         let attempt = aktor_main(AktorMainSetup {
             start: async |app| app.start(refused, ()).await,
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_secs(5),
-                process: AktorProcess::KeepRunning,
-            },
+            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+            grace: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
         });
-        let failed = attempt.await;
-
-        match failed {
-            Err((AktorStartError::Application(()), text)) => {
-                assert!(text.contains("storage refused"));
+        match attempt.await {
+            Err((AktorStartError::Failed(()), text)) => {
+                assert!(text.contains("storage refused"), "{text}");
             }
             _ => return Err("typed startup lost its data".into()),
         }
@@ -92,7 +93,9 @@ fn check() -> Result<(), Report> {
         let (tick, ticked) = mpsc::channel();
         let counter = AktorNew {
             name: "counter".into(),
-            kind: AktorKind::StdThread(AktorStuck::Kill),
+            kind: AktorKind::StdThread {
+                stuck: AktorStuck::Cancel,
+            },
             start: AktorStart::Ready(async move || {
                 assert_ne!(thread::current().id(), caller);
                 Counter(Rc::new(Cell::new(0)))
@@ -109,27 +112,27 @@ fn check() -> Result<(), Report> {
                     let _ = tick.send(());
                 },
             )],
-            before_each: (),
-            after_each: (),
+            ..AktorHooks::NONE
         });
         let sibling = AktorNew {
             name: "sibling".into(),
-            kind: AktorKind::StdThread(AktorStuck::Kill),
+            kind: AktorKind::StdThread {
+                stuck: AktorStuck::Cancel,
+            },
             start: AktorStart::Ready(async || 0_u32),
             end: (),
         };
         let app = aktor_main(AktorMainSetup {
-            start: async |app| -> Result<App, (Infallible, String)> {
+            start: async |app| {
                 let counter = app.start(counter, ()).await;
                 let sibling = app.start(sibling, ()).await;
 
-                Ok(App { counter, sibling })
+                AktorDone(App { counter, sibling })
             },
-            on_close: |_| {},
-            grace: aktor::AktorGrace {
-                duration: Duration::from_secs(5),
-                process: AktorProcess::KeepRunning,
-            },
+            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+            on_close: Box::new(|_| {}),
+            grace: Duration::from_secs(5),
+            process: AktorProcess::KeepRunning,
         })
         .await?;
 
@@ -150,19 +153,17 @@ fn check() -> Result<(), Report> {
             &app,
             AktorRunnerSetup {
                 start: boot,
-                on_close: |_| {},
-                grace: Duration::from_secs(5),
+                on_close: AktorOnClose::ToApp,
+                grace: AktorGrace::Own(Duration::from_secs(5)),
             },
         )
         .await?;
         assert_eq!(runner.opened, 17);
 
-        runner.close_now().await.into_result()?;
+        runner.close_now().await?;
         assert!(matches!(read(&runner.source).await, Err(AktorRunnerEnded)));
 
-        let report = app.close_now().await;
-
-        assert!(!report.failed(), "{report}");
+        app.close_now().await?;
         assert_eq!(output.next().await, Some(Ok(7)));
         assert_eq!(output.next().await, None);
         assert_eq!(ended.recv().unwrap(), 7);
@@ -173,14 +174,4 @@ fn check() -> Result<(), Report> {
 
 fn main() -> ExitCode {
     cli::exit(check())
-}
-
-#[cfg(test)]
-mod tests {
-    use er::*;
-
-    #[test]
-    fn counter() -> ErTest {
-        super::check().map_err(|error| error.0).er_test()
-    }
 }

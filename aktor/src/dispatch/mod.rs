@@ -1,63 +1,56 @@
 mod call;
-mod opaque;
-#[cfg(aktor_dedicated)]
-mod request;
-
+mod function;
+mod role;
 mod transport;
 
-pub use call::{CallOutput, Direct, OwnedState, ReadCall, ReadState, WriteCall, WriteState};
-pub use opaque::{ReadOpaque, WriteOpaque};
-#[cfg(aktor_dedicated)]
-pub use request::Queued;
+pub use call::{Direct, OnHandle, OwnedState, ReadCall, ReadState, WriteCall, WriteState};
+pub use function::Function;
+#[doc(hidden)]
+pub use function::{
+    Access, Described, Export, Exported, Generic, GenericReadFn, GenericWriteFn, Input, Many,
+    Output, Read, ReadExport, ReadFn, Reading, Signature, State, Write, WriteFn, Writing,
+    operation, read, write,
+};
+#[cfg(aktor_calls_only)]
+#[doc(hidden)]
+pub use function::{Page, PageFn, Paging, page};
+pub use role::{Allows, Declared, HandleMode, HasRole, NoRole, SameRole, With, Without};
 pub use transport::{Borrowed, ReadDispatch, WriteDispatch};
 
-use crate::operation::AktorOperation;
-#[cfg(aktor_dedicated)]
+#[doc(hidden)]
+pub use crate::message::body::{Reads, Runs};
+
+#[cfg(aktor_threads)]
 use crate::{
     listener::Handle,
-    message::{AktorRequest, call_async},
+    message::{self, AktorRequest},
 };
-use core::{future::Future, ops::AsyncFnOnce};
+use crate::{message::body::Body, operation::AktorOperation};
+use core::future::Future;
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct Native<Mode = ()>(core::marker::PhantomData<Mode>);
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct Remote;
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct DataCodec;
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct RemoteCodec<C>(core::marker::PhantomData<fn() -> C>);
 
 #[diagnostic::on_unimplemented(
-    note = "Check the actor's state type and role. Derive Pak for the arguments and result of a worker call."
+    message = "`{Self}` can't run this function",
+    note = "Check the actor's state type. Derive Pak for the arguments and result of a worker call.",
+    note = "A build that only calls, like a page or a remote client, has no body to run on the state itself or on an actor of its own."
 )]
 pub trait Transport<S, I, O, Role = (), Codec = DataCodec, Mode = Remote> {
-    type Request: core::future::IntoFuture;
+    type Request: crate::call::Start;
 
     fn request(self, operation: AktorOperation, input: I) -> Self::Request;
-}
-
-#[doc(hidden)]
-pub trait Export<Codec = DataCodec> {
-    const REMOTE: bool = false;
-    const NAME: &'static str = "";
-
-    type State: 'static;
-    type Input;
-    type Output: 'static;
-    type Role;
-
-    #[cfg(not(all(
-        target_family = "wasm",
-        feature = "wasm_browser_workers",
-        not(feature = "wasm_browser_worker_server")
-    )))]
-    fn run(
-        self,
-        state: &mut Self::State,
-        input: Self::Input,
-    ) -> impl Future<Output = Self::Output> + '_;
 }

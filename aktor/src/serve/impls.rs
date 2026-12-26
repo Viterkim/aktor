@@ -1,14 +1,14 @@
 use super::*;
 use crate::{
-    AktorFailureInput, LaunchError, OwnerExit,
+    AktorFailureInput, OwnerExit,
     message::consumed,
     operation::hooks::AktorEach,
-    panic::{Failure, dispose_with, panic_texts},
+    panic::{Failure, catch, dispose_with, panics_in},
     queue::Admission,
-    report::SHUTDOWN_CUT,
+    report::{RuntimeDroppedActor, SHUTDOWN_CUT},
+    waker::{at_hand, wake_atomic},
 };
 use core::sync::atomic::Ordering;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub fn hooks<S: 'static>(hooks: CallHooks<S>) -> CallHooks<dyn Any> {
     fn hook<S: 'static>(mut run: AktorEach<S>) -> AktorEach<dyn Any> {
@@ -21,24 +21,13 @@ pub fn hooks<S: 'static>(hooks: CallHooks<S>) -> CallHooks<dyn Any> {
     CallHooks {
         before_each: hooks.before_each.map(hook),
         after_each: hooks.after_each.map(hook),
-    }
-}
-
-impl Started<InitError> {
-    pub fn typed<E: 'static>(self) -> Started<E> {
-        match self {
-            Self::Ready => Started::Ready,
-            Self::Cut => Started::Cut,
-            Self::Init(failure) => Started::Init(LaunchError::project(failure, |value| {
-                value.map(|error| *error.downcast::<E>().unwrap_or_else(|_| consumed()))
-            })),
-        }
+        turn: hooks.turn,
     }
 }
 
 impl Report {
     pub fn new(
-        served: mpsc::UnboundedSender<Served>,
+        served: oneshot::Sender<Served>,
         owner: Arc<JobOwner>,
         admission: Arc<Admission>,
     ) -> Self {
@@ -95,6 +84,7 @@ impl Report {
             crate::AktorPhase::Call { .. }
                 | crate::AktorPhase::Interval
                 | crate::AktorPhase::Runner
+                | crate::AktorPhase::Turn
                 | crate::AktorPhase::Background
         )
         .then_some(&self.admission.lost);
@@ -108,19 +98,6 @@ impl Report {
         phase: crate::AktorPhase,
         payload: Box<dyn Any + Send>,
     ) -> crate::Delivery {
-        let payload = match payload.downcast::<crate::owner_tasks::JobPanic>() {
-            Ok(panic) => {
-                self.failed = true;
-                self.first_failure.get_or_insert(panic.delivery.clone());
-                if self.panic.is_none() {
-                    self.panic = Some(panic.payload);
-                } else {
-                    self.dispose_panic(panic.payload);
-                }
-                return panic.delivery;
-            }
-            Err(payload) => payload,
-        };
         match payload.downcast::<Failure>() {
             Ok(failure) => {
                 let primary = self.panicked(phase, failure.payload);
@@ -138,7 +115,7 @@ impl Report {
         phase: crate::AktorPhase,
         payload: Box<dyn Any + Send>,
     ) -> crate::Delivery {
-        let delivery = self.failed(self.source(phase).er_add(panic_texts(&payload)));
+        let delivery = self.failed(self.source(phase).er_add(panics_in(&payload)));
         self.first_failure.get_or_insert(delivery.clone());
 
         match self.panic {
@@ -152,7 +129,7 @@ impl Report {
         dispose_with(payload, |nested| {
             self.failed(er_new!(
                 self.source(crate::AktorPhase::Drop),
-                panic_texts(nested)
+                panics_in(nested)
             ));
         });
     }
@@ -162,7 +139,7 @@ impl Report {
         phase: crate::AktorPhase,
         action: impl FnOnce() -> T,
     ) -> Option<T> {
-        match catch_unwind(AssertUnwindSafe(action)) {
+        match catch(action) {
             Ok(output) => Some(output),
             Err(payload) => {
                 self.panicked(phase, payload);
@@ -193,16 +170,16 @@ impl Report {
         };
 
         let outcome = Served {
-            #[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-            owner_lost: loss.is_some(),
-            outcome: self.outcome.clone(),
+            #[cfg(aktor_task)]
+            owner_lost: loss.is_some() || std::thread::panicking(),
+            outcome: self.outcome,
         };
 
         if let Some(failure) = loss {
             self.owner.kill.fail(failure);
         }
 
-        // A user's destructor can block. Run it on the actor before telling the group we're done.
+        // A user's destructor can block, so run it on the actor before we tell the group we're done.
         if let Some(payload) = self.panic.take() {
             crate::group::shutdown::drop_panic(
                 payload,
@@ -214,8 +191,6 @@ impl Report {
         let _ = served.send(outcome);
     }
 }
-#[derive(Er)]
-struct OwnerGone;
 impl Drop for Report {
     fn drop(&mut self) {
         if self.served.is_none() {
@@ -225,7 +200,10 @@ impl Drop for Report {
         self.outcome.retirement = OwnerExit::StillRunning;
 
         let loss = (!std::thread::panicking()).then(|| {
-            AktorFailureInput::from_tree(er_new!(self.source(crate::AktorPhase::Runner), OwnerGone))
+            AktorFailureInput::from_tree(er_new!(
+                self.source(crate::AktorPhase::Runner),
+                RuntimeDroppedActor
+            ))
         });
         self.send(loss);
     }
@@ -234,6 +212,10 @@ impl Drop for Report {
 impl Drop for Due {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
-        self.0.waker.wake();
+        wake_atomic(&self.0.waker, at_hand);
     }
+}
+
+shows! {
+    [] Due;
 }

@@ -8,7 +8,7 @@ use bench::*;
 use counter::*;
 use er::*;
 use kameo::actor::Spawn;
-use std::{convert::Infallible, hint::black_box, thread, time::Duration};
+use std::{hint::black_box, thread, time::Duration};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::mpsc,
@@ -25,7 +25,7 @@ struct Bench {
 impl Bench {
     fn task(&self) -> AktorKind::TokioTask {
         AktorKind::TokioTask {
-            stuck: AktorStuck::Kill,
+            stuck: AktorStuck::Cancel,
             runtime: self.runtime.handle().clone(),
         }
     }
@@ -33,7 +33,7 @@ impl Bench {
 
 struct Counters {
     local: AktorLocal<Counter>,
-    task: AktorTask<Counter>,
+    task: AktorOnTask<Counter>,
     tokio: Aktor<Counter>,
     standard: Aktor<Counter>,
 }
@@ -52,6 +52,7 @@ macro_rules! counter {
 
 async fn boot(app: &AktorMainStarting, bench: &Bench) -> Counters {
     let local = AktorKind::TokioLocal {
+        stuck: AktorStuck::Cancel,
         executor: &bench.local,
     };
     let local = app.start(counter!("local", local), ()).await;
@@ -59,11 +60,15 @@ async fn boot(app: &AktorMainStarting, bench: &Bench) -> Counters {
     let task = counter!("task", bench.task());
     let task = app.start(task, ()).await;
 
-    let tokio = AktorKind::TokioThread(AktorStuck::Kill);
+    let tokio = AktorKind::TokioThread {
+        stuck: AktorStuck::Cancel,
+    };
     let tokio = app.start(counter!("tokio", tokio), ()).await;
 
-    let standard = counter!("standard", AktorKind::StdThread(AktorStuck::Kill));
-    let standard = app.start(standard, ()).await;
+    let standard = AktorKind::StdThread {
+        stuck: AktorStuck::Cancel,
+    };
+    let standard = app.start(counter!("standard", standard), ()).await;
 
     Counters {
         local,
@@ -71,21 +76,6 @@ async fn boot(app: &AktorMainStarting, bench: &Bench) -> Counters {
         tokio,
         standard,
     }
-}
-
-#[derive(Er)]
-struct StartErr;
-fn start(bench: &Bench) -> ErResult<AktorMain<Counters>, StartErr> {
-    let starting = aktor_main(AktorMainSetup {
-        start: async |app| Ok::<_, Infallible>(boot(app, bench).await),
-        on_close: |_| {},
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
-    });
-
-    bench.local.block_on(&bench.runtime, starting).er(())
 }
 
 fn direct(runtime: &Runtime) -> [Case<'_>; 2] {
@@ -143,7 +133,7 @@ async fn calls<H>(
 fn tasks(
     bench: &Bench,
     actors: &Counters,
-    runner: &AktorRunnerHandle<AktorTask<Counter>>,
+    runner: &AktorInRunner<AktorOnTask<Counter>>,
 ) -> ErResult<(), TableErr> {
     let (hand_local, receiver) = mpsc::channel(CAPACITY);
     bench.local.spawn_local(serve(receiver));
@@ -225,13 +215,13 @@ fn run(bench: &Bench, actors: &Counters) -> ErResult<(), RunErr> {
         &actors.task,
         AktorRunnerSetup {
             start: async |runner| runner.start(counter!("runner", bench.task()), ()).await,
-            on_close: |_| {},
-            grace: Duration::from_secs(5),
+            on_close: AktorOnClose::ToApp,
+            grace: AktorGrace::Own(Duration::from_secs(5)),
         },
     );
     let runner = bench.runtime.block_on(starting).er(())?;
     let measured = tasks(bench, actors, &runner);
-    let closed = bench.runtime.block_on(runner.close_now()).into_result();
+    let closed = bench.runtime.block_on(runner.close_now());
     er_all!((), [measured, closed])?;
 
     if !cfg!(feature = "count") {
@@ -239,16 +229,6 @@ fn run(bench: &Bench, actors: &Counters) -> ErResult<(), RunErr> {
     }
 
     Ok(())
-}
-
-#[derive(Er)]
-struct ShutdownErr;
-fn shutdown(bench: &Bench, actors: AktorMain<Counters>) -> ErResult<(), ShutdownErr> {
-    bench
-        .local
-        .block_on(&bench.runtime, actors.close_now())
-        .into_result()
-        .er(())
 }
 
 fn main() -> ErMain {
@@ -270,9 +250,17 @@ fn main() -> ErMain {
     )
     .er(())?;
 
-    let actors = start(&bench).er(())?;
+    let starting = aktor_main(AktorMainSetup {
+        start: async |app| AktorDone(boot(app, &bench).await),
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: Duration::from_secs(5),
+        process: AktorProcess::KeepRunning,
+    });
+    let actors = bench.local.block_on(&bench.runtime, starting).er(())?;
+
     let result = run(&bench, &actors);
-    let closed = shutdown(&bench, actors);
+    let closed = bench.local.block_on(&bench.runtime, actors.close_now());
     er_all!((), [result, closed])?;
 
     Ok(())

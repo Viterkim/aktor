@@ -1,7 +1,13 @@
 use super::*;
-use crate::{operation::AktorOperation, setup::AktorIntervalLogic};
+use crate::operation::AktorOperation;
+#[cfg(aktor_browser_workers)]
+use crate::setup::AktorIntervalLogic;
+#[cfg(feature = "local")]
+use crate::setup::intervals::AktorLocalInterval;
+#[cfg(aktor_threads)]
+use crate::setup::thread::AktorThreadInterval;
 
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+#[cfg(aktor_tokio)]
 mod tokio {
     use super::*;
 
@@ -10,36 +16,33 @@ mod tokio {
         type Interval<S: 'static> = dyn crate::task::hooks::AktorTaskInterval<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::TokioTask;
-        const MAX_CAPACITY: usize = ::tokio::sync::Semaphore::MAX_PERMITS;
     }
 
     impl AktorMode for TokioThread {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;
+        type Interval<S: 'static> = dyn AktorThreadInterval<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::TokioThread;
-        const MAX_CAPACITY: usize = ::tokio::sync::Semaphore::MAX_PERMITS;
     }
 
     #[cfg(feature = "local")]
     impl AktorMode for TokioLocal<'_> {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::TokioLocal;
     }
 }
 
-#[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
+#[cfg(aktor_std_thread)]
 mod standard {
     use super::*;
 
     impl AktorMode for StdThread {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;
+        type Interval<S: 'static> = dyn AktorThreadInterval<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::StdThread;
-        const MAX_CAPACITY: usize = ::tokio::sync::Semaphore::MAX_PERMITS;
     }
 }
 
@@ -49,7 +52,7 @@ mod bevy {
 
     impl AktorMode for BevyLocal<'_> {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::BevyLocal;
     }
@@ -59,7 +62,6 @@ mod bevy {
         type Interval<S: 'static> = dyn crate::task::hooks::AktorTaskInterval<S> + Send;
 
         const EXECUTION: AktorExecution = AktorExecution::BevyTask;
-        const MAX_CAPACITY: usize = ::tokio::sync::Semaphore::MAX_PERMITS;
     }
 }
 
@@ -71,7 +73,7 @@ pub(crate) fn spawner<Form, O: crate::AktorJobOutput<Form, Value = ()>>(
         let Err((data, report)) = spawn(future).into_job() else {
             return Ok(());
         };
-        let tree = SpawnErr.er_save("spawn", report);
+        let tree = SpawnErr.er_save("what your `spawn` returned", report);
 
         #[cfg(feature = "std")]
         if let Err(panic) = crate::panic::drop_error(data) {
@@ -88,16 +90,16 @@ pub(crate) fn spawner<Form, O: crate::AktorJobOutput<Form, Value = ()>>(
 mod local {
     use super::*;
 
-    impl<Runner> AktorMode for Custom<Runner> {
+    impl<Serve> AktorMode for Custom<Serve> {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::Custom;
     }
 
     impl AktorMode for Local {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::Local;
     }
@@ -109,19 +111,16 @@ mod embassy {
 
     impl AktorMode for EmbassyLocal {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::EmbassyLocal;
     }
-}
 
-#[cfg(feature = "embassy_cross_core")]
-mod cross_core {
-    use super::*;
-
+    #[cfg(feature = "embassy_cross_core")]
     impl AktorMode for EmbassyCrossCore {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
+
         const EXECUTION: AktorExecution = AktorExecution::EmbassyCrossCore;
     }
 }
@@ -132,28 +131,29 @@ mod browser {
 
     impl AktorMode for BrowserLocal {
         type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation);
-        type Interval<S: 'static> = dyn AktorIntervalLogic<S>;
+        type Interval<S: 'static> = dyn AktorLocalInterval<S>;
 
         const EXECUTION: AktorExecution = AktorExecution::BrowserLocal;
     }
 }
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-impl<C: crate::AktorWorkerContract> AktorMode for BrowserWebWorker<C> {
+#[cfg(aktor_browser_workers)]
+impl AktorMode for BrowserWebWorker {
     type Each<T: 'static> = dyn FnMut(&mut T, AktorOperation);
     type Interval<T: 'static> = dyn AktorIntervalLogic<T>;
 
     const EXECUTION: AktorExecution = AktorExecution::BrowserWebWorker;
 }
 
-#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
+#[cfg(aktor_browser_threads)]
 impl AktorMode for BrowserThread {
     type Each<S: 'static> = dyn FnMut(&mut S, AktorOperation) + Send;
-    type Interval<S: 'static> = dyn AktorIntervalLogic<S> + Send;
+    type Interval<S: 'static> = dyn AktorThreadInterval<S> + Send;
 
     const EXECUTION: AktorExecution = AktorExecution::BrowserThread;
+}
+
+#[cfg(feature = "local")]
+shows! {
+    [Serve] Custom<Serve> (kind => stuck: kind.stuck);
 }

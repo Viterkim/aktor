@@ -1,8 +1,4 @@
-use crate::start_context::Observer;
-#[cfg(all(
-    not(target_family = "wasm"),
-    any(feature = "tokio", feature = "wasm_browser_workers")
-))]
+#[cfg(aktor_tokio)]
 mod shared;
 pub(crate) mod shutdown;
 
@@ -10,31 +6,50 @@ pub(crate) mod shutdown;
 mod calls;
 #[cfg(target_family = "wasm")]
 mod clock;
+#[cfg(aktor_dedicated)]
+mod dropped;
 mod impls;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 mod observer;
+mod parent;
 mod polling;
-#[cfg(aktor_browser_threads)]
+mod reach;
 pub(crate) mod signal;
+#[cfg(aktor_browser_threads)]
+mod takeover;
+pub(crate) mod telling;
+#[cfg_attr(not(any(aktor_dedicated, aktor_browser_local)), allow(dead_code))]
+pub(crate) mod turns;
+#[cfg(aktor_works)]
+mod works;
 
-use crate::AktorFailureInput;
-use crate::AktorShutdownReport;
+use reach::{Controls, WeakControls};
+
+use crate::{
+    AktorFailureInput, CloseRecord, FailureId, OwnerOutcome, StopCause,
+    start_context::{Member, Observer, StartPoll},
+};
 #[cfg(aktor_dedicated)]
 pub(crate) use calls::CallWait;
 #[cfg(target_family = "wasm")]
 pub use clock::Instant;
 pub(crate) use impls::{AktorKillSwitch, shutdown_deadline};
-
-use crate::lock::Mutex;
-use crate::{FailureId, OwnerOutcome, StopCause};
-use core::{future::Future, pin::Pin};
+#[cfg(all(aktor_works, not(target_family = "wasm")))]
+pub(crate) use native::poke;
+#[cfg(aktor_dedicated)]
+pub(crate) use native::start_reaper;
+pub(crate) use parent::WeakKill;
+#[cfg(aktor_task)]
+pub(crate) use polling::Polls;
 #[cfg(aktor_browser_threads)]
+pub(crate) use takeover::{Driven, OpeningThreadCrashed};
+
+use crate::lock::{Mutex, SetOnce};
+use core::{future::Future, pin::Pin};
 pub(crate) use signal as watch;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
-#[cfg(target_family = "wasm")]
-use std::{cell::RefCell, rc::Rc};
 use std::{
     collections::btree_map,
     sync::{
@@ -43,96 +58,116 @@ use std::{
     },
     time::Duration,
 };
-#[cfg(not(aktor_browser_threads))]
-pub(crate) use tokio::sync::watch;
 
 pub struct AktorGroup {
     stop_on_drop: bool,
-    #[cfg(not(target_family = "wasm"))]
     process: crate::AktorProcess,
-    control: Arc<Control>,
-    startup_failure: crate::start_context::Registration<Arc<std::sync::OnceLock<FailureId>>>,
+    control: Controls,
+    member: Member,
     actors: Owners,
     #[cfg(aktor_dedicated)]
-    supervisor: Option<crate::executor::Spawner>,
-    #[cfg(target_family = "wasm")]
-    shutdown_hook: Rc<RefCell<Option<ShutdownObserver>>>,
+    backend: Option<crate::owner::ThreadBackend>,
 }
-
-#[cfg(target_family = "wasm")]
-use std::rc::Rc as DriverRef;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::Arc as DriverRef;
 
 struct Driver(AktorGroup);
 
-struct Control {
-    stopping: std::sync::OnceLock<Instant>,
+#[cfg(aktor_dedicated)]
+struct Closing {
+    backend: crate::owner::ThreadBackend,
+    driver: Driver,
+}
+
+pub struct Control {
+    stopping: SetOnce<Instant>,
     state: Mutex<State>,
-    changed: watch::Sender<Option<Instant>>,
-    completed: watch::Sender<Option<Arc<AktorShutdownReport>>>,
+    signals: Arc<Signals>,
+    start_never_returns: AtomicBool,
     late_calls: crate::report::LateCalls,
+    teller: SetOnce<telling::Teller>,
+    closed_runner: telling::ClosedRunner,
     #[cfg(aktor_dedicated)]
     callers: calls::Callers,
     grace: Duration,
+    process: SetOnce<crate::AktorProcess>,
     #[cfg(not(target_family = "wasm"))]
-    process: std::sync::OnceLock<crate::AktorProcess>,
-    application_changed: watch::Sender<()>,
+    main_waits: AtomicBool,
 }
 
-struct State {
+pub struct Signals {
+    stopping: watch::Signal<Option<Instant>>,
+    start_poll: watch::Signal<StartPoll>,
+    completed: watch::Signal<Option<Arc<CloseRecord>>>,
+    changed: watch::Signal<()>,
+}
+
+pub struct State {
     ended_early: Option<StopCause>,
-    #[cfg(any(aktor_dedicated, aktor_browser_local))]
-    waiting_work: Vec<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(aktor_works)]
+    works: btree_map::BTreeMap<crate::ActorId, Arc<crate::work::Work>>,
+    #[cfg(aktor_works)]
+    works_over: bool,
+    #[cfg(aktor_works)]
+    refused_by: WeakControls,
+    #[cfg(aktor_browser_threads)]
+    idle: Vec<crate::threads::SharedSeat>,
+    #[cfg(aktor_browser_threads)]
+    hosts: Vec<Arc<crate::threads::Host>>,
     runners: Runners,
+    after_runners: Option<Duration>,
     parent: Option<Parent>,
+    closed_first: bool,
     report: crate::Recorder,
     observer: Observer,
-    final_report: Option<Arc<AktorShutdownReport>>,
+    final_report: Option<Arc<CloseRecord>>,
     #[cfg(not(target_family = "wasm"))]
     late_failure: bool,
     listening: bool,
+    #[cfg(aktor_dedicated)]
+    closing: Option<Closing>,
     deadline: Option<Instant>,
-    #[cfg(not(target_family = "wasm"))]
-    hard_deadline: Option<Instant>,
     #[cfg(not(target_family = "wasm"))]
     aborting: bool,
     finished: bool,
     #[cfg(not(target_family = "wasm"))]
     callback_running: bool,
-    #[cfg(not(target_family = "wasm"))]
-    shutdown_hook: Option<ShutdownObserver>,
+    shutdown_hook: Option<OnClose>,
+    #[cfg(aktor_dedicated)]
+    dropped: Option<dropped::Dropped>,
+    #[cfg(aktor_dedicated)]
+    told_on: Option<std::thread::ThreadId>,
     owner_report_lost: bool,
-    owner_deadlines: std::collections::BTreeMap<crate::ActorId, Option<Instant>>,
-    polling: btree_map::BTreeMap<crate::ActorId, Arc<AtomicBool>>,
-    registered: usize,
+    owner_turns: ByActor<EndTurn>,
+    waited: bool,
+    polling: ByActor<Arc<turns::Turns>>,
     #[cfg(not(target_family = "wasm"))]
     running: Vec<(crate::ActorId, crate::AktorStuck)>,
 }
 
+#[derive(Clone, Copy)]
+enum EndTurn {
+    Open {
+        patience: Option<Instant>,
+        call_cut: bool,
+    },
+    Taken(EndTime),
+    Closed,
+}
+
+#[derive(Clone, Copy)]
+pub struct EndTime {
+    began: Instant,
+    until: Instant,
+    lost: Duration,
+}
+
+struct ByActor<T>(Vec<(crate::ActorId, T)>);
+
 struct Parent {
-    group: std::sync::Weak<Control>,
+    group: WeakControls,
     registration: crate::ActorId,
 }
 
-#[derive(Default)]
-struct Runners(btree_map::BTreeMap<crate::ActorId, AktorKillSwitch>);
-impl IntoIterator for Runners {
-    type Item = AktorKillSwitch;
-    type IntoIter = btree_map::IntoValues<crate::ActorId, AktorKillSwitch>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_values()
-    }
-}
-impl<'a> IntoIterator for &'a Runners {
-    type Item = &'a AktorKillSwitch;
-    type IntoIter = btree_map::Values<'a, crate::ActorId, AktorKillSwitch>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.values()
-    }
-}
+type Runners = btree_map::BTreeMap<crate::ActorId, AktorKillSwitch>;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct ThreadLife {
@@ -140,43 +175,48 @@ pub(crate) struct ThreadLife {
     armed: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
-type CloseFuture<T = OwnerOutcome> = Pin<Box<dyn Future<Output = T> + Send>>;
-#[cfg(target_family = "wasm")]
-type CloseFuture<T = OwnerOutcome> = Pin<Box<dyn Future<Output = T>>>;
+pub(crate) type CloseFuture<T = OwnerOutcome> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 #[cfg(not(target_family = "wasm"))]
-type Action = Box<dyn FnOnce() + Send>;
+type Telling = CloseFuture<()>;
 #[cfg(target_family = "wasm")]
-type Action = Box<dyn FnOnce()>;
+type Telling = crate::message::LocalFuture<'static, ()>;
 
-#[cfg(not(target_family = "wasm"))]
-type Cancel = Box<dyn FnMut(bool) + Send>;
-#[cfg(target_family = "wasm")]
-type Cancel = Box<dyn FnMut(bool)>;
+type ShutdownObserver = Box<dyn FnOnce(CloseRecord) -> Telling + Send>;
 
-#[cfg(not(target_family = "wasm"))]
-type GiveUp = Box<dyn FnOnce() -> bool + Send>;
-#[cfg(target_family = "wasm")]
-type GiveUp = Box<dyn FnOnce() -> bool>;
+enum OnClose {
+    Tells(ShutdownObserver),
+    ToApp,
+}
 
-#[cfg(not(target_family = "wasm"))]
-type ShutdownObserver = Box<dyn FnOnce(AktorShutdownReport) -> CloseFuture<()> + Send>;
-#[cfg(target_family = "wasm")]
-type ShutdownObserver = Box<dyn FnOnce(AktorShutdownReport) -> CloseFuture<()>>;
+pub(crate) trait Owned: Send + Sync {
+    fn close(&self);
+    fn cut(&self, cut: crate::Cut);
 
-#[cfg(not(target_family = "wasm"))]
-type Owners = Arc<Mutex<Vec<Entry>>>;
-#[cfg(target_family = "wasm")]
-type Owners = Rc<RefCell<Vec<Entry>>>;
+    fn give_up(&self) -> bool {
+        false
+    }
+
+    fn left_behind(&self) {}
+}
+
+/// An actor stays in here until it's gone, so the page can finish the close when the thread that does it traps.
+type Owners = Arc<Mutex<Vec<Arc<Entry>>>>;
 
 struct Entry {
     stuck: crate::AktorStuck,
     id: crate::ActorId,
-    #[cfg(aktor_browser_threads)]
-    release_parent: Option<Box<dyn FnOnce() -> Vec<String>>>,
-    start: Option<Action>,
-    cancel: Cancel,
-    give_up: Option<GiveUp>,
-    outcome: futures_util::future::Shared<CloseFuture<Option<OwnerOutcome>>>,
+    asked: Mutex<Option<Instant>>,
+    patience: Mutex<Option<Instant>>,
+    owned: Box<dyn Owned>,
+    closed: AtomicBool,
+    gave_up: AtomicBool,
+    left_behind: AtomicBool,
+    outcome: Mutex<Outcome>,
+}
+
+enum Outcome {
+    Waiting(CloseFuture<Option<OwnerOutcome>>),
+    Looking,
+    Ended(Option<OwnerOutcome>),
 }

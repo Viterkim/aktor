@@ -1,29 +1,65 @@
 use alloc::string::String;
-use core::{marker::PhantomData, panic::Location};
+use core::{
+    future::Future,
+    marker::PhantomData,
+    panic::Location,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
-// We use autoref so the identity impl matches before Into<(E, String)> and Rust can infer the error type for a bare Ok.
+// With autoref the identity impl matches before Into<(E, String)>, so Rust can infer the error type for a bare Ok.
 #[doc(hidden)]
 pub trait CallResult<I, O>: Sized {
-    fn output_hint(self) -> Option<I> {
+    fn aktor_hint(self) -> Option<I> {
         None
     }
 
-    fn finish(self, value: I) -> O;
+    fn aktor_turn(self) -> fn(I) -> O;
 }
 impl<T> CallResult<T, T> for &PhantomData<fn(T) -> T> {
-    fn finish(self, value: T) -> T {
-        value
+    fn aktor_turn(self) -> fn(T) -> T {
+        |value| value
     }
 }
 impl<T, E, X: Into<(E, String)>> CallResult<Result<T, X>, Result<T, (E, String)>>
     for &&PhantomData<fn(Result<T, X>) -> Result<T, (E, String)>>
 {
-    fn finish(self, value: Result<T, X>) -> Result<T, (E, String)> {
-        match value {
+    fn aktor_turn(self) -> fn(Result<T, X>) -> Result<T, (E, String)> {
+        |value| match value {
             Ok(value) => Ok(value),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+pin_project_lite::pin_project! {
+    #[doc(hidden)]
+    #[derive(Debug)]
+    pub struct Finished<F: Future, O> {
+        #[pin]
+        body: F,
+        turn: fn(F::Output) -> O,
+    }
+}
+impl<F: Future, O> Future for Finished<F, O> {
+    type Output = O;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+        let this = self.project();
+        this.body.poll(cx).map(*this.turn)
+    }
+}
+
+#[doc(hidden)]
+pub fn finished<F: Future, O>(body: F, turn: fn(F::Output) -> O) -> Finished<F, O> {
+    Finished { body, turn }
+}
+
+#[doc(hidden)]
+#[inline(always)]
+pub fn ran<O>(body: impl FnOnce() -> O) -> O {
+    body()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,12 +75,14 @@ impl AktorOperation {
         caller: Location::caller(),
     };
 
-    #[cfg(any(
-        feature = "std",
-        all(feature = "wasm_browser_workers", target_family = "wasm")
-    ))]
+    #[cfg(any(feature = "std", feature = "local", aktor_browser_workers))]
+    pub(crate) fn is_interval(self) -> bool {
+        self.caller == Self::INTERVAL.caller
+    }
+
+    #[cfg(any(feature = "std", feature = "local", aktor_browser_workers))]
     pub(crate) fn phase(self) -> crate::AktorPhase {
-        if self.caller == Self::INTERVAL.caller {
+        if self.is_interval() {
             return crate::AktorPhase::Interval;
         }
         crate::AktorPhase::Call {
@@ -54,4 +92,7 @@ impl AktorOperation {
     }
 }
 
+#[cfg(any(aktor_threads, feature = "bevy"))]
 pub mod hooks;
+#[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
+pub mod turns;

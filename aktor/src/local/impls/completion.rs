@@ -1,78 +1,46 @@
 use super::super::*;
-use core::future::{IntoFuture, poll_fn};
+use core::future::poll_fn;
+
+impl Shared {
+    pub fn outcome(&self) -> crate::OwnerOutcome {
+        let completed = &self.completion;
+        crate::OwnerOutcome {
+            retirement: completed.exit.get(),
+            init: completed.init.get(),
+            ran_past_grace: completed.cut_call.get() || completed.ran_out.get(),
+        }
+    }
+}
 
 impl Completion {
-    #[cfg(any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    ))]
-    pub(crate) fn cleanup_completed(&self) -> bool {
-        self.inner.cleanup_completed.get()
-    }
-
-    #[cfg(any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    ))]
-    pub(crate) fn init(&self) -> crate::InitState {
-        self.inner.init.get()
-    }
-
-    #[cfg(any(
-        all(any(feature = "tokio", feature = "bevy"), not(target_family = "wasm")),
-        aktor_browser_local
-    ))]
-    pub(crate) fn ran_past_grace(&self) -> bool {
-        self.inner.cut_call.get() || self.inner.ran_out.get()
-    }
-
-    pub(crate) async fn observe(&self) -> Result<(), (SharedOwnerError, ErSnapshot)> {
-        let changed = self.inner.changed.listen();
-
-        poll_fn(|context| {
-            changed.register(context);
-
-            match self.result.outcome.borrow().clone() {
-                Some(Ok(())) => Poll::Ready(Ok(())),
-                Some(Err(error)) => Poll::Ready(Err(SharedOwnerError::from_failure(
-                    error,
-                    &self.inner.diagnostics.borrow(),
-                    &self.result.later.borrow(),
-                ))),
-                None => Poll::Pending,
-            }
+    pub(crate) async fn observe(&self) -> Result<(), (OwnerError, ErSnapshot)> {
+        let changed = self.changed.listen();
+        let result = poll_fn(|cx| {
+            changed.register(cx);
+            self.result.get().map_or(Poll::Pending, Poll::Ready)
         })
-        .await
-    }
+        .await;
 
-    async fn reported(&self) -> Result<(), (SharedOwnerError, String)> {
-        match self.observe().await {
-            Ok(()) => Ok(()),
-            Err((error, report)) => Err((error, crate::report::text(report.er_snapshot()))),
-        }
-    }
-}
-impl IntoFuture for Completion {
-    type Output = Result<(), (SharedOwnerError, String)>;
-    type IntoFuture = LocalFuture<'static, Self::Output>;
+        let Err((error, report)) = result else {
+            return Ok(());
+        };
 
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(async move { self.reported().await })
-    }
-}
-impl<'a> IntoFuture for &'a Completion {
-    type Output = Result<(), (SharedOwnerError, String)>;
-    type IntoFuture = LocalFuture<'a, Self::Output>;
+        let secondary = self.diagnostics.borrow();
+        let report = if secondary.is_empty() {
+            report.er_snapshot()
+        } else {
+            #[cfg(target_has_atomic = "ptr")]
+            let tree = crate::AktorPhase::End
+                .er_add(report.clone())
+                .er_add(secondary.iter().cloned());
+            #[cfg(not(target_has_atomic = "ptr"))]
+            let tree = secondary.iter().fold(
+                crate::AktorPhase::End.er_save("the first failure", report.er_snapshot()),
+                |tree, error| tree.er_save("a later one", error.er_snapshot()),
+            );
+            tree.er_snapshot()
+        };
 
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.reported())
-    }
-}
-impl Clone for Completion {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            result: self.result.clone(),
-        }
+        Err((*error, report))
     }
 }

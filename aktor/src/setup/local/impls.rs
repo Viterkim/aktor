@@ -1,20 +1,35 @@
 use super::super::*;
 use super::Completion;
 use crate::AktorFailureInput;
-use crate::panic::panic_texts;
-use crate::setup::intervals::{LocalInterval, LocalIntervals};
+use crate::panic::{Caught, panics_in};
+use crate::setup::intervals::{AktorLocalInterval, RunsOn, Sleep, timers};
 use crate::{
-    AktorStuck, OwnerOutcome,
-    group::shutdown::{contain_drop, drop_panic},
-    local::{self, AktorLocal, hooks::CallHooks},
+    AktorKillSwitch, AktorStuck, Cut, OwnerOutcome,
+    group::{Owned, shutdown::drop_panic, watch},
+    local::{
+        self, AktorLocal, Keep, LocalReady, Running,
+        hooks::{CallHooks, Turn, WaitUntil},
+        panic::{Payload, Reported},
+    },
     message::LocalFuture,
     operation::AktorOperation,
-    setup::closures::AktorEndCall,
+    setup::{
+        closures::AktorEndCall,
+        group::{Starting, awaited},
+        ready::{self, started},
+    },
+    waker::Quiet,
 };
-use core::ops::AsyncFnOnce;
+use alloc::rc::Rc;
+use core::{
+    any::Any,
+    cell::Cell,
+    future::{pending, poll_fn},
+    ops::AsyncFnOnce,
+    task::Poll,
+};
 use er::*;
 use futures_util::FutureExt;
-use std::panic::AssertUnwindSafe;
 use tokio::sync::oneshot;
 
 #[derive(Er)]
@@ -26,6 +41,19 @@ impl Completion {
         if let Some(completed) = self.completed.take() {
             let _ = completed.send(outcome);
         }
+    }
+
+    fn panicked(&self, phase: crate::AktorPhase, payload: Payload) {
+        let source = |phase| crate::AktorFailureSource::actor((), &self.name, self.kind, phase);
+
+        // The owner puts its own panics in the report before it passes them on.
+        if !payload.is::<Reported>() {
+            self.kill.fail(AktorFailureInput::from_tree(er_new!(
+                source(phase),
+                panics_in(&payload)
+            )));
+        }
+        drop_panic(payload, &self.kill, source(crate::AktorPhase::Drop));
     }
 }
 impl Drop for Completion {
@@ -40,25 +68,48 @@ impl Drop for Completion {
     }
 }
 
-type LocalReady<E> = oneshot::Receiver<Result<(), StartFailure<E>>>;
-type LocalLaunch<S, E> = Result<(AktorLocal<S>, LocalReady<E>), StartFailure<E>>;
+/// Dropping the `LocalSet` drops this halfway through or before it ran at all, and tokio keeps a panic from in there to
+/// itself.
+struct Driver {
+    future: LocalFuture<'static, Result<(), Payload>>,
+    completion: Completion,
+    shared: Keep,
+}
+impl Driver {
+    fn let_go(&mut self) {
+        let future = core::mem::replace(&mut self.future, Box::pin(pending()));
+
+        if let Err(payload) = crate::panic::catch(|| drop(future)) {
+            self.completion.panicked(crate::AktorPhase::Drop, payload);
+        }
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+type LocalLaunch<S> = Result<Starting<AktorLocal<S>, LocalReady>, StartFailure>;
 
 pub fn launch_local<S, Start, Kind, End, CM, E>(
-    setup: crate::setup::Prepared<S, Start, Kind, End, CM>,
+    stuck: AktorStuck,
+    setup: crate::AktorConfigured<S, Start, Kind, End, CM>,
     mut context: AktorStartContext<crate::AktorGroup>,
     spawn: impl Fn(LocalFuture<'static, ()>),
-    sleep: fn(Duration) -> LocalFuture<'static, ()>,
-) -> LocalLaunch<S, E>
+    (sleep, wait_until): (Sleep, WaitUntil),
+) -> LocalLaunch<S>
 where
     S: 'static,
     Kind: crate::setup::kind::AktorMode<
             Each<S> = dyn FnMut(&mut S, AktorOperation),
-            Interval<S> = dyn AktorIntervalLogic<S>,
+            Interval<S> = dyn AktorLocalInterval<S>,
         >,
     Start: AsyncFnOnce() -> Result<S, (E, String)> + 'static,
     E: 'static,
     End: AktorEndCall<S, CM> + 'static,
     End::Err: 'static,
+    CM: 'static,
 {
     let AktorConfigured {
         name,
@@ -72,264 +123,211 @@ where
         intervals,
         before_each,
         after_each,
+        turn,
     } = hooks;
 
-    let LocalIntervals {
-        scheduled: intervals,
-        retained,
-    } = LocalIntervals::new(intervals);
-    let (handle, mut owner) = local::channel::<S>(capacity).er(|| {
-        LaunchError::new(AktorStartReason::InvalidSetup(
-            crate::AktorSetupError::InvalidCapacity(capacity),
-        ))
-    })?;
-
-    owner.hooks = CallHooks {
+    let (callbacks, timers) = timers(intervals, RunsOn::Runtime(sleep));
+    let hooks = CallHooks {
         before_each,
         after_each,
-        intervals: retained,
+        turn: turn.map(|run| Turn::new(run, wait_until)),
+        intervals: local::hooks::Intervals::Tasks(callbacks),
     };
 
+    let (handle, ready) = launch(
+        &mut context.group,
+        (name, Kind::EXECUTION, stuck),
+        capacity,
+        hooks.untyped(),
+        local::Steps::new(start, end, local::every_call()),
+        &spawn,
+    )?;
+    let handle = handle.typed::<S, ()>();
+
+    for timer in timers {
+        spawn(timer(&handle));
+    }
+
+    Ok(Starting::new(handle, ready))
+}
+
+fn launch(
+    group: &mut crate::AktorGroup,
+    (name, kind, stuck): (String, AktorExecution, AktorStuck),
+    capacity: usize,
+    hooks: CallHooks<dyn Any>,
+    steps: local::Steps,
+    spawn: &dyn Fn(LocalFuture<'static, ()>),
+) -> Result<(AktorLocal<()>, LocalReady), StartFailure> {
+    let (handle, mut owner) = local::channel(capacity, crate::FailureId::producer());
+    owner.hooks = hooks;
     #[cfg(aktor_browser_local)]
     {
         owner.page = true;
     }
 
-    let kill = context.group.killswitch();
+    let handle = handle.manage_on(name.clone(), kind, group.killswitch());
+    let owner = owner.running(steps);
 
-    let handle = handle.manage_on(name.clone(), Kind::EXECUTION, kill.clone());
-
-    let control = handle.downgrade();
-    let (closing, closed) = oneshot::channel();
-    let (forcing, forced) = oneshot::channel();
-    let mut forcing = Some(forcing);
+    let (closing, closed) = watch::channel(false);
+    let (cutting, cut) = watch::channel(None);
     let (completed, outcome) = oneshot::channel();
+    let kill = group.killswitch();
     let label = name.clone();
     let observer = kill.clone();
+    let outcome = async move {
+        outcome.await.unwrap_or_else(|error| {
+            observer.retirement_publisher_lost();
+            observer.fail(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::Actor {
+                    id: (),
+                    name: label.clone(),
+                    kind,
+                    phase: crate::AktorPhase::Join,
+                },
+                error.er(LocalOwnerErr::observer_gone)
+            )));
+            OwnerOutcome {
+                retirement: crate::OwnerExit::StillRunning,
+                init: crate::InitState::Unknown,
+                ran_past_grace: false,
+            }
+        })
+    };
 
-    let registered = context
-        .group
+    group
         .register_owner(
             crate::group::shutdown::OwnerRegistration {
                 name: name.clone(),
-                kind: Kind::EXECUTION,
-                stuck: AktorStuck::Kill,
-                #[cfg(aktor_browser_threads)]
-                release_parent: None,
+                kind,
+                stuck,
             },
-            Box::new(move || {
-                let _ = closing.send(());
+            Box::new(Closes {
+                kill: kill.clone(),
+                closing,
+                cutting,
             }),
-            Box::new(move |_| {
-                if let Some(forcing) = forcing.take() {
-                    let _ = forcing.send(());
-                }
-            }),
-            None,
-            Box::pin(async move {
-                outcome.await.unwrap_or_else(|error| {
-                    observer.retirement_publisher_lost();
-                    observer.fail(AktorFailureInput::from_tree(er_new!(
-                        crate::AktorFailureSource::Actor {
-                            id: (),
-                            name: label.clone(),
-                            kind: Kind::EXECUTION,
-                            phase: crate::AktorPhase::Join,
-                        },
-                        error.er(LocalOwnerErr::observer_gone)
-                    )));
-                    OwnerOutcome {
-                        retirement: crate::OwnerExit::StillRunning,
-                        init: crate::InitState::Unknown,
-                        ran_past_grace: false,
-                    }
-                })
-            }),
+            #[cfg(not(target_family = "wasm"))]
+            outcome,
+            #[cfg(target_family = "wasm")]
+            crate::group::shutdown::on_this_thread(outcome),
         )
-        .er_with(|error| LaunchError::new(error.start_reason()));
-    registered?;
+        .er_with(|error| error.start_reason())?;
 
-    let mut completion = Completion {
+    let completion = Completion {
         name,
+        kind,
         kill: kill.clone(),
         completed: Some(completed),
     };
-
     let (sent, initialized) = oneshot::channel();
-    let receipt = alloc::rc::Rc::new(core::cell::RefCell::new(Some(sent)));
-    let publishing = receipt.clone();
-    let checking = kill.clone();
-    let ready = super::super::ready::startup(
-        move || checking.is_startup_aborted(),
-        move |result| {
-            let sender = publishing.borrow_mut().take();
-            if let Some(sent) = sender {
-                let _ = sent.send(result);
-            }
-        },
-    );
-    let startup_kill = kill.clone();
-    let polling = kill.clone();
-    let startup_name = completion.name.clone();
+    spawn(Box::pin(run(owner, completion, sent, (closed, cut))));
 
-    let mailbox = handle.clone();
-    spawn(Box::pin(async move {
-        let _mailbox = mailbox;
-        let retained = _mailbox.owner_completion();
-        let driver = Box::pin(
-            AssertUnwindSafe(owner.run_prepared(
-                async move || {
-                    let result = match start().await {
-                        Ok(state) => Ok(state),
-                        Err(error) => {
-                            let mut failure = LaunchError::init(error);
-                            let primary = startup_kill.startup_error(
-                                startup_name,
-                                Kind::EXECUTION,
-                                failure.er_snapshot(),
-                            );
+    let started = awaited(kill.clone(), wait_for_start(initialized, kill));
+    Ok((handle, Box::pin(started)))
+}
 
-                            failure.top.failure_id = Some(primary);
-                            Err((failure, primary))
-                        }
-                    };
-
-                    (result, ready)
-                },
-                async move |state| end.run_typed(state).await,
-                local::serve,
-            ))
-            .catch_unwind(),
-        );
-        let mut driver = Box::pin(polling.polled(driver));
-
-        let mut report = OwnerOutcome {
-            retirement: crate::OwnerExit::StillRunning,
-            init: crate::InitState::Unknown,
-            ran_past_grace: false,
-        };
-
-        let source =
-            |phase| crate::AktorFailureSource::actor((), &completion.name, Kind::EXECUTION, phase);
-        let dropped = || source(crate::AktorPhase::Drop);
-
-        let mut closed = closed.fuse();
-        let mut forced = forced.fuse();
-        let result = loop {
-            tokio::select! {
-                biased;
-                Ok(()) = &mut forced => {
-                    control.cancel_calls();
-                    break (&mut driver).now_or_never();
-                },
-                Ok(()) = &mut closed => control.shutdown(),
-                result = &mut driver => break Some(result),
-            }
-        };
-
-        if let Some(Err(payload)) = result {
-            if !payload.is::<local::panic::Reported>() {
-                completion.kill.fail(AktorFailureInput::from_tree(er_new!(
-                    source(crate::AktorPhase::Runner),
-                    panic_texts(&payload)
-                )));
-            }
-            drop_panic(payload, &completion.kill, dropped());
-        }
-
-        report.ran_past_grace = retained.ran_past_grace();
-        report.retirement = if retained.cleanup_completed() {
-            crate::OwnerExit::Released
-        } else {
-            crate::OwnerExit::Terminated
-        };
-        report.init = retained.init();
-        contain_drop(driver, &completion.kill, dropped());
-        drop(control);
-
-        let sender = receipt.borrow_mut().take();
-        if let Some(sent) = sender {
-            let failure = match retained.observe().await {
-                Err((error, report)) => er_new!(
-                    LaunchError::new(
-                        if matches!(*error.cause, crate::local::OwnerError::Cancelled) {
-                            AktorStartReason::Stopping
-                        } else {
-                            AktorStartReason::Init
-                        }
-                    ),
-                    error.cause.without_data().er_save("owner", report)
-                ),
-                Ok(()) => er_new!(
-                    LaunchError::new(AktorStartReason::Stopping),
-                    LocalSetupErr::Stopped
-                ),
-            };
-            let _ = sent.send(Err(failure));
-        }
-
-        completion.publish(report);
-    }));
-
-    for interval in intervals {
-        spawn(schedule(interval, handle.downgrade(), sleep));
+struct Closes {
+    kill: AktorKillSwitch,
+    closing: watch::Sender<bool>,
+    cutting: watch::Sender<Option<Cut>>,
+}
+impl Owned for Closes {
+    fn close(&self) {
+        self.closing
+            .send_catching(true, |payload| self.kill.driver_panicked(payload));
     }
 
-    Ok((handle, initialized))
+    fn cut(&self, cut: Cut) {
+        self.cutting
+            .send_catching(Some(cut), |payload| self.kill.driver_panicked(payload));
+    }
 }
 
-pub fn readiness<S: 'static, E: 'static>(
-    handle: AktorLocal<S>,
-    mut initialized: LocalReady<E>,
-    completion: impl Future<Output = crate::AktorShutdownReport> + 'static,
-) -> local::LocalReady<AktorLocal<S>, E> {
-    Box::pin(async move {
-        let mut completion = core::pin::pin!(completion);
-        let stopped = || LaunchError::new(AktorStartReason::Stopping);
-        let started = tokio::select! {
-            biased;
-            result = &mut initialized => result.er(stopped)?,
-            _ = &mut completion => initialized.try_recv().er(stopped)?,
-        };
+fn run(
+    owner: Running,
+    completion: Completion,
+    sent: oneshot::Sender<StartAnswer>,
+    (closed, cut): (watch::Receiver<bool>, watch::Receiver<Option<Cut>>),
+) -> impl Future<Output = ()> {
+    let retained = owner.completion();
+    let shared = Keep::new(owner.shared());
+    let kill = completion.kill.clone();
+    let polling = kill.clone();
+    let (name, kind) = (completion.name.clone(), completion.kind);
+    let receipt = Rc::new(Cell::new(Some(sent)));
+    let publishing = receipt.clone();
 
-        started.map(|()| handle)
-    })
+    let driver = owner.run(Box::new(move |result| {
+        started(
+            result,
+            || kill.is_startup_aborted(),
+            |report| kill.startup_error(name, kind, report),
+            |result| {
+                if let Some(sent) = publishing.take() {
+                    let _ = sent.send(result);
+                }
+            },
+        )
+    }));
+    let driver = Box::pin(Caught::new(driver));
+    let mut driver = Driver {
+        future: Box::pin(async move { polling.polled(driver).await }),
+        completion,
+        shared,
+    };
+
+    async move {
+        let mut closed = Quiet::new(Box::pin(asked(closed, |closed| *closed)));
+        let mut cut_call = Quiet::new(Box::pin(asked(cut.clone(), Option::is_some)));
+        let mut cut_all = Quiet::new(Box::pin(asked(cut, |cut| Cut::ends(*cut))));
+        let result = poll_fn(|cx| {
+            if cut_all.poll(cx).is_ready() {
+                driver.shared.cut_off(Cut::All);
+                return Poll::Ready((&mut driver.future).now_or_never());
+            }
+            if cut_call.poll(cx).is_ready() && !driver.shared.is_cut() {
+                driver.shared.cut_off(Cut::Call);
+            }
+            if closed.poll(cx).is_ready() {
+                driver.shared.close();
+            }
+
+            driver.future.as_mut().poll(cx).map(Some)
+        })
+        .await;
+
+        if let Some(Err(payload)) = result {
+            let phase = crate::AktorPhase::Runner;
+            driver.completion.panicked(phase, payload);
+        }
+
+        let report = driver.shared.outcome();
+        driver.let_go();
+
+        if let Some(sent) = receipt.take() {
+            let _ = sent.send(Err(ready::lost(&retained).await));
+        }
+
+        driver.completion.publish(report);
+    }
 }
 
-fn schedule<S: 'static>(
-    interval: LocalInterval<S>,
-    handle: local::WeakHandle<S>,
-    sleep: fn(Duration) -> LocalFuture<'static, ()>,
-) -> LocalFuture<'static, ()> {
-    Box::pin(async move {
-        let Some(starting) = handle.upgrade() else {
-            return;
-        };
-        tokio::select! {
-            biased;
-            _ = starting.wait_closing() => return,
-            ready = starting.observe_ready() => if ready.is_err() { return },
-        }
-        drop(starting);
+async fn asked<T>(mut request: watch::Receiver<T>, is_asked: fn(&T) -> bool) {
+    if request.wait_for(is_asked).await.is_err() {
+        pending().await
+    }
+}
 
-        loop {
-            tokio::select! {
-                biased;
-                _ = handle.wait_closing() => break,
-                _ = sleep(interval.every) => {},
-            }
+async fn wait_for_start(
+    mut initialized: oneshot::Receiver<StartAnswer>,
+    kill: crate::AktorKillSwitch,
+) -> StartAnswer {
+    let completion = crate::group::shutdown::wait_rollback(&kill);
 
-            let Some(strong) = handle.upgrade() else {
-                break;
-            };
-
-            tokio::select! {
-                biased;
-                _ = strong.wait_closing() => break,
-                admitted = interval.tick(&strong) => {
-                    if !admitted { break; }
-                },
-            }
-        }
-    })
+    tokio::select! {
+        biased;
+        result = &mut initialized => result.er(AktorStartReason::Stopping)?,
+        _ = completion => initialized.try_recv().er(AktorStartReason::Stopping)?,
+    }
 }

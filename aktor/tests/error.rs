@@ -9,7 +9,9 @@ fn group_work_from_sync_code() -> ErTest {
             app.start(
                 aktor::AktorNew {
                     name: "sync".into(),
-                    kind: aktor::AktorKind::TokioThread(aktor::AktorStuck::Kill),
+                    kind: aktor::AktorKind::TokioThread {
+                        stuck: aktor::AktorStuck::Cancel,
+                    },
                     start: aktor::AktorStart::Ready(async || ()),
                     end: (),
                 },
@@ -17,20 +19,17 @@ fn group_work_from_sync_code() -> ErTest {
             )
             .await
         },
-        on_close: |_| {},
-        grace: aktor::AktorGrace {
-            duration: std::time::Duration::from_secs(5),
-            process: aktor::AktorProcess::KeepRunning,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: std::time::Duration::from_secs(5),
+        process: aktor::AktorProcess::KeepRunning,
     });
-    let started = aktor::executor::block_on(started).er_test()?;
+    let started = aktor::aktor_block_on(started).er_test()?;
 
-    let job = started.spawn(async {}, aktor::AktorJob::FinishBeforeEnd);
-    aktor::executor::block_on(job).er_test()?;
+    let job = started.spawn(async {}, aktor::AktorAtStop::MustFinish);
+    aktor::aktor_block_on(job).er_test()?;
 
-    aktor::executor::block_on(started.close_now())
-        .into_result()
-        .er_test()?;
+    aktor::aktor_block_on(started.close_now()).er_test()?;
 
     Ok(())
 }

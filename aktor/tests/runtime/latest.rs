@@ -1,133 +1,5 @@
 use super::*;
 use er::*;
-
-#[tokio::test]
-async fn clone_can_send_to_its_session() -> ErTest {
-    use aktor::latest::{SendLatest, Session};
-
-    type Action = Box<dyn FnOnce() + Send>;
-    struct Reenter(Arc<Mutex<Option<Action>>>);
-    impl Clone for Reenter {
-        fn clone(&self) -> Self {
-            let action = self.0.lock().unwrap().take();
-            if let Some(action) = action {
-                action();
-            }
-            Self(self.0.clone())
-        }
-    }
-
-    let (actor, app) = thread_actor((), 1).await;
-    let action = Arc::new(Mutex::new(None));
-    let reenter = Reenter(action.clone());
-    let operation = aktor::AktorOperation {
-        name: "update",
-        caller: std::panic::Location::caller(),
-    };
-    let (sender, mut output) = (&actor).session(operation, async move |_: &mut (), input| {
-        std::hint::black_box(&reenter);
-        input
-    });
-
-    let next = sender.clone();
-    *action.lock().unwrap() = Some(Box::new(move || next.send(2)));
-    std::thread::spawn(move || sender.send(1));
-
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), output.next()).await?,
-        Some(2)
-    );
-    app.close_now().await.into_result().er_test()?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn registrations() -> ErTest {
-    use aktor::latest::Session;
-    use futures_util::Stream;
-    use std::{
-        pin::Pin,
-        sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Wake, Waker},
-    };
-    struct CountWake(AtomicUsize);
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    let wake = Arc::new(CountWake(AtomicUsize::new(0)));
-    let waker = Waker::from(wake.clone());
-    let operation = aktor::AktorOperation {
-        name: "registration",
-        caller: std::panic::Location::caller(),
-    };
-    let (handle, app) = thread_actor(0usize, 1).await;
-    let (_input, mut output) =
-        (&handle).session(operation, async |_: &mut usize, input: usize| input);
-
-    assert!(
-        Pin::new(&mut output)
-            .poll_next(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-
-    let mut sessions = Vec::new();
-
-    for _ in 0..512 {
-        sessions.push((&handle).session(operation, async |_: &mut usize, input: usize| input));
-    }
-
-    assert_eq!(wake.0.load(Ordering::Relaxed), 0);
-    app.close_now().await.into_result().er_test()?;
-    assert!(wake.0.swap(0, Ordering::Relaxed) > 0);
-    assert_eq!(output.next().now_or_never(), Some(None));
-
-    #[cfg(feature = "local")]
-    {
-        let executor = tokio::task::LocalSet::new();
-        let local = executor
-            .run_until(async {
-                let actor = AktorNew {
-                    name: "registrations".into(),
-                    kind: AktorKind::TokioLocal {
-                        executor: &executor,
-                    },
-                    start: AktorStart::Ready(async || 0usize),
-                    end: (),
-                };
-
-                aktor_main(main_setup(Duration::from_secs(1), async |app| {
-                    app.start(actor, ()).await
-                }))
-                .await
-            })
-            .await
-            .er_test()?;
-        let (_input, mut output) =
-            (&*local).session(operation, async |_: &mut usize, input: usize| input);
-
-        assert!(
-            Pin::new(&mut output)
-                .poll_next(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
-
-        let mut sessions = Vec::new();
-
-        for _ in 0..512 {
-            sessions.push((&*local).session(operation, async |_: &mut usize, input: usize| input));
-        }
-
-        assert_eq!(wake.0.load(Ordering::Relaxed), 0);
-        executor.run_until(local.close_now()).await;
-        assert_eq!(wake.0.load(Ordering::Relaxed), 1);
-        assert_eq!(output.next().now_or_never(), Some(None));
-    }
-
-    Ok(())
-}
 use std::{
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
@@ -135,15 +7,14 @@ use std::{
 use tokio::sync::Notify;
 
 struct Rows(u32, std::marker::PhantomPinned);
-struct QueryError(u32);
 struct Database {
     started: Arc<Notify>,
     release: Arc<Notify>,
     calls: Arc<Mutex<Vec<u32>>>,
 }
 
-#[aktor(latest)]
-async fn search(db: &mut Database, query: u32) -> Result<Rows, QueryError> {
+#[aktor]
+async fn search(db: &mut Database, query: u32) -> Rows {
     db.calls.lock().unwrap().push(query);
 
     if query == 1 {
@@ -151,16 +22,7 @@ async fn search(db: &mut Database, query: u32) -> Result<Rows, QueryError> {
         db.release.notified().await;
     }
 
-    if query == 0 {
-        Err(QueryError(query))
-    } else {
-        Ok(Rows(query, std::marker::PhantomPinned))
-    }
-}
-
-#[aktor]
-async fn ordinary(_: &Database) -> usize {
-    17
+    Rows(query, std::marker::PhantomPinned)
 }
 
 #[tokio::test]
@@ -177,102 +39,88 @@ async fn current_results() -> ErTest {
         1,
     )
     .await;
-    let (input, mut output): (search::Sender, _) = search(&handle, 1).latest();
+    let (input, mut output): (aktor::AktorLatestOf<search>, _) = search(&handle, 1).latest();
     started.notified().await;
 
     for query in 2..=1000 {
         input.send(query);
     }
 
-    let ordinary = ordinary(&handle).push();
-
     release.notify_one();
-    assert_eq!(ordinary.await, 17);
 
-    let Some(Ok(rows)) = output.next().await else {
+    let Some(rows) = output.next().await else {
         panic!("latest output missing");
     };
 
     assert_eq!(rows.0, 1000);
     assert_eq!(*calls.lock().unwrap(), [1, 1000]);
 
-    input.send(0);
-
-    let Some(Err(error)) = output.next().await else {
-        panic!("ordinary error missing");
-    };
-
-    assert_eq!(error.0, 0);
     input.send(7);
     drop(input);
 
-    let Some(Ok(rows)) = output.next().await else {
+    let Some(rows) = output.next().await else {
         panic!("final output missing");
     };
 
     assert_eq!(rows.0, 7);
     assert!(output.next().await.is_none());
 
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
 
-#[tokio::test]
-async fn grouped_stop_in_flight() -> ErTest {
-    let entered = Arc::new(Notify::new());
-    let actor = support::thread_actor(
-        Database {
-            started: entered.clone(),
-            release: Arc::new(Notify::new()),
-            calls: Arc::default(),
-        },
-        1,
-    );
-
-    let actors = aktor_main(main_setup(Duration::from_millis(20), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
-
-    let (input, mut output) = search(&actors, 1).latest();
-    entered.notified().await;
-    let mut next = Box::pin(output.next());
-    assert!(poll(next.as_mut()).is_pending());
-
-    assert!(actors.close_now().await.failed());
-    assert!(poll(next.as_mut()).is_pending());
-    drop(input);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn idle_job_failure() -> ErTest {
-    struct WriteFailure(usize);
-
-    let (actor, app) = thread_actor(0usize, 1).await;
-    let (_input, mut output) = latest_value::latest(&actor);
-    let job = actor.spawn(
-        async { Err::<(), _>((WriteFailure(7), String::new())) },
-        AktorJob::FinishBeforeEnd,
-    );
-
-    let (AktorJobError::Application(application), _) = er_assert_err!(job.await) else {
-        panic!("missing job failure");
-    };
-    assert_eq!(application.0, 7);
-    let report = tokio::time::timeout(Duration::from_secs(5), app.wait_until_closed()).await?;
-    assert!(report.failed());
-    assert!(output.next().now_or_never().is_none());
-
-    Ok(())
-}
-
-#[aktor(latest)]
+#[aktor]
 async fn latest_value(state: &usize, input: usize) -> usize {
     *state + input
+}
+
+#[tokio::test]
+async fn idle_results_end() -> ErTest {
+    let (actor, app) = thread_actor(0usize, 1).await;
+    let (_input, mut output) = latest_value::latest(&actor);
+    let waiting = tokio::spawn(async move { output.next().await });
+    tokio::task::yield_now().await;
+
+    app.close_now().await.er_test()?;
+    let last = soon("nobody told the idle reader about the close", waiting).await?;
+    assert_eq!(last, None);
+
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn local_idle_results_end() -> ErTest {
+    let executor = tokio::task::LocalSet::new();
+    executor
+        .run_until(async {
+            let actor = AktorNew {
+                name: "idle".into(),
+                kind: AktorKind::TokioLocal {
+                    stuck: AktorStuck::Cancel,
+                    executor: &executor,
+                },
+                start: AktorStart::Ready(async || 0usize),
+                end: (),
+            };
+            let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
+                app.start(actor, ()).await
+            }))
+            .await
+            .er_test()?;
+
+            let (_input, mut output) = latest_value::latest(&*app);
+            let waiting = tokio::task::spawn_local(async move { output.next().await });
+            tokio::task::yield_now().await;
+
+            app.close_now().await.er_test()?;
+            let last = soon("nobody told the idle reader about the close", waiting).await?;
+            assert_eq!(last, None);
+
+            Ok(())
+        })
+        .await
 }
 
 #[tokio::test]
@@ -302,143 +150,12 @@ async fn replacement_drop() -> ErTest {
     assert!(std::panic::catch_unwind(AssertUnwindSafe(|| input.send(2))).is_err());
     assert_eq!(output.next().await.er_test()?.0, 2);
 
-    app.close_now().await.into_result().er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
 
-#[cfg(feature = "local")]
-#[tokio::test]
-async fn local_replacement_drop() -> ErTest {
-    use aktor::latest::{SendLatest, Session};
-
-    struct Output(usize);
-    impl Drop for Output {
-        fn drop(&mut self) {
-            if self.0 == 1 {
-                panic!("unread output dropped");
-            }
-        }
-    }
-
-    let executor = tokio::task::LocalSet::new();
-    executor
-        .run_until(async {
-            let actor = AktorNew {
-                name: "replacement".into(),
-                kind: AktorKind::TokioLocal {
-                    executor: &executor,
-                },
-                start: AktorStart::Ready(async || 0usize),
-                end: (),
-            };
-
-            let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
-            let (input, mut output) = (&*app).session(
-                aktor::AktorOperation {
-                    name: "replacement",
-                    caller: std::panic::Location::caller(),
-                },
-                async |_: &mut usize, input: usize| Output(input),
-            );
-
-            input.send(1);
-            latest_value(&*app, 0).await;
-            assert!(std::panic::catch_unwind(AssertUnwindSafe(|| input.send(2))).is_err());
-
-            let value = tokio::time::timeout(Duration::from_millis(500), output.next())
-                .await
-                .expect("new input stranded")
-                .er_test()?;
-
-            assert_eq!(value.0, 2);
-            app.close_now().await;
-            ErTest::Ok(())
-        })
-        .await
-}
-
-#[cfg(feature = "embassy_cross_core")]
-#[tokio::test]
-async fn cross_core_publication() -> ErTest {
-    use aktor::latest::Session;
-    use core::{
-        pin::Pin,
-        task::{Context, Poll, Waker},
-    };
-    use std::sync::{Arc, atomic::Ordering};
-    struct Output(u32);
-    impl Drop for Output {
-        fn drop(&mut self) {
-            if self.0 == 1 {
-                panic!("old output died");
-            }
-        }
-    }
-
-    let actor = AktorNew {
-        name: "publication".into(),
-        kind: AktorKind::EmbassyCrossCore,
-        start: AktorStart::Ready(async || ()),
-        end: (),
-    };
-
-    let (opening, mut running) = setup::manual::launch(
-        local::clock::Embassy,
-        async |app| app.start(actor, ()).await,
-        Duration::from_secs(1),
-        |_| {},
-    );
-    let app = tokio::select! {
-        result = opening => result.er_test()?,
-        _ = &mut running => panic!("driver stopped during startup"),
-    };
-
-    let wake = Arc::new(crate::support::CountWake::default());
-    let waker = Waker::from(wake.clone());
-    let mut cx = Context::from_waker(&waker);
-
-    assert!(running.as_mut().poll(&mut cx).is_pending());
-
-    let (input, mut output) = Session::session(
-        &*app,
-        AktorOperation {
-            name: "publication",
-            caller: std::panic::Location::caller(),
-        },
-        async |_: &mut (), value: u32| Output(value),
-    );
-
-    input.send(1);
-    assert!(running.as_mut().poll(&mut cx).is_pending());
-    assert!(running.as_mut().poll(&mut cx).is_pending());
-    wake.0.store(0, Ordering::SeqCst);
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| input.send(2))).is_err());
-    assert!(
-        wake.0.load(Ordering::SeqCst) > 0,
-        "committed latest job lost its owner wake"
-    );
-    assert!(running.as_mut().poll(&mut cx).is_pending());
-
-    let value = match futures_util::Stream::poll_next(Pin::new(&mut output), &mut cx) {
-        Poll::Ready(Some(value)) => value,
-        _ => panic!("replacement did not execute"),
-    };
-
-    assert_eq!(value.er_test()?.0, 2);
-
-    let completion = app.close_now();
-    running.await;
-    completion.await.into_result().er_test()?;
-
-    Ok(())
-}
-
-#[aktor(latest)]
+#[aktor]
 async fn reading(value: &u32) -> Result<u32, &'static str> {
     Ok(*value)
 }
@@ -449,13 +166,15 @@ async fn sibling_latest() -> ErTest {
     let source = support::thread_actor(42_u32, 1);
     let subscriber = AktorNew {
         name: "subscriber".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Leave,
+        },
         start: AktorStart::Opened(async |source: Aktor<u32>| {
             let (_updates, mut results) = reading(&source).latest();
             let value = results.next().await.unwrap().unwrap();
-            AktorReady {
+            AktorOpened {
                 state: value,
-                ready: source,
+                opened: source,
             }
         }),
         end: (),
@@ -471,9 +190,8 @@ async fn sibling_latest() -> ErTest {
     .await
     .er_test()?;
 
-    let (subscriber, leaked) = &*runner;
-    assert_eq!(reading(subscriber).await, Ok(Ok(42)));
-    runner.close_now().await.into_result().er_test()?;
+    let (_, leaked) = &*runner;
+    runner.close_now().await.er_test()?;
 
     let error = tokio::time::timeout(
         Duration::from_secs(1),
@@ -483,11 +201,12 @@ async fn sibling_latest() -> ErTest {
     .unwrap_err();
     let message = error.downcast::<String>().unwrap();
     assert!(
-        message
-            .contains(r#"Cannot call "test". Sibling handles only live as long as their runner"#)
+        message.contains("Sibling handles only live as long as their runner"),
+        "{message}"
     );
 
-    app.close_now().await.into_result().er_test()
+    app.close_now().await.er_test()?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -500,7 +219,9 @@ async fn sibling_call_from_cut_job() -> ErTest {
     let source = support::thread_actor(42_u32, 1);
     let subscriber = AktorNew {
         name: "subscriber".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Leave,
+        },
         start: AktorStart::Ready(async move |source: Aktor<u32>| {
             aktor_spawn_local(
                 async move {
@@ -519,7 +240,7 @@ async fn sibling_call_from_cut_job() -> ErTest {
                     .await;
                     finished.send(()).unwrap();
                 },
-                AktorJob::FinishBeforeEnd,
+                AktorAtStop::MustFinish,
             );
         }),
         end: (),
@@ -536,7 +257,7 @@ async fn sibling_call_from_cut_job() -> ErTest {
     .er_test()?;
 
     tokio::time::timeout(Duration::from_secs(2), entered).await??;
-    runner.close_now().await;
+    drop(runner.close_now().await);
 
     release.send(()).unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(2), polled).await??);
@@ -544,7 +265,7 @@ async fn sibling_call_from_cut_job() -> ErTest {
         .await?
         .unwrap_err();
 
-    app.close_now().await;
+    app.close_now().await.er_test()?;
     Ok(())
 }
 
@@ -560,32 +281,25 @@ async fn runner_latest_ends() -> ErTest {
     .await
     .er_test()?;
 
-    let (updates, results) = reading::latest(&runner);
-    let mut results: aktor::message::AktorLatestResults<
-        Result<Result<u32, &'static str>, AktorRunnerEnded>,
-    > = results;
+    let (updates, mut results) = reading::latest(&runner);
     updates.send();
     assert_eq!(results.next().await, Some(Ok(Ok(42))));
 
     let handle = (*runner).clone();
-    let (last_update, mut last_result) = reading::latest(&handle);
-    last_update.send();
-    drop(last_update);
-    assert_eq!(last_result.next().await, Some(Ok(Ok(42))));
-
-    runner.close_now().await.into_result().er_test()?;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), last_result.next()).await?,
-        None,
-    );
-
+    runner.close_now().await.er_test()?;
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(1), results.next()).await?,
         Some(Err(AktorRunnerEnded)),
     );
     assert_eq!(results.next().await, None);
 
-    app.close_now().await.into_result().er_test()
+    let (late, mut refused) = reading::latest(&handle);
+    late.send();
+    drop(late);
+    assert_eq!(refused.next().await, Some(Err(AktorRunnerEnded)));
+
+    app.close_now().await.er_test()?;
+    Ok(())
 }
 
 struct BlockedSource {
@@ -599,7 +313,7 @@ async fn block(source: &mut BlockedSource) {
     source.release.recv().unwrap();
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn value(_: &BlockedSource) -> u32 {
     42
 }
@@ -612,7 +326,9 @@ async fn abandoned_member_settles() -> ErTest {
     let (release_end, ending) = std::sync::mpsc::channel();
     let source = AktorNew {
         name: "source".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Leave),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Leave,
+        },
         start: AktorStart::Ready(async move || BlockedSource {
             entered: Some(enter),
             release: release_call,
@@ -622,21 +338,23 @@ async fn abandoned_member_settles() -> ErTest {
     .capacity(1);
     let subscriber = AktorNew {
         name: "subscriber".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Leave),
-        start: AktorStart::Opened(async |source: Aktor<BlockedSource>| AktorReady {
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Leave,
+        },
+        start: AktorStart::Opened(async |source: Aktor<BlockedSource>| AktorOpened {
             state: (),
-            ready: source,
+            opened: source,
         }),
         end: move |()| ending.recv().unwrap(),
     };
 
     let runner = aktor_runner(
         &app,
-        runner_setup(Duration::from_millis(75), async |runner| -> Boot<_> {
+        runner_setup(Duration::from_millis(75), async |runner| {
             let source = runner.start(source, ()).await;
             let (_, sibling) = runner.start(subscriber, &source).await;
 
-            Ok((source, sibling))
+            (source, sibling)
         }),
     )
     .await
@@ -651,7 +369,7 @@ async fn abandoned_member_settles() -> ErTest {
     update.send();
     drop(update);
 
-    let queued_job = sibling.spawn(core::future::ready(()), AktorJob::DropAtStop);
+    let queued_job = sibling.spawn(core::future::ready(()), AktorAtStop::CanBeCut);
     let mut waiting = core::pin::pin!(value(source).into_future());
     assert!(waiting.as_mut().now_or_never().is_none());
 
@@ -681,15 +399,142 @@ async fn abandoned_member_settles() -> ErTest {
     let error = tokio::time::timeout(Duration::from_secs(1), queued_job)
         .await?
         .unwrap_err();
-    assert_eq!(error.0, AktorJobError::Unfinished);
+    assert_eq!(error.0, AktorJobError::Stopped);
 
-    let receipt = sibling.spawn(core::future::ready(()), AktorJob::DropAtStop);
-    let error = tokio::time::timeout(Duration::from_secs(1), receipt)
-        .await?
-        .unwrap_err();
-    assert_eq!(error.0, AktorJobError::Unfinished);
     release.send(()).unwrap();
     release_end.send(()).unwrap();
 
-    app.close_now().await.into_result().er_test()
+    app.close_now().await.er_test()?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Disk {
+    writing: Arc<Notify>,
+    on_disk: Arc<Mutex<u32>>,
+}
+
+const FAILS: u32 = 1;
+const HANGS: u32 = 2;
+const CRASHES: u32 = 3;
+
+#[aktor]
+async fn save(disk: &mut Disk, state: u32) -> Result<(), &'static str> {
+    disk.writing.notify_one();
+    match state {
+        FAILS => {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Err("full");
+        }
+        HANGS => std::future::pending().await,
+        CRASHES => panic!("disk crashed"),
+        _ => {}
+    }
+
+    *disk.on_disk.lock().unwrap() = state;
+    Ok(())
+}
+
+async fn save_at_close(first: u32) -> (u32, Result<(), String>) {
+    let (writing, on_disk) = (Arc::new(Notify::new()), Arc::new(Mutex::new(0)));
+    let state = Disk {
+        writing: writing.clone(),
+        on_disk: on_disk.clone(),
+    };
+    let disk = support::thread_actor(state, 1);
+    let lobby = AktorNew {
+        name: "lobby".into(),
+        kind: AktorKind::TokioThread {
+            stuck: AktorStuck::Cancel,
+        },
+        start: AktorStart::Ready(async move |disk: Aktor<Disk>| {
+            let (newest, _) = save::latest(&disk);
+            newest.send(first);
+            newest
+        }),
+        end: |newest: AktorLatestOf<save>| newest.send(85),
+    };
+
+    let start = async |app: &AktorMainStarting| {
+        let disk = app.start(disk, ()).await;
+        app.start(lobby, &disk).await;
+    };
+    let app = aktor_main(main_setup(Duration::from_millis(500), start)).await;
+
+    writing.notified().await;
+    let closed = match app {
+        Ok(app) => app.close_now().await.er_report(),
+        Err((_, report)) => Err(report),
+    };
+    let on_disk = *on_disk.lock().unwrap();
+    (on_disk, closed)
+}
+
+#[tokio::test]
+async fn newest_after_a_failed_one() {
+    assert_eq!(save_at_close(FAILS).await.0, 85);
+}
+
+#[tokio::test]
+async fn lost_newest_is_in_the_report() {
+    for first in [HANGS, CRASHES] {
+        let report = save_at_close(first).await.1.unwrap_err();
+        assert!(report.contains("LastInputLost"), "{report}");
+    }
+}
+
+#[aktor]
+fn blocks(_: &mut Disk) {
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn lost_pushes_are_in_the_report() -> ErTest {
+    for grace in [Duration::from_millis(50), Duration::from_secs(5)] {
+        let disk = support::thread_actor(Disk::default(), 1);
+        let setup = main_setup(grace, async |app| app.start(disk, ()).await);
+        let app = aktor_main(setup).await.er_test()?;
+
+        drop(blocks(&app).push());
+        drop(save(&app, CRASHES).push());
+        drop(save(&app, 85).push());
+        let report = app.close_now().await.unwrap_err().1;
+
+        assert!(report.contains("PushesNeverRan"), "{report}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn local_lost_newest() -> ErTest {
+    let executor = tokio::task::LocalSet::new();
+    let writing = Arc::new(Notify::new());
+    let state = Disk {
+        writing: writing.clone(),
+        on_disk: Arc::default(),
+    };
+
+    let disk = AktorNew {
+        name: "disk".into(),
+        kind: AktorKind::TokioLocal {
+            stuck: AktorStuck::Cancel,
+            executor: &executor,
+        },
+        start: AktorStart::Ready(async || state),
+        end: (),
+    };
+    let setup = main_setup(Duration::from_millis(100), async |app| {
+        app.start(disk, ()).await
+    });
+    let app = executor.run_until(aktor_main(setup)).await.er_test()?;
+
+    let (newest, _) = save::latest(&*app);
+    newest.send(HANGS);
+    executor.run_until(writing.notified()).await;
+    newest.send(85);
+    let report = executor.run_until(app.close_now()).await.unwrap_err().1;
+
+    assert!(report.contains("LastInputLost"), "{report}");
+    Ok(())
 }
