@@ -1,195 +1,166 @@
 use super::*;
-use crate::panic::{dispose_with, panic_texts, poll_caught};
-use core::{future::poll_fn, pin::Pin};
-use std::{
-    any::Any,
-    panic::{self, AssertUnwindSafe},
+use crate::{
+    AktorPhase,
+    panic::{dispose_with, panics_in, poll_caught},
+};
+use core::{
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, ready},
 };
 
-pub type Payload = Box<dyn Any + Send>;
+pub type Panics = Vec<crate::report::Panicked>;
 
 pub(crate) struct Reported(pub Payload, pub Option<crate::FailureId>);
 
 #[derive(Er)]
 struct During {
-    phase: crate::AktorPhase,
+    phase: AktorPhase,
 }
 
-#[cfg(all(test, aktor_cross_core))]
-pub(crate) async fn original<F: Future>(future: F) -> F::Output {
-    let mut future = core::pin::pin!(future);
-    let result = poll_fn(|cx| poll_caught(future.as_mut(), cx)).await;
-
-    match result {
-        Ok(result) => result,
-        Err(payload) => match payload.downcast::<Reported>() {
-            Ok(reported) => panic::resume_unwind(reported.0),
-            Err(payload) => panic::resume_unwind(payload),
-        },
-    }
+pub(super) enum PanicSite {
+    Poll,
+    Drop,
+    SecondaryDrop,
 }
 
-impl<S> Inner<S> {
-    pub(super) fn resume(&self, payload: Payload) -> ! {
-        if self.jobs.completion.group.borrow().is_some() {
-            panic::resume_unwind(Box::new(Reported(payload, None)))
+impl Shared {
+    pub(super) fn resume(&self, reported: Reported) -> ! {
+        if self.completion.group.borrow().is_some() {
+            crate::panic::resume(Box::new(reported))
         }
-        panic::resume_unwind(payload)
+        crate::panic::resume(reported.0)
     }
 
-    pub async fn settle<F: Future>(
+    pub fn resume_on_panic<F: Future + Unpin>(
         &self,
-        phase: crate::AktorPhase,
+        phase: impl Fn() -> AktorPhase,
         future: F,
-        primary: &mut Option<Box<dyn Any + Send>>,
-    ) -> Result<F::Output, Vec<String>> {
-        match self
-            .capture_result(|| phase.clone(), Box::pin(future))
-            .await
-        {
-            Ok(value) => Ok(value),
-            Err(Reported(payload, _)) => {
-                let error = panic_texts(&payload);
+    ) -> impl Future<Output = F::Output> {
+        let mut future = Some(future);
 
-                if primary.is_none() {
-                    *primary = Some(payload);
-                } else {
-                    self.dispose_panic(payload);
-                }
-
-                Err(error)
-            }
-        }
-    }
-
-    pub async fn capture<F: Future + Unpin>(
-        &self,
-        phase: impl Fn() -> crate::AktorPhase,
-        future: F,
-    ) -> F::Output {
-        match self.capture_result(phase, future).await {
-            Ok(output) => output,
-            Err(reported) if self.jobs.completion.group.borrow().is_some() => {
-                panic::resume_unwind(Box::new(reported))
-            }
-            Err(reported) => panic::resume_unwind(reported.0),
-        }
-    }
-
-    pub async fn capture_result<F: Future + Unpin>(
-        &self,
-        phase: impl Fn() -> crate::AktorPhase,
-        future: F,
-    ) -> Result<F::Output, Reported> {
-        let id = Cell::new(None);
-        match catch_pinned(future, |dropped, payload, secondary| {
-            if !payload.is::<Reported>() {
-                let recorded = self.report_panic(
-                    if dropped {
-                        crate::AktorPhase::Drop
-                    } else {
-                        phase()
-                    },
-                    payload,
-                    secondary,
-                );
-                if !secondary {
-                    if matches!(
-                        phase(),
-                        crate::AktorPhase::Start
-                            | crate::AktorPhase::Runner
-                            | crate::AktorPhase::Call { .. }
-                            | crate::AktorPhase::Interval
-                    ) {
-                        self.lost(recorded);
-                    }
-                    id.set(recorded);
-                }
-            }
+        poll_fn(move |cx| {
+            self.poll_phase(&phase, &mut future, cx)
+                .map(|result| result.unwrap_or_else(|panic| self.resume(panic)))
         })
-        .await
-        {
-            Ok(output) => Ok(output),
-            Err(payload) => match payload.downcast::<Reported>() {
-                Ok(reported) => Err(*reported),
-                Err(original) => Err(Reported(original, id.get())),
-            },
-        }
+    }
+
+    pub fn catch_step<'a, F: Future + 'a>(
+        &'a self,
+        phase: AktorPhase,
+        future: F,
+        primary: &'a mut Option<Payload>,
+    ) -> impl Future<Output = Result<F::Output, Panics>> + 'a {
+        let mut future: Option<LocalFuture<'a, F::Output>> = Some(Box::pin(future));
+
+        poll_fn(move |cx| {
+            let Reported(payload, _) =
+                match ready!(self.poll_phase(&|| phase.clone(), &mut future, cx)) {
+                    Ok(value) => return Poll::Ready(Ok(value)),
+                    Err(panic) => panic,
+                };
+
+            let error = panics_in(&payload);
+            if primary.is_none() {
+                *primary = Some(payload);
+            } else {
+                self.dispose_panic(payload);
+            }
+
+            Poll::Ready(Err(error))
+        })
+    }
+
+    pub(super) fn poll_phase<F: Future + Unpin>(
+        &self,
+        phase: &dyn Fn() -> AktorPhase,
+        future: &mut Option<F>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<F::Output, Reported>> {
+        let mut id = None;
+        let mut report = |site, payload: &Payload| {
+            if payload.is::<Reported>() {
+                return;
+            }
+
+            let failed = match site {
+                PanicSite::Poll => phase(),
+                PanicSite::Drop => AktorPhase::Drop,
+                PanicSite::SecondaryDrop => return self.save_panic(AktorPhase::Drop, payload),
+            };
+            let failure = er_new!(failed, panics_in(payload));
+            id = Some(self.completion.record_cause(failure).0);
+
+            if matches!(
+                phase(),
+                AktorPhase::Start
+                    | AktorPhase::Runner
+                    | AktorPhase::Turn
+                    | AktorPhase::Call { .. }
+                    | AktorPhase::Interval
+            ) {
+                self.lost(id);
+            }
+        };
+
+        let result = ready!(poll_and_drop(future, cx, &mut report));
+        Poll::Ready(
+            result.map_err(|payload| match payload.downcast::<Reported>() {
+                Ok(reported) => *reported,
+                Err(original) => Reported(original, id),
+            }),
+        )
     }
 
     pub(super) fn dispose_panic(&self, payload: Payload) {
         dispose_with(payload, |payload| {
-            self.report_panic(crate::AktorPhase::Drop, payload, true);
+            self.save_panic(AktorPhase::Drop, payload);
         });
     }
 
-    pub(super) fn report_panic(
-        &self,
-        phase: crate::AktorPhase,
-        payload: &Payload,
-        secondary: bool,
-    ) -> Option<crate::FailureId> {
-        if !secondary || self.jobs.completion.group.borrow().is_some() {
-            return Some(
-                self.jobs
-                    .completion
-                    .record_cause(er_new!(phase, panic_texts(payload)))
-                    .0,
-            );
-        }
-        self.jobs.save_panic(phase, payload);
-        None
-    }
-}
-
-impl jobs::Jobs {
-    pub(super) fn save_panic(&self, phase: crate::AktorPhase, payload: &Payload) {
+    pub(super) fn save_panic(&self, phase: AktorPhase, payload: &Payload) {
         if self.completion.group.borrow().is_some() {
             self.completion
-                .record_cause(er_new!(phase, panic_texts(payload)));
+                .record_cause(er_new!(phase, panics_in(payload)));
             return;
         }
+
         let diagnostic = er_new!(
-            OwnerError::<()>::Runner,
-            During::new(phase).er_add(panic_texts(payload))
+            OwnerError::Runner,
+            During::new(phase).er_add(panics_in(payload))
         )
         .into();
         self.completion.diagnostics.borrow_mut().push(diagnostic);
     }
 }
 
-#[cfg(aktor_cross_core)]
-pub async fn catch<F: Future>(
-    future: F,
-    report: impl Fn(bool, &Box<dyn Any + Send>),
-) -> Result<F::Output, Box<dyn Any + Send>> {
-    catch_pinned(Box::pin(future), |dropped, payload, _| {
-        report(dropped, payload)
-    })
-    .await
-}
-
-pub(crate) async fn catch_pinned<F: Future + Unpin>(
-    mut future: F,
-    mut report: impl FnMut(bool, &Payload, bool),
-) -> Result<F::Output, Payload> {
-    let result = poll_fn(|cx| poll_caught(Pin::new(&mut future), cx)).await;
+// Don't make this an async fn, then every step keeps its own copy of the future.
+pub(super) fn poll_and_drop<F: Future + Unpin>(
+    future: &mut Option<F>,
+    cx: &mut Context<'_>,
+    report: &mut dyn FnMut(PanicSite, &Payload),
+) -> Poll<Result<F::Output, Payload>> {
+    let Some(running) = future else {
+        crate::message::consumed();
+    };
+    let result = ready!(poll_caught(Pin::new(running), cx));
 
     if let Err(payload) = &result {
-        report(false, payload, false);
+        report(PanicSite::Poll, payload);
     }
 
-    let discarded = panic::catch_unwind(AssertUnwindSafe(|| drop(future)));
+    let discarded = crate::panic::catch(|| drop(future.take()));
 
     if let (Ok(_), Err(payload)) = (&result, &discarded) {
-        report(true, payload, false);
+        report(PanicSite::Drop, payload);
     }
+
     let mut secondary = |payload| {
-        report(true, &payload, true);
-        dispose_with(payload, |nested| report(true, nested, true));
+        report(PanicSite::SecondaryDrop, &payload);
+        dispose_with(payload, |nested| report(PanicSite::SecondaryDrop, nested));
     };
 
-    match (result, discarded) {
+    Poll::Ready(match (result, discarded) {
         (Ok(output), Ok(())) => Ok(output),
         (Err(payload), discarded) => {
             if let Err(dropped) = discarded {
@@ -199,31 +170,31 @@ pub(crate) async fn catch_pinned<F: Future + Unpin>(
             Err(payload)
         }
         (Ok(output), Err(payload)) => {
-            if let Err(dropped) = panic::catch_unwind(AssertUnwindSafe(|| drop(output))) {
+            if let Err(dropped) = crate::panic::catch(|| drop(output)) {
                 secondary(dropped);
             }
 
             Err(payload)
         }
-    }
+    })
 }
 
 pub fn discard<T>(
     values: impl IntoIterator<Item = T>,
-    secondary: impl FnMut(&Box<dyn Any + Send>),
-) -> Option<Box<dyn Any + Send>> {
+    secondary: impl FnMut(&Payload),
+) -> Option<Payload> {
     capture_each(values, drop, secondary)
 }
 
 pub fn capture_each<T>(
     values: impl IntoIterator<Item = T>,
     mut action: impl FnMut(T),
-    mut secondary: impl FnMut(&Box<dyn Any + Send>),
-) -> Option<Box<dyn Any + Send>> {
+    mut secondary: impl FnMut(&Payload),
+) -> Option<Payload> {
     let mut primary = None;
 
     for value in values {
-        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| action(value))) {
+        if let Err(payload) = crate::panic::catch(|| action(value)) {
             if primary.is_none() {
                 primary = Some(payload);
             } else {
@@ -242,27 +213,27 @@ pub fn run_each<T>(
     mut record: impl FnMut(&Payload),
 ) {
     if let Some(payload) = capture_each(values, action, &mut record) {
-        // Drop impls wake too, a second panic while unwinding would abort.
         if std::thread::panicking() {
             record(&payload);
             dispose_with(payload, record);
         } else {
-            panic::resume_unwind(payload);
+            crate::panic::resume(payload);
         }
     }
 }
 
-pub fn wake_each(wakers: impl IntoIterator<Item = Waker>, record: impl FnMut(&Payload)) {
-    run_each(wakers, Waker::wake, record);
-}
-
-pub fn discard_hooks<S>(
-    hooks: super::hooks::CallHooks<S>,
-    mut secondary: impl FnMut(&Box<dyn Any + Send>),
-) -> Option<Box<dyn Any + Send>> {
+pub fn discard_hooks(
+    hooks: super::hooks::CallHooks<dyn Any>,
+    mut secondary: impl FnMut(&Payload),
+) -> Option<Payload> {
     let mut primary = discard([hooks.before_each, hooks.after_each], &mut secondary);
 
-    if let Some(payload) = discard(hooks.intervals, &mut secondary) {
+    let intervals = match hooks.intervals {
+        hooks::Intervals::Tasks(tasks) => discard(tasks, &mut secondary),
+        #[cfg(aktor_cross_core)]
+        hooks::Intervals::OnOwner(timers) => discard(timers, &mut secondary),
+    };
+    if let Some(payload) = intervals {
         if primary.is_none() {
             primary = Some(payload);
         } else {

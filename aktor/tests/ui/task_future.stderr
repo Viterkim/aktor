@@ -1,1 +1,4 @@
-is not a future
+future cannot be sent between threads safely
+has type `Rc<usize>` which is not `Send`
+!is not a future
+aborting due to 1 previous error

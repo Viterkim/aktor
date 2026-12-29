@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     process::{Command, Output, Stdio},
     string::String,
     thread,
@@ -7,7 +8,7 @@ use std::{
 };
 
 pub fn test_command(test: &str) -> Command {
-    // Skip core dumps for aborting tests, a limit of 1 stops even systemd-coredump.
+    // A limit of 1 also stops systemd-coredump.
     #[cfg(target_os = "linux")]
     {
         use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
@@ -50,8 +51,6 @@ pub fn test_command(test: &str) -> Command {
 }
 
 pub fn run_process(test: &str, case: &str) -> Output {
-    use std::io::Read;
-
     let mut process = test_command(test)
         .env("AKTOR_TEST_CASE", case)
         .stdout(Stdio::piped())
@@ -59,19 +58,10 @@ pub fn run_process(test: &str, case: &str) -> Output {
         .spawn()
         .unwrap();
 
-    let mut stdout = process.stdout.take().unwrap();
-    let mut stderr = process.stderr.take().unwrap();
-    let output = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
-
-    let errors = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
+    let stdout = process.stdout.take().unwrap();
+    let stderr = process.stderr.take().unwrap();
+    let output = thread::spawn(move || read_all(stdout));
+    let errors = thread::spawn(move || read_all(stderr));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut timed_out = false;
@@ -102,4 +92,10 @@ pub fn run_process(test: &str, case: &str) -> Output {
     );
 
     output
+}
+
+fn read_all(mut stream: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    bytes
 }

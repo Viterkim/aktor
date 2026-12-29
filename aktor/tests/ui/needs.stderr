@@ -2,3 +2,4 @@ the second argument doesn't match what this actor takes
 the actor takes `(aktor::Aktor<History>,)`, this is `()`
 the actor takes `(aktor::Aktor<History>,)`, this is `&aktor::Aktor<History>`
 hand over the actors it needs in the same order
+aborting due to 2 previous errors

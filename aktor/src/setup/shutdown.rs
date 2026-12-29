@@ -1,33 +1,21 @@
+use crate::AktorGroupError;
+#[cfg(feature = "local")]
+use crate::{AktorCloseOutput, AktorClosed};
 #[cfg(aktor_shared_group)]
-use crate::AktorGroup;
-use crate::AktorShutdownOutput;
-use crate::{AktorGroupError, AktorShutdownReport};
+use crate::{AktorGroup, setup::starting::CloseHandler};
 use er::*;
 
 pub trait AktorShutdown<Cleanup, CleanupOutput, Mode> {
     fn on_shutdown(&self, cleanup: Cleanup) -> ErResult<(), AktorGroupError>;
 }
 
-#[cfg(aktor_dedicated)]
-impl<Cleanup, Output, Mode> AktorShutdown<Cleanup, Output, Mode> for AktorGroup
-where
-    Cleanup: FnOnce(AktorShutdownReport) -> Output + Send + 'static,
-    Output: AktorShutdownOutput<Mode>,
-    Output::Future: Send + 'static,
-{
-    fn on_shutdown(&self, cleanup: Cleanup) -> ErResult<(), AktorGroupError> {
-        AktorGroup::on_shutdown(self, cleanup)
-    }
-}
-#[cfg(aktor_browser)]
-impl<Cleanup, Output, Mode> AktorShutdown<Cleanup, Output, Mode> for AktorGroup
-where
-    Cleanup: FnOnce(AktorShutdownReport) -> Output + 'static,
-    Output: AktorShutdownOutput<Mode>,
-    Output::Future: 'static,
-{
-    fn on_shutdown(&self, cleanup: Cleanup) -> ErResult<(), AktorGroupError> {
-        AktorGroup::on_shutdown(self, cleanup)
+#[cfg(aktor_shared_group)]
+impl AktorShutdown<CloseHandler, (), ()> for AktorGroup {
+    fn on_shutdown(&self, handler: CloseHandler) -> ErResult<(), AktorGroupError> {
+        match handler {
+            CloseHandler::Callback(on_close) => AktorGroup::on_shutdown(self, on_close),
+            CloseHandler::ToApp => self.closes_to_app(),
+        }
     }
 }
 
@@ -36,8 +24,8 @@ impl<Clock, Cleanup, Output, Mode> AktorShutdown<Cleanup, Output, Mode>
     for crate::local::AktorGroup<Clock>
 where
     Clock: crate::local::clock::AktorGroupClock,
-    Cleanup: FnOnce(AktorShutdownReport) -> Output + 'static,
-    Output: AktorShutdownOutput<Mode>,
+    Cleanup: FnOnce(AktorClosed) -> Output + 'static,
+    Output: AktorCloseOutput<Mode>,
     Output::Future: 'static,
 {
     fn on_shutdown(&self, cleanup: Cleanup) -> ErResult<(), AktorGroupError> {

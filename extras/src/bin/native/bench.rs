@@ -98,9 +98,9 @@ pub fn table(
 
         if let Some(counts) = allocations {
             let count = *counts.get(label).er(label)?;
-            let s = if count == 1 { "" } else { "s" };
+            let plural = if count == 1 { "" } else { "s" };
             let decimals = usize::from(nanos < 100.0);
-            println!("{label:23} {nanos:7.decimals$} ns {count:5} allocation{s}");
+            println!("{label:23} {nanos:7.decimals$} ns {count:5} allocation{plural}");
         } else {
             println!("{label:23} {:7.2} µs", nanos / 1000.0);
         }

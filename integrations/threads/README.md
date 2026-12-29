@@ -1,8 +1,6 @@
 # Browser threads (shared Wasm memory)
 
-Browser actors running on shared Wasm memory (`SharedArrayBuffer`), so a worker shares your app's Rust heap and you can send a `Vec` straight across without serializing or copying bytes.
-
-With the `wasm_threads` feature, use `kind: AktorKind::BrowserThread(AktorStuck::Kill)`.
+Enable `browser_threads` and use `AktorKind::BrowserThread` to share the page's Rust heap (`SharedArrayBuffer`). You can send a `Vec` without copying it. Arguments, results and setup closures need `Send`. The actor can keep `Rc` and JS objects it creates on the worker.
 
 ```rust
 #[aktor]
@@ -10,27 +8,53 @@ async fn process(state: &mut Processor, bytes: Vec<u8>) -> Vec<u8> {
     state.process(bytes)
 }
 
-let bytes = process(&processor, bytes).await.er(())?;
+let bytes = process(&processor, bytes).await;
 ```
 
-Calling `process` returns a delivery result around `Vec<u8>`. Args, results and setup closures need `Send`, while the actor's state can still hold `Rc` and JS objects created on that worker.
+Don't block the worker's event loop in a call. If your job waits on a JS timer or promise use `aktor_spawn_local` (the JS objects aren't `Send`).
 
-Because workers share globals too, single threaded SQLite will break here even with one connection per actor (use [`AktorWorkerNew`](../worker/README.md) when a worker needs its own memory).
+Workers share globals, so single threaded SQLite breaks here even with one connection per actor. Use [`AktorWebWorkerNew`](../worker/README.md) for a worker with its own memory.
 
-Close resources in `end` (`wasm-bindgen` skips thread local destructors). Stuck synchronous code or a Wasm trap needs a reload.
+## Locks
+
+Don't use `lock()` on the page, a busy lock can stop it with `Atomics.wait cannot be called in this context` (including with a std mutex). Use `try_lock()` or a [slot](../../aktor/docs/examples.md#slots).
+
+Workers can wait for each other. Aktor enables `nightly` for `parking_lot` 0.13. If a dependency uses 0.12 enable `nightly` on that version as well or the waiting worker can crash.
+
+## Crashes
+
+Close resources in `end`, `wasm-bindgen` skips thread local destructors. [`panic=unwind`](#catching-panics) lets the actor run `end` after a call panics.
+
+Out of memory, stack overflow and `unreachable` kill the whole worker. With `panic=abort` a panic or an uncaught JS exception does the same. If an actor dies its app or runner closes with the crash in the report.
+
+A trap skips destructors. You can start another worker.
+
+- An actor loses `end`. The page runs `end` for the threads and tasks that died with the worker.
+- A mutex it held stays locked until reload.
+- If it had the writer for a slot you won't get `WriterGone`. A `.latest()` reader can wait forever.
+
+A crash closes runners started on that worker. If you passed one in, close it yourself. Use `runner.wait_until_closed().await`, `on_close` on the dead worker can't send you anything. Stuck synchronous code needs a reload.
+
+## Workers get used again
+
+Set your thread locals on startup! An actor or [`aktor_thread`](../../aktor/docs/browser.md#thread) can reuse a worker with the last actor's values.
+
+`spawn_local` keeps the worker busy. Cancel your `setTimeout` and promise callbacks or they can run during the next actor's call.
+
+Only the page can open a new worker or hand over the object in `ticket.take()`.
 
 ## Build
 
-Use stable Rust with `rust-src` and `RUSTC_BOOTSTRAP=1` to rebuild `std` with atomics. These are the flags [build.sh](build.sh) uses.
+On stable Rust install `rust-src` and rebuild `std` with atomics like [build.sh](build.sh).
 
 ```sh
-RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
-    RUSTC_BOOTSTRAP=1 cargo build -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown --release
+RUSTFLAGS='-C panic=unwind -Zllvm-target-feature=+atomics -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
+    RUSTC_BOOTSTRAP=1 cargo build -Zbuild-std=std,panic_unwind --target wasm32-unknown-unknown --release
 ```
 
-Here `--max-memory` caps shared memory at 1 GiB, including a 2 MiB stack per thread. The page aborts if an allocation needs more.
+`--max-memory` limits the heap and stacks together to 1 GiB. Going over aborts the page. Crashed threads don't free their 2 MiB stacks so you can run out of room for new ones until you reload.
 
-All your threads share one allocator lock too. While the page clears or moves a big `Vec`, any thread that allocates is stuck until it's done. Put this in your app.
+All threads share the allocator lock. Implement just `alloc` and `dealloc` to use `GlobalAlloc`'s default `alloc_zeroed` and `realloc`. They zero and copy outside the lock (but now growing a `Vec` always copies it).
 
 ```rust
 struct Heap;
@@ -48,15 +72,32 @@ unsafe impl GlobalAlloc for Heap {
 static HEAP: Heap = Heap;
 ```
 
-It looks like it does nothing. But now Rust uses the `alloc_zeroed` and `realloc` that come with `GlobalAlloc`, and they clear and move your data after the lock is free again. The price is that a growing `Vec` gets copied every time.
+For Wasm exceptions and `Atomics.waitAsync` use Chrome 137, Safari 18.4 or Firefox 145 or newer. With `panic=abort` it's Chrome 90 and Safari 16.4.
 
-Match `wasm-bindgen-cli` to `integrations/Cargo.lock` and serve the page with these headers.
+Match `wasm-bindgen-cli` to the `wasm-bindgen` version in Cargo.lock. Run `wasm-bindgen --target web --out-dir pkg` on the `.wasm` and serve the page with these headers.
 
 ```text
 Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 ```
 
-If you bundle the bindings into the page, serve the whole `pkg` folder from `wasm-bindgen --target web` (including `snippets/`) and set `globalThis.aktorProgram = "/pkg/app.js"` before startup.
+If you bundle the bindings into the page, serve the whole `pkg` folder (including `snippets/`) and set `globalThis.aktorProgram = "/pkg/app.js"` before startup.
 
-Every browser thread loads every `wasm-bindgen` snippet. Touching `window` or `document` at the top level breaks workers even if only the page calls your code.
+Don't touch `window` or `document` at the top level of a `wasm-bindgen` snippet. Every worker loads every snippet.
+
+### Catching panics
+
+`panic=unwind` adds about 10 percent to the Wasm download for a real app and up to 50 percent for a tiny page. To use abort set `PANIC=abort` for [build.sh](build.sh) or build with `-C panic=abort` and `-Zbuild-std=std,panic_abort`.
+
+If the page runs out of memory, overflows the stack or hits `unreachable`, `wasm-bindgen` stops the page and all its threads with unwind. With abort the threads keep running.
+
+If you're using unwind, `wasm-bindgen` 0.2.130 requires exported futures to be `UnwindSafe`. Actor handles aren't, so wrap the future.
+
+```rust
+#[wasm_bindgen]
+pub async fn start() -> String {
+    AssertUnwindSafe(boot()).await
+}
+```
+
+If you export a `Page` that holds the app, its `&self` methods need `impl RefUnwindSafe for Page {}`.

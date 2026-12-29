@@ -16,21 +16,26 @@ impl<S, Role> Handle<S, Role> {
         Handle::new(self.inner)
     }
 
-    /// Whether the running actor lives in the same app or runner as this one.
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    #[cfg(aktor_remote)]
     pub fn beside_me(&self) -> bool {
-        self.inner
-            .admission
-            .owner
-            .get()
-            .is_some_and(|owner| crate::owner_tasks::inside_group(&owner.kill))
+        let Some(owner) = self.inner.admission.owner.get() else {
+            return false;
+        };
+
+        crate::owner_tasks::inside_group(&owner.kill)
+            || crate::work::Work::current().is_some_and(|work| work.is_in(&owner.kill))
     }
 
-    #[cfg(all(feature = "remote", unix, not(target_family = "wasm")))]
+    #[cfg(aktor_remote_server)]
+    pub fn is_closing(&self) -> bool {
+        self.inner.admission.is_closed()
+    }
+
+    #[cfg(aktor_remote)]
     pub async fn wait_closing(&self) {
         let mut finished = self.inner.finished.clone();
 
-        if self.inner.sender.is_closed() {
+        if self.inner.admission.is_closed() {
             return;
         }
 
@@ -46,12 +51,6 @@ impl<S, Role> Clone for Handle<S, Role> {
         Self::new(self.inner.clone())
     }
 }
-impl<S, Role> core::fmt::Debug for Handle<S, Role> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("Handle")
-            .field("state", &core::any::type_name::<S>())
-            .field("closed", &self.inner.sender.is_closed())
-            .finish()
-    }
+shows! {
+    [S, Role] Handle<S, Role> (handle => name: handle.inner.admission.name());
 }

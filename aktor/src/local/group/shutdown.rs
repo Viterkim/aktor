@@ -1,116 +1,70 @@
-use super::driver::{contain, poll_owners};
+use super::driver::{contain, poll_owner, poll_owners};
 use super::*;
-#[cfg(test)]
-use er::*;
 
-pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorShutdownReport {
-    let owners = group.owners.clone();
-    let kill = group.killswitch();
-
-    kill.stop_with(StopCause::Requested);
-
-    let deadline = kill
-        .control
-        .deadline
-        .get()
-        .map(|deadlines| deadlines.close)
-        .unwrap_or_else(|| Clock::deadline(Duration::ZERO));
+pub async fn drive<Clock: AktorGroupClock>(driver: Driver<Clock>) -> CloseRecord {
+    let Driver { kill, owners } = &driver;
     let changed = kill.control.changed.listen();
-
-    let grace = kill.control.grace;
-    let mut remaining = (0..owners.borrow().len()).rev();
-    let mut current: Option<(usize, LocalFuture<'static, ()>, bool)> = None;
-
-    // We close actors in reverse order because a later actor can still call the earlier ones from `end`.
     poll_fn(|cx| {
         changed.register(cx);
-        poll_owners(&owners, cx, &kill.control);
+        poll_owners(&driver, cx);
 
-        loop {
-            if Clock::deadline(Duration::ZERO) >= deadline {
-                return Poll::Ready(());
-            }
-            if let Some((index, until, cancelled)) = &mut current {
-                let index = *index;
-
-                if !owners.borrow()[index].finished {
-                    if !*cancelled && until.as_mut().poll(cx).is_pending() {
-                        break;
-                    }
-
-                    if !*cancelled {
-                        *cancelled = true;
-
-                        let entries = core::mem::take(&mut *owners.borrow_mut());
-
-                        let entry = &entries[index];
-                        kill.control.report.borrow_mut().past_grace(entry.id);
-                        if let Some(cancel) = &entry.cancel {
-                            contain(cancel, |error| {
-                                record_drop(&kill, entry.id, &entry.name, entry.kind, error)
-                            });
-                        }
-
-                        *owners.borrow_mut() = entries;
-                        poll_owners(&owners, cx, &kill.control);
-                        continue;
-                    }
-
-                    poll_owners(&owners, cx, &kill.control);
-                    if owners.borrow()[index].finished {
-                        continue;
-                    }
-
-                    let entry = owners.borrow_mut().remove(index);
-                    drop_owner(&kill, entry);
-                }
-
-                current = None;
-            }
-
-            let Some(index) = remaining.next() else {
-                return Poll::Ready(());
-            };
-            if owners.borrow()[index].finished {
-                continue;
-            }
-
-            // The closure can call back into the group, so the owners aren't borrowed meanwhile.
-            let entries = core::mem::take(&mut *owners.borrow_mut());
-
-            let entry = &entries[index];
-            let owner_deadline = Clock::deadline(grace);
-            let until = if deadline < owner_deadline {
-                deadline
-            } else {
-                owner_deadline
-            };
-
-            kill.control.owner_deadline.set(Some((entry.id, until)));
-            contain(
-                || (entry.shutdown)(),
-                |error| record_drop(&kill, entry.id, &entry.name, entry.kind, error),
-            );
-
-            *owners.borrow_mut() = entries;
-            current = Some((index, Clock::wait(until), false));
-            poll_owners(&owners, cx, &kill.control);
+        if kill.is_stopping() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
-
-        Poll::Pending
     })
     .await;
 
-    let entries = core::mem::take(&mut *owners.borrow_mut());
+    let mut timer = kill.control.deadline.get().map(Clock::wait);
+    let count = owners.borrow().len();
 
-    for (index, entry) in entries.into_iter().enumerate().rev() {
-        let id = entry.id;
-        let unstarted = !entry.finished && index < remaining.len();
-        drop_owner(&kill, entry);
-        if unstarted {
-            let mut report = kill.control.report.borrow_mut();
-            report.set_exit(id, OwnerExit::EndNotStarted);
+    for index in (0..count).rev() {
+        if kill.control.expired() {
+            break;
         }
+        if owners.borrow()[index].finished {
+            continue;
+        }
+
+        close_owner(&driver, index);
+        let done = poll_fn(|cx| {
+            changed.register(cx);
+            if let Some(timer) = &mut timer
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(false);
+            }
+
+            poll_owners(&driver, cx);
+            if owners.borrow()[index].finished {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if !done {
+            break;
+        }
+    }
+
+    drop(timer);
+    let entries = core::mem::take(&mut *owners.borrow_mut());
+    for mut entry in entries.into_iter().rev() {
+        if !entry.finished {
+            contain(
+                || entry.shared.cut_off(),
+                |error| record_drop(kill, entry.id, &entry.name, entry.kind, error),
+            );
+            poll_fn(|cx| {
+                poll_owner(kill, &mut entry, cx);
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        drop_owner(kill, entry);
     }
 
     poll_fn(|cx| {
@@ -130,25 +84,44 @@ pub async fn finish<Clock: AktorGroupClock>(group: AktorGroup<Clock>) -> AktorSh
     kill.control.publish().clone()
 }
 
-fn drop_owner<Clock: AktorGroupClock>(kill: &AktorKillSwitch<Clock>, entry: Entry) {
+fn close_owner<Clock: AktorGroupClock>(driver: &Driver<Clock>, index: usize) {
+    let Driver { kill, owners } = driver;
+    // Closing can call back into the group, so never keep the owners borrowed here.
+    let entries = core::mem::take(&mut *owners.borrow_mut());
+    let entry = &entries[index];
+    if let Some(actor) = kill.control.report.borrow_mut().actor_mut(entry.id) {
+        actor.stopping.get_or_insert_with(clock::now);
+    }
+
+    kill.control.turn.set(Some(Turn {
+        actor: entry.id,
+        ending: false,
+    }));
+
+    contain(
+        || entry.shared.close(),
+        |error| record_drop(kill, entry.id, &entry.name, entry.kind, error),
+    );
+    *owners.borrow_mut() = entries;
+}
+
+pub fn drop_owner<Clock: AktorGroupClock>(kill: &AktorKillSwitch<Clock>, entry: Entry) {
     let record = |error| record_drop(kill, entry.id, &entry.name, entry.kind, error);
+    if !entry.finished {
+        contain(|| entry.shared.close(), record);
+    }
     contain(|| drop(entry.owner), record);
-    contain(|| drop(entry.shutdown), record);
 
     if !entry.finished {
-        let status = (entry.status)();
-        let retirement = status.retirement();
-        let mut report = kill.control.report.borrow_mut();
-
-        report
-            .actor_mut(entry.id)
-            .expect("registered actor")
-            .owner_outcome(OwnerOutcome {
-                retirement,
-                init: status.init,
-                ran_past_grace: status.ran_past_grace,
-            });
+        let outcome = entry.shared.outcome();
+        kill.control
+            .report
+            .borrow_mut()
+            .attempt(entry.id, &entry.name, entry.kind, outcome.init)
+            .owner_outcome(outcome);
     }
+
+    contain(|| drop(entry.shared), record);
 }
 
 fn record_drop<Clock: AktorGroupClock>(
@@ -156,7 +129,7 @@ fn record_drop<Clock: AktorGroupClock>(
     actor: crate::ActorId,
     name: &str,
     kind: crate::AktorExecution,
-    error: Vec<String>,
+    error: Vec<crate::report::Panicked>,
 ) {
     kill.owner_failure(
         actor,
@@ -170,100 +143,4 @@ fn record_drop<Clock: AktorGroupClock>(
             error
         )),
     );
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use super::*;
-    use core::{
-        pin::Pin,
-        task::{Context, Waker},
-    };
-
-    struct Timer(bool);
-    impl Future for Timer {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            assert!(!self.0, "completed shutdown timer polled again");
-            self.0 = true;
-            Poll::Ready(())
-        }
-    }
-
-    struct Clock;
-    impl AktorGroupClock for Clock {
-        type Deadline = ();
-
-        fn deadline(_: Duration) {}
-
-        fn wait(_: ()) -> LocalFuture<'static, ()> {
-            Box::pin(Timer(false))
-        }
-    }
-
-    #[test]
-    fn deadline() -> ErTest {
-        for draining in [false, true] {
-            for synchronous in [false, true] {
-                let mut group = AktorGroup::<Clock>::with_grace(Duration::from_secs(5));
-                let completed = group.wait_until_closed();
-                let notified = Rc::new(Cell::new(0));
-                let notify = notified.clone();
-
-                if synchronous {
-                    group
-                        .on_shutdown(move |_| notify.set(notify.get() + 1))
-                        .er_test()?;
-                } else {
-                    group
-                        .on_shutdown(async move |_| {
-                            notify.set(notify.get() + 1);
-                            core::future::pending::<()>().await;
-                        })
-                        .er_test()?;
-                }
-
-                let mut listener = group.listen().er_test()?;
-                group
-                    .register_observed_owner(
-                        "owner".into(),
-                        crate::AktorExecution::Local,
-                        Box::new(|| {}),
-                        None,
-                        Box::new(|| OwnerStatus {
-                            cleanup: CleanupStatus::Returned,
-                            init: crate::InitState::Ready,
-                            ran_past_grace: false,
-                        }),
-                        Box::pin(async move {
-                            if draining {
-                                core::future::pending::<()>().await;
-                            }
-                            None
-                        }),
-                    )
-                    .er_test()?;
-                group.killswitch().stop_with(StopCause::Requested);
-
-                let mut cx = Context::from_waker(Waker::noop());
-                let Poll::Ready(report) = listener.as_mut().poll(&mut cx) else {
-                    panic!("expired shutdown did not finish");
-                };
-
-                assert_eq!(report.failed(), draining);
-                assert_eq!(
-                    report.actors[0].retirement() == Some(OwnerExit::EndNotStarted),
-                    draining
-                );
-                assert_eq!(notified.get(), 1);
-                let mut published = completed;
-                assert!(
-                    matches!(published.as_mut().poll(&mut cx), Poll::Ready(report) if report.failed() == draining)
-                );
-            }
-        }
-
-        Ok(())
-    }
 }

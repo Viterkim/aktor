@@ -1,71 +1,54 @@
 use super::super::*;
+use crate::{
+    AktorExecution, AktorFailureSource, AktorPhase, AktorWorkerPhase,
+    group::Instant,
+    report::{PushesNeverRan, SHUTDOWN_CUT},
+};
 
 impl Inner {
     fn wake_sessions(&self) {
-        let callbacks: Vec<_> = {
-            let mut sessions = self.sessions.borrow_mut();
-            sessions.retain(|session| session.strong_count() != 0);
-            sessions.iter().filter_map(Weak::upgrade).collect()
-        };
-
-        for callback in callbacks {
+        for callback in self.sessions.active() {
             callback();
         }
     }
 
-    pub fn register_session(&self, callback: &Rc<dyn Fn() -> bool>) {
-        let mut sessions = self.sessions.borrow_mut();
-
-        while sessions
-            .last()
-            .is_some_and(|session| session.strong_count() == 0)
-        {
-            sessions.pop();
-        }
-
-        if sessions.len() >= self.prune_at.get() {
-            sessions.retain(|session| session.strong_count() != 0);
-            self.prune_at.set(sessions.len().saturating_mul(2).max(64));
-        }
-
-        sessions.push(Rc::downgrade(callback));
+    pub fn record_call_error(
+        &self,
+        operation: AktorOperation,
+        mut error: WireFailure,
+    ) -> WireFailure {
+        error.failure_id = Some(self.record_at(operation.phase(), &error));
+        error
     }
 
     pub fn remember_failure(&self, error: WireFailure) {
-        self.failure.borrow_mut().get_or_insert(error);
+        self.first_failure.borrow_mut().get_or_insert(error);
     }
 
     fn record(&self, error: &mut WireFailure) {
-        use crate::AktorWorkerPhase::*;
-        let phase = match error.error.cause {
-            WorkerCause::Setup | WorkerCause::InvalidSetup(_) => Setup,
-            WorkerCause::Cleanup => Cleanup,
-            _ => Transport,
-        };
-        let operation = self
-            .active
-            .get()
-            .filter(|_| self.executing.get())
-            .and_then(|id| {
-                self.outstanding
-                    .borrow()
-                    .get(&id)
-                    .map(|work| work.operation)
-            });
-        let phase = match (phase, operation) {
-            (Transport, Some(operation)) => operation.phase(),
-            (phase, _) => crate::AktorPhase::Worker(phase),
-        };
-        let id = self.record_at(phase, error);
-        error.failure_id = Some(id);
+        let operation = self.running().filter(|_| self.executing.get());
+        self.record_during(operation.map(AktorOperation::phase), error);
     }
 
-    pub fn record_at(&self, phase: crate::AktorPhase, error: &WireFailure) -> crate::FailureId {
-        let startup = !matches!(
-            phase,
-            crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
-        ) && !matches!(&*self.ready.borrow(), Some(Ok(())));
-        let failure = error.failure(self.name.to_string(), phase);
+    fn record_during(&self, during: Option<AktorPhase>, error: &mut WireFailure) {
+        let phase = match error.cause {
+            WorkerCause::Setup | WorkerCause::InvalidSetup(_) => {
+                AktorPhase::Worker(AktorWorkerPhase::Setup)
+            }
+            WorkerCause::Cleanup => AktorPhase::Worker(AktorWorkerPhase::Cleanup),
+            _ => during.unwrap_or(AktorPhase::Worker(AktorWorkerPhase::Transport)),
+        };
+        error.failure_id = Some(self.record_at(phase, error));
+    }
+
+    pub fn source(&self, phase: AktorPhase) -> AktorFailureSource<()> {
+        AktorFailureSource::actor((), &*self.name, AktorExecution::BrowserWebWorker, phase)
+    }
+
+    pub fn record_at(&self, phase: AktorPhase, error: &WireFailure) -> crate::FailureId {
+        let startup = !matches!(phase, AktorPhase::Worker(AktorWorkerPhase::Cleanup))
+            && !matches!(&*self.ready.borrow(), Some(Ok(())));
+        let failure = error.failure(self.source(phase));
         if startup {
             self.group.fail_startup(failure)
         } else {
@@ -73,33 +56,71 @@ impl Inner {
         }
     }
 
-    pub fn fail(self: &Rc<Self>, cause: WorkerCause) {
-        self.fail_error(WireFailure::new(cause));
+    fn running(&self) -> Option<AktorOperation> {
+        self.operation(self.active.get()?)
     }
 
-    pub fn record_release(&self, failure: Option<&WireFailure>) {
-        if let Some(failure) = failure {
-            self.record_at(
-                crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup),
-                failure,
-            );
-        }
+    fn operation(&self, id: u64) -> Option<AktorOperation> {
+        Some(self.outstanding.borrow().get(id)?.operation)
     }
 
-    pub fn setup_failed(self: &Rc<Self>, failure: ReadyFailure) {
+    pub fn unexpected(&self, message: &str) -> WorkerCause {
+        let expected = match &*self.ready.borrow() {
+            None if self.accepted.get() => "Ready",
+            None => "Configure",
+            Some(Err(_)) => "SetupRetired",
+            Some(Ok(())) => match &*self.end.borrow() {
+                End::Returned(_) => "Retired",
+                End::Waiting(_) if self.shutdown_sent.get() => "Finished",
+                End::Waiting(_) if self.active.get().is_some() => "Answer",
+                End::Waiting(_) => "no message",
+            },
+        };
+
+        let operation = self.running().map(|operation| operation.name.to_owned());
+        WorkerCause::unexpected_message(message, expected, operation)
+    }
+
+    pub fn wrong_call(&self, message: &str, id: u64) -> WorkerCause {
+        let operation = self.running().map(|operation| operation.name.to_owned());
+        WorkerCause::wrong_call(message, id, self.active.get(), operation)
+    }
+
+    #[track_caller]
+    pub fn fail_cause(self: &Rc<Self>, cause: WorkerCause) {
+        self.fail(WireFailure::new(cause));
+    }
+
+    #[track_caller]
+    pub fn setup_failed(self: &Rc<Self>, message: &str, mut failure: ReadyFailure) {
         if matches!(*self.ready.borrow(), Some(Ok(()))) {
-            self.fail(WorkerCause::Protocol);
+            let error = self.unexpected(message);
+            self.fail(WireFailure::from_tree(
+                error.er_save("what the worker reported", failure.error.report),
+            ));
             return;
         }
 
         self.accepted.set(true);
-        self.fail_start(failure);
+
+        if self.ready.borrow().is_some() {
+            self.fail(failure.error);
+            return;
+        }
+
+        self.group.init_evidence(failure.evidence);
+        self.record(&mut failure.error);
+        let mut error = failure.error.clone();
+        error.data = None;
+        self.publish_failure(failure);
+        self.close_with_error(error, false);
     }
 
     pub fn script_failed(
         self: &Rc<Self>,
         exit: ScriptExit,
-        detail: impl FnOnce(WorkerError) -> ErTree<WorkerError>,
+        polled: Polled,
+        detail: impl FnOnce(WorkerCause) -> ErTree<WorkerCause>,
     ) {
         match exit {
             ScriptExit::Running => {}
@@ -107,24 +128,25 @@ impl Inner {
         }
 
         let starting = self.ready.borrow().is_none();
-        if starting && !self.accepted.get() {
-            let error = WorkerError::new(WorkerCause::Setup);
-            self.fail_start(ReadyFailure::not_run(WireFailure::from_tree(detail(error))));
-        } else {
-            let cause = if starting {
-                WorkerCause::Setup
-            } else {
-                WorkerCause::Crashed
-            };
-            let error = WorkerError::new(cause);
-            let mut failure = WireFailure::from_tree(detail(error));
-            self.record(&mut failure);
-            self.close_with_error(failure, false);
-        }
+        let (cause, during) = match polled {
+            Polled::End => (WorkerCause::Cleanup, None),
+            Polled::Call(id) => (
+                WorkerCause::Crashed,
+                self.operation(id).map(AktorOperation::phase),
+            ),
+            Polled::Turn => (WorkerCause::Crashed, Some(AktorPhase::Turn)),
+            Polled::Nothing | Polled::Actor if starting => (WorkerCause::Setup, None),
+            Polled::Nothing | Polled::Actor => (WorkerCause::Crashed, None),
+        };
+        let mut failure = WireFailure::from_tree(detail(cause));
+        self.record_during(during, &mut failure);
+        self.close_with_error(failure, false);
 
         match exit {
             ScriptExit::Running => {}
-            ScriptExit::Aborted => self.release_transport(),
+            ScriptExit::Aborted => {
+                self.retained.take();
+            }
         }
     }
 
@@ -133,127 +155,143 @@ impl Inner {
             return;
         }
 
-        if self.shutdown_sent.get()
-            && self.accepted.get()
-            && self.ready.borrow().is_none()
-            && !self.failed.get()
-            && self.outstanding.borrow().is_empty()
-        {
-            let stopped = WireFailure::new(WorkerCause::Closed);
-            self.group.init_evidence(crate::InitState::Entered);
+        let stopped =
+            self.shutdown_sent.get() && self.ready.borrow().is_none() && !self.failed.get();
+        let failed = self.failed.get() && !matches!(*self.ready.borrow(), Some(Ok(())));
+        if !(stopped || failed) || !self.accepted.get() || !self.outstanding.borrow().is_empty() {
+            self.fail_cause(self.unexpected("SetupRetired"));
+            return;
+        }
+
+        if stopped {
+            let error = WireFailure::new(WorkerCause::Closed);
+            self.group.init_evidence(InitState::Entered);
             self.publish_failure(ReadyFailure {
-                reason: crate::AktorStartReason::Stopping,
-                ..ReadyFailure::entered(stopped)
+                reason: AktorStartReason::Stopping,
+                ..ReadyFailure::entered(error)
             });
-            self.finish(Ok(()));
-            return;
         }
-
-        if matches!(*self.ready.borrow(), Some(Ok(())))
-            || !self.failed.get()
-            || !self.outstanding.borrow().is_empty()
-            || !self.accepted.get()
-        {
-            self.fail(WorkerCause::Protocol);
-            return;
-        }
-
         self.finish(Ok(()));
     }
 
-    pub fn publish_failure(&self, failure: ReadyFailure) {
+    fn publish_failure(&self, failure: ReadyFailure) {
         self.ready.send_replace(Some(Err(failure)));
     }
 
-    pub fn fail_start(self: &Rc<Self>, mut failure: ReadyFailure) {
-        if self.ready.borrow().is_some() {
-            self.fail(WorkerCause::Protocol);
-            return;
-        }
-
-        self.group.init_evidence(failure.evidence);
-        self.record(&mut failure.error);
-        let error = failure.error.clone().discard_payload();
-        self.publish_failure(failure);
-        self.close_with_error(error, false);
+    // Startup errors can contain secrets and `ready` lives as long as the last handle.
+    pub fn forget_start_error(&self) {
+        self.ready.send_if_modified(|ready| {
+            if let Some(Err(failure)) = ready {
+                failure.error.data = None;
+            }
+            false
+        });
     }
 
-    pub fn fail_error(self: &Rc<Self>, error: WireFailure) {
+    pub fn fail(self: &Rc<Self>, error: WireFailure) {
         self.close_with_error(error, true);
     }
 
-    pub fn close_with_error(self: &Rc<Self>, mut error: WireFailure, report: bool) {
-        if self.finished.borrow().is_some() || self.failed.replace(true) {
-            if report {
-                self.record(&mut error);
-            }
-            return;
-        }
-
+    fn close_with_error(self: &Rc<Self>, mut error: WireFailure, report: bool) {
+        let already_closed = self.finished.get().is_some() || self.failed.replace(true);
         if report {
             self.record(&mut error);
         }
+        if already_closed {
+            return;
+        }
+
         self.closed.set(true);
-        self.count.close();
-        self.bytes.close();
 
         if self.ready.borrow().is_none() {
             let mut startup = error.clone();
-            if matches!(error.error.cause, WorkerCause::Setup) {
-                error.error.data = None;
+            if error.cause == WorkerCause::Setup {
+                error.data = None;
             } else {
-                startup.error.data = None;
+                startup.data = None;
             }
 
             let failure = if self.init_entered.get() {
                 ReadyFailure::entered(startup)
-            } else {
+            } else if self.accepted.get() {
                 startup.into()
+            } else {
+                self.group.init_evidence(InitState::NeverEntered);
+                ReadyFailure::not_run(startup)
             };
             self.publish_failure(failure);
         }
 
         let active = self.active.get();
+        let outstanding = self.outstanding.take();
+        let pushed = outstanding
+            .0
+            .iter()
+            .filter_map(|(id, work)| match work.job {
+                Job::Call {
+                    kind: CallKind::Pushed,
+                    ..
+                } if active != Some(*id) => Some(work.operation),
+                Job::Call { .. } | Job::Latest(_) => None,
+            });
+        if let Some(lost) = PushesNeverRan::of(pushed) {
+            self.group
+                .fail(lost.failure(self.source(AktorPhase::Runner)));
+        }
 
-        for (id, mut work) in self.outstanding.replace(HashMap::new()) {
-            let uncertain = active == Some(id);
-
-            if let Some(service) = work.service.take() {
-                service.answer(Err(error.clone()), &core::convert::identity);
-            }
-
-            if let Some(answer) = work.answer.take() {
-                answer(Err(error.clone()), &core::convert::identity);
-            }
-
-            if uncertain {
-                self.uncertain.borrow_mut().push(work);
+        for (_, work) in outstanding.0 {
+            match work.job {
+                Job::Latest(Some(service)) => {
+                    service.answer(Err(error.clone()), &core::convert::identity);
+                }
+                Job::Call {
+                    answer: Some(answer),
+                    ..
+                } => {
+                    answer(Err(error.clone()), &core::convert::identity);
+                }
+                Job::Latest(None) | Job::Call { answer: None, .. } => {}
             }
         }
 
-        self.queue.borrow_mut().clear();
+        self.queue.replace(Queue::default());
         self.active.set(None);
         self.executing.set(false);
         self.publish(Err(error));
         self.wake_sessions();
 
-        self.continue_shutdown(false);
+        self.continue_shutdown();
     }
 
     pub fn end_returned(
         self: &Rc<Self>,
         mut result: Result<(), WireFailure>,
     ) -> Result<(), WireFailure> {
+        let early = self.ended_early();
         if let Err(error) = &mut result {
-            let id = self.record_at(
-                crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup),
-                error,
-            );
-            error.failure_id = Some(id);
+            self.record(error);
+        }
+        self.end.replace(End::Returned(result.clone()));
+
+        if early && let Err(error) = &result {
+            self.close_with_error(error.clone(), false);
+        }
+        result
+    }
+
+    fn ended_early(&self) -> bool {
+        !self.shutdown_sent.get()
+            || self.ready.borrow().is_none()
+            || !self.outstanding.borrow().is_empty()
+    }
+
+    pub fn worker_finished(self: &Rc<Self>, result: Result<(), WireFailure>) {
+        if result.is_ok() && !self.failed.get() && self.ended_early() {
+            self.fail_cause(self.unexpected("Finished"));
         }
 
-        self.end.send_replace(End::Returned(result.clone()));
-        result
+        let result = self.end_returned(result);
+        self.finish(result);
     }
 
     pub fn finish(self: &Rc<Self>, result: Result<(), WireFailure>) {
@@ -264,151 +302,97 @@ impl Inner {
         self.retire_worker(OwnerExit::Released);
         self.publish(result);
         self.wake_sessions();
-        self.release_transport();
-    }
-
-    fn release_transport(&self) {
-        self.uncertain.borrow_mut().clear();
-        self.buffers.clear();
-        self.retained.borrow_mut().take();
+        self.retained.take();
     }
 
     fn publish(&self, result: Result<(), WireFailure>) {
-        let first = self.failure.borrow_mut().take();
-        if self.finished.borrow().is_none() {
-            self.finished.send_replace(Some(first.map_or(result, Err)));
-        }
+        let first = self.first_failure.take();
+        let _ = self.finished.set(first.map_or(result, Err));
     }
 
     fn shutdown_message(&self) -> Option<Incoming> {
-        let until = self.group.granted_end_deadline()?;
-        (crate::group::Instant::now() < until).then(|| Incoming::Shutdown {
-            deadline_ns: until.as_nanos(),
+        let deadline = self.group.granted_end_deadline()?;
+        Some(Incoming::Shutdown {
+            deadline_ns: deadline.map(Instant::as_nanos),
         })
     }
 
-    pub fn abandon(self: &Rc<Self>) {
-        let lost_call = self.active.get().is_some();
-        self.close_with_error(WireFailure::new(WorkerCause::Closed), lost_call);
-
-        if self.retirement.borrow().is_none() {
-            self.shutdown_sent.set(true);
-            // With a deadline in the past we drop the work and skip `end` if it hasn't started yet.
-            let shutdown = Incoming::Shutdown { deadline_ns: 0 };
-            if let Err(error) = self.post(&shutdown) {
-                self.record(&mut PostErr::failure(error));
-            }
+    fn send_shutdown(self: &Rc<Self>) {
+        if let Some(shutdown) = self.shutdown_message()
+            && !self.shutdown_sent.replace(true)
+            && let Err(error) = self.post(&shutdown)
+        {
+            self.fail(WireFailure::from_tree(error));
         }
+    }
+
+    pub fn cut(self: &Rc<Self>) -> bool {
+        if let Some(status) = *self.retirement.borrow() {
+            return status == OwnerExit::Terminated;
+        }
+
+        self.past_grace.set(true);
+        self.retire_worker(OwnerExit::Terminated);
+
+        if let End::Waiting(Some(message)) = &*self.end.borrow() {
+            self.record_at(
+                AktorPhase::Worker(AktorWorkerPhase::Cleanup),
+                &WireFailure::cleanup(message),
+            );
+        }
+
+        let mut error = WireFailure::from_tree(er_new!(WorkerCause::Closed, SHUTDOWN_CUT));
+        if self.active.get().is_some() {
+            let operation = self.running().filter(|_| self.executing.get());
+            let phase = operation.map_or(
+                AktorPhase::Worker(AktorWorkerPhase::Transport),
+                AktorOperation::phase,
+            );
+            let cut = er_new!(self.source(phase), SHUTDOWN_CUT);
+            error.failure_id = Some(self.group.fail(crate::AktorFailureInput::from_tree(cut)));
+        }
+
+        self.close_with_error(error, false);
+        self.retained.take();
+        true
     }
 
     pub fn pump(self: &Rc<Self>) {
         if self.failed.get()
-            || self.pump_scheduled.get()
-            || self.active.get().is_some()
+            || self.pump_held.get()
             || !matches!(*self.ready.borrow(), Some(Ok(())))
-            || self.finished.borrow().is_some()
+            || self.finished.get().is_some()
+            || self.active.get().is_some()
         {
             return;
         }
 
-        for _ in 0..64 {
-            let next = self.queue.borrow_mut().pop_front();
-            let Some(id) = next else {
-                if self.closed.get()
-                    && let Some(shutdown) = self.shutdown_message()
-                    && !self.shutdown_sent.replace(true)
-                    && let Err(error) = self.post(&shutdown)
-                {
-                    self.fail_error(PostErr::failure(error));
-                }
-
-                return;
-            };
-
-            let work = self.outstanding.borrow_mut().remove(&id);
-            let Some(mut work) = work else {
-                self.fail(WorkerCause::Protocol);
-                return;
-            };
-
-            self.active.set(Some(id));
-            let input = if let Some(service) = &work.service {
-                match service
-                    .take()
-                    .er_with(|err| WorkerError::new(err.cause.clone()))
-                {
-                    Ok(input) => Some(Incoming::Call {
-                        id,
-                        operation: service.operation().into(),
-                        input,
-                    }),
-                    Err(error) => {
-                        let record = |mut error: WireFailure| {
-                            error.failure_id = Some(self.record_at(work.operation.phase(), &error));
-                            error
-                        };
-                        if let Some(error) =
-                            service.answer(Err(WireFailure::from_tree(error)), &record)
-                        {
-                            self.remember_failure(error);
-                        }
-
-                        self.active.set(None);
-                        continue;
-                    }
-                }
-            } else {
-                work.input.take()
-            };
-
-            if self.failed.get() {
-                // The worker can close inside a user codec while we have this service out of the queue.
-                if let Some(service) = work.service {
-                    let error = self
-                        .finished
-                        .borrow()
-                        .as_ref()
-                        .and_then(|result| result.as_ref().err().cloned());
-                    let cause = error.unwrap_or_else(|| WireFailure::new(WorkerCause::Closed));
-                    service.answer(Err(cause), &core::convert::identity);
-                }
-                return;
+        let next = self.queue.borrow_mut().start_next();
+        let Some(id) = next else {
+            if self.closed.get() {
+                self.send_shutdown();
             }
+            return;
+        };
 
-            if let Some(input) = input {
-                self.outstanding.borrow_mut().insert(id, work);
-
-                if let Err(error) = self.post(&input) {
-                    self.active.set(None);
-                    self.fail_error(PostErr::failure(error));
-                }
-
-                return;
+        let Some(input) = self.take_input(id) else {
+            return;
+        };
+        self.active.set(Some(id));
+        match self.post(&input) {
+            Ok(()) => self.executing.set(!self.sends_started.get()),
+            Err(error) => {
+                self.active.set(None);
+                self.fail(WireFailure::from_tree(error));
             }
-
-            self.active.set(None);
-            drop(work);
         }
-
-        self.pump_scheduled.set(true);
-
-        let inner = self.clone();
-
-        wasm_bindgen_futures::spawn_local(async move {
-            crate::slot::yield_now().await;
-            inner.pump_scheduled.set(false);
-            inner.pump();
-        });
     }
 
     pub fn shutdown(self: &Rc<Self>) {
         if !self.accepted.get() && self.ready.borrow().is_none() {
-            let error = WireFailure::new(WorkerCause::Closed);
-            self.ready
-                .send_replace(Some(Err(ReadyFailure::not_run(error.clone()))));
             self.retire_worker(OwnerExit::Released);
-            self.close_with_error(error, false);
-            self.release_transport();
+            self.close_with_error(WireFailure::new(WorkerCause::Closed), false);
+            self.retained.take();
             return;
         }
 
@@ -416,29 +400,22 @@ impl Inner {
             return;
         }
         if !self.closed.replace(true) {
-            self.count.close();
-            self.bytes.close();
             self.wake_sessions();
         }
 
         if self.ready.borrow().is_none() {
-            if let Some(shutdown) = self.shutdown_message()
-                && !self.shutdown_sent.replace(true)
-                && let Err(error) = self.post(&shutdown)
-            {
-                self.fail_error(PostErr::failure(error));
-            }
+            self.send_shutdown();
             return;
         }
 
-        if (self.active.get().is_some() || !self.queue.borrow().is_empty())
+        if (self.active.get().is_some() || !self.queue.borrow().calls.is_empty())
             && let Err(error) = self.post(&Incoming::Closing)
         {
-            self.fail_error(PostErr::failure(error));
+            self.fail(WireFailure::from_tree(error));
             return;
         }
 
-        self.continue_shutdown(false);
+        self.continue_shutdown();
     }
 
     fn retire_worker(&self, status: OwnerExit) {
@@ -458,28 +435,19 @@ impl Inner {
         self.retirement.send_replace(Some(status));
     }
 
-    pub fn continue_shutdown(self: &Rc<Self>, force: bool) {
+    pub fn continue_shutdown(self: &Rc<Self>) {
         if self.retirement.borrow().is_some() {
-            return;
-        }
-
-        if force && self.stuck == crate::AktorStuck::Kill {
-            self.retire_worker(OwnerExit::Terminated);
-            self.release_transport();
-
             return;
         }
 
         if self.failed.get() {
             if !self.accepted.get() {
                 self.retire_worker(OwnerExit::Terminated);
-                self.release_transport();
-            } else if !(force && self.shutdown_sent.get())
-                && let Some(shutdown) = self.shutdown_message()
-            {
+                self.retained.take();
+            } else if let Some(shutdown) = self.shutdown_message() {
                 self.shutdown_sent.set(true);
                 if let Err(error) = self.post(&shutdown) {
-                    self.record(&mut PostErr::failure(error));
+                    self.record(&mut WireFailure::from_tree(error));
                 }
             }
 
@@ -489,53 +457,26 @@ impl Inner {
         let inner = self.clone();
 
         wasm_bindgen_futures::spawn_local(async move {
-            if observe(inner.ready.subscribe()).await.is_ok() {
+            if wait_ready(inner.ready.subscribe()).await.is_ok() {
                 inner.pump();
             }
         });
+    }
+
+    #[track_caller]
+    pub fn post(&self, input: &Incoming) -> ErResult<(), WorkerCause> {
+        let port = self
+            .transport
+            .borrow()
+            .as_ref()
+            .map(|transport| transport.port.clone())
+            .er(WorkerCause::closed)?;
+
+        port.incoming(input).er_with(|err| err.cause())
     }
 }
 impl Drop for Inner {
     fn drop(&mut self) {
         self.retire_worker(OwnerExit::Terminated);
-    }
-}
-
-#[derive(Er)]
-pub(in crate::worker::browser) struct PostErr {
-    cause: WorkerCause,
-    #[er(default)]
-    exception: Option<JsData>,
-}
-impl PostErr {
-    pub fn failure(tree: ErTree<Self>) -> WireFailure {
-        WireFailure::from_tree(tree.er_with(|err| WorkerError::new(err.cause.clone())))
-    }
-}
-
-impl Inner {
-    pub fn post(&self, input: &Incoming) -> ErResult<(), PostErr> {
-        let worker = self
-            .transport
-            .borrow()
-            .as_ref()
-            .map(|transport| transport.worker.clone())
-            .er(|| PostErr::new(WorkerCause::Closed, None))?;
-
-        let buffer = buffer::incoming(input, &self.buffers)
-            .er_with(|err| PostErr::new(err.cause(), None))?;
-        let sent = if !buffer::transfer(&buffer) {
-            worker.post_message(&buffer)
-        } else {
-            let transfers = js_sys::Array::new();
-
-            transfers.push(&buffer);
-            worker.post_message_with_transfer(&buffer, &transfers)
-        };
-
-        sent.er_val(|exception| PostErr {
-            cause: WorkerCause::Transport,
-            exception: Some(exception.into()),
-        })
     }
 }

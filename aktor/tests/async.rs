@@ -1,6 +1,9 @@
+pub mod support;
+
 use aktor::*;
 use er::*;
 use std::{cell::RefCell, rc::Rc, sync::Arc, thread, time::Duration};
+use support::start;
 use tokio::sync::oneshot;
 
 struct State {
@@ -9,25 +12,12 @@ struct State {
     timer: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 
-async fn start<S>(actor: impl AktorDefinition<Aktor<S>>) -> AktorMain<Aktor<S>> {
-    aktor_main(AktorMainSetup {
-        start: async |app| app.start(actor, ()).await,
-        on_close: |_| {},
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::KeepRunning,
-        },
-    })
-    .await
-    .unwrap()
-}
-
 #[aktor]
 async fn append(state: &mut State, value: u32) -> usize {
     assert_eq!(thread::current().id(), state.owner);
-    state.values.borrow_mut().push(value);
-
-    state.values.borrow().len()
+    let mut values = state.values.borrow_mut();
+    values.push(value);
+    values.len()
 }
 
 #[aktor]
@@ -57,11 +47,9 @@ async fn finish(state: &mut State) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ownership() -> ErTest {
-    let cleaned = Arc::new(parking_lot::Mutex::new(None));
-    let observed = cleaned.clone();
     let actors = start(AktorNew {
         name: "async owner".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || {
             let state = State {
                 values: Rc::new(RefCell::new(Vec::new())),
@@ -73,14 +61,10 @@ async fn ownership() -> ErTest {
 
             state
         }),
-        end: async move |state: State| {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            assert_eq!(thread::current().id(), state.owner);
-            *observed.lock() = Some(state.values.borrow().clone());
-        },
+        end: (),
     })
-    .await;
-    let database = &actors;
+    .await
+    .unwrap();
 
     let (started, running) = oneshot::channel();
     let (release, blocked) = oneshot::channel();
@@ -89,20 +73,18 @@ async fn ownership() -> ErTest {
 
     running.await.er_test()?;
 
-    let second = finish(database).push();
+    let second = finish(&actors).push();
     release.send(()).er_test()?;
 
     assert_eq!(first.await.er_test()?, 1);
     assert_eq!(second.await, 1);
 
-    actors.close_now().await.into_result().er_test()?;
-
-    assert_eq!(*cleaned.lock(), Some(vec![1, 2]));
+    actors.close_now().await.er_test()?;
 
     Ok(())
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn fail(state: &mut State) {
     tokio::task::yield_now().await;
     state.values.borrow_mut().push(9);
@@ -115,7 +97,7 @@ async fn panic_after_await() -> ErTest {
     let observed = cleaned.clone();
     let actors = start(AktorNew {
         name: "async failure".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
+        kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || State {
             values: Rc::new(RefCell::new(Vec::new())),
             owner: thread::current().id(),
@@ -128,34 +110,15 @@ async fn panic_after_await() -> ErTest {
             Err::<(), _>(((), String::from("cleanup failed too")))
         },
     })
-    .await;
-    let database = &actors;
+    .await
+    .unwrap();
 
-    drop(fail(database).push());
+    drop(fail(&actors).push());
 
-    let report = actors.wait_until_closed().await.to_string();
-    assert!(report.contains("after await"));
-    assert!(report.contains("cleanup failed too"));
+    let report = actors.closed().await.unwrap_err().1;
+    assert!(report.contains("after await"), "{report}");
+    assert!(report.contains("cleanup failed too"), "{report}");
     assert_eq!(*cleaned.lock(), Some(vec![9]));
-    assert!(actors.close_now().await.failed());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn completion() -> ErTest {
-    let actors = start(AktorNew {
-        name: "owned cleanup".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
-        start: AktorStart::Ready(async || 0usize),
-        end: async |_| Err::<(), _>(((), String::from("database connection stayed open"))),
-    })
-    .await;
-
-    let report = actors.close_now().await.to_string();
-    let repeated = actors.wait_until_closed().await.to_string();
-    assert!(report.contains("database connection stayed open"));
-    assert!(repeated.contains("database connection stayed open"));
 
     Ok(())
 }

@@ -13,7 +13,7 @@ pub async fn tick<M>(handle: Weak<HandleInner<M>>, mut interval: Interval<M>, cl
         };
 
         match handle.sender.commit_service(message, false) {
-            Ok(ready) => ready.wake(),
+            Ok(ready) => ready.wake(&handle.admission),
             Err(_) => return,
         }
 

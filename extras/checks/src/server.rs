@@ -1,7 +1,7 @@
-use std::io;
+use er::ErPanicTextExt;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -21,15 +21,15 @@ pub struct Server {
     serving: Option<JoinHandle<Vec<String>>>,
 }
 impl Server {
-    pub fn start(root: &Path, checks: &Path) -> std::io::Result<Self> {
+    pub fn start(root: &Path, checks: &Path) -> io::Result<Self> {
         Self::start_with(root, checks, false)
     }
 
-    pub fn isolated(root: &Path, checks: &Path) -> std::io::Result<Self> {
+    pub fn isolated(root: &Path, checks: &Path) -> io::Result<Self> {
         Self::start_with(root, checks, true)
     }
 
-    fn start_with(root: &Path, checks: &Path, isolated: bool) -> std::io::Result<Self> {
+    fn start_with(root: &Path, checks: &Path, isolated: bool) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let token = format!(
@@ -39,7 +39,7 @@ impl Server {
         );
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
-        let identity = token.clone();
+        let server_token = token.clone();
         let root = root.canonicalize()?;
         let checks = checks.canonicalize()?;
 
@@ -59,12 +59,13 @@ impl Server {
                         break;
                     }
                 };
+
                 let root = root.clone();
                 let checks = checks.clone();
-                let identity = identity.clone();
+                let request_token = server_token.clone();
 
                 requests.push(thread::spawn(move || {
-                    serve(stream, &root, &checks, &identity, isolated)
+                    serve(stream, &root, &checks, &request_token, isolated)
                 }));
             }
 
@@ -72,9 +73,7 @@ impl Server {
                 match request.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => errors.push(format!("HTTP: {error}")),
-                    Err(panic) => {
-                        errors.push(format!("HTTP request panicked: {}", panic_message(&panic)))
-                    }
+                    Err(panic) => errors.push(format!("HTTP request {}", panic.er_panic_text())),
                 }
             }
             errors
@@ -105,9 +104,7 @@ impl Drop for Server {
         {
             match serving.join() {
                 Ok(requests) => errors.extend(requests),
-                Err(panic) => {
-                    errors.push(format!("HTTP server panicked: {}", panic_message(&panic)))
-                }
+                Err(panic) => errors.push(format!("HTTP server {}", panic.er_panic_text())),
             }
         }
 
@@ -117,29 +114,15 @@ impl Drop for Server {
     }
 }
 
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> &str {
-    if let Some(message) = panic.downcast_ref::<String>() {
-        message
-    } else {
-        panic
-            .downcast_ref::<&str>()
-            .copied()
-            .unwrap_or("non-string panic")
-    }
-}
-
-fn asset(root: &Path, path: &str) -> std::io::Result<Option<PathBuf>> {
-    let path = if path == "/" {
-        "index.html"
-    } else {
-        let Some(path) = path.strip_prefix('/') else {
-            return Ok(None);
-        };
-        path
+fn asset(root: &Path, path: &str) -> io::Result<Option<PathBuf>> {
+    let path = match path.strip_prefix('/') {
+        Some("") => "index.html",
+        Some(path) => path,
+        None => return Ok(None),
     };
     let file = match root.join(path).canonicalize() {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
 
@@ -153,17 +136,30 @@ fn serve(
     token: &str,
     isolated: bool,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
 
     let mut request = String::new();
     let mut reader = BufReader::new((&stream).take(8192));
-    if reader.read_line(&mut request)? == 0 {
-        return Ok(());
+    match reader.read_line(&mut request) {
+        Ok(0) => return Ok(()),
+        // Chromium opens spare connections. A short timeout can break the next script load.
+        Err(error)
+            if request.is_empty()
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+        {
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error),
     }
 
+    let mut header = String::new();
     loop {
-        let mut header = String::new();
+        header.clear();
         let read = reader.read_line(&mut header)?;
 
         if read == 0 || header == "\r\n" || header == "\n" {
@@ -173,7 +169,8 @@ fn serve(
 
     let mut words = request.split_whitespace();
     let method = words.next();
-    let path = words.next().unwrap_or("").split('?').next().unwrap_or("");
+    let target = words.next().unwrap_or_default();
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
 
     let (status, content, kind) = if method != Some("GET") {
         ("405 Method Not Allowed", Vec::new(), "text/plain")
@@ -217,7 +214,6 @@ fn serve(
     .and_then(|()| stream.flush());
 
     match response {
-        // Chromium can leave the page before it reads the response.
         Err(error)
             if matches!(
                 error.kind(),

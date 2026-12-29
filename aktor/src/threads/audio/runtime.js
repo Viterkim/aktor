@@ -1,4 +1,4 @@
-// wasm-bindgen looks these up as soon as its module loads, even for diagnostic strings.
+// wasm-bindgen needs these at import time.
 const codecs = `
 globalThis.TextDecoder ??= class {
     decode(bytes = []) {
@@ -21,6 +21,8 @@ const processor = `
 const scope = globalThis[Symbol.for('aktor.audio')] = {};
 const players = new Set();
 let control;
+let stackGate;
+let unwinds;
 let wasm;
 let retired = false;
 
@@ -44,8 +46,14 @@ function retire(outcome) {
     control = null;
 }
 
+function isTrap(error) {
+    return error instanceof WebAssembly.RuntimeError
+        || /^(Maximum call stack|too much recursion)/.test(error?.message);
+}
+
 function failure(error) {
-    if (scope.panic) return { message: scope.panic };
+    const panicked = scope.panicOf?.(error, wasm?.__aktor_thread_panicking());
+    if (panicked) return panicked;
 
     return {
         message: String(error?.message ?? error), stack: error?.stack,
@@ -54,36 +62,47 @@ function failure(error) {
 }
 
 function trap(error, first) {
+    if (stackGate) Atomics.add(stackGate, 1, 1);
     retire({ type: 'trapped', error: failure(error), first });
 }
 
-function boot({ module, memory, gate }) {
-    // A worker might be on wasm-bindgen's temporary stack. Only a worker may wait.
-    if (Atomics.compareExchange(gate, 0, 0, 1)) {
+function boot({ module, memory, gate, unwinds: canUnwind }) {
+    stackGate = gate;
+    unwinds = canUnwind;
+
+    // The audio thread can't wait for wasm-bindgen's temporary stack.
+    const state = Atomics.compareExchange(gate, 0, 0, 1);
+    if (state === 2) throw new Error('An earlier browser thread broke while it started, so nothing new can start until you reload the page.');
+    if (state) {
         control.postMessage({ type: 'busy' });
         return;
     }
 
     const Instance = WebAssembly.Instance;
+    // As in withTempStack in runtime.rs, a trap keeps wasm-bindgen's lock.
+    let releaseState = 0;
     try {
-        // wasm-bindgen keeps the exports in callback closures. Make them revocable
-        // before returning the stack and thread locals to the shared heap.
+        // wasm-bindgen captures the exports. Revoke them before freeing the stack and thread locals.
         WebAssembly.Instance = class extends Instance {
             constructor(code, imports) {
                 super(code, imports);
                 if (code === module) {
                     wasm = { ...this.exports };
+                    releaseState = 2;
+                    // A trap on the audio thread shouldn't set the shared termination flag.
+                    if (wasm.__instance_terminated) wasm.__instance_terminated = { value: NaN };
                     Object.defineProperty(this, 'exports', { value: wasm });
                 }
             }
         };
         const instance = bindings.initSync({ module, memory });
+        releaseState = 0;
         if (instance !== wasm || wasm.memory !== memory) {
             throw new Error('audio worklet did not import the shared memory');
         }
     } finally {
         WebAssembly.Instance = Instance;
-        Atomics.store(gate, 0, 0);
+        Atomics.store(gate, 0, releaseState);
         Atomics.notify(gate, 0);
     }
 
@@ -148,7 +167,7 @@ class AktorProcessor extends AudioWorkletProcessor {
             this.samples = new Float32Array(wasm.memory.buffer, address, count);
             this.port.postMessage({ type: 'ready' });
         } catch (error) {
-            if (error instanceof WebAssembly.RuntimeError) trap(error);
+            if (isTrap(error)) trap(error);
             else this.finish(failure(error));
         }
     }
@@ -180,7 +199,12 @@ class AktorProcessor extends AudioWorkletProcessor {
             }
             return true;
         } catch (error) {
-            trap(error);
+            // With unwind, JS exceptions run Rust destructors. Only this player has to stop.
+            if (error?.name === 'PanicError' || (unwinds && !isTrap(error))) {
+                this.finish(failure(error));
+            } else {
+                trap(error);
+            }
             return false;
         }
     }
@@ -198,7 +222,7 @@ class AktorProcessor extends AudioWorkletProcessor {
     }
 
     detach() {
-        // Firefox can still call process() while an upstream node is playing.
+        // In Firefox an upstream node can keep process() running.
         this.ended = true;
         this.samples = null;
         this.port.onmessage = null;
@@ -238,27 +262,23 @@ function moduleError(program, error) {
     };
 }
 
-// Two copies of the bindings on a page still share one processor registry per context.
+// Copies of the bindings share one processor registry per context.
 const engineKey = Symbol.for('aktor.audio.engine');
 
-export async function registerAudio(context, program, module, memory, leader, stackAddress) {
+export async function registerAudio(context, program, module, memory, pageExports, stackAddress, unwinds) {
     const url = await program;
 
-    // WebKitGTK can share memory without having a SharedArrayBuffer global.
-    const allowed = globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== 'undefined';
-    if (!globalThis.isSecureContext || !allowed || memory.buffer.constructor.name !== 'SharedArrayBuffer') {
-        throw new Error('Audio worklets require HTTPS or localhost, a shared-memory Wasm build and cross-origin isolation');
-    }
+    if (!globalThis.isSecureContext) throw new Error('Audio worklets need HTTPS or localhost');
     if (!context.audioWorklet) throw new Error('This browser does not support AudioWorklet');
     if (context.state === 'closed') throw new Error('AudioContext already closed');
-    if (!leader.__wbindgen_thread_destroy || !leader.__tls_base || !leader.__stack_alloc) {
+    if (!pageExports.__wbindgen_thread_destroy || !pageExports.__tls_base || !pageExports.__stack_alloc) {
         throw new Error('Missing wasm-bindgen thread exports for audio worklet cleanup');
     }
 
     let engine = context[engineKey];
     if (!engine) {
-        const gate = new Int32Array(memory.buffer, stackAddress, 1);
-        engine = new Engine(context, url, module, memory, leader, gate);
+        const gate = new Int32Array(memory.buffer, stackAddress, 2);
+        engine = new Engine(context, url, module, memory, pageExports, gate, unwinds);
         context[engineKey] = engine;
     }
 
@@ -271,13 +291,13 @@ export async function registerAudio(context, program, module, memory, leader, st
 }
 
 class Engine {
-    constructor(context, program, module, memory, leader, gate) {
+    constructor(context, program, module, memory, pageExports, gate, unwinds) {
         this.context = context;
         this.program = program;
         this.memory = memory;
         this.nodes = new Set();
 
-        // statechange is too late. Chromium can tear down the worklet in close() itself.
+        // Chromium can tear down the worklet in close(), before statechange.
         const close = context.close;
         const release = () => {
             delete context[engineKey];
@@ -292,13 +312,13 @@ class Engine {
             .finally(release);
         context.close = shutdown;
 
-        this.ready = this.boot(module, memory, leader, gate).catch(error => {
+        this.ready = this.boot(module, memory, pageExports, gate, unwinds).catch(error => {
             if (!this.owner && !this.closing) release();
             throw error;
         });
     }
 
-    async boot(module, memory, leader, gate) {
+    async boot(module, memory, pageExports, gate, unwinds) {
         const codec = script(codecs);
         const url = script(`
             import ${JSON.stringify(codec)};
@@ -315,16 +335,14 @@ class Engine {
                 throw new Error('AudioContext closed during setup');
             }
 
-            // This port stays open even when the last player has stopped.
             owner = new AudioWorkletNode(this.context, 'aktor-audio', {
                 numberOfInputs: 0,
-                processorOptions: { module, memory, gate },
+                processorOptions: { module, memory, gate, unwinds },
             });
         } catch (error) {
             if (this.closing || this.context.state === 'closed') throw error;
 
-            // Some browsers report the failed import only when we try
-            // to create a node for a processor that never registered.
+            // Some browsers only report a failed import when we create the node.
             if (loaded && error?.name !== 'InvalidStateError') throw error;
             throw moduleError(this.program, error);
         } finally {
@@ -362,9 +380,9 @@ class Engine {
                         finish(data.error, data.first);
                         break;
                     case 'retired':
-                        // The worklet revoked its exports and won't touch this stack again.
+                        // The worklet revoked its exports. The stack is safe to free.
                         try {
-                            leader.__wbindgen_thread_destroy(this.tls, this.stack, 0);
+                            pageExports.__wbindgen_thread_destroy(this.tls, this.stack, 0);
                         } catch (error) {
                             finish(error);
                             return;
@@ -391,7 +409,10 @@ class Engine {
 export class AudioControl {
     constructor(engine, id, inputs, outputs) {
         if (engine.closing) throw new Error('AudioContext is closing');
-        if (engine.failure) throw engine.failure;
+        if (engine.failure) {
+            throw new Error('Something broke the audio thread of this AudioContext, so the next player needs a new one. '
+                + engine.failure.message);
+        }
 
         const node = new AudioWorkletNode(engine.context, 'aktor-audio', {
             numberOfInputs: inputs ? 1 : 0,
@@ -407,7 +428,6 @@ export class AudioControl {
 
         let complete;
         this.done = new Promise(resolve => { complete = resolve; });
-        this.closed = new Promise(resolve => { this.observed = resolve; });
         this.ready = new Promise((resolve, reject) => {
             let started = false;
             this.finish = (error, first) => {

@@ -1,0 +1,4 @@
+plain_await.rs:7:13
+plain_await.rs:13:13
+this is not `async`
+aborting due to 2 previous errors

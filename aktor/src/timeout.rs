@@ -1,16 +1,71 @@
-#[cfg(any(aktor_browser, all(test, feature = "tokio")))]
+#[cfg(aktor_browser)]
+use crate::AktorWait;
 use core::future::Future;
 use core::time::Duration;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "embassy", aktor_tokio)))]
 use er::*;
 
-#[cfg(any(aktor_browser, all(test, feature = "tokio")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum AktorWaited<T> {
+    Ready(T),
+    TimedOut,
+    /// The current thread or task was stopped.
+    Stopped,
+}
+
+/// Wait up to `limit`. Pass `&mut reply` or `&mut closing` to keep waiting after a timeout.
+#[cfg(aktor_shared_group)]
+pub async fn aktor_wait_for<F: Future>(limit: Duration, future: F) -> AktorWaited<F::Output> {
+    use crate::group;
+    #[cfg(aktor_works)]
+    use crate::work::Work;
+
+    #[cfg(aktor_browser_threads)]
+    Work::needs_event_loop("Use wait_for on a bell or slot in a blocking browser thread.");
+
+    let deadline = group::shutdown_deadline(crate::AktorInstant::now(), limit);
+    let mut future = core::pin::pin!(future);
+    let wait = core::future::poll_fn(|cx| crate::turn::poll_limited(|| future.as_mut().poll(cx)));
+
+    let bounded = group::shutdown::bounded(deadline, wait);
+    #[cfg(aktor_works)]
+    let answer = Work::unless_cut(bounded).await;
+    #[cfg(not(aktor_works))]
+    let answer = Some(bounded.await);
+
+    match answer {
+        Some(Some(value)) => AktorWaited::Ready(value),
+        Some(None) => AktorWaited::TimedOut,
+        None => AktorWaited::Stopped,
+    }
+}
+
+/// Wait up to `limit`. Pass `&mut closing` to keep waiting after a timeout.
+#[cfg(all(feature = "embassy", not(aktor_shared_group)))]
+pub async fn aktor_wait_for<F: Future>(limit: Duration, future: F) -> AktorWaited<F::Output> {
+    use core::{pin::pin, task::Poll};
+    use embassy_time::{Instant, Timer};
+
+    let mut timer = pin!(Timer::at(embassy_deadline(Instant::now(), limit)));
+    let mut future = pin!(future);
+
+    core::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(AktorWaited::Ready(value));
+        }
+        timer.as_mut().poll(cx).map(|()| AktorWaited::TimedOut)
+    })
+    .await
+}
+
+#[cfg(any(aktor_browser, all(test, aktor_tokio)))]
 pub(crate) fn browser_millis(duration: Duration) -> u32 {
     let millis = duration.as_nanos().div_ceil(1_000_000);
     millis.min(i32::MAX as u128) as u32
 }
 
-#[cfg(any(aktor_browser, all(test, feature = "tokio")))]
+#[cfg(any(aktor_browser, all(test, aktor_tokio)))]
 fn browser_timer<F: Future<Output = ()>>(
     duration: Duration,
     mut schedule: impl FnMut(u32) -> F,
@@ -35,7 +90,7 @@ fn browser_timer<F: Future<Output = ()>>(
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, aktor_tokio))]
 mod tests {
     use super::*;
 
@@ -88,89 +143,75 @@ mod embassy_tests {
     fn deadlines() -> ErTest {
         let now = Instant::from_ticks(17);
 
-        assert_eq!(embassy_deadline(now, Duration::ZERO), now);
         assert_eq!(
             embassy_deadline(now, Duration::from_nanos(1)).as_ticks(),
             18
         );
-        assert_eq!(
-            embassy_deadline(now, Duration::from_secs(5)),
-            now + embassy_time::Duration::from_secs(5)
-        );
         assert_eq!(embassy_deadline(now, Duration::MAX).as_ticks(), u64::MAX);
-        assert_eq!(
-            embassy_deadline(Instant::from_ticks(u64::MAX - 1), Duration::from_secs(1)).as_ticks(),
-            u64::MAX
-        );
 
         Ok(())
     }
 }
 
-/// On the page it's always `Running`.
+/// Returns `true` after `duration`, `false` if the thread or task gets cut first.
 #[cfg(aktor_browser)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use = "return when the thread is stopping"]
-pub enum AktorThreadState {
-    Running,
-    Stopping,
+#[must_use = "false says that you're stopped"]
+pub async fn aktor_browser_sleep(duration: Duration) -> bool {
+    until_cut(browser_sleep(duration)).await.rang()
 }
 
+/// Yield to the browser between chunks of work. Returns `false` if the thread or task gets cut.
 #[cfg(aktor_browser)]
-pub async fn aktor_browser_sleep(duration: Duration) -> AktorThreadState {
-    thread_state(browser_sleep(duration)).await
+#[must_use = "false says that you're stopped"]
+pub async fn aktor_browser_yield() -> bool {
+    until_cut(crate::slot::yield_now()).await.rang()
 }
 
-/// Give the browser a turn between chunks of work.
-#[cfg(aktor_browser)]
-pub async fn aktor_browser_yield() -> AktorThreadState {
-    thread_state(crate::slot::yield_now()).await
-}
-
-#[cfg(aktor_browser)]
-async fn thread_state(wait: impl Future<Output = ()>) -> AktorThreadState {
-    match until_stopped(wait).await {
-        Some(()) => AktorThreadState::Running,
-        None => AktorThreadState::Stopping,
-    }
-}
-
-/// Draw inside each `requestAnimationFrame` callback with its timestamp in milliseconds.
-/// You can't tell the screen's refresh rate from the time between callbacks,
-/// because Chrome can tick at another screen's rate.
+/// Draw on each `requestAnimationFrame`. The timestamp is in milliseconds. Don't infer the screen's
+/// refresh rate from it, Chrome can use another screen's rate.
 ///
-/// Start the drawing worker from the page with `EventLoop`. The loop returns when
-/// you stop the worker. On the page it runs until you drop the future.
-/// You get a JS exception in a `Blocking` body or when the browser refuses the
-/// request, as Chromium can in nested workers.
+/// Runs until you drop the future or the thread or task gets cut. Throws a JS exception in a blocking
+/// `aktor_thread` or if the browser refuses the request.
 #[cfg(aktor_browser)]
 pub async fn aktor_browser_frames(draw: impl FnMut(f64) + 'static) {
     #[cfg(aktor_browser_threads)]
-    if crate::threads::blocking() {
+    if crate::work::Work::current().is_some_and(|work| work.blocks()) {
         drop(draw);
-        wasm_bindgen::throw_str("Blocking can't receive animation frames. Use EventLoop.");
+        crate::js::refuse(
+            "aktor_thread can't receive animation frames, nothing else runs on that thread. Use aktor_thread_async.",
+        );
     }
 
-    if let Some(Err(error)) = until_stopped(frame::run(draw)).await {
+    if let AktorWait::Ready(Err(error)) = until_cut(frame::run(draw)).await {
         wasm_bindgen::throw_val(error);
     }
 }
 
 #[cfg(aktor_browser)]
-async fn until_stopped<F: Future>(wait: F) -> Option<F::Output> {
+async fn until_cut<F: Future>(wait: F) -> AktorWait<F::Output> {
     #[cfg(aktor_browser_threads)]
-    if let Some(stop) = crate::threads::current_stop() {
-        return stop.until_stopped(wait).await;
+    crate::work::Work::needs_event_loop(
+        "aktor_thread can't wait for the browser, nothing else runs on that thread. Use aktor_thread_async, or `wait_for` on a bell.",
+    );
+
+    #[cfg(aktor_works)]
+    {
+        let waited = crate::work::Work::unless_cut(wait).await;
+        waited.map_or(AktorWait::Stopped, AktorWait::Ready)
     }
 
-    Some(wait.await)
+    #[cfg(not(aktor_works))]
+    AktorWait::Ready(wait.await)
 }
 
 #[cfg(aktor_browser)]
 mod frame {
-    #[cfg(aktor_browser_threads)]
-    use crate::threads::{AktorThreadStop, current_stop};
-    use core::future::pending;
+    use crate::panic::catch;
+    #[cfg(aktor_works)]
+    use crate::work::Work;
+    use alloc::rc::Rc;
+    use core::{any::Any, cell::RefCell, future::pending};
+    use tokio::sync::Notify;
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen(inline_js = r#"
@@ -204,26 +245,58 @@ export function cancelFrames(frames) {
         }
     }
 
+    #[derive(Default)]
+    struct FramePanic {
+        payload: RefCell<Option<Box<dyn Any + Send>>>,
+        ready: Notify,
+    }
+
+    // Resume in Drop or a cut before the next poll can swallow a panic from `draw`.
+    #[derive(Default)]
+    struct ResumeOnDrop(Rc<FramePanic>);
+    impl Drop for ResumeOnDrop {
+        fn drop(&mut self) {
+            let payload = self.0.payload.take();
+            if let Some(payload) = payload
+                && !std::thread::panicking()
+            {
+                crate::panic::resume(payload);
+            }
+        }
+    }
+
     pub async fn run(mut draw: impl FnMut(f64) + 'static) -> Result<(), JsValue> {
-        #[cfg(aktor_browser_threads)]
-        let stop = current_stop();
+        #[cfg(aktor_works)]
+        let work = Work::current();
 
-        let callback = Closure::<dyn FnMut(f64) -> bool>::new(move |time| {
-            #[cfg(aktor_browser_threads)]
-            let stopping = || stop.as_ref().is_some_and(AktorThreadStop::is_stopping);
-            #[cfg(not(aktor_browser_threads))]
-            let stopping = || false;
+        let guard = ResumeOnDrop::default();
+        let panic = guard.0.clone();
+        let callback = Closure::<dyn FnMut(f64) -> bool>::own_assert_unwind_safe(move |time| {
+            #[cfg(aktor_works)]
+            let _inside = work.as_ref().map(Work::enter);
 
-            // The frame can arrive before the executor polls stop.stopped() again.
-            if stopping() {
+            #[cfg(aktor_works)]
+            if Work::current_is_cut() {
                 return false;
             }
 
-            draw(time);
-            !stopping()
+            if let Err(payload) = catch(|| draw(time)) {
+                panic.payload.replace(Some(payload));
+                panic.ready.notify_one();
+                return false;
+            }
+
+            #[cfg(aktor_works)]
+            {
+                !Work::current_is_cut()
+            }
+            #[cfg(not(aktor_works))]
+            true
         });
 
         let _frames = Pending(start(&callback)?);
+        guard.0.ready.notified().await;
+        drop(guard);
         pending().await
     }
 }

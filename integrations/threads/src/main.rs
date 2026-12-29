@@ -2,6 +2,12 @@
 mod audio;
 #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
 mod browser;
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+mod quit;
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+mod runners;
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+mod tasks;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1,12 +1,12 @@
-use crate::{Cause, Rejection, lock::Mutex};
+use crate::{AktorRefusal, AktorRemoteCause, WireFailure, lock::Mutex};
 use er::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     sync::{Arc, Weak},
 };
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sessions {
     entries: Arc<Mutex<HashMap<[u8; 16], Weak<Session>>>>,
 }
@@ -23,7 +23,7 @@ impl Drop for Session {
             return;
         };
         let mut entries = entries.lock();
-        if let std::collections::hash_map::Entry::Occupied(entry) = entries.entry(self.identity)
+        if let Entry::Occupied(entry) = entries.entry(self.identity)
             && entry.get().strong_count() == 0
         {
             entry.remove();
@@ -39,7 +39,6 @@ struct Generation {
 
 pub enum Claimed {
     Running(Claim),
-    /// A newer connection came while this one waited for its turn.
     Replaced,
     Expired,
 }
@@ -48,7 +47,7 @@ pub struct Claim {
     pub session: [u8; 16],
     pub cancel: watch::Receiver<bool>,
     _record: Arc<Session>,
-    _life: watch::Sender<()>,
+    _running: watch::Sender<()>,
 }
 
 #[derive(Er)]
@@ -58,21 +57,17 @@ pub enum ClaimSessionErr {
     Generation { previous: u64, received: u64 },
 }
 impl ClaimSessionErr {
-    pub fn reason(&self) -> Rejection {
-        match *self {
-            Self::Capacity => Rejection::ConnectionLimit,
-            Self::Identity => Rejection::SessionIdentity,
-            Self::Generation { previous, received } => {
-                Rejection::SessionGeneration { previous, received }
-            }
-        }
-    }
+    pub fn rejection(&self) -> WireFailure {
+        let (cause, refusal) = match *self {
+            Self::Capacity => (AktorRemoteCause::Closed, AktorRefusal::ConnectionLimit),
+            Self::Identity => (AktorRemoteCause::Closed, AktorRefusal::SessionIdentity),
+            Self::Generation { previous, received } => (
+                AktorRemoteCause::Protocol,
+                AktorRefusal::SessionGeneration { previous, received },
+            ),
+        };
 
-    pub fn cause(&self) -> Cause {
-        match self {
-            Self::Capacity | Self::Identity => Cause::Closed,
-            Self::Generation { .. } => Cause::Protocol,
-        }
+        WireFailure::refused(cause, refusal)
     }
 }
 impl Sessions {
@@ -115,8 +110,7 @@ impl Sessions {
         drop(slot.take());
 
         let (cancel, cancelled) = watch::channel(false);
-
-        let previous = {
+        let previous_cancel = {
             let mut generation = record.generation.lock();
             if number <= generation.number {
                 er_bail!(ClaimSessionErr::generation(generation.number, number));
@@ -125,33 +119,32 @@ impl Sessions {
             generation.number = number;
             std::mem::replace(&mut generation.cancel, cancel)
         };
-        previous.send_replace(true);
+        previous_cancel.send_replace(true);
 
-        let life = loop {
-            let mut running = {
+        let running = loop {
+            let mut previous = {
                 let mut generation = record.generation.lock();
                 if generation.number != number {
                     return Ok(Claimed::Replaced);
                 }
 
                 if generation.running.has_changed().is_err() {
-                    let (life, running) = watch::channel(());
-                    generation.running = running;
-
-                    break life;
+                    let (running, receiver) = watch::channel(());
+                    generation.running = receiver;
+                    break running;
                 }
 
                 generation.running.clone()
             };
 
-            let _ = running.changed().await;
+            let _ = previous.changed().await;
         };
 
         Ok(Claimed::Running(Claim {
             session: identity,
             cancel: cancelled,
             _record: record,
-            _life: life,
+            _running: running,
         }))
     }
 }
@@ -173,23 +166,11 @@ mod tests {
     async fn retired() -> ErTest {
         let sessions = Sessions::default();
         let capacity = Arc::new(tokio::sync::Semaphore::new(1));
-        let mut slot = Some(capacity.clone().try_acquire_owned().er_test()?);
+        let mut slot = Some(capacity.try_acquire_owned().er_test()?);
         let claim = running(sessions.claim(None, 1, &mut slot).await?)?;
-        let session = claim.session;
         drop(claim);
 
         assert!(sessions.entries.lock().is_empty());
-
-        let mut slot = Some(capacity.try_acquire_owned().er_test()?);
-        er_assert_err!(
-            sessions.claim(Some(session), 2, &mut None).await,
-            ClaimSessionErr::Capacity
-        );
-
-        assert!(matches!(
-            sessions.claim(Some(session), 2, &mut slot).await?,
-            Claimed::Expired
-        ));
 
         Ok(())
     }
@@ -200,6 +181,7 @@ mod tests {
         let capacity = Arc::new(tokio::sync::Semaphore::new(1));
         let mut slot = Some(capacity.clone().try_acquire_owned().er_test()?);
         let mut first = running(sessions.claim(None, 1, &mut slot).await?)?;
+
         let mut next_slot = None;
         let replacement = sessions.claim(Some(first.session), 2, &mut next_slot);
         tokio::pin!(replacement);

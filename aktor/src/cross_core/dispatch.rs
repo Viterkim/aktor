@@ -1,16 +1,16 @@
-use super::request::{ReadBody, WriteBody};
 use super::*;
-use crate::dispatch::{
-    CallOutput, OwnedState, ReadCall, ReadOpaque, ReadState, WriteCall, WriteOpaque, WriteState,
+use crate::{
+    dispatch::{OnHandle, OwnedState, ReadCall, ReadState, WriteCall, WriteState},
+    message::body::Body,
 };
-use core::{future::Future, ops::AsyncFnOnce};
+use core::future::Future;
 
-impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> ReadState<S, Role>
+impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> ReadState<S, Role, OnHandle>
     for &AktorCrossCore<S, Role, Member>
 {
     type Lease = OwnedState<S>;
 }
-impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> WriteState<S, Role>
+impl<S: 'static, Role, Member: Copy + Send + Sync + 'static> WriteState<S, Role, OnHandle>
     for &AktorCrossCore<S, Role, Member>
 {
     type Lease = OwnedState<S>;
@@ -22,22 +22,24 @@ impl<
     O: Send + 'static,
     Role,
     Member: Copy + Send + Sync + 'static,
-> ReadCall<S, I, O, Role> for &'a AktorCrossCore<S, Role, Member>
+> ReadCall<S, I, O, Role, OnHandle> for &'a AktorCrossCore<S, Role, Member>
 {
-    type Request<Fut> = AktorCrossCoreRequest<'a, S, I, O, Role>;
+    type Request<F, Fut> = AktorCrossCoreRequest<'a, S, I, O, Role>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         function: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        AktorCrossCoreRequest::new(self, operation, Box::new(ReadBody(function)), input)
+        AktorCrossCoreRequest::new(self, operation, function, input)
     }
 }
 impl<
@@ -47,67 +49,23 @@ impl<
     O: Send + 'static,
     Role,
     Member: Copy + Send + Sync + 'static,
-> WriteCall<S, I, O, Role> for &'a AktorCrossCore<S, Role, Member>
+> WriteCall<S, I, O, Role, OnHandle> for &'a AktorCrossCore<S, Role, Member>
 {
-    type Request<Fut> = AktorCrossCoreRequest<'a, S, I, O, Role>;
+    type Request<F, Fut> = AktorCrossCoreRequest<'a, S, I, O, Role>;
 
-    fn dispatch<F, Fut>(
+    #[inline(always)]
+    fn dispatch<F, W, Fut>(
         self,
         operation: AktorOperation,
         function: F,
         input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        _: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
+        F: Body<S, I, O>,
+        W: FnOnce(Self::Lease, I) -> Fut,
         Fut: Future<Output = (Self::Lease, O)>,
     {
-        AktorCrossCoreRequest::new(self, operation, Box::new(WriteBody(function)), input)
-    }
-}
-impl<'a, S: 'static, I: Send + 'static, Role, Member: Copy + Send + Sync + 'static>
-    ReadOpaque<S, I, Role> for &'a AktorCrossCore<S, Role, Member>
-{
-    type Output<Fut: Future>
-        = AktorCrossCoreRequest<'a, S, I, <Fut::Output as CallOutput>::Output, Role>
-    where
-        Fut::Output: CallOutput;
-
-    fn dispatch<F, Fut, O>(
-        self,
-        operation: AktorOperation,
-        function: F,
-        input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Output<Fut>
-    where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-        O: 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
-    {
-        AktorCrossCoreRequest::new(self, operation, Box::new(ReadBody(function)), input)
-    }
-}
-impl<'a, S: 'static, I: Send + 'static, Role, Member: Copy + Send + Sync + 'static>
-    WriteOpaque<S, I, Role> for &'a AktorCrossCore<S, Role, Member>
-{
-    type Output<Fut: Future>
-        = AktorCrossCoreRequest<'a, S, I, <Fut::Output as CallOutput>::Output, Role>
-    where
-        Fut::Output: CallOutput;
-
-    fn dispatch<F, Fut, O>(
-        self,
-        operation: AktorOperation,
-        function: F,
-        input: I,
-        _: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Output<Fut>
-    where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Send + 'static,
-        O: 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
-    {
-        AktorCrossCoreRequest::new(self, operation, Box::new(WriteBody(function)), input)
+        AktorCrossCoreRequest::new(self, operation, function, input)
     }
 }

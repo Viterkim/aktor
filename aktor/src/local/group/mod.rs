@@ -1,94 +1,73 @@
-use crate::start_context::Observer;
 mod driver;
 mod impls;
 mod shutdown;
 
-use crate::AktorShutdownReport;
-
 use super::*;
-use crate::{AktorFailureInput, FailureId, OwnerExit, OwnerOutcome, StopCause};
+use crate::{
+    AktorFailureInput, CloseRecord, FailureId, StopCause,
+    start_context::{Member, Observer},
+};
 use alloc::{string::String, vec::Vec};
 use clock::AktorGroupClock;
-use core::{future::poll_fn, ops::AsyncFnOnce, time::Duration};
+use core::{future::poll_fn, time::Duration};
 
 pub struct AktorGroup<Clock: AktorGroupClock> {
     stop_on_drop: bool,
     spawner: Option<crate::setup::kind::LocalSpawner>,
     rejected: Option<RejectedDriver>,
     control: Rc<Control<Clock>>,
-    startup_failure: crate::start_context::Registration<Rc<Cell<Option<FailureId>>>>,
+    member: Member,
     owners: Rc<RefCell<Vec<Entry>>>,
 }
 
-type RejectedDriver = Rc<RefCell<Option<LocalFuture<'static, AktorShutdownReport>>>>;
+type RejectedDriver = Rc<RefCell<Option<LocalFuture<'static, CloseRecord>>>>;
 
 pub struct AktorKillSwitch<Clock: AktorGroupClock> {
     control: Rc<Control<Clock>>,
-    startup_failure: crate::start_context::Registration<Rc<Cell<Option<FailureId>>>>,
+    member: Member,
 }
 
 struct Control<Clock: AktorGroupClock> {
     root: crate::ActorId,
     stopping: Cell<bool>,
     observer: Cell<Observer>,
+    ended_early: Cell<Option<StopCause>>,
     listening: Cell<bool>,
     driver_loss: Cell<Option<FailureId>>,
     final_hook: RefCell<Option<ShutdownFuture>>,
     shutdown_hook: RefCell<Option<ShutdownHook>>,
     polling_final: Cell<bool>,
-    grace: Duration,
-    deadline: Cell<Option<Deadlines<Clock::Deadline>>>,
-    owner_deadline: Cell<Option<(crate::ActorId, Clock::Deadline)>>,
-    owners_count: Cell<u32>,
-    frozen: core::cell::OnceCell<AktorShutdownReport>,
+    grace: Option<Duration>,
+    deadline: Cell<Option<Clock::Deadline>>,
+    turn: Cell<Option<Turn>>,
+    frozen: core::cell::OnceCell<CloseRecord>,
     published: Cell<bool>,
-    #[cfg(all(feature = "std", not(aktor_host_producer)))]
-    late_calls: crate::report::LateCalls,
+    on_failure: fn((crate::AktorFailure, String)),
+    warned: RefCell<alloc::collections::BTreeSet<&'static core::panic::Location<'static>>>,
     changed: Event,
     report: RefCell<crate::Recorder>,
+    job_owners: RefCell<Vec<Weak<Completion>>>,
 }
 
 #[derive(Clone, Copy)]
-struct Deadlines<D> {
-    close: D,
-    callback: D,
+struct Turn {
+    actor: crate::ActorId,
+    ending: bool,
 }
 
 type ShutdownFuture = LocalFuture<'static, ()>;
-type ShutdownHook = Box<dyn FnOnce(AktorShutdownReport) -> ShutdownFuture>;
+type ShutdownHook = Box<dyn FnOnce(CloseRecord) -> ShutdownFuture>;
 
 struct Driver<Clock: AktorGroupClock> {
-    control: Rc<Control<Clock>>,
+    kill: AktorKillSwitch<Clock>,
     owners: Rc<RefCell<Vec<Entry>>>,
-}
-
-pub(crate) enum CleanupStatus {
-    Returned,
-    Interrupted,
-}
-impl From<bool> for CleanupStatus {
-    fn from(returned: bool) -> Self {
-        if returned {
-            Self::Returned
-        } else {
-            Self::Interrupted
-        }
-    }
-}
-
-pub(crate) struct OwnerStatus {
-    pub cleanup: CleanupStatus,
-    pub ran_past_grace: bool,
-    pub init: crate::InitState,
 }
 
 struct Entry {
     id: crate::ActorId,
-    status: Box<dyn Fn() -> OwnerStatus>,
     name: String,
     kind: crate::AktorExecution,
-    shutdown: Box<dyn Fn()>,
-    cancel: Option<Box<dyn Fn()>>,
-    owner: LocalFuture<'static, Option<AktorFailureInput>>,
+    shared: Keep,
+    owner: LocalFuture<'static, ()>,
     finished: bool,
 }

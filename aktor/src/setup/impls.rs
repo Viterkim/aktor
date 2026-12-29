@@ -1,22 +1,29 @@
 use super::*;
-use crate::AktorFailureInput;
+use crate::{
+    AktorFailureInput, AktorRunning,
+    quit::{Tree, only_stops_in},
+};
+use core::{
+    ops::{Deref, DerefMut},
+    task::{Context, Poll, ready},
+};
 
 impl<End, Signature> EndCallback<End, Signature> for () {
     type Function = End;
 }
 
-const DEFAULT_CAPACITY: usize = 64;
+pub const DEFAULT_CAPACITY: usize = 64;
 
 impl<S: 'static, Start, Kind: AktorMode, End, Signature> AktorNew<S, Start, Kind, End, Signature> {
-    /// How many calls can queue before callers wait for a place (default 64).
+    /// How many awaited calls fit in the queue (default 64). `.push()` skips the wait.
     pub fn capacity(self, capacity: usize) -> AktorConfigured<S, Start, Kind, End, Signature> {
         self.hooks(AktorHooks::NONE).capacity(capacity)
     }
 
-    pub fn hooks<Before, After>(
+    pub fn hooks(
         self,
-        hooks: AktorHooks<S, Kind, Before, After>,
-    ) -> AktorConfigured<S, Start, Kind, End, Signature, Before, After> {
+        hooks: AktorHooks<S, Kind>,
+    ) -> AktorConfigured<S, Start, Kind, End, Signature> {
         AktorConfigured {
             name: self.name,
             kind: self.kind,
@@ -27,34 +34,51 @@ impl<S: 'static, Start, Kind: AktorMode, End, Signature> AktorNew<S, Start, Kind
         }
     }
 }
-impl<S: 'static, Start, Kind: AktorMode, End, Signature, Before, After>
-    AktorConfigured<S, Start, Kind, End, Signature, Before, After>
+impl<S: 'static, Start, Kind: AktorMode, End, Signature>
+    AktorConfigured<S, Start, Kind, End, Signature>
 {
     pub fn capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
     }
 
-    pub fn hooks<B, A>(
-        self,
-        hooks: AktorHooks<S, Kind, B, A>,
-    ) -> AktorConfigured<S, Start, Kind, End, Signature, B, A> {
-        AktorConfigured {
-            name: self.name,
-            kind: self.kind,
-            start: self.start,
-            end: self.end,
-            hooks,
-            capacity: self.capacity,
-        }
+    pub fn hooks(mut self, hooks: AktorHooks<S, Kind>) -> Self {
+        self.hooks = hooks;
+        self
     }
 }
 
-bare!(
-    [Kind, S: 'static, Start, End, Signature]
-    AktorNew<S, Start, Kind, End, Signature> => AktorConfigured<S, Start, Kind, End, Signature>,
-    actor => actor.hooks(AktorHooks::NONE)
-);
+impl<Group, Kind, S: 'static, Start, End, Signature> Launch<Group>
+    for AktorNew<S, Start, Kind, End, Signature>
+where
+    Group: AktorSetupGroup,
+    Kind: AktorMode,
+    AktorConfigured<S, Start, Kind, End, Signature>: Launch<Group>,
+{
+    type Inputs = <AktorConfigured<S, Start, Kind, End, Signature> as Launch<Group>>::Inputs;
+    type Given = <AktorConfigured<S, Start, Kind, End, Signature> as Launch<Group>>::Given;
+    type Err = <AktorConfigured<S, Start, Kind, End, Signature> as Launch<Group>>::Err;
+    type Shape = <AktorConfigured<S, Start, Kind, End, Signature> as Launch<Group>>::Shape;
+    type Ready = <AktorConfigured<S, Start, Kind, End, Signature> as Launch<Group>>::Ready;
+
+    const KIND: AktorExecution = Kind::EXECUTION;
+
+    fn actor_name(&self) -> &str {
+        &self.name
+    }
+
+    fn validate(&self) -> Result<(), AktorSetupError> {
+        Ok(())
+    }
+
+    fn launch(
+        self,
+        context: AktorStartContext<Group>,
+        inputs: Self::Inputs,
+    ) -> AktorLaunch<Group, Self> {
+        self.hooks(AktorHooks::NONE).launch(context, inputs)
+    }
+}
 
 impl<S: 'static, Kind: AktorMode> AktorInterval<S, Kind> {
     pub fn new<Shape>(every: Duration, run: impl AktorIntervalShape<Kind, S, Shape>) -> Self {
@@ -68,8 +92,9 @@ impl<S: 'static, Kind: AktorMode> AktorInterval<S, Kind> {
 impl<S: 'static, Kind: AktorMode> AktorHooks<S, Kind> {
     pub const NONE: Self = Self {
         intervals: Vec::new(),
-        before_each: (),
-        after_each: (),
+        before_each: None,
+        after_each: None,
+        turn: None,
     };
 }
 
@@ -77,9 +102,26 @@ pub fn validate_fields<S: 'static, K: AktorMode>(
     capacity: usize,
     intervals: &[AktorInterval<S, K>],
 ) -> Result<(), AktorSetupError> {
-    if capacity == 0 || capacity > K::MAX_CAPACITY {
-        return Err(AktorSetupError::InvalidCapacity(capacity));
-    }
+    #[cfg(not(any(aktor_dedicated, feature = "bevy")))]
+    let max = usize::MAX;
+    #[cfg(any(aktor_dedicated, feature = "bevy"))]
+    let max = match K::EXECUTION {
+        AktorExecution::TokioThread
+        | AktorExecution::TokioTask
+        | AktorExecution::StdThread
+        | AktorExecution::BevyTask => tokio::sync::Semaphore::MAX_PERMITS,
+        AktorExecution::TokioLocal
+        | AktorExecution::Local
+        | AktorExecution::BrowserLocal
+        | AktorExecution::BrowserThread
+        | AktorExecution::BrowserShared
+        | AktorExecution::BrowserWebWorker
+        | AktorExecution::EmbassyLocal
+        | AktorExecution::EmbassyCrossCore
+        | AktorExecution::BevyLocal
+        | AktorExecution::Custom => usize::MAX,
+    };
+    crate::impls::validate_capacity(capacity, max)?;
 
     if intervals.iter().any(|interval| interval.every.is_zero()) {
         return Err(AktorSetupError::ZeroInterval);
@@ -92,32 +134,51 @@ impl<T: Clone, G: AktorSetupGroup> Clone for AktorMain<T, G> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
-            group: self.group.clone_app(),
+            app: G::clone_app(&self.app),
         }
     }
 }
 
-impl<T, G> core::ops::Deref for AktorMain<T, G> {
+impl<T, G: AktorSetupGroup> Deref for AktorMain<T, G> {
     type Target = T;
 
     fn deref(&self) -> &T {
         &self.value
     }
 }
-impl<T, G> core::ops::DerefMut for AktorMain<T, G> {
+impl<T, G: AktorSetupGroup> DerefMut for AktorMain<T, G> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.value
     }
 }
 
-impl<G: AktorSetupGroup> Future for AktorClosed<G> {
-    type Output = crate::AktorShutdownReport;
+impl<G: AktorSetupGroup> AktorClosing<G> {
+    fn for_app(owner: G::App, future: G::Completion) -> Self {
+        Self {
+            owner,
+            future: Exclusive::new(future),
+            #[cfg(aktor_shared_group)]
+            waiter: None,
+        }
+    }
 
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        Pin::new(&mut self.future).poll(cx)
+    /// Includes work past the shutdown deadline.
+    pub fn running(&self) -> Vec<AktorRunning> {
+        G::running(&self.owner)
+    }
+}
+
+impl<G: AktorSetupGroup> Future for AktorClosing<G> {
+    type Output = crate::AktorClosed;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let closed = ready!(Pin::new(&mut self.future).poll(cx));
+        #[cfg(aktor_shared_group)]
+        if let Some(waiter) = self.waiter.take() {
+            waiter.mark_received();
+        }
+
+        Poll::Ready(closed.into_closed())
     }
 }
 
@@ -133,7 +194,7 @@ impl<F> Exclusive<F> {
 impl<F: Future + Unpin> Future for Exclusive<F> {
     type Output = F::Output;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<F::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         #[cfg(feature = "std")]
         let future = self.get_mut().0.get_mut();
         #[cfg(not(feature = "std"))]
@@ -144,99 +205,128 @@ impl<F: Future + Unpin> Future for Exclusive<F> {
 }
 
 impl<T, G: AktorSetupGroup> AktorMain<T, G> {
-    /// Closing starts as soon as you call this. With `AktorProcess::End` the process exits after `on_close`, so the future never resolves.
-    pub fn close_now(&self) -> AktorClosed<G> {
-        G::stop(&self.group.killswitch(GroupCreation));
-        self.wait_until_closed()
+    /// Includes runners, even during shutdown.
+    pub fn running(&self) -> Vec<AktorRunning> {
+        G::running(&self.app)
     }
 
-    /// Close the app and include any `Err` in the report. With `AktorProcess::End` an error means exit code 1.
+    /// Closing starts as soon as you call this. With `AktorProcess::Exit` the process exits after `on_close`, so the
+    /// future never resolves.
+    pub fn close_now(&self) -> AktorClosing<G> {
+        AktorClosing::for_app(G::clone_app(&self.app), G::close_app(&self.app))
+    }
+
+    /// Close the app and include your error in the report. If `on_close` has already started,
+    /// `on_failure` gets the error instead. Either way `AktorProcess::Exit` exits with code 1.
+    /// In `no_std` only the report you await here includes a late error.
+    ///
+    /// Passing on just the stops from a normal quit won't fail the close or call `on_failure`.
     #[cfg_attr(
         not(feature = "std"),
         must_use = "await the report to see errors that arrive after on_close"
     )]
     #[track_caller]
-    pub fn close_with<O, E: AktorAppError<Form>, Form>(
+    pub fn close_with<O, E: AktorUserError<Form, Err: 'static> + 'static, Form>(
         &self,
         result: Result<O, E>,
-    ) -> AktorClosed<G> {
+    ) -> AktorClosing<G> {
         let error = match result {
             Ok(_) => return self.close_now(),
             Err(error) => error,
         };
+
+        #[cfg(aktor_dedicated)]
+        let _unprinted = crate::report::Unprinted::new();
         let source = crate::AktorFailureSource::AppFailed {
             error_type: core::any::type_name::<E::Err>(),
         };
 
-        #[cfg(feature = "std")]
-        let failure = {
-            use crate::panic::{dispose_with, drop_error, panic_texts};
-            use std::panic::{AssertUnwindSafe, catch_unwind};
+        let tree = Tree::of::<E::Err>(&error);
 
-            match catch_unwind(AssertUnwindSafe(|| error.into_report())) {
-                Ok((error, report)) => source
-                    .er_save("error", report)
-                    .er_add(drop_error(error).err().unwrap_or_default()),
+        #[cfg(feature = "std")]
+        let (failure, stop) = {
+            use crate::panic::{dispose_with, drop_error, panics_in};
+
+            match crate::panic::catch(|| error.into_user_report()) {
+                Ok((error, report)) => {
+                    let panics = drop_error(error).err().unwrap_or_default();
+                    let stop = panics.is_empty() && only_stops_in(tree, &report);
+                    let failure = source.er_save("what you closed it with", report);
+                    (failure.er_add(panics), stop)
+                }
                 Err(payload) => {
-                    let mut panics = panic_texts(&payload);
-                    dispose_with(payload, |nested| panics.extend(panic_texts(nested)));
-                    source.er_add(panics)
+                    let mut panics = panics_in(&payload);
+                    dispose_with(payload, |nested| panics.extend(panics_in(nested)));
+                    (source.er_add(panics), false)
                 }
             }
         };
         #[cfg(not(feature = "std"))]
-        let failure = source.er_save("error", error.into_report().1);
+        let (failure, stop) = {
+            let report = error.into_user_report().1;
+            let stop = only_stops_in(tree, &report);
+            (source.er_save("what you closed it with", report), stop)
+        };
 
-        let closed = self.group.fail(AktorFailureInput::from_tree(failure));
-        AktorClosed {
-            future: Exclusive::new(closed),
-        }
+        let passed_on = stop && G::asked_to_stop(&self.app);
+        let failure = AktorFailureInput {
+            uncounted: passed_on.then_some(crate::Uncounted::PassedOn),
+            ..AktorFailureInput::from_tree(failure)
+        };
+        let closed = G::fail_app(&self.app, failure);
+        AktorClosing::for_app(G::clone_app(&self.app), closed)
     }
 
-    pub fn wait_until_closed(&self) -> AktorClosed<G> {
-        AktorClosed {
-            future: Exclusive::new(self.group.wait_until_closed()),
-        }
+    /// Wait for the close report without closing the app.
+    pub fn closed(&self) -> AktorClosing<G> {
+        AktorClosing::for_app(G::clone_app(&self.app), G::wait_until_closed(&self.app))
+    }
+
+    /// Use `on_close` or [`closed`](Self::closed) for the report.
+    pub fn wait_until_closed(&self) -> impl Future<Output = ()> + use<T, G> {
+        let closed = self.closed();
+        async move { drop(closed.await) }
+    }
+
+    /// True when the close report is ready. The app can close between this check and a call.
+    pub fn is_closed(&self) -> bool {
+        G::is_closed(&self.app)
     }
 }
 
-#[track_caller]
-pub fn validation_error<Group: AktorSetupGroup, E: 'static>(
-    group: &Group,
-    actor: &str,
-    kind: AktorExecution,
-    cause: ErTree<AktorStartReason>,
-) -> StartFailure<E> {
-    group.validate_attempt(actor, kind);
-    let mut failure = LaunchError::new(cause.top);
-    let source = crate::AktorFailureSource::Actor {
-        id: (),
-        name: actor.into(),
-        kind,
-        phase: crate::AktorPhase::Start,
-    };
-    #[cfg(target_has_atomic = "ptr")]
-    let cause = cause.er_share();
-    #[cfg(target_has_atomic = "ptr")]
-    let evidence = source.er_add(cause.clone());
-    #[cfg(not(target_has_atomic = "ptr"))]
-    let evidence = source.er_save("startup", cause.er_snapshot());
-
-    failure.failure_id = Some(Group::fail_startup(
-        &group.killswitch(GroupCreation),
-        AktorFailureInput::from_tree(evidence),
-    ));
-    er_new!(failure, cause)
+#[cfg(aktor_works)]
+impl<T> AktorMain<T> {
+    /// Ask the app's current threads and tasks to stop. Its runners keep going.
+    pub fn stop_current(&self) {
+        self.app.request_work_stop();
+    }
 }
 
 #[cfg(aktor_shared_group)]
 impl<T> crate::start_context::Application for AktorMain<T> {
     fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
-        self.group.killswitch()
+        self.app.clone()
     }
 }
 
-#[cfg(all(test, feature = "tokio", not(target_family = "wasm")))]
+shows! {
+    [T, G: AktorSetupGroup] AktorMain<T, G>;
+    [G: AktorSetupGroup] AktorClosing<G>;
+    [S: 'static, Start, Kind: AktorMode, End, Signature] AktorNew<S, Start, Kind, End, Signature> (actor =>
+        name: actor.name,
+        kind: Kind::EXECUTION
+    );
+    [S: 'static, Start, Kind: AktorMode, End, Signature] AktorConfigured<S, Start, Kind, End, Signature> (actor =>
+        name: actor.name,
+        kind: Kind::EXECUTION,
+        capacity: actor.capacity,
+        hooks: actor.hooks
+    );
+    [S: 'static, Kind: AktorMode] AktorHooks<S, Kind> (hooks => intervals: hooks.intervals);
+    [S: 'static, Kind: AktorMode] AktorInterval<S, Kind> (interval => every: interval.every);
+}
+
+#[cfg(all(test, aktor_tokio))]
 mod tests {
     use super::*;
 

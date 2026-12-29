@@ -1,8 +1,8 @@
 # Good and bad
 
-Mistakes that compile fine and only bite you at runtime. If you catch yourself writing a wrapper or helper around aktor, aktor is probably missing something, so tell us instead of living with it.
-
 ## Don't wrap `#[aktor]` functions
+
+Put `#[aktor]` on the query itself. You can call the same function with `&Connection` or a handle.
 
 ```rust
 // Bad
@@ -13,27 +13,28 @@ pub async fn load_user_on(db: &Connection, id: u64) -> rusqlite::Result<User> {
 
 // Good
 #[aktor]
-pub async fn load_user(db: &Connection, id: u64) -> rusqlite::Result<User> {
+pub fn load_user(db: &Connection, id: u64) -> rusqlite::Result<User> {
     ..
 }
 
 let user = load_user(&database, id).await?;
 ```
 
-You can keep calling it with `db` in the storage crate, and call the exact same function with the handle in the app.
-
 ## Dropping `app` doesn't close it
 
-You can't await your `end` saves in `Drop`. Even dropping the last clone of `app` leaves main running.
+Drop can't await the saves in `end`. Call `close_now()` from your quit handler and wait in `main`.
 
 ```rust
 // Bad
 on_quit(move || drop(app));
 
 // Good
+let quitting = app.clone();
 on_quit(move || {
-    app.close_now();
+    quitting.close_now();
 });
+
+app.closed().await.er(())?;
 ```
 
 ## Don't call your own handle inside a query
@@ -46,34 +47,45 @@ insert_user(&handle, "Katten".into()).await?;
 insert_user(db, "Katten".into()).await?;
 ```
 
-Inside `end`, your own mailbox has already closed too, so do the last write on the state passed into `end`.
+In `end` use the state directly, your mailbox is already closed.
 
 ## Order matters when one actor flushes into another
 
+Actors close in reverse start order. Use `AktorLimit::Wait` if you want to give the writer as long as it needs.
+
 ```rust
-// Bad, the database closes before the writer flushes
+// Bad
 let writer = app.start(writer, ()).await.er("start the writer")?;
 let database = app.start(database, ()).await.er("open the database")?;
 
-// Good, the writer can still call the database from end
+// Good
 let database = app.start(database, ()).await.er("open the database")?;
 let writer = app.start(writer, &database).await.er("start the writer")?;
 ```
 
-Actors close in reverse start order. Use `AktorStuck::Leave` on the writer to keep the database open until the writer finishes or the group hits its hard deadline.
-
-## Don't throw away `on_close`
+## Don't throw a crash away
 
 ```rust
-// Bad, you won't see why a runner ended if nobody waits on it
-on_close: |_| {},
+// Bad, with `OwnerGoesOn` this throws away the save error
+aktor_thread(&app, setup, move |_| save(notes), |_| {});
 
-// Good, a failed save still reaches the log after the player window closes
-on_close: |report| {
-    if report.failed() {
-        eprintln!("{report}");
-    }
-},
+// Good
+aktor_thread(&app, setup, move |_| save(notes), AktorToApp);
+```
+
+## Don't sleep where nobody can wake you
+
+```rust
+// Bad, stopping during the sleep still runs another sync
+aktor_thread(&app, setup, move |stop| while !stop.is_stopping() {
+    thread::sleep(Duration::from_secs(60));
+    sync_notes(&server);
+}, AktorToApp);
+
+// Good
+aktor_thread(&app, setup, move |_| while aktor_sleep(Duration::from_secs(60)) {
+    sync_notes(&server);
+}, AktorToApp);
 ```
 
 ## Don't block a call with an endless loop
@@ -87,19 +99,19 @@ async fn start_refresh(db: &mut Database) {
 
 // Good
 #[aktor]
-async fn start_refresh(db: &mut Database) {
-    aktor_spawn(refresh_loop(db.client.clone()), AktorJob::DropAtStop);
+fn start_refresh(db: &mut Database) {
+    aktor_spawn(refresh_loop(db.client.clone()), AktorAtStop::CanBeCut, AktorIfItEnds::OwnerGoesOn);
 }
 ```
 
 ## Connections to someone else's server belong in runners
 
 ```rust
-// Bad, you lose the database too
+// Bad, a failed connection closes the app
 let database = app.start(database, ()).await.er("open the database")?;
 let connection = app.start(connection, ()).await.er("connect")?;
 
-// Good, you can reconnect while the database stays up
+// Good
 let app = aktor_main(database_setup).await.er(())?;
 
 match aktor_runner(&app, connection_setup).await {
@@ -112,12 +124,12 @@ match aktor_runner(&app, connection_setup).await {
 
 ```rust
 // Bad, the app could start closing right after this check anyway
-if app.wait_until_closed().now_or_never().is_some() {
+if app.is_closed() {
     return Err(SaveError::DatabaseGone);
 }
 
 insert_user(&app, name).await?;
 
-// Good, just handle the error the insert can actually return
+// Good
 insert_user(&app, name).await?;
 ```

@@ -1,48 +1,65 @@
 use super::super::*;
 
-impl<S> Owner<S> {
-    pub async fn dispose_hooks(&mut self) {
-        let hooks = core::mem::replace(&mut self.hooks, crate::local::hooks::CallHooks::NONE);
+impl Owner {
+    pub fn dispose_hooks(&mut self) {
+        let hooks = core::mem::replace(&mut self.hooks, hooks::CallHooks::NONE);
+        self.dispose(hooks);
+    }
+
+    pub fn dispose_intervals(&mut self) {
+        use hooks::Intervals;
+
+        let intervals = match &mut self.hooks.intervals {
+            Intervals::Tasks(tasks) => Intervals::Tasks(core::mem::take(tasks)),
+            #[cfg(aktor_cross_core)]
+            Intervals::OnOwner(timers) => Intervals::OnOwner(core::mem::take(timers)),
+        };
+        self.dispose(hooks::CallHooks {
+            intervals,
+            ..hooks::CallHooks::NONE
+        });
+    }
+
+    fn dispose(&self, hooks: hooks::CallHooks<dyn core::any::Any>) {
         #[cfg(feature = "std")]
         {
-            let report = |payload: &Box<dyn std::any::Any + Send>| {
-                self.inner.jobs.save_panic(crate::AktorPhase::Drop, payload);
+            let report = |payload: &Payload| {
+                self.inner.save_panic(crate::AktorPhase::Drop, payload);
             };
 
-            let primary = crate::local::panic::discard_hooks(hooks, report);
+            let primary = panic::discard_hooks(hooks, report);
 
             if let Some(payload) = primary {
-                std::panic::resume_unwind(payload);
+                crate::panic::resume(payload);
             }
         }
         #[cfg(not(feature = "std"))]
         drop(hooks);
     }
 }
-impl<S> Drop for Owner<S> {
+impl Drop for Owner {
     fn drop(&mut self) {
         #[cfg(feature = "std")]
         {
-            let report = |payload: &Box<dyn std::any::Any + Send>| {
-                self.inner
-                    .report_panic(crate::AktorPhase::Drop, payload, true);
+            let report = |payload: &Payload| {
+                self.inner.save_panic(crate::AktorPhase::Drop, payload);
             };
 
-            let hooks = core::mem::replace(&mut self.hooks, crate::local::hooks::CallHooks::NONE);
-            let mut primary = crate::local::panic::discard_hooks(hooks, report);
+            let hooks = core::mem::replace(&mut self.hooks, hooks::CallHooks::NONE);
+            let mut primary = panic::discard_hooks(hooks, report);
 
             if let Some(payload) = &primary {
                 report(payload);
             }
 
-            let unfinished = self.inner.result.outcome.borrow().is_none();
+            let unfinished = self.inner.completion.result.get().is_none();
 
             if unfinished
-                && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let failure = OwnerError::<()>::Cancelled.observed();
+                && let Err(payload) = crate::panic::catch(|| {
+                    let failure = OwnerError::Cancelled.observed();
                     self.inner.cancelled();
                     self.inner.finish(Err(failure));
-                }))
+                })
             {
                 report(&payload);
 
@@ -57,13 +74,13 @@ impl<S> Drop for Owner<S> {
                 if std::thread::panicking() {
                     self.inner.dispose_panic(payload);
                 } else {
-                    self.inner.resume(payload);
+                    self.inner.resume(panic::Reported(payload, None));
                 }
             }
         }
         #[cfg(not(feature = "std"))]
-        if self.inner.result.outcome.borrow().is_none() {
-            let failure = OwnerError::<()>::Cancelled.observed();
+        if self.inner.completion.result.get().is_none() {
+            let failure = OwnerError::Cancelled.observed();
             self.inner.cancelled();
             self.inner.finish(Err(failure));
         }

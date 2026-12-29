@@ -1,7 +1,5 @@
 use super::*;
-#[cfg(feature = "std")]
-use crate::local::panic::{Payload, wake_each};
-use crate::waker::Waiter;
+use crate::waker::wake_all;
 use alloc::collections::BTreeMap;
 use core::task::Context;
 
@@ -17,7 +15,7 @@ pub struct Event {
 impl Default for Event {
     fn default() -> Self {
         Self {
-            waiters: Mutex::new(RefCell::new(Waiters::default())),
+            waiters: lock::new(Waiters::default()),
         }
     }
 }
@@ -29,28 +27,15 @@ impl Event {
         }
     }
 
-    #[cfg(feature = "std")]
-    pub fn notify(&self, record: impl FnMut(&Payload)) {
-        wake_each(self.take(), record);
-    }
-
-    #[cfg(not(feature = "std"))]
-    pub fn notify(&self) {
-        for waker in self.take() {
-            waker.wake();
-        }
-    }
-
-    fn take(&self) -> impl Iterator<Item = Waker> + use<> {
-        let waiters = self
-            .waiters
-            .lock(|waiters| core::mem::take(&mut *waiters.borrow_mut()));
-
-        waiters
+    pub fn notify(&self, caught: impl FnMut(Payload)) {
+        let waiters = lock::with(&self.waiters, core::mem::take);
+        let wakers = waiters
             .first
             .into_iter()
             .chain(waiters.rest.into_values())
-            .filter_map(|waiter| waiter.upgrade()?.take())
+            .filter_map(|waiter| Some(waiter.upgrade()?.take()));
+
+        wake_all(wakers, caught);
     }
 }
 
@@ -64,10 +49,9 @@ impl Listener {
             return;
         };
 
-        let previous = self.event.waiters.lock(|waiters| {
+        let previous = lock::with(&self.event.waiters, |waiters| {
             let previous = self.waker.replace(replacement);
-            if previous.is_none() {
-                let mut waiters = waiters.borrow_mut();
+            if previous.is_empty() {
                 let waiter = Arc::downgrade(&self.waker);
                 if waiters.first.is_none() {
                     waiters.first = Some(waiter);
@@ -84,8 +68,7 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let id = Arc::as_ptr(&self.waker);
-        self.event.waiters.lock(|waiters| {
-            let mut waiters = waiters.borrow_mut();
+        lock::with(&self.event.waiters, |waiters| {
             if waiters
                 .first
                 .as_ref()
@@ -102,18 +85,18 @@ impl Drop for Listener {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-    use core::{future::Future, pin::Pin};
+    use core::{future::Future, pin::Pin, task::Waker};
 
     #[test]
     fn dropped_replies_remove_waiters() {
-        let (actor, _owner) = channel::<()>(1000).unwrap();
+        let (actor, _owner) = channel::<()>(1000, None);
         let mut replies = Vec::new();
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..1000 {
             let call = AktorCrossCoreRequest::new(
                 &actor,
                 AktorOperation::INTERVAL,
-                Box::new(request::ReadBody(async |_: &(), ()| {})),
+                async |_: &mut (), ()| {},
                 (),
             );
             let mut reply = call.push();
@@ -122,8 +105,7 @@ mod tests {
         }
 
         drop(replies);
-        actor.inner.status.changed.waiters.lock(|waiters| {
-            let waiters = waiters.borrow();
+        lock::with(&actor.inner.status.changed.waiters, |waiters| {
             assert!(waiters.first.is_none() && waiters.rest.is_empty());
         });
     }

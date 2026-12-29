@@ -1,12 +1,12 @@
 use super::Entry;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crossbeam_utils::atomic::AtomicCell;
 
-// Each end has a box to trade for the one in the middle. A reader
-// paused halfway through a take can't hold up the next send, or vice versa.
 pub struct Exchange<T> {
     middle: Spare<T>,
     writer: Spare<T>,
     reader: Spare<T>,
+    fresh: AtomicBool,
 }
 
 type Spare<T> = AtomicCell<Option<Box<Entry<T>>>>;
@@ -21,6 +21,7 @@ impl<T> Default for Exchange<T> {
             middle: AtomicCell::new(Some(Box::new(Entry::new(None)))),
             writer: AtomicCell::new(Some(Box::new(Entry::new(None)))),
             reader: AtomicCell::new(Some(Box::new(Entry::new(None)))),
+            fresh: AtomicBool::new(false),
         }
     }
 }
@@ -31,12 +32,13 @@ impl<T> Exchange<T> {
         };
         *outgoing = Entry::new(value);
 
-        // The reader can leave between is_finished() and the swap. With
-        // nobody left to read, the writer gets its own box back.
+        // The reader can drop between `is_finished()` and the swap. Take our own box back then.
         let mut incoming = self
             .middle
             .swap(Some(outgoing))
             .or_else(|| self.middle.take());
+        self.fresh.store(true, Ordering::Release);
+
         let previous = incoming
             .as_deref_mut()
             .map(|entry| core::mem::replace(entry, Entry::new(None)));
@@ -45,9 +47,18 @@ impl<T> Exchange<T> {
     }
 
     pub fn update(&self, current: &mut Option<T>) {
+        if !self.fresh.load(Ordering::Relaxed) || !self.fresh.swap(false, Ordering::Acquire) {
+            return;
+        }
+
         let mut incoming = self.middle.swap(self.reader.take());
         if let Some(entry) = &mut incoming {
             entry.update(current);
+
+            // Move the old settings back on the next read or the writer needs two sends to get them back.
+            if entry.value.is_some() {
+                self.fresh.swap(true, Ordering::Acquire);
+            }
         }
 
         self.reader.store(incoming);

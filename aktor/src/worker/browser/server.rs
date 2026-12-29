@@ -1,13 +1,19 @@
 use super::*;
 use crate::{
-    local::hooks::CallHooks,
+    AktorPhase, AktorWorkerPhase,
+    group::{Instant, shutdown::sleep_until, shutdown_deadline},
+    local::hooks::{CallHooks, LocalTurns},
     operation::AktorOperation,
-    setup::{AktorIntervalLogic, closures::AktorEndCall},
+    panic::{Caught, panic_report},
+    report::{DEPENDENCY_STOPPED, Panicked},
+    setup::{AktorInterval, closures::AktorEndCall, kind::BrowserWebWorker},
     stopping::{LocalStop, StopFlag, WORKER},
-    turn::{Turn, end_timeout},
+    turn::{Turn, end_timeout, poll_turn},
+    types::output::ReturnedErr,
 };
-use core::time::Duration;
-use tokio::sync::mpsc;
+use core::{future::poll_fn, task::Poll};
+use inbox::{Call, Inbox};
+use setup::report_crash;
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use web_sys::DedicatedWorkerGlobalScope;
 
@@ -17,77 +23,128 @@ extern "C" {
     fn report_error(error: &js_sys::Error);
 }
 
-type Call = (u64, std::borrow::Cow<'static, str>, Payload<'static>);
+#[wasm_bindgen(inline_js = r#"
+// Don't read `self` at import time. Node has no `self`.
+let close;
 
-struct Handler {
-    receiver: mpsc::Receiver<Call>,
-    stopped: watch::Receiver<Option<u128>>,
-    stop: Arc<LocalStop>,
-    buffers: Rc<Buffers>,
+export function closeWorker() {
+    (close ?? self.close).call(self);
+}
+
+export function onClose(callback) {
+    close ??= self.close;
+    self.close = () => {
+        self.close = () => {};
+        callback();
+    };
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = closeWorker)]
+    fn close_worker();
+    #[wasm_bindgen(js_name = onClose)]
+    fn on_close(callback: &JsValue);
+}
+
+pub(super) fn keep_open() {
+    let callback = Closure::<dyn Fn()>::new(|| {
+        let failure = er_new!(WorkerCause::Crashed, "somebody called `self.close()` in it");
+        let failure = Outgoing::OperationFailed(WireFailure::from_tree(failure));
+        if let Err(error) = report_to_page(failure) {
+            log_error(&error.er_report());
+        }
+    });
+    on_close(&callback.into_js_value());
+}
+
+thread_local! {
+    pub(super) static POLLED: Cell<Polled> = const { Cell::new(Polled::Nothing) };
+    pub(super) static PANICS: RefCell<Vec<HookPanic>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct HookPanic {
+    pub panic: Panicked,
+    pub reported: bool,
+}
+
+pub(super) fn report_stop_panics(stop: &LocalStop) {
+    for payload in stop.take_caught() {
+        let mut panics = panic_report(payload);
+        PANICS.with_borrow(|recorded| {
+            panics.retain(|panic| {
+                !recorded
+                    .iter()
+                    .any(|entry| entry.reported && entry.panic == *panic)
+            });
+        });
+
+        if !panics.is_empty() {
+            report_crash(
+                Crash::Panicked(panics),
+                ScriptExit::Running,
+                Polled::Nothing,
+            );
+        }
+    }
+}
+
+pub(super) struct MessageListener {
     scope: DedicatedWorkerGlobalScope,
     _callback: Closure<dyn FnMut(MessageEvent)>,
 }
-impl Drop for Handler {
+impl MessageListener {
+    pub fn new(
+        scope: DedicatedWorkerGlobalScope,
+        callback: Closure<dyn FnMut(MessageEvent)>,
+    ) -> Self {
+        scope.set_onmessage(Some(callback.as_ref().unchecked_ref()));
+        Self {
+            scope,
+            _callback: callback,
+        }
+    }
+}
+impl Drop for MessageListener {
     fn drop(&mut self) {
         self.scope.set_onmessage(None);
     }
 }
 
-#[derive(Er)]
-pub(super) struct RespondErr {
-    pub(super) cause: WorkerCause,
-    #[er(default)]
-    exception: Option<JsData>,
+struct Handler {
+    listener: MessageListener,
+    inbox: Rc<Inbox>,
+    stop: Arc<LocalStop>,
+    port: Rc<Port>,
 }
+
+#[track_caller]
 pub(super) fn respond(
     scope: &DedicatedWorkerGlobalScope,
     output: Outgoing,
-) -> ErResult<(), RespondErr> {
-    respond_with(scope, &output, None)
+) -> ErResult<(), WorkerCause> {
+    send(&Port::new(scope), &output)
 }
 
-fn respond_with(
-    scope: &DedicatedWorkerGlobalScope,
-    output: &Outgoing,
-    buffers: Option<&Buffers>,
-) -> ErResult<(), RespondErr> {
-    let buffer =
-        buffer::outgoing(output, buffers).er_with(|err| RespondErr::new(err.cause(), None))?;
-    let sent = if !buffer::transfer(&buffer) {
-        scope.post_message(&buffer)
-    } else {
-        let transfers = js_sys::Array::new();
-
-        transfers.push(&buffer);
-        scope.post_message_with_transfer(&buffer, &transfers)
-    };
-
-    sent.er_val(|exception| RespondErr {
-        cause: WorkerCause::Transport,
-        exception: Some(exception.into()),
-    })
-}
-
-pub(super) fn response_failure(tree: ErTree<RespondErr>) -> WireFailure {
-    WireFailure::from_tree(tree.er_with(|err| WorkerError::new(err.cause.clone())))
+#[track_caller]
+fn send(port: &Port, output: &Outgoing) -> ErResult<(), WorkerCause> {
+    port.outgoing(output).er_with(|err| err.cause())
 }
 
 fn answer(
-    scope: &DedicatedWorkerGlobalScope,
+    port: &Port,
     id: u64,
-    output: Result<Vec<u8>, WireFailure>,
-    buffers: &Buffers,
+    output: Result<Payload<'static>, WireFailure>,
 ) -> Result<(), WireFailure> {
     let message = Outgoing::Answer { id, output };
-    if let Err(post) = respond_with(scope, &message, Some(buffers)) {
+    if let Err(post) = send(port, &message) {
         let post = match message {
             Outgoing::Answer {
                 output: Err(failure),
                 ..
-            } => post.er_save("worker", failure.report),
+            } => post.er_save("what it wanted to report", failure.report),
             _ => post,
         };
-        return Err(response_failure(post));
+        return Err(WireFailure::from_tree(post));
     }
     Ok(())
 }
@@ -99,43 +156,44 @@ pub struct ScopeErr {
 pub fn scope() -> ErResult<DedicatedWorkerGlobalScope, ScopeErr> {
     JsValue::from(js_sys::global())
         .dyn_into::<DedicatedWorkerGlobalScope>()
-        .er_val(|value| ScopeErr {
-            exception: value.into(),
-        })
+        .er_val(|exception| exception)
 }
 
 #[derive(Er)]
 pub(super) struct SendNoticeErr {
     notice: &'static str,
-    cause: WorkerCause,
 }
 pub(super) fn send_start_failure(
     scope: &DedicatedWorkerGlobalScope,
     failure: Outgoing,
     release: impl FnOnce(),
 ) -> ErResult<(), SendNoticeErr> {
-    respond(scope, failure)
-        .er_with(|error| SendNoticeErr::new("startup failure", error.cause.clone()))?;
+    respond(scope, failure).er("startup failure")?;
     release();
-    setup_retired(scope).er_with(|error| SendNoticeErr::new("retirement", error.cause.clone()))
+    setup_retired(scope).er("retirement")
 }
 
-pub fn setup_retired(scope: &DedicatedWorkerGlobalScope) -> ErResult<(), RespondErr> {
+pub fn setup_retired(scope: &DedicatedWorkerGlobalScope) -> ErResult<(), WorkerCause> {
     if let Ok(stop) = WORKER.try_get() {
         stop.stop_worker();
+        report_stop_panics(&stop);
     }
 
     respond(scope, Outgoing::SetupRetired)?;
-    close_after_bootstrap(scope.clone());
+    close_after_bootstrap();
     Ok(())
 }
 
-fn close_after_bootstrap(scope: DedicatedWorkerGlobalScope) {
-    // Let the bootstrap receive the serve result before closing the worker's event loop.
+fn close_after_bootstrap() {
+    // Let bootstrap read the result of `aktor_serve` before we close the worker.
     wasm_bindgen_futures::spawn_local(async move {
         crate::slot::yield_now().await;
-        scope.close();
+        close_worker();
     });
+}
+
+fn fatal(error: WireFailure) -> ! {
+    wasm_bindgen::throw_str(&error.report)
 }
 
 pub(super) fn log_error(report: &str) {
@@ -145,46 +203,59 @@ pub(super) fn log_error(report: &str) {
 #[derive(Er)]
 pub(super) enum ReportErr {
     Scope,
-    Send(WorkerCause),
+    Send,
 }
 pub(super) fn report_to_page(message: Outgoing) -> ErResult<(), ReportErr> {
     let scope = scope().er(ReportErr::scope)?;
     let exit = match &message {
-        Outgoing::Panic { exit, .. } => *exit,
+        Outgoing::Crashed { exit, .. } => *exit,
         _ => ScriptExit::Running,
     };
-    let result = respond(&scope, message).er_with(|err| ReportErr::send(err.cause.clone()));
+    let result = respond(&scope, message).er(ReportErr::send);
 
     match exit {
         ScriptExit::Running => {}
-        // The trap leaves the executor's task borrowed.
-        ScriptExit::Aborted => scope.close(),
+        ScriptExit::Aborted => close_worker(),
     }
     result
-}
-pub struct WorkerInterval<S> {
-    pub every: Duration,
-    pub run: Box<dyn AktorIntervalLogic<S>>,
 }
 
 pub struct ServerSetup {
     pub(super) scope: DedicatedWorkerGlobalScope,
-    pub(super) options: AktorWorkerOptions,
-    pub(super) registry: registry::Registry,
+    pub(super) registry: registry::AktorRegistry,
+}
+shows! { [] ServerSetup; }
+
+enum Work {
+    Call(Call),
+    Interval(usize),
+    Turn,
+    Done,
 }
 
-struct EndFailure {
+struct Failure {
     error: WireFailure,
     sent: bool,
 }
+impl Failure {
+    fn post(scope: &DedicatedWorkerGlobalScope, error: WireFailure) -> Self {
+        match respond(scope, Outgoing::OperationFailed(error.clone())) {
+            Ok(()) => Self { error, sent: true },
+            Err(post) => Self {
+                error: WireFailure::from_tree(
+                    post.er_save("what it wanted to report", error.report),
+                ),
+                sent: false,
+            },
+        }
+    }
 
-impl EndFailure {
-    fn post(mut error: WireFailure) -> Self {
+    fn post_end(mut error: WireFailure) -> Self {
         let sent = match report_to_page(Outgoing::EndReturned(error.clone())) {
             Ok(()) => true,
             Err(post) => {
-                error.report = crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
-                    .er_save("worker", &error.report)
+                error.report = AktorPhase::Worker(AktorWorkerPhase::Cleanup)
+                    .er_save("what it wanted to report", &error.report)
                     .er_add(post)
                     .er_report();
                 false
@@ -196,82 +267,64 @@ impl EndFailure {
 
 async fn turn<F: Future>(
     drain: &StopFlag,
-    stopped: &watch::Receiver<Option<u128>>,
+    inbox: &Inbox,
+    polled: Polled,
     call: F,
 ) -> Option<F::Output> {
     let mut call = core::pin::pin!(call);
-    let mut changed = core::pin::pin!(drain.stopped());
-    let mut closing = false;
+    let mut cut = core::pin::pin!(inbox.cut());
     let mut lost = Turn::default();
 
-    let run = core::future::poll_fn(|cx| {
-        if !closing {
-            closing = changed.as_mut().poll(cx).is_ready();
+    poll_fn(|cx| {
+        if cut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
         }
 
-        crate::turn::poll_turn(cx, call.as_mut(), &mut lost, || closing)
-    });
-
-    tokio::select! {
-        biased;
-        _ = wait_for_cut(stopped.clone()) => None,
-        output = run => output,
-    }
-}
-
-async fn wait_for_cut(mut stopped: watch::Receiver<Option<u128>>) {
-    loop {
-        let deadline = *stopped.borrow_and_update();
-        if let Some(deadline) = deadline {
-            let now = crate::group::Instant::now();
-            let remaining = deadline.saturating_sub(now.as_nanos());
-            let remaining = Duration::from_nanos(u64::try_from(remaining).unwrap_or(u64::MAX));
-            let wait = crate::group::shutdown::sleep_until(crate::group::shutdown_deadline(
-                now, remaining,
-            ));
-
-            tokio::select! {
-                _ = wait => return,
-                changed = stopped.changed() => if changed.is_err() { return; },
-            }
-        } else if stopped.changed().await.is_err() {
-            return;
+        POLLED.set(polled);
+        let output = poll_turn(cx, call.as_mut(), &mut lost, || drain.is_stopping());
+        if output.is_pending() {
+            POLLED.set(Polled::Actor);
         }
-    }
-}
 
-fn deadline_passed(stopped: &watch::Receiver<Option<u128>>) -> bool {
-    stopped
-        .borrow()
-        .is_some_and(|deadline| crate::group::Instant::now().as_nanos() >= deadline)
+        output
+    })
+    .await
 }
 
 pub(super) async fn serve_logic<S: 'static, End, Mode>(
     mut state: S,
-    payload: Result<Vec<u8>, WireFailure>,
+    payload: Result<Payload<'static>, WireFailure>,
     cleanup: End,
     setup: ServerSetup,
     mut hooks: CallHooks<S>,
-    mut intervals: Vec<WorkerInterval<S>>,
+    mut intervals: Vec<AktorInterval<S, BrowserWebWorker>>,
 ) -> Result<(), WireFailure>
 where
     End: AktorEndCall<S, Mode>,
 {
-    let ServerSetup {
-        scope,
-        options,
-        registry,
-    } = setup;
-    let mut handler = Handler::listen(scope, options);
-    let failure = handler
-        .serve(&mut state, &mut hooks, &mut intervals, &registry, payload)
-        .await;
+    let ServerSetup { scope, registry } = setup;
+    let handler = Handler::listen(scope);
+    let serving = handler.serve(&mut state, &mut hooks, &mut intervals, &registry, payload);
+    let served = Caught::new(serving).await;
+    let failure = match served {
+        Ok(failure) => failure,
+        Err(payload) => Some(handler.crashed(panic_report(payload)).await),
+    };
 
-    let cleanup_expired = |message: String| EndFailure {
-        error: WireFailure::from_tree(er_new!(WorkerError::new(WorkerCause::Cleanup), message)),
+    // `end` can wait for a resource an interval holds.
+    if let Err(payload) = catch(|| drop(intervals)) {
+        report_crash(
+            Crash::Panicked(panic_report(payload)),
+            ScriptExit::Running,
+            Polled::Nothing,
+        );
+    }
+
+    let cleanup_expired = |message: String| Failure {
+        error: WireFailure::from_tree(er_new!(WorkerCause::Cleanup, message)),
         sent: false,
     };
-    let (cleaned, cut) = if deadline_passed(&handler.stopped) {
+    let (cleaned, cut) = if handler.inbox.deadline_passed() {
         drop((cleanup, state));
         (
             Err(cleanup_expired(
@@ -283,7 +336,8 @@ where
         let mut turn = Turn::default();
         let mut cleanup = core::pin::pin!(cleanup.run_typed(state));
         let mut reported = None;
-        let run = core::future::poll_fn(|cx| {
+        let run = poll_fn(|cx| {
+            POLLED.set(Polled::End);
             let output = turn.poll_end(cx, cleanup.as_mut());
             let waiting = turn.waiting().filter(|_| output.is_pending());
             let key = waiting.map(|call| (call.name, call.caller));
@@ -299,190 +353,199 @@ where
 
         tokio::select! {
             biased;
-            _ = wait_for_cut(handler.stopped.clone()) => {
+            () = handler.inbox.cut() => {
                 let message = turn.waiting().map(end_timeout)
                     .unwrap_or_else(|| "Worker cleanup exceeded its deadline".into());
                 (Err(cleanup_expired(message)), true)
             },
-            output = run => match output {
-                Ok(()) => (Ok(()), false),
-                Err((data, report)) => {
-                    let failure = EndFailure::post(WireFailure::cleanup(report));
+            output = Caught::new(run) => match output {
+                Ok(Ok(())) => (Ok(()), false),
+                Ok(Err(ReturnedErr { error: data, report, .. })) => {
+                    let failure = Failure::post_end(WireFailure::cleanup(report));
                     drop(data);
                     (Err(failure), false)
+                }
+                Err(payload) => {
+                    let error = er_new!(WorkerCause::Cleanup, panic_report(payload));
+                    (Err(Failure::post_end(WireFailure::from_tree(error))), false)
                 }
             },
         }
     };
 
-    drop((hooks, intervals));
-    handler.buffers.clear();
+    drop(hooks);
     handler.retire(failure, cleaned, cut)
 }
 
 impl Handler {
-    fn listen(scope: DedicatedWorkerGlobalScope, options: AktorWorkerOptions) -> Self {
-        let (sender, receiver) = mpsc::channel(options.max_outstanding_calls);
-        let (stopping, stopped) = watch::channel(None);
+    fn listen(scope: DedicatedWorkerGlobalScope) -> Self {
+        let inbox = Rc::<Inbox>::default();
         let stop = WORKER.get();
-        let draining = stop.clone();
-        let mut closing = false;
-        let replies = scope.clone();
-        let buffers = Rc::new(Buffers::new(options.max_outstanding_bytes));
-        let received = buffers.clone();
+        let port = Rc::new(Port::new(&scope));
 
-        let callback = Closure::new(move |event: MessageEvent| {
-            let (input, bytes, buffer) = match read_frame(event, Incoming::payload) {
+        let (received, draining, replies) = (inbox.clone(), stop.clone(), port.clone());
+        let callback = Closure::own_assert_unwind_safe(move |event: MessageEvent| {
+            let (input, bytes) = match read_frame(&replies, &event, Incoming::payload, |_| None) {
                 Ok(frame) => frame,
-                Err(error) => {
-                    let cause = error.top.cause();
-                    fatal(WireFailure::from_tree(
-                        error.er(|| WorkerError::<()>::new(cause)),
-                    ))
-                }
+                Err(error) => fatal(WireFailure::from_tree(error)),
             };
 
             match input {
-                Incoming::Closing => draining.stop_worker(),
+                Incoming::Closing => {
+                    draining.stop_worker();
+                    received.wake();
+                }
                 Incoming::Shutdown { deadline_ns } => {
-                    closing = true;
-                    stopping.send_replace(Some(deadline_ns));
+                    received.stop_at(deadline_ns);
                     draining.stop_worker();
                 }
 
                 Incoming::Call { id, operation, .. } => {
-                    received.retain(buffer);
-                    let result = if closing {
-                        Err(WireFailure::new(WorkerCause::Closed))
-                    } else {
-                        match sender.try_send((id, operation, bytes)) {
-                            Ok(()) => Ok(()),
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                Err(WireFailure::new(WorkerCause::Full))
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                Err(WireFailure::new(WorkerCause::Closed))
-                            }
-                        }
-                    };
-
-                    if let Err(error) = result
-                        && let Err(failure) = answer(&replies, id, Err(error), &received)
+                    if let Err(cause) = received.push((id, operation, bytes))
+                        && let Err(failure) = answer(&replies, id, Err(WireFailure::new(cause)))
                     {
                         fatal(failure);
                     }
                 }
-                Incoming::Initialize { .. } => fatal(WireFailure::new(WorkerCause::Protocol)),
+                Incoming::GaveUp { id } => {
+                    if received.withdraw(id)
+                        && let Err(error) = send(&replies, &Outgoing::Withdrawn { id })
+                    {
+                        fatal(WireFailure::from_tree(error));
+                    }
+                }
+                Incoming::Initialize { .. } => fatal(WireFailure::new(input.unexpected("Call"))),
             }
         });
 
-        scope.set_onmessage(Some(callback.as_ref().unchecked_ref()));
-
         Self {
-            receiver,
-            stopped,
+            listener: MessageListener::new(scope, callback),
+            inbox,
             stop,
-            buffers,
-            scope,
-            _callback: callback,
+            port,
         }
     }
 
     async fn serve<S: 'static>(
-        &mut self,
+        &self,
         state: &mut S,
         hooks: &mut CallHooks<S>,
-        intervals: &mut [WorkerInterval<S>],
-        registry: &registry::Registry,
-        payload: Result<Vec<u8>, WireFailure>,
-    ) -> Option<WireFailure> {
+        intervals: &mut [AktorInterval<S, BrowserWebWorker>],
+        registry: &registry::AktorRegistry,
+        payload: Result<Payload<'static>, WireFailure>,
+    ) -> Option<Failure> {
         let Handler {
-            receiver,
-            stopped,
+            inbox,
             stop,
-            buffers,
-            scope: replies,
-            ..
+            port,
+            listener,
         } = self;
+        let scope = &listener.scope;
+
+        let sends_started = !intervals.is_empty() || hooks.turn.is_some();
+        let mut turns = LocalTurns::new(hooks.turn.is_some());
 
         let (announcement, mut failure) = match payload {
-            Ok(payload) => (Outgoing::Ready { payload }, None),
+            Ok(payload) => (
+                Outgoing::Ready {
+                    says_started: sends_started,
+                    payload,
+                },
+                None,
+            ),
             Err(error) => (Outgoing::ReadyFailed(error.clone()), Some(error)),
         };
-        let await_shutdown = match respond(replies, announcement) {
+        let await_shutdown = match respond(scope, announcement) {
             Ok(()) => failure.is_some(),
             Err(post) => {
                 let post = match failure {
-                    Some(error) => post.er_save("worker", error.report),
+                    Some(error) => post.er_save("what it wanted to report", error.report),
                     None => post,
                 };
-                failure = Some(response_failure(post));
+                failure = Some(WireFailure::from_tree(post));
                 false
             }
         };
 
-        let mut closing = false;
         let mut next: Vec<_> = intervals
             .iter()
-            .map(|interval| {
-                crate::group::shutdown_deadline(crate::group::Instant::now(), interval.every)
-            })
+            .map(|interval| shutdown_deadline(Instant::now(), interval.every))
             .collect();
 
-        let mut intervals_stopped = false;
         let interval_wait = wait_interval(&next);
         tokio::pin!(interval_wait);
+        let mut calls_first = false;
 
         while failure.is_none() {
-            if !closing && stopped.borrow_and_update().is_some() {
-                closing = true;
-                receiver.close();
+            if core::mem::take(&mut turns.due)
+                && let Some(turn) = &hooks.turn
+            {
+                POLLED.set(Polled::Turn);
+                turns.next = turn.run(state);
             }
+            POLLED.set(Polled::Actor);
 
-            if !intervals_stopped && stop.flag.is_stopping() {
-                interval_wait.set(wait_interval(&[]));
-                intervals_stopped = true;
-            }
+            let work = poll_fn(|cx| {
+                inbox.listen(cx);
 
-            let input = tokio::select! {
-                changed = stopped.changed(), if !closing => {
-                    if let Err(error) = changed {
-                        closing = true;
-                        let error = error.er(|| WorkerError::new(WorkerCause::Transport));
-                        failure = Some(WireFailure::from_tree(error));
-                        break;
-                    }
-                    closing = true;
-                    receiver.close();
+                if calls_first && let Some(call) = inbox.pop() {
+                    return Poll::Ready(Work::Call(call));
+                }
+                if !stop.flag.is_stopping()
+                    && let Poll::Ready(index) = interval_wait.as_mut().poll(cx)
+                {
+                    return Poll::Ready(Work::Interval(index));
+                }
+                if let Some(call) = inbox.pop() {
+                    return Poll::Ready(Work::Call(call));
+                }
+
+                if inbox.is_stopping() {
+                    Poll::Ready(Work::Done)
+                } else {
+                    hooks.poll_turn(&mut turns, cx).map(|()| Work::Turn)
+                }
+            })
+            .await;
+            turns.due = hooks.turn.is_some();
+
+            let (id, operation, input) = match work {
+                Work::Call(call) => call,
+                Work::Done => break,
+                Work::Turn => {
+                    // Only a new browser task can deliver calls from the page.
+                    crate::slot::yield_now().await;
                     continue;
-                },
-                _ = stop.flag.stopped(), if !intervals_stopped => continue,
-                input = receiver.recv() => input,
-                index = &mut interval_wait, if !intervals_stopped => {
+                }
+                Work::Interval(index) => {
                     let operation = AktorOperation::INTERVAL;
                     hooks.before(state, operation);
+
                     let interval = intervals[index].run.run(state);
-                    if turn(&stop.flag, stopped, interval).await.is_some() {
+                    if turn(&stop.flag, inbox, Polled::Actor, interval)
+                        .await
+                        .is_some()
+                    {
                         hooks.after(state, operation);
-                    } else if deadline_passed(stopped) {
+                    } else if inbox.deadline_passed() {
                         break;
-                    } else if let Err(post) = respond(replies, Outgoing::IntervalCut) {
-                        failure = Some(response_failure(post.er_add(er_new!(crate::AktorPhase::Interval, crate::report::DEPENDENCY_STOPPED))));
+                    } else if let Err(post) = respond(scope, Outgoing::IntervalCut) {
+                        failure = Some(WireFailure::from_tree(
+                            post.er_add(er_new!(AktorPhase::Interval, DEPENDENCY_STOPPED)),
+                        ));
                         break;
                     }
-                    next[index] = crate::group::shutdown_deadline(crate::group::Instant::now(), intervals[index].every);
+
+                    next[index] = shutdown_deadline(Instant::now(), intervals[index].every);
                     interval_wait.set(wait_interval(&next));
+                    calls_first = true;
                     continue;
-                },
+                }
             };
+            calls_first = false;
 
-            let Some((id, operation, input)) = input else {
-                break;
-            };
-
-            if let Err(error) = respond(replies, Outgoing::Started { id }) {
-                let error = response_failure(error);
-                failure = Some(error);
+            if sends_started && let Err(error) = send(port, &Outgoing::Started { id }) {
+                failure = Some(WireFailure::from_tree(error));
                 break;
             }
 
@@ -492,30 +555,27 @@ impl Handler {
                 caller: core::panic::Location::caller(),
             });
 
+            POLLED.set(Polled::Call(id));
             if let Some(operation) = metadata {
                 hooks.before(state, operation);
             }
 
             let output = match registered {
                 Some(operation) => {
-                    match turn(
-                        &stop.flag,
-                        stopped,
-                        registry::execute(operation, state, input),
-                    )
-                    .await
-                    {
-                        Some(Ok(output)) => Ok(output),
+                    let call = (operation.run)(state, input);
+
+                    match turn(&stop.flag, inbox, Polled::Call(id), call).await {
+                        Some(Ok(output)) => Ok(Payload::from(output)),
                         Some(Err(error)) => Err(WireFailure::from_tree(error)),
-                        None if deadline_passed(stopped) => break,
+                        None if inbox.deadline_passed() => break,
                         None => {
-                            if let Err(post) = respond(replies, Outgoing::TurnLost { id }) {
-                                failure = Some(response_failure(post.er_add(er_new!(
-                                    crate::AktorPhase::Call {
+                            if let Err(post) = send(port, &Outgoing::TurnLost { id }) {
+                                failure = Some(WireFailure::from_tree(post.er_add(er_new!(
+                                    AktorPhase::Call {
                                         name: operation.name().into(),
                                         caller: None
                                     },
-                                    crate::report::DEPENDENCY_STOPPED
+                                    DEPENDENCY_STOPPED
                                 ))));
                                 break;
                             }
@@ -532,40 +592,25 @@ impl Handler {
                 hooks.after(state, operation);
             }
 
-            if let Err(error) = answer(replies, id, output, buffers) {
+            if let Err(error) = answer(port, id, output) {
                 failure = Some(error);
                 break;
             }
         }
 
-        if let Some(error) = failure.take() {
-            receiver.close();
-            let notified = if await_shutdown {
-                failure = Some(error);
-                true
+        POLLED.set(Polled::Actor);
+
+        let failure = failure.map(|error| {
+            inbox.close();
+
+            if await_shutdown {
+                Failure { error, sent: true }
             } else {
-                match respond(replies, Outgoing::OperationFailed(error.clone())) {
-                    Ok(()) => {
-                        failure = Some(error);
-                        true
-                    }
-                    Err(post) => {
-                        failure = Some(response_failure(post.er_save("worker", error.report)));
-                        false
-                    }
-                }
-            };
-            if notified
-                && !closing
-                && stopped.borrow_and_update().is_none()
-                && let Err(error) = stopped.changed().await
-            {
-                let mut lost = error.er(|| WorkerError::<()>::new(WorkerCause::Transport));
-                if let Some(previous) = failure.take() {
-                    lost = lost.er_save("worker", previous.report);
-                }
-                failure = Some(WireFailure::from_tree(lost));
+                Failure::post(scope, error)
             }
+        });
+        if failure.as_ref().is_some_and(|failure| failure.sent) {
+            inbox.stopping().await;
         }
 
         stop.stop_worker();
@@ -573,63 +618,90 @@ impl Handler {
         failure
     }
 
+    async fn crashed(&self, panics: Vec<Panicked>) -> Failure {
+        self.inbox.close();
+        let crash = Outgoing::Crashed {
+            crash: Crash::Panicked(panics.clone()),
+            exit: ScriptExit::Running,
+            polled: POLLED.replace(Polled::Actor),
+        };
+
+        let (error, sent) = match report_to_page(crash) {
+            Ok(()) => (er_new!(WorkerCause::Crashed), true),
+            Err(post) => (er_new!(WorkerCause::Crashed, post), false),
+        };
+        if sent {
+            self.inbox.stopping().await;
+        }
+
+        self.stop.stop_worker();
+        Failure {
+            error: WireFailure::from_tree(error.er_add(panics)),
+            sent,
+        }
+    }
+
     fn retire(
         &self,
-        failure: Option<WireFailure>,
-        cleaned: Result<(), EndFailure>,
+        failure: Option<Failure>,
+        cleaned: Result<(), Failure>,
         cut: bool,
     ) -> Result<(), WireFailure> {
-        let (result, sent_end) = match cleaned {
+        report_stop_panics(&self.stop);
+        let (cleaned, sent_end) = match cleaned {
             Ok(()) => (Ok(()), false),
             Err(failure) => (Err(failure.error), failure.sent),
         };
-
-        let retired = if sent_end {
-            Outgoing::Retired
-        } else {
-            Outgoing::Finished(result.clone())
+        let (failure, unreported) = match failure {
+            Some(failure) if failure.sent => (Some(failure.error), None),
+            Some(failure) => (Some(failure.error.clone()), Some(failure.error)),
+            None => (None, None),
         };
 
         let reported_cut = cut && failure.is_none();
-        let result = match (failure, result) {
+        let result = match (failure, cleaned.clone()) {
             (None, result) => result,
             (Some(failure), Ok(())) => Err(failure),
             (Some(failure), Err(mut cleanup)) => {
-                cleanup.report = crate::AktorPhase::Worker(crate::AktorWorkerPhase::Cleanup)
-                    .er_save("worker", failure.report)
-                    .er_save("cleanup", &cleanup.report)
+                cleanup.report = AktorPhase::Worker(AktorWorkerPhase::Cleanup)
+                    .er_save("what broke before its `end`", failure.report)
+                    .er_save("what your `end` returned", &cleanup.report)
                     .er_report();
                 Err(cleanup)
             }
         };
 
-        if let Err(post) = respond(&self.scope, retired) {
-            let error = WorkerError::new(post.top.cause.clone());
-            let failure = match result {
-                Ok(()) => er_new!(error, post),
-                Err(failure) => er_new!(error, post).er_save("worker", failure.report),
+        let finished = |result| Outgoing::Finished {
+            result,
+            past_grace: cut,
+        };
+        let retired = match (unreported, sent_end) {
+            (None, true) => Outgoing::Retired,
+            (None, false) => finished(cleaned),
+            (Some(failure), true) => finished(Err(failure)),
+            (Some(_), false) => finished(result.clone()),
+        };
+
+        if let Err(post) = respond(&self.listener.scope, retired) {
+            let post = match result {
+                Ok(()) => post,
+                Err(failure) => post.er_save("what it wanted to report", failure.report),
             };
-            return Err(WireFailure::from_tree(failure));
+            return Err(WireFailure::from_tree(post));
         }
 
-        close_after_bootstrap(self.scope.clone());
-        if reported_cut {
-            // The page received the cutoff. Throwing from bootstrap would report it as a crash too.
-            Ok(())
-        } else {
-            result
-        }
+        close_after_bootstrap();
+        if reported_cut { Ok(()) } else { result }
     }
 }
 
 pub fn start_error<E: Pak>(mut error: WireFailure, data: &E) -> WireFailure {
-    match pakke::encode_value(data) {
-        Ok(bytes) => error.error.data = Some(bytes),
+    match encode(data) {
+        Ok(sent) => error.data = Some(Payload::from(sent)),
         Err(codec) => {
-            error.error.cause = WorkerCause::Codec;
-            error.report = WorkerError::<()>::new(WorkerCause::Codec)
-                .er_save("worker failure before encoding", error.report)
-                .er_add(crate::worker::wire::codec_tree(codec))
+            error.cause = WorkerCause::Codec;
+            error.report = er_new!(WorkerCause::Codec, codec)
+                .er_save("what it wanted to report", error.report)
                 .er_report();
         }
     }
@@ -637,7 +709,7 @@ pub fn start_error<E: Pak>(mut error: WireFailure, data: &E) -> WireFailure {
     error
 }
 
-fn wait_interval(next: &[crate::group::Instant]) -> impl Future<Output = usize> + use<> {
+fn wait_interval(next: &[Instant]) -> impl Future<Output = usize> + use<> {
     let due = next
         .iter()
         .copied()
@@ -647,7 +719,7 @@ fn wait_interval(next: &[crate::group::Instant]) -> impl Future<Output = usize> 
     async move {
         match due {
             Some((index, deadline)) => {
-                crate::group::shutdown::sleep_until(deadline).await;
+                sleep_until(deadline).await;
                 index
             }
             None => core::future::pending().await,

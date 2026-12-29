@@ -12,6 +12,7 @@ resolver = "3"
 [dependencies]
 deser-json = { version = "0.10", default-features = false }
 deser-value = "0.10"
+er = "0.14"
 getrandom = { version = "0.4", features = ["std"] }
 process-wrap = { version = "11", default-features = false, features = ["std", "process-group", "job-object"] }
 tempfile = "3"
@@ -20,9 +21,6 @@ wasmi = { version = "2", default-features = false, features = ["stable", "std", 
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-er = "0.13"
 
 [lints.rust]
 unsafe_code = "deny"

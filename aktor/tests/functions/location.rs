@@ -12,9 +12,9 @@ async fn caller() -> ErTest {
     let expected = line!() + 1;
     drop(explode(&db).push());
 
-    let report = app.wait_until_closed().await.to_string();
+    let report = app.closed().await.unwrap_err().1;
 
-    assert!(report.contains(explode::NAME));
+    assert!(report.contains(explode::NAME), "{report}");
     assert!(report.contains(&format!(":{expected}:")), "{report}");
 
     Ok(())

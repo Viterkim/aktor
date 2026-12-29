@@ -12,8 +12,9 @@ extern "C" {
         program: js_sys::Promise,
         module: JsValue,
         memory: JsValue,
-        leader: JsValue,
+        page_exports: JsValue,
         stack_address: u32,
+        unwinds: bool,
     ) -> js_sys::Promise;
 
     #[wasm_bindgen(catch, constructor)]
@@ -38,10 +39,4 @@ extern "C" {
 
     #[wasm_bindgen(method, getter)]
     pub fn done(this: &AudioControl) -> js_sys::Promise;
-
-    #[wasm_bindgen(method, getter)]
-    pub fn closed(this: &AudioControl) -> js_sys::Promise;
-
-    #[wasm_bindgen(method)]
-    pub fn observed(this: &AudioControl);
 }

@@ -65,7 +65,7 @@ pub fn aktor_samples(
         writer_gone: AtomicBool::new(false),
     });
 
-    // A decoder waiting for room can fill the ring before the first read.
+    // The decoder can be waiting for this bell before it writes the first sample.
     ring.room.ring();
     (
         AktorSampleWriter {

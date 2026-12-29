@@ -1,70 +1,58 @@
 use super::*;
 
-impl AktorWorkerOptions {
-    pub fn validate(&self) -> Result<(), crate::AktorSetupError> {
-        if self.max_outstanding_calls == 0
-            || self.max_outstanding_calls > tokio::sync::Semaphore::MAX_PERMITS
-        {
-            return Err(crate::AktorSetupError::InvalidCapacity(
-                self.max_outstanding_calls,
-            ));
-        }
-
-        if self.max_outstanding_bytes == 0
-            || self.max_outstanding_bytes > u32::MAX as usize
-            || self.max_outstanding_bytes > tokio::sync::Semaphore::MAX_PERMITS
-        {
-            return Err(crate::AktorSetupError::InvalidByteBudget(
-                self.max_outstanding_bytes,
-            ));
-        }
-        Ok(())
-    }
-}
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
 impl WireFailure {
+    #[track_caller]
     pub fn new(cause: WorkerCause) -> Self {
-        Self::from_tree(ErTree::from(WorkerError::new(cause)))
+        Self::from_tree(er_new!(cause))
     }
 
-    #[cfg(feature = "wasm_browser_worker_server")]
+    #[cfg(aktor_worker_server)]
+    #[track_caller]
     pub fn setup(source: impl Into<String>) -> Self {
-        Self::from_tree(WorkerError::new(WorkerCause::Setup).er_save("report", source.into()))
+        Self::from_tree(WorkerCause::Setup.er_save("what your `start` returned", source.into()))
     }
 
+    #[track_caller]
     pub fn cleanup(source: impl Into<String>) -> Self {
-        Self::from_tree(WorkerError::new(WorkerCause::Cleanup).er_save("report", source.into()))
+        Self::from_tree(WorkerCause::Cleanup.er_save("what your `end` returned", source.into()))
     }
 
     pub(crate) fn failure(
         &self,
-        name: String,
-        phase: crate::AktorPhase,
+        source: crate::AktorFailureSource<()>,
     ) -> crate::AktorFailureInput {
-        let source = crate::AktorFailureSource::Actor {
-            id: (),
-            name,
-            kind: crate::AktorExecution::BrowserWebWorker,
-            phase,
-        };
         let failure = if self.report.is_empty() {
-            source.er_add(self.error.clone())
+            source.er_add(self.cause.clone())
         } else {
-            source.er_save("worker", &self.report)
+            source.er_save("what the worker reported", &self.report)
         };
-        crate::AktorFailureInput::from_tree(failure)
+        crate::AktorFailureInput {
+            known: self
+                .panicked
+                .as_ref()
+                .map(|panic| Box::new((&**panic).into())),
+            ..crate::AktorFailureInput::from_tree(failure)
+        }
     }
 
-    pub fn from_tree(tree: ErTree<WorkerError>) -> Self {
-        let (error, report) = tree.er_split();
+    pub fn from_tree(tree: ErTree<WorkerCause>) -> Self {
+        let panicked = tree.er_find().cloned().map(Box::new);
+        let report = crate::report::text(tree.er_snapshot());
         Self {
-            error: WorkerError::new(error.cause),
-            report,
             failure_id: None,
+            cause: tree.top,
+            data: None,
+            report,
+            panicked,
+        }
+    }
+}
+
+impl Crash {
+    pub fn below(self, error: impl Into<ErTree<WorkerCause>>) -> ErTree<WorkerCause> {
+        match self {
+            Self::Panicked(panics) => error.into().er_add(panics),
+            Self::Threw(report) => error.into().er_save("what JS threw in the worker", report),
         }
     }
 }

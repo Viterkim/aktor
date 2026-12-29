@@ -24,15 +24,15 @@ pub struct SensorError {
     pub value: u32,
 }
 
-#[aktor(latest)]
-pub async fn record(sensor: &mut Sensor, value: u32) -> Result<usize, (SensorError, String)> {
+#[aktor]
+pub fn record(sensor: &mut Sensor, value: u32) -> Result<usize, (SensorError, String)> {
     if value == 0 {
         er_bail!(value);
     }
 
-    sensor.readings.borrow_mut().push(value);
-
-    Ok(sensor.readings.borrow().len())
+    let mut readings = sensor.readings.borrow_mut();
+    readings.push(value);
+    Ok(readings.len())
 }
 
 #[derive(Er)]
@@ -55,32 +55,20 @@ pub async fn record_many<I: IntoIterator<Item = u32>>(
 #[derive(Er)]
 pub struct HoldErr;
 
-#[aktor(latest)]
+#[aktor]
 pub async fn hold(
     sensor: &mut Sensor,
     started: Rc<Signal<NoopRawMutex, ()>>,
     release: Rc<Signal<NoopRawMutex, ()>>,
 ) -> Result<usize, (HoldErr, String)> {
-    let readings = sensor.readings.clone();
-
     started.signal(());
     release.wait().await;
     Timer::after_millis(1).await;
 
-    record(sensor, 1).await.er(())?;
-
-    let count = readings.borrow().len();
-
-    Ok(count)
+    record(sensor, 1).await.er(()).er_split()
 }
 
-#[aktor::aktor(latest)]
-pub async fn local_search(_: &Sensor, text: impl AsRef<str>) -> alloc::string::String {
-    text.as_ref().into()
-}
-
-// Another thread can wake a closed group's driver at the last moment. Embassy
-// keeps that slot busy a bit longer, so the next group needs a second one.
+// A late wake from another core can keep the previous driver's slot busy.
 #[embassy_executor::task(pool_size = 2)]
 pub async fn setup_driver(driver: aktor::message::LocalFuture<'static, ()>) {
     driver.await;
@@ -91,7 +79,7 @@ pub fn sensor_setup() -> impl embassy::AktorDefinition<AktorEmbassy<Sensor>> {
         name: "sensor".into(),
         kind: AktorKind::EmbassyLocal,
         start: AktorStart::Ready(async || Sensor {
-            readings: Rc::new(RefCell::new(Vec::new())),
+            readings: Rc::default(),
         }),
         end: (),
     }
@@ -102,7 +90,7 @@ pub fn shared_sensor_setup() -> impl embassy::AktorDefinition<AktorCrossCore<Sen
         name: "shared sensor".into(),
         kind: AktorKind::EmbassyCrossCore,
         start: AktorStart::Ready(async || Sensor {
-            readings: Rc::new(RefCell::new(Vec::new())),
+            readings: Rc::default(),
         }),
         end: (),
     }

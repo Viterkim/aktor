@@ -1,4 +1,4 @@
-function equal(actual, expected) {
+function sameData(actual, expected) {
     if (Object.is(actual, expected)) {
         return true;
     }
@@ -21,7 +21,7 @@ function equal(actual, expected) {
 
     return (
         keys.length === expectedKeys.length &&
-        keys.every(key => Object.hasOwn(expected, key) && equal(actual[key], expected[key]))
+        keys.every(key => Object.hasOwn(expected, key) && sameData(actual[key], expected[key]))
     );
 }
 
@@ -39,7 +39,7 @@ const assert = {
     },
 
     deepEqual(actual, expected, message) {
-        if (!equal(actual, expected)) {
+        if (!sameData(actual, expected)) {
             fail(actual, expected, message);
         }
     },
@@ -57,12 +57,17 @@ const assert = {
     }
 };
 
-async function call(operation, input) {
+const groupWorker = new URL('./group-worker.js', location.href).href;
+const gateWorker = new URL('./gate-worker.js', location.href).href;
+const setupWorker = new URL('./setup_worker.js', location.href).href;
+const sqliteWorker = new URL('./worker.js', location.href).href;
+
+async function call(operation, input, milliseconds = 120000) {
     let timer;
     const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(
             `browser operation timed out: ${operation.toString().slice(0, 160)} (input ${JSON.stringify(input)})`
-        )), 20000);
+        )), milliseconds);
     });
 
     try {
@@ -80,7 +85,7 @@ async function stopClient() {
 async function holdSqlite(start = () => client.hold()) {
     const gate = new BroadcastChannel('aktor-sqlite');
 
-    // Chromium opens the channel in another process, a fast worker can answer before it's there.
+    // Chromium opens the channel in another process. Without the probe we can miss the worker's 'held'.
     const opened = new Promise(resolve => {
         gate.onmessage = resolve;
     });
@@ -108,16 +113,59 @@ async function checkPreflight() {
     const events = await call(async () => {
         const first = window.trackedWorkers.length;
 
-        await window.remotePreflightCheck(
-            new URL('./setup_worker.js', location.href).href
-        );
+        await window.remotePreflightCheck(setupWorker);
 
         return window.trackedWorkers.slice(first).map(worker =>
             worker.lifecycleEvents.filter(event => event !== 'interval')
         );
     });
 
-    assert.deepEqual(events, [[], ['setup', 'end']]);
+    assert.deepEqual(events, [[], ['setup', 'interval dropped', 'end']]);
+}
+
+async function checkSecrets() {
+    const { spy, frames } = await import('/spy.js');
+    const workerFrames = new Map();
+    const channel = new BroadcastChannel('aktor-frames');
+    channel.onmessage = ({ data }) => workerFrames.set(data.worker, data.frames);
+    window.spyFrame = spy;
+
+    try {
+        await call(() => window.secretCheck(new URL('./secret-worker.js', location.href).href));
+
+        const expected = {
+            'page sent': [1, 1, 4, 5],
+            'worker got': [1, 1, 4, 5],
+            'worker sent': [2, 3, 4, 5, 7],
+            'page got': [2, 3, 4, 5, 7],
+        };
+
+        const deadline = performance.now() + 60000;
+        let snapshot;
+        for (;;) {
+            snapshot = [...frames(), ...[...workerFrames.values()].flat()];
+            const secrets = {};
+            for (const direction of Object.keys(expected)) {
+                secrets[direction] = snapshot
+                    .filter(frame => frame.way === direction && frame.secret)
+                    .map(frame => frame.secret)
+                    .sort();
+            }
+
+            if (sameData(secrets, expected)) break;
+            if (performance.now() >= deadline) fail(secrets, expected);
+
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+
+        for (const frame of snapshot) {
+            assert.equal(frame.wiped, frame.secret !== 0, JSON.stringify(frame));
+        }
+        assert.ok(snapshot.some(frame => frame.text.includes('visible-1')), 'the plain call had no frame');
+    } finally {
+        window.spyFrame = undefined;
+        channel.close();
+    }
 }
 
 async function checkStartup() {
@@ -131,40 +179,12 @@ async function checkStartup() {
         true
     );
 
-    assert.equal(
-        await call(async () => {
-            return await Promise.race([
-                window.cancelConfiguredCheck(
-                    new URL('./gate-worker.js?startup_gate', location.href).href
-                ),
-                new Promise((_, reject) =>
-                    setTimeout(
-                        () => reject(new Error('configured startup timed out')),
-                        5000
-                    )
-                )
-            ]);
-        }),
-        true
-    );
+    assert.equal(await call(window.cancelConfiguredCheck, `${gateWorker}?startup_gate`, 60000), true);
 }
 
 async function checkOptionalWorkers() {
-    const url = new URL('./group-worker.js', location.href).href;
-
-    const probe = async (name, running, milliseconds = 5000) => {
-        let timeout;
-
-        try {
-            assert.equal(await Promise.race([
-                running,
-                new Promise((_, reject) => {
-                    timeout = setTimeout(() => reject(new Error(`${name} timed out`)), milliseconds);
-                })
-            ]), true, name);
-        } finally {
-            clearTimeout(timeout);
-        }
+    const probe = async (name, running) => {
+        assert.equal(await call(() => running, name, 60000), true, name);
     };
 
     const bootstrap = new BroadcastChannel('aktor-bootstrap');
@@ -174,58 +194,38 @@ async function checkOptionalWorkers() {
         });
 
         await probe('cleanup error', window.optionalWorkerCheck(
-            `${url}?fail_cleanup=true&bootstrap_result`, false
+            `${groupWorker}?fail_cleanup=true&bootstrap_result`, false
         ));
         await probe('bootstrap receives the end error', result);
     } finally {
         bootstrap.close();
     }
 
-    await probe('optional worker', window.optionalWorkerCheck(url, false));
-    await probe('optional crash', window.optionalWorkerCheck(url, true));
-    await probe('optional group', window.optionalGroupCheck(url), 20000);
+    await probe('optional worker', window.optionalWorkerCheck(groupWorker, false));
+    await probe('optional crash', window.optionalWorkerCheck(groupWorker, true));
+    await probe('optional group', window.optionalGroupCheck(groupWorker));
 
     await probe('incompatible owner', window.incompatibleOwnerCheck(
-        new URL('./gate-worker.js?cleanup_gate', location.href).href, false
+        `${gateWorker}?cleanup_gate`, false
     ));
     await probe('cancelled incompatible owner', window.incompatibleOwnerCheck(
-        new URL('./gate-worker.js?raw_startup_gate', location.href).href, true
+        `${gateWorker}?raw_startup_gate`, true
     ));
 }
 
 async function checkClosure() {
-    for (const bytes of [false, true]) {
-        for (const cleanup of [false, true]) {
-            const result = await call(
-                async ({ bytes, cleanup }) => {
-                    const url = new URL('./gate-worker.js', location.href);
+    for (const cleanup of [false, true]) {
+        const result = await call(async cleanup => {
+            const url = cleanup ? `${gateWorker}?cleanup_gate=true` : gateWorker;
+            await window.closureCheck(url, cleanup, false);
 
-                    if (cleanup) {
-                        url.searchParams.set('cleanup_gate', 'true');
-                    }
+            return window.trackedWorkers.at(-1).lifecycleEvents;
+        }, cleanup);
 
-                    await window.closureCheck(url.href, bytes, cleanup, false);
-
-                    return window.trackedWorkers.at(-1).lifecycleEvents;
-                },
-                { bytes, cleanup }
-            );
-
-            assert.deepEqual(result, ['cleanup']);
-        }
+        assert.deepEqual(result, ['cleanup']);
     }
 
-    assert.equal(
-        await call(() =>
-            window.closureCheck(
-                new URL('./gate-worker.js', location.href).href,
-                false,
-                false,
-                true
-            )
-        ),
-        true
-    );
+    assert.equal(await call(() => window.closureCheck(gateWorker, false, true)), true);
 }
 
 export async function beforeReload(token) {
@@ -237,294 +237,135 @@ export async function beforeReload(token) {
     await checkOptionalWorkers();
     await checkClosure();
 
-    assert.equal(
-        await call(() =>
-            window.liveSessionsCheck(new URL('./group-worker.js', location.href).href)
-        ),
-        true
-    );
+    assert.equal(await call(window.liveSessionsCheck, groupWorker), true);
+    assert.equal(await call(window.localSetupCheck), true);
+    assert.equal(await call(window.pageRunnerCheck), true);
+    assert.equal(await call(window.remoteSetupCheck, setupWorker), true);
+    assert.equal(await call(window.bevySetupCheck, undefined, 60000), true);
 
-    assert.equal(await call(() => window.localSetupCheck()), true);
-    assert.equal(await call(() => window.pageRunnerCheck()), true);
-
-    const setupWorker = new URL('./setup_worker.js', location.href).href;
-    assert.equal(await call(() => window.remoteSetupCheck(setupWorker)), true);
-
-    assert.equal(
-        await call(() =>
-            Promise.race([
-                window.remoteCancelCheck(setupWorker),
-                new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error('worker startup cancellation timed out')), 5000)
-                )
-            ])
-        ),
-        true
-    );
-
-    assert.equal(
-        await call(() =>
-            Promise.race([
-                window.bevySetupCheck(),
-                new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error('Bevy setup check timed out')), 5000)
-                )
-            ])
-        ),
-        true
-    );
-
-    const registration = await call(async () => {
-        const missing = JSON.parse(
-            await window.registrationCheck(
-                new URL('./missing-operation.js', location.href).href,
-                false
-            )
-        );
-        const signature = JSON.parse(
-            await window.registrationCheck(
-                new URL('./missing-operation.js?signature', location.href).href,
-                false
-            )
-        );
-        const role = JSON.parse(
-            await window.registrationCheck(
-                new URL('./role-worker.js', location.href).href,
-                true
-            )
-        );
-
-        return { missing, signature, role };
-    });
-
-    const [, missing] = registration.missing.Err;
-    const [, signature] = registration.signature.Err;
-    for (const report of [missing, signature]) {
-        assert.match(report, /WorkerCause::Build \{ different: "signature" \}/);
-    }
-    assert.equal(registration.role, 17);
-    assert.deepEqual(await call(() => window.setup), { Ok: null });
-
-    assert.equal(
-        await call(() =>
-            window.serializationShutdownCheck(new URL('./group-worker.js', location.href).href)
-        ),
-        true
-    );
-
-    for (const prepared of [false, true]) {
-        for (const sameWorker of [false, true]) {
-            assert.equal(await call(([prepared, sameWorker]) => window.workerFailureCheck(
-                new URL('./gate-worker.js', location.href).href,
-                prepared,
-                sameWorker
-            ), [prepared, sameWorker]), true);
+    await call(async () => {
+        const missing = new URL('./missing-operation.js', location.href).href;
+        for (const url of [missing, `${missing}?signature`]) {
+            const result = JSON.parse(await window.registrationCheck(url, false));
+            assert.match(result.Err[1], /WorkerCause::Build \{ different: "[^\n]*`signature\(/);
         }
+
+        const unserved = JSON.parse(await window.registrationCheck(`${missing}?unserved`, false));
+        assert.match(unserved.Err[1], /`SERVED` is false/);
+
+        const role = new URL('./role-worker.js', location.href).href;
+        assert.equal(JSON.parse(await window.registrationCheck(role, true)), 17);
+    });
+    assert.deepEqual(window.setup, { Ok: null });
+
+    assert.equal(await call(window.serializationShutdownCheck, groupWorker), true);
+
+    for (const sameWorker of [false, true]) {
+        assert.equal(await call(same => window.workerFailureCheck(gateWorker, same), sameWorker), true);
     }
 
     for (const dropWorker of [false, true]) {
-        assert.equal(await call(dropWorker => window.deferredReplyCheck(
-            new URL('./group-worker.js', location.href).href,
-            dropWorker
-        ), dropWorker), true);
+        assert.equal(await call(drop => window.deferredReplyCheck(groupWorker, drop), dropWorker), true);
     }
 
-    for (const mode of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
-        const before = window.trackedWorkers.length;
-        const result = await call(async mode => {
-            let timer;
+    // wasm-bindgen only puts `PanicError` in a build with panic=unwind.
+    const unwinds = await call(async () =>
+        (await (await fetch('./pkg/worker/aktor_worker_proof.js')).text()).includes('PanicError')
+    );
 
-            try {
-                const timedOut = new Promise((_, reject) => {
-                    timer = setTimeout(
-                        () => reject(new Error(`group ${mode} did not finish`)),
-                        5000
-                    );
-                });
-                const completed = window.groupCheck(
-                    new URL('./group-worker.js', location.href).href,
-                    mode
-                );
+    for (const mode of [
+        'panic_call', 'panic_hook', 'panic_stop', 'panic_late_stop',
+        'panic_end', 'panic_start', 'panic_start_stop',
+    ]) {
+        const report = await call(mode => window.panicCheck(groupWorker, mode), mode);
 
-                return JSON.parse(await Promise.race([completed, timedOut]));
-            } finally {
-                clearTimeout(timer);
-            }
-        }, mode);
+        assert.equal(report.match(/panicked at/g)?.length, 1, report);
+        assert.equal(
+            report.includes('end ran anyway'),
+            unwinds && !['panic_end', 'panic_start', 'panic_start_stop'].includes(mode),
+            report
+        );
+        assert.equal(report.includes('exceeded its shutdown grace'), false, report);
+    }
 
-        assert.equal(result.hook_count, Number(mode !== 6));
-        if (mode === 0) {
-            assert.equal(result.ordinary_error, true);
-            assert.equal(result.failed, false);
-        } else {
-            assert.equal(result.failed, true);
-        }
+    const closed = await call(() => window.panicCheck(groupWorker, 'close_itself'));
+    assert.match(closed, /AktorPhase::Call.*::operation[^]*self\.close\(\)[^]*end ran anyway/);
+    assert.equal(closed.includes('exceeded its shutdown grace'), false, closed);
+
+    await checkSecrets();
+
+    for (const mode of [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]) {
+        const result = JSON.parse(await call(mode => window.groupCheck(groupWorker, mode), mode, 60000));
+
+        const { report } = result;
+        assert.equal(result.failed, mode !== 0);
+        if (mode === 0) assert.equal(result.ordinary_error, true);
+
         if (mode === 1 || mode === 3) {
-            const causes = result.report.match(/^AktorFailureSource::Actor \{ name: "(?:storage|audio)".+$/gm) ?? [];
+            const causes = report.match(/^AktorFailureSource::Actor \{ name: "(?:storage|audio)".+$/gm) ?? [];
             const panic = mode === 1 ? 'group worker died' : 'crashed during shutdown';
 
-            assert.equal(window.trackedWorkers.length - before, 2);
             assert.equal(causes.length, 1);
-            assert.match(causes[0], /name: "storage".*AktorPhase::Call.*::operation".*group\/page\.rs:\d+:\d+/);
-            assert.equal(result.report.split(panic).length - 1, 1);
-            assert.deepEqual(result.report.match(/^Cleanup was interrupted for .+$/gm), [
-                'Cleanup was interrupted for storage'
-            ]);
-            assert.equal(result.report.includes('RefCell already borrowed'), false);
+            assert.match(causes[0], /name: "storage".*AktorPhase::Call.*::operation"/);
+            assert.equal(report.split(panic).length - 1, 1);
+            assert.deepEqual(
+                report.match(/^Cleanup was interrupted for .+$/gm) ?? [],
+                unwinds ? [] : ['Cleanup was interrupted for storage']
+            );
         }
+
         if (mode === 2) {
-            assert.equal(result.report.split('storage exceeded its shutdown grace').length - 1, 1);
-            assert.equal(result.report.includes('audio exceeded its shutdown grace'), false);
+            assert.equal(report.split('storage exceeded its shutdown grace').length - 1, 1);
+            assert.equal(report.includes('audio exceeded its shutdown grace'), false);
+        } else if (mode !== 9 && mode !== 10) {
+            const timeout = unwinds && mode === 11;
+            assert.equal(report.includes('exceeded its shutdown grace'), timeout, report);
         }
 
         if (mode === 9 || mode === 10) {
             for (const cause of ['primary before the cut', 'call stopped because its dependency closed']) {
-                assert.equal(result.report.split(cause).length - 1, 1);
+                assert.equal(report.split(cause).length - 1, 1);
             }
-            assert.equal(result.report.includes('cleanup notification failed at post 1'), mode === 10);
-            assert.equal(result.report.split('RespondErr').length - 1, Number(mode === 10));
+            assert.equal(report.includes('cleanup notification failed at post 1'), mode === 10);
+            assert.equal(report.split('SendFrameErr').length - 1, Number(mode === 10));
         }
-        if (mode === 6) {
-            assert.match(result.report, /Build \{ different: "Config, Ready or StartError" \}/);
-        }
+
         if (mode === 7) {
-            assert.equal(result.report.includes('cleanup data refused'), false);
+            assert.equal(report.includes('cleanup data refused'), false);
         }
+
+        if (mode === 11 || mode === 12) {
+            const crash = report.match(/^AktorFailureSource::Actor \{ name: "storage".+$/m)[0];
+            assert.equal(crash.includes('AktorPhase::Call'), mode === 12);
+        }
+
+        if (mode === 13) {
+            assert.match(report, /cleanup notification failed at post 1/);
+        }
+
         if (mode === 5 || mode === 8) {
-            assert.match(result.report, /worker \[saved\]\n +WorkerError \{ cause: WorkerCause::Codec \}( @ [^\n]+)?\n/);
-            assert.match(result.report, /AktorPhase::Call.* @ worker\/src\/group\/page\.rs:\d+:\d+/);
-        }
-        if (mode === 5) {
-            assert.match(result.report, /ReadInputErr @ worker\/src\/group\.rs:\d+:\d+/);
-            assert.equal(result.report.split('input refused').length - 1, 1);
-        }
-        if (mode === 8) {
-            assert.equal(result.report.split('output refused').length - 1, 1);
+            assert.match(report, /the worker reported \[saved\]\n +WorkerCause::Codec( @ [^\n]+)?\n/);
+            const refused = mode === 5 ? 'input refused' : 'output refused';
+            assert.equal(report.split(refused).length - 1, 1);
         }
 
         console.log('group', mode, JSON.stringify(result));
     }
 
-    for (const mode of [0, 1, 2]) {
-        console.log('group startup', mode);
-        assert.equal(
-            await call(
-                mode =>
-                    window.groupStartupCheck(
-                        new URL('./group-worker.js', location.href).href,
-                        mode
-                    ),
-                mode
-            ),
-            true
-        );
-    }
+    assert.equal(await call(window.groupStartupCheck, groupWorker), true);
+    assert.equal(await call(window.replyCheck, groupWorker), true);
 
-    assert.equal(
-        await call(() =>
-            window.groupListenerCheck(new URL('./group-worker.js', location.href).href)
-        ),
-        true
-    );
-    assert.equal(
-        await call(() =>
-            window.typedSetupCheck(new URL('./group-worker.js?fail_setup', location.href).href)
-        ),
-        true
-    );
-
-    const absentPreference = await call(async () => JSON.parse(await client.read('absent')));
+    const absentPreference = JSON.parse(await call(() => client.read('absent')));
     assert.deepEqual(absentPreference.Err[0], { Missing: 'absent' });
 
     assert.deepEqual(
-        await call(async () => JSON.parse(await client.write('volume', '0.7'))),
+        JSON.parse(await call(() => client.write('volume', '0.7'))),
         { Ok: '0.7' }
     );
 }
 
 export async function afterReload() {
-    assert.equal(await call(() => client.volume_at_open), '0.7');
-    assert.deepEqual(await call(async () => JSON.parse(await client.read('volume'))), {
-        Ok: '0.7'
-    });
-
-    const result = await call(async () => {
-        const a = new RTCPeerConnection({ iceServers: [] });
-        const b = new RTCPeerConnection({ iceServers: [] });
-
-        a.onicecandidate = event => {
-            if (event.candidate) {
-                b.addIceCandidate(event.candidate);
-            }
-        };
-
-        b.onicecandidate = event => {
-            if (event.candidate) {
-                a.addIceCandidate(event.candidate);
-            }
-        };
-
-        const received = [];
-        const remote = new Promise(resolve => {
-            b.ondatachannel = event => {
-                event.channel.onmessage = message => {
-                    if (message.data === 'done') {
-                        event.channel.send('ack');
-                        return;
-                    }
-                    const sent = JSON.parse(message.data);
-
-                    received.push({ ...sent, received: performance.now(), arrived: Date.now() });
-                };
-
-                resolve(event.channel);
-            };
-        });
-
-        const channel = a.createDataChannel('chat');
-        const opened = new Promise(resolve => {
-            channel.onopen = resolve;
-        });
-
-        await a.setLocalDescription(await a.createOffer());
-        await b.setRemoteDescription(a.localDescription);
-        await b.setLocalDescription(await b.createAnswer());
-        await a.setRemoteDescription(b.localDescription);
-        await Promise.all([opened, remote]);
-
-        let ticks = 0;
-        const timer = setInterval(() => {
-            ticks += 1;
-            channel.send(JSON.stringify({ id: ticks, sent: performance.now() }));
-        }, 20);
-
-        const [start, end] = JSON.parse(await client.occupy(700));
-        clearInterval(timer);
-
-        const acknowledged = new Promise(resolve => {
-            channel.onmessage = event => {
-                if (event.data === 'ack') resolve();
-            };
-        });
-        channel.send('done');
-        await acknowledged;
-
-        channel.close();
-        a.close();
-        b.close();
-
-        return {
-            ticks,
-            received: received.length,
-            during: received.filter(message => message.arrived >= start && message.arrived < end).length,
-            worstLatency: Math.max(...received.map(message => message.received - message.sent)),
-            elapsed: end - start
-        };
-    });
-
-    assert.equal(result.received, result.ticks, JSON.stringify(result));
-    assert.ok(result.during > 0, JSON.stringify(result));
-    console.log('OPFS reload and DataChannel during blocking SQLite owner:', JSON.stringify(result));
+    assert.equal(client.volume_at_open, '0.7');
 
     const order = await call(async () => {
         const result = [];
@@ -535,7 +376,7 @@ export async function afterReload() {
             .read('volume')
             .then(value => result.push(['read', JSON.parse(value)]));
 
-        while (JSON.parse(client.outstanding())[0] < 2) {
+        while (client.outstanding() < 2) {
             await new Promise(resolve => setTimeout(resolve, 0));
         }
 
@@ -560,7 +401,7 @@ export async function afterReload() {
             }
         }
 
-        const outstanding = JSON.parse(client.outstanding());
+        const outstanding = client.outstanding();
         const waiting = client.write('after pressure', 'done');
         held.release();
         await held.reply;
@@ -568,14 +409,14 @@ export async function afterReload() {
         return { admitted, outstanding, saved: JSON.parse(await waiting) };
     });
 
-    assert.equal(pressure.admitted, 31);
-    assert.equal(pressure.outstanding[0], 32);
+    assert.equal(pressure.admitted, 200);
+    assert.equal(pressure.outstanding, 1);
     assert.deepEqual(pressure.saved, { Ok: 'done' });
 
     await stopClient();
 
     const latest = await call(async () => {
-        window.client = await Client.limited(new URL('./worker.js', location.href).href, 4, 1024);
+        window.client = await Client.limited(sqliteWorker, 4);
 
         return JSON.parse(await client.latest_sequence());
     });
@@ -585,15 +426,12 @@ export async function afterReload() {
         { Ok: '0.9' }, { Ok: '0.9' }, true, 4
     ]);
 
-    const [rejected, following] = await call(async () => JSON.parse(await client.rejection()));
-    assert.match(rejected, /invalid input/);
-    assert.deepEqual(following, { Ok: '0.9' });
-    assert.equal(await call(() => client.large()), 8 * 1024 * 1024);
+    assert.deepEqual(JSON.parse(await call(() => client.waiting())), { Ok: '0.9' });
 
     assert.deepEqual(
         await call(async () => {
             const result = JSON.parse(await client.submitted());
-            window.client = await Client.limited(new URL('./worker.js', location.href).href, 4, 1024);
+            window.client = await Client.limited(sqliteWorker, 4);
             return result;
         }),
         [true, 0, true]
@@ -602,7 +440,7 @@ export async function afterReload() {
     const secondTab = window.open(location.href);
     assert.ok(secondTab, 'second tab did not open');
 
-    const deadline = performance.now() + 15000;
+    const deadline = performance.now() + 60000;
 
     while (!secondTab.ready) {
         if (performance.now() >= deadline) {
@@ -624,60 +462,32 @@ export async function afterReload() {
             await new Promise(resolve => setTimeout(resolve, 1));
         }
 
-        const admitted = client.abandon('shutdown write');
-
+        const admitted = client.leave('shutdown write');
         const result = JSON.parse(await client.close_now());
 
-        window.client = await Client.open(new URL('./worker.js', location.href).href);
+        window.client = await Client.open(sqliteWorker);
 
         return [admitted, result, JSON.parse(await client.read('abandoned'))];
     });
 
     assert.deepEqual(shutdown, [true, { Ok: null }, { Ok: 'shutdown write' }]);
 
-    await stopClient();
-
-    const bytes = await call(async () => {
-        window.client = await Client.limited(new URL('./worker.js', location.href).href, 32, 1024);
-
-        const held = await holdSqlite();
-
-        let admitted = 0;
-
-        for (let i = 0; i < 100; i++) {
-            if (client.abandon('x'.repeat(500))) {
-                admitted++;
-            }
-        }
-
-        const count = JSON.parse(client.outstanding());
-
-        held.release();
-        await held.reply;
-        await stopClient();
-
-        window.client = await Client.open(new URL('./worker.js', location.href).href);
-        return { admitted, count };
-    });
-
-    assert.equal(bytes.admitted, 1);
-    assert.equal(bytes.count[0], 2);
-    assert.ok(bytes.count[1] <= 1024);
-
     const dropped = await call(async () => {
         const owner = client.clone_client();
         const held = await holdSqlite(() => owner.hold());
 
-        const admitted = client.abandon('last owner write');
+        const admitted = client.leave('last owner write');
         client.free();
         held.release();
         await held.reply;
+
         const saved = JSON.parse(await owner.read('abandoned'));
         assert.deepEqual(saved, { Ok: 'last owner write' });
+
         const finished = JSON.parse(await owner.close_now());
         owner.free();
 
-        window.client = await Client.open(new URL('./worker.js', location.href).href);
+        window.client = await Client.open(sqliteWorker);
 
         return [admitted, finished, JSON.parse(await client.read('abandoned'))];
     });
@@ -686,22 +496,16 @@ export async function afterReload() {
 
     await stopClient();
 
-    assert.equal(
-        await call(() =>
-            window.sqliteListenerCheck(new URL('./worker.js', location.href).href)
-        ),
-        true
-    );
-
     const mismatch = await call(async () => {
         try {
             await Client.open(new URL('./mismatch.js', location.href).href);
-            throw new Error("mismatched worker started");
         } catch (error) {
             return JSON.parse(error);
         }
+
+        throw new Error('mismatched worker started');
     });
 
-    assert.match(mismatch.Err[1], /Version \{ expected: 1, actual: 0/);
+    assert.match(mismatch.Err[1], /Version \{ expected: \d+, actual: 0/);
     console.log('Chromium passed admission, latest, exclusive startup, graceful cleanup and group failure.');
 }

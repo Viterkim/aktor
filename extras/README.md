@@ -8,6 +8,12 @@ Direct calls, tasks and dedicated threads
 cargo run --release
 ```
 
+Heap per idle actor after one call
+
+```sh
+cargo run --release --features count -- memory
+```
+
 How much Rust `#[aktor]` and `#[derive(Pak)]` generate (bytes without whitespace)
 
 ```sh

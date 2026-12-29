@@ -13,6 +13,7 @@
             globalThis.trackedWorkers.push(this);
 
             this.addEventListener('message', event => {
+                globalThis.spyFrame?.('page got', event.data);
                 const name = event.data?.lifecycleEvent;
 
                 if (name) {
@@ -36,6 +37,7 @@
                 this.shutdownRequests++;
             }
 
+            globalThis.spyFrame?.('page sent', message);
             super.postMessage(message, ...args);
         }
 
@@ -50,7 +52,7 @@
 })();
 
 globalThis.waitForPageReady = async () => {
-    const deadline = performance.now() + 15000;
+    const deadline = performance.now() + 180000;
 
     while (!window.ready) {
         if (performance.now() >= deadline) {

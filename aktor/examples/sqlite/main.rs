@@ -1,13 +1,13 @@
-use aktor::*;
-use er::*;
-use rusqlite::Connection;
-use std::time::Duration;
-
 pub mod adopt;
 pub mod get;
 pub mod post;
 pub mod schema;
 pub mod update;
+
+use aktor::*;
+use er::*;
+use rusqlite::Connection;
+use std::time::Duration;
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -32,7 +32,7 @@ pub struct Owner {
 
 #[derive(Er)]
 pub struct OpenErr;
-fn open_database() -> std::result::Result<Connection, (OpenErr, String)> {
+async fn open_database() -> std::result::Result<Connection, (OpenErr, String)> {
     Ok(Connection::open_in_memory().er(())?)
 }
 
@@ -53,8 +53,8 @@ struct BootErr;
 async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
     let database = AktorNew {
         name: "sqlite".into(),
-        kind: AktorKind::TokioThread(AktorStuck::Kill),
-        start: AktorStart::Try(async || open_database()),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Try(open_database),
         end: close_database,
     };
     app.start(database, ()).await.er(())
@@ -64,11 +64,14 @@ async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
 async fn main() -> ErMain {
     let app = aktor_main(AktorMainSetup {
         start: boot,
-        on_close: |report| eprintln!("{report}"),
-        grace: AktorGrace {
-            duration: Duration::from_secs(5),
-            process: AktorProcess::End,
-        },
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|closed| {
+            if let Err((_, report)) = closed {
+                eprintln!("{report}")
+            }
+        }),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: AktorProcess::Exit,
     })
     .await
     .er(())?;
@@ -78,7 +81,7 @@ async fn main() -> ErMain {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    app.close_with(run(&app).await).await;
+    app.close_with(run(&app).await).await.er(())?;
     Ok(())
 }
 

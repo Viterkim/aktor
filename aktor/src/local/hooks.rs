@@ -1,30 +1,111 @@
-use crate::operation::AktorOperation;
+use crate::{
+    AktorNext,
+    message::{LocalFuture, body::Hooks, consumed},
+    operation::{AktorOperation, turns::Turns},
+};
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
-use core::cell::RefCell;
-
-#[cfg(feature = "std")]
-pub(crate) use crate::panic::keep_during;
-#[cfg(not(feature = "std"))]
-pub(crate) fn keep_during<T, R>(value: T, action: impl FnOnce() -> R) -> (T, R) {
-    (value, action())
-}
+use core::{
+    any::Any,
+    task::{Context, Poll},
+};
 
 pub type AktorEach<S> = Box<dyn FnMut(&mut S, AktorOperation)>;
 
-pub type IntervalCallback<S> =
-    Rc<RefCell<Option<alloc::boxed::Box<dyn crate::setup::AktorIntervalLogic<S>>>>>;
+pub type LocalTurns = Turns<LocalFuture<'static, ()>>;
 
-pub struct CallHooks<S> {
+#[cfg(aktor_instant)]
+pub type WaitUntil = fn(crate::AktorInstant) -> LocalFuture<'static, ()>;
+
+type RunTurn = dyn Fn(&mut dyn Any) -> AktorNext;
+
+pub struct Turn {
+    run: Box<RunTurn>,
+    #[cfg(aktor_instant)]
+    wait_until: WaitUntil,
+}
+impl Turn {
+    pub fn new<S: 'static>(
+        run: fn(&mut S) -> AktorNext,
+        #[cfg(aktor_instant)] wait_until: WaitUntil,
+    ) -> Self {
+        Self {
+            run: Box::new(move |state| run(state.downcast_mut().unwrap_or_else(|| consumed()))),
+            #[cfg(aktor_instant)]
+            wait_until,
+        }
+    }
+
+    pub fn run(&self, state: &mut dyn Any) -> AktorNext {
+        (self.run)(state)
+    }
+}
+
+pub trait Job {
+    fn close(&self) {}
+
+    fn run<'s>(
+        &'s self,
+        state: &'s mut dyn Any,
+        hooks: &'s mut CallHooks<dyn Any>,
+        operation: AktorOperation,
+    ) -> LocalFuture<'s, ()>;
+}
+
+#[cfg(aktor_cross_core)]
+pub trait Interval: Job {
+    fn arm(&self);
+    fn due(&self, cx: &mut Context<'_>) -> bool;
+}
+
+pub enum Intervals {
+    Tasks(Vec<Rc<dyn Any>>),
+    #[cfg(aktor_cross_core)]
+    OnOwner(Vec<Rc<dyn Interval>>),
+}
+
+pub struct CallHooks<S: ?Sized> {
     pub before_each: Option<AktorEach<S>>,
     pub after_each: Option<AktorEach<S>>,
-    pub intervals: Vec<IntervalCallback<S>>,
+    pub turn: Option<Turn>,
+    pub intervals: Intervals,
 }
-impl<S> CallHooks<S> {
+impl<S: 'static> CallHooks<S> {
+    pub fn untyped(self) -> CallHooks<dyn Any> {
+        fn each<S: 'static>(mut run: AktorEach<S>) -> AktorEach<dyn Any> {
+            Box::new(move |state, operation| {
+                run(
+                    state.downcast_mut().unwrap_or_else(|| consumed()),
+                    operation,
+                );
+            })
+        }
+
+        CallHooks {
+            before_each: self.before_each.map(each),
+            after_each: self.after_each.map(each),
+            turn: self.turn,
+            intervals: self.intervals,
+        }
+    }
+}
+impl<S: ?Sized> CallHooks<S> {
     pub const NONE: Self = Self {
         before_each: None,
         after_each: None,
-        intervals: Vec::new(),
+        turn: None,
+        intervals: Intervals::Tasks(Vec::new()),
     };
+
+    #[inline]
+    pub fn poll_turn(&self, turns: &mut LocalTurns, cx: &mut Context<'_>) -> Poll<()> {
+        self.turn.as_ref().map_or(Poll::Pending, |_turn| {
+            turns.poll(
+                cx,
+                #[cfg(aktor_instant)]
+                _turn.wait_until,
+            )
+        })
+    }
 
     pub fn before(&mut self, state: &mut S, operation: AktorOperation) {
         if let Some(before) = &mut self.before_each {
@@ -37,32 +118,27 @@ impl<S> CallHooks<S> {
             after(state, operation);
         }
     }
-
-    pub(crate) fn before_call<F, I>(
-        &mut self,
-        state: &mut S,
-        operation: AktorOperation,
-        function: F,
-        input: I,
-    ) -> (F, I) {
-        if let Some(before) = &mut self.before_each {
-            let (function, (input, ())) =
-                keep_during(function, || keep_during(input, || before(state, operation)));
-            (function, input)
-        } else {
-            (function, input)
+}
+impl CallHooks<dyn Any> {
+    pub fn around(&mut self) -> Option<&mut dyn Hooks> {
+        if self.before_each.is_none() && self.after_each.is_none() {
+            return None;
         }
+        Some(self)
+    }
+}
+impl Hooks for CallHooks<dyn Any> {
+    fn before(&mut self, state: &mut dyn Any, operation: AktorOperation) {
+        self.before(state, operation);
     }
 
-    pub(crate) fn after_call<O>(
-        &mut self,
-        state: &mut S,
-        operation: AktorOperation,
-        output: O,
-    ) -> O {
-        match &mut self.after_each {
-            Some(after) => keep_during(output, || after(state, operation)).0,
-            None => output,
-        }
+    fn after(&mut self, state: &mut dyn Any, operation: AktorOperation) {
+        self.after(state, operation);
     }
+}
+
+shows! {
+    [] Turn;
+    [] Intervals;
+    [S: ?Sized] CallHooks<S>;
 }

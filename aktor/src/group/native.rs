@@ -1,250 +1,102 @@
 use super::*;
-use crate::AktorFailureInput;
-use crate::AktorProcess;
-use crate::OwnerExit;
+use crate::{AktorFailureInput, AktorProcess, OwnerExit};
 use er::*;
-
-struct Watchdog {
-    watched: Mutex<Watched>,
-    wake: parking_lot::Condvar,
-}
-
-struct Watched {
-    groups: Vec<Watch>,
-    poked: bool,
-    started: bool,
-}
-
-#[derive(Clone)]
-struct Watch {
-    kill: AktorKillSwitch,
-    active: bool,
-    reported: bool,
-}
-
-static WATCHDOG: Watchdog = Watchdog {
-    watched: Mutex::new(Watched {
-        groups: Vec::new(),
-        poked: false,
-        started: false,
-    }),
-    wake: parking_lot::Condvar::new(),
-};
-
-fn watched() -> crate::lock::MutexGuard<'static, Watched> {
-    WATCHDOG.watched.lock()
-}
-
-pub fn poke(kill: &AktorKillSwitch) {
-    match kill.control.process() {
-        AktorProcess::KeepRunning => return,
-        AktorProcess::End => {}
-    }
-
-    let mut watched = watched();
-
-    if watched.groups.is_empty() {
-        return;
-    }
-
-    watched.poked = true;
-    drop(watched);
-    WATCHDOG.wake.notify_all();
-}
 
 #[derive(Er)]
 struct StartWatchdogErr;
-fn start_watchdog() -> ErResult<(), StartWatchdogErr> {
-    crate::impls::spawn_thread("aktor watchdog", Box::new(watch)).er(())
-}
-
 pub fn watchdog(kill: &AktorKillSwitch) {
-    match kill.control.process() {
-        AktorProcess::KeepRunning => return,
-        AktorProcess::End => {}
+    if kill.control.process() == AktorProcess::KeepRunning {
+        return;
     }
-
-    let started = {
-        let mut watched = watched();
-
-        watched.groups.push(Watch {
-            kill: kill.clone(),
-            active: true,
-            reported: false,
-        });
-        watched.poked = true;
-
-        let started = match watched.started {
-            true => Ok(()),
-            false => start_watchdog(),
-        };
-
-        match started {
-            Ok(()) => watched.started = true,
-            Err(_) => drop(watched.groups.pop()),
-        }
-
-        started
-    };
-
-    WATCHDOG.wake.notify_all();
-
-    let Err(error) = started else {
+    let Some((deadline, grace)) = kill.deadline().zip(kill.grace()) else {
         return;
     };
 
-    kill.fail(AktorFailureInput::from_tree(er_new!(
-        crate::AktorFailureSource::GroupDriver,
-        error
-    )));
-
-    let (report, deadline) = {
-        let mut state = kill.control.lock();
-        (state.snapshot(), state.deadline)
+    let callbacks = crate::report::callback_time(grace).saturating_mul(2);
+    let watchdog_deadline = shutdown_deadline(deadline, callbacks) + crate::report::PRINT_TIMEOUT;
+    let group = kill.clone();
+    let watch = move || {
+        std::thread::sleep(watchdog_deadline.saturating_duration_since(Instant::now()));
+        if let Some(mut state) = group.control.state.try_lock() {
+            let report = state.snapshot();
+            let callback = state.callback_running;
+            drop(state);
+            missed_deadline(report, grace, callback);
+        }
+        terminate();
     };
 
-    // If the printer can't start, writing to stderr here could block the kill.
-    if let Ok(mut printed) = print_report(move || report) {
-        let remaining = deadline.map_or(Duration::ZERO, |at| {
-            at.saturating_duration_since(Instant::now())
-        });
-
-        let _ = printed.wait_for(remaining.min(crate::report::reserve(kill.control.grace)));
-    }
-    terminate();
-}
-
-fn watch() {
-    let mut watched = watched();
-
-    loop {
-        // We can poke the watchdog with the group locked, so we'd risk deadlock if we held `watched` while locking a group.
-        watched.poked = false;
-        let mut groups = watched.groups.clone();
-        drop(watched);
-
-        let mut next: Option<Instant> = None;
-
-        for group in &mut groups {
-            if let Some(at) = group.check() {
-                next = Some(next.map_or(at, |next| next.min(at)));
-            }
-        }
-
-        watched = self::watched();
-        // Only this thread removes watches. New registrations follow the prefix we scanned.
-        for (watch, stepped) in watched.groups.iter_mut().zip(&groups) {
-            watch.active = stepped.active;
-            watch.reported = stepped.reported;
-        }
-        watched.groups.retain(|watch| watch.active);
-        drop(watched);
-        drop(groups);
-
-        watched = self::watched();
-        if watched.poked {
-            continue;
-        }
-
-        match next {
-            Some(at) => {
-                let remaining = at.saturating_duration_since(Instant::now());
-                WATCHDOG.wake.wait_for(&mut watched, remaining);
-            }
-            None => WATCHDOG.wake.wait(&mut watched),
-        }
+    if let Err(error) = crate::impls::spawn_thread("aktor watchdog", Box::new(watch)) {
+        kill.fail(AktorFailureInput::from_tree(er_new!(
+            crate::AktorFailureSource::GroupDriver,
+            er_new!(StartWatchdogErr, error)
+        )));
     }
 }
 
 #[derive(Er)]
-struct ShutdownDeadlineReached;
-
-impl Watch {
-    fn check(&mut self) -> Option<Instant> {
-        let control = &self.kill.control;
-        let mut state = control.lock();
-
-        if state.finished && !state.callback_running && state.only_left() {
-            self.active = false;
-            return None;
-        }
-
-        let deadline = state.watchdog_deadline(control.grace);
-        let now = Instant::now();
-        if now >= deadline {
-            drop(state);
-            terminate();
-        }
-        if self.reported {
-            return Some(deadline);
-        }
-
-        let reserve = crate::report::reserve(control.grace);
-        let reporting_at = deadline.checked_sub(reserve / 8).unwrap_or(deadline);
-        if now < reporting_at {
-            return Some(reporting_at);
-        }
-
-        let report = state.snapshot();
-        let callback_running = state.callback_running;
-        drop(state);
-
-        let _ = print_report(move || {
-            let mut error: ErTree<_> = ShutdownDeadlineReached.into();
-            if callback_running {
-                error = error.er_add("Shutdown callback is still running");
-            }
-            if report.failed() {
-                error = error.er_add(crate::report::summary(&report));
-            }
-            crate::report::text(error.er_snapshot())
-        });
-
-        self.reported = true;
-        Some(deadline)
-    }
+struct ShutdownDeadlineReached {
+    grace: Duration,
+    still_open: Vec<String>,
 }
 
-#[derive(Er)]
-struct PrintReportErr;
-fn print_report<T: core::fmt::Display>(
-    render: impl FnOnce() -> T + Send + 'static,
-) -> ErResult<crate::AktorNewest<()>, PrintReportErr> {
-    let (mut done, printed) = crate::aktor_slot();
+fn missed_deadline(report: CloseRecord, grace: Duration, callback_running: bool) {
+    let missed = crate::report::LateFailure::text(move || {
+        let still_open = report.hanging();
+        let mut error = er_new!(ShutdownDeadlineReached { grace, still_open });
+        if callback_running {
+            error = error.er_add("Shutdown callback is still running");
+        }
+        if report.failed() {
+            error = error.er_add(crate::report::summary(&report));
+        }
+        crate::report::text(error.er_snapshot())
+    });
 
-    // If another thread is stuck holding stderr, printing here would block the watchdog too.
-    crate::impls::spawn_thread(
-        "aktor shutdown report",
-        Box::new(move || {
-            use std::io::Write;
-            let report = render();
-            if writeln!(std::io::stderr(), "{report}").is_err() {
-                return;
-            }
-            let _ = done.send(());
-        }),
-    )
-    .er(())?;
-
-    Ok(printed)
+    // Never print here. A blocked stderr would prevent the kill.
+    missed.queue();
 }
 
 pub async fn exit(kill: &AktorKillSwitch) -> ! {
-    crate::report::flush_late(crate::report::reserve(kill.control.grace)).await;
+    let deadline = kill
+        .grace()
+        .map(|_| Instant::now() + crate::report::FINAL_GRACE);
 
-    let failed = {
+    let main_deadline = Instant::now() + crate::report::FINAL_GRACE;
+    while !kill.control.main_waits.load(Ordering::Acquire) && Instant::now() < main_deadline {
+        super::shutdown::timer(Duration::from_millis(1)).await;
+    }
+
+    let failed = loop {
+        if let Some(failures) = kill.control.failures.get() {
+            failures.flush(deadline).await;
+        }
+        let print_deadline =
+            deadline.unwrap_or_else(|| Instant::now() + crate::report::FINAL_GRACE);
+        crate::report::flush_late(print_deadline).await;
+        let printed = crate::report::print_before_exit();
+
+        // Check for new reports under the same lock as the exit code.
         let mut state = kill.control.lock();
-        state.freeze_report().failed() || state.late_failure
+        if state.aborting {
+            drop(state);
+            terminate();
+        }
+        if !printed || !crate::report::late_waiting() {
+            break state.freeze_report().failed() || state.late_failure;
+        }
     };
     std::process::exit(i32::from(failed));
 }
 
 pub fn terminate() -> ! {
+    crate::report::print_before_exit();
+
     #[cfg(unix)]
     {
         use rustix::process::{Signal, getpid, kill_process};
 
-        // Even a stuck abort handler cannot catch SIGKILL.
+        // A stuck abort handler cannot catch SIGKILL.
         let _ = kill_process(getpid(), Signal::KILL);
     }
     std::process::abort();
@@ -253,12 +105,7 @@ pub fn terminate() -> ! {
 impl OwnerOutcome {
     pub fn after_thread_join(&mut self, kill: &AktorKillSwitch) {
         let actor = kill.actor_id();
-        let running = kill
-            .control
-            .lock()
-            .running
-            .iter()
-            .any(|(id, _)| *id == actor);
+        let running = kill.control.lock().running.contains(&actor);
 
         self.retirement = match (running, self.retirement) {
             (true, _) => OwnerExit::StillRunning,
@@ -276,43 +123,19 @@ impl OwnerOutcome {
 }
 
 impl AktorKillSwitch {
-    pub(crate) fn track_thread(&self, stuck: crate::AktorStuck) -> ThreadLife {
-        self.control.lock().running.push((self.actor_id(), stuck));
+    pub(crate) fn track_thread(&self) -> ThreadLife {
+        self.control.lock().running.push(self.actor_id());
 
-        ThreadLife {
-            kill: self.clone(),
-            armed: true,
-        }
-    }
-}
-
-impl State {
-    fn watchdog_deadline(&self, grace: Duration) -> Instant {
-        let deadline = self.deadline.unwrap_or_else(Instant::now);
-        let cut = self
-            .hard_deadline
-            .map_or(deadline, |hard| hard.min(deadline));
-
-        shutdown_deadline(cut, crate::report::callback_budget(grace))
-    }
-
-    pub fn only_left(&self) -> bool {
-        self.running.iter().all(|(_, stuck)| match stuck {
-            crate::AktorStuck::Leave => true,
-            crate::AktorStuck::Kill => false,
-        })
+        ThreadLife { kill: self.clone() }
     }
 }
 
 #[cfg(aktor_dedicated)]
 impl ThreadLife {
-    pub fn reap<T: Send + 'static>(mut self, thread: std::thread::JoinHandle<T>) {
+    pub fn reap<T: Send + 'static>(self, thread: std::thread::JoinHandle<T>) {
         let kill = self.kill.clone();
 
-        // A failed spawn detaches the thread, so only a finished join can retire it.
-        self.armed = false;
         let join = move || {
-            self.armed = true;
             match thread.join() {
                 Ok(state) => {
                     super::shutdown::contain_drop(
@@ -326,7 +149,7 @@ impl ThreadLife {
             drop(self);
         };
 
-        // Even `is_finished()` can be true while a thread local destructor is still running.
+        // Always join. `is_finished()` can be true during thread local destruction.
         if let Err(error) = start_reaper(join) {
             kill.fail(AktorFailureInput::from_tree(er_new!(
                 crate::AktorFailureSource::GroupDriver,
@@ -337,69 +160,154 @@ impl ThreadLife {
 }
 
 #[cfg(aktor_dedicated)]
-#[derive(Er)]
-struct StartReaperErr;
+struct Reapers {
+    joins: Vec<Box<dyn FnOnce() + Send>>,
+    idle: bool,
+}
+
 #[cfg(aktor_dedicated)]
-fn start_reaper(join: impl FnOnce() + Send + 'static) -> ErResult<(), StartReaperErr> {
+static REAPERS: Mutex<Reapers> = Mutex::new(Reapers {
+    joins: Vec::new(),
+    idle: false,
+});
+#[cfg(aktor_dedicated)]
+static READY: parking_lot::Condvar = parking_lot::Condvar::new();
+
+#[cfg(aktor_dedicated)]
+#[derive(Er)]
+pub struct StartReaperErr;
+#[cfg(aktor_dedicated)]
+pub fn start_reaper(join: impl FnOnce() + Send + 'static) -> ErResult<(), StartReaperErr> {
+    // Queue the join first. A failed spawn drops its closure.
+    let join = Box::new(join);
+    let mut reapers = REAPERS.lock();
+    reapers.joins.push(join);
+
     #[cfg(test)]
     crate::executor::check_spawn("aktor thread reaper").er(())?;
-    crate::impls::spawn_thread("aktor thread reaper", Box::new(join)).er(())
+    if reapers.idle {
+        reapers.idle = false;
+        READY.notify_one();
+        return Ok(());
+    }
+    drop(reapers);
+
+    crate::impls::spawn_thread("aktor thread reaper", Box::new(reap)).er(())
+}
+
+#[cfg(aktor_dedicated)]
+fn reap() {
+    let mut reapers = REAPERS.lock();
+    loop {
+        while let Some(join) = reapers.joins.pop() {
+            drop(reapers);
+            join();
+            reapers = REAPERS.lock();
+        }
+
+        if reapers.idle {
+            return;
+        }
+        reapers.idle = true;
+        READY.wait(&mut reapers);
+    }
 }
 
 impl Drop for ThreadLife {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
         let actor = self.kill.actor_id();
         let mut state = self.kill.control.lock();
-        state.running.retain(|(id, _)| *id != actor);
+        state.running.retain(|id| *id != actor);
 
         drop(state);
-        poke(&self.kill);
+        self.kill.unregister_finished_runner();
     }
 }
 
 #[cfg(all(test, aktor_dedicated))]
 mod tests {
     use super::*;
+    use crate::{
+        AktorAppSetup, AktorAtStop, AktorGone, AktorIfItEnds, AktorLimit, AktorReturn, AktorStops,
+        AktorThreadKind, AktorThreadSetup, AktorWaited, aktor_app, aktor_block_for, aktor_block_on,
+        aktor_thread, executor::FAIL_SPAWN,
+    };
+    use std::{cell::Cell, sync::mpsc};
 
     #[test]
     fn rejected_reaper_leaves_owner_running() -> ErTest {
         let group = AktorGroup::with_grace(Duration::from_secs(1));
         let kill = group.killswitch();
-        let life = kill.track_thread(crate::AktorStuck::Leave);
-        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let life = kill.track_thread();
+        let (_release, blocked) = mpsc::channel::<()>();
         let owner = crate::listener::Dedicated::spawn(
             "blocked".into(),
             Some(life),
-            tokio::sync::watch::channel(false).1,
+            crate::group::watch::channel(false).1,
             move || Some(blocked.recv()),
         )?;
-        let (dropped, returned) = std::sync::mpsc::channel();
+        let (dropped, returned) = mpsc::channel();
 
         let caller = std::thread::spawn(move || {
-            crate::executor::FAIL_SPAWN.with(|setting| setting.set(Some("aktor thread reaper")));
+            FAIL_SPAWN.set(Some("aktor thread reaper"));
             drop(owner);
             dropped.send(())
         });
-        let result = returned.recv_timeout(Duration::from_secs(2));
-        drop(release);
+        returned.recv_timeout(Duration::from_secs(2))?;
         caller.join().unwrap()?;
-        result?;
 
         let state = kill.control.lock();
         assert_eq!(state.running.len(), 1);
-        assert_eq!(
-            state
-                .report
-                .snapshot()
-                .to_string()
-                .matches("injected scheduling failure")
-                .count(),
-            1
-        );
+        let report = state.report.snapshot().to_string();
+        assert_eq!(report.matches("injected scheduling failure").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_reaper_keeps_the_join() -> ErTest {
+        struct Driver(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Driver {
+            fn drop(&mut self) {
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
+            }
+        }
+        thread_local!(static DRIVER: Cell<Option<Driver>> = const { Cell::new(None) });
+
+        let app = aktor_app(AktorAppSetup {
+            on_failure: Box::new(|_| {}),
+            on_close: Box::new(|_| {}),
+            grace: AktorLimit::For(Duration::ZERO),
+            process: AktorProcess::KeepRunning,
+        });
+        let setup = AktorThreadSetup {
+            name: "graphics".into(),
+            kind: AktorThreadKind::Std,
+            stops: AktorStops::OnlyWithOwner,
+            if_it_ends: AktorIfItEnds::OwnerGoesOn,
+            at_stop: AktorAtStop::MustFinish,
+        };
+        let (release, blocked) = mpsc::channel();
+        let (leaving, dropping) = mpsc::channel();
+        let body = move |_| {
+            DRIVER.set(Some(Driver(leaving, blocked)));
+            FAIL_SPAWN.set(Some("aktor thread reaper"));
+        };
+        let mut graphics = aktor_thread(&app, setup, body, AktorReturn);
+        let limit = Duration::from_secs(2);
+        dropping.recv_timeout(limit)?;
+
+        assert!(graphics.answer.try_take().is_none());
+        let closed = aktor_block_for(limit, graphics.handle.close_now());
+        assert_eq!(closed, AktorWaited::Ready(AktorGone::StillRunning));
+
+        drop(release);
+        start_reaper(|| {})?;
+        let answer = aktor_block_for(limit, graphics.answer);
+        assert_eq!(answer, AktorWaited::Ready(Ok(())));
+
+        aktor_block_on(app.close_now()).er_test()?;
         Ok(())
     }
 }

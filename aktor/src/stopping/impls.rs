@@ -1,5 +1,9 @@
 use super::*;
 use crate::lock::lock;
+#[cfg(any(aktor_works, feature = "local"))]
+use crate::waker::Payload;
+#[cfg(any(aktor_works, aktor_worker_server))]
+use crate::waker::wake_all;
 use core::{
     pin::Pin,
     sync::atomic::Ordering,
@@ -7,28 +11,43 @@ use core::{
 };
 
 impl AktorStopping {
+    #[cfg(aktor_works)]
+    pub(crate) fn of(work: std::sync::Arc<crate::work::Work>) -> Self {
+        Self(Stop::Work(work))
+    }
+
     pub fn is_stopping(&self) -> bool {
         match &self.0 {
-            #[cfg(any(aktor_dedicated, feature = "bevy"))]
+            #[cfg(any(aktor_threads, feature = "bevy"))]
             Stop::Native(native) => native.is_stopping(),
             #[cfg(feature = "local")]
             Stop::Local(stop) => stop.flag.is_stopping(),
+            #[cfg(aktor_works)]
+            Stop::Work(work) => work.stop.is_stopping(),
         }
     }
 
     pub async fn stopped(&self) {
         match &self.0 {
-            #[cfg(any(aktor_dedicated, feature = "bevy"))]
+            #[cfg(any(aktor_threads, feature = "bevy"))]
             Stop::Native(native) => native.stopped().await,
             #[cfg(feature = "local")]
             Stop::Local(stop) => stop.flag.stopped().await,
+            #[cfg(aktor_works)]
+            Stop::Work(work) => work.stop.stopped().await,
         }
     }
 
-    /// You can wake a blocking wait from this callback. It runs immediately if the actor is already stopping.
+    /// Wake a blocking wait on stop. Keep the guard or you'll unregister the callback.
+    /// Once stopping starts, dropping the guard won't unregister it, and a new callback runs immediately.
+    /// Normally `end` waits for the callback up to the shutdown deadline. On a `CantStop` thread
+    /// they can run at the same time.
+    ///
+    /// Panics in a browser `aktor_thread` because a blocked thread can't run callbacks.
+    /// Bells and slots already wake on stop. For a callback use `aktor_thread_async`.
     pub fn on_stop(&self, callback: impl FnOnce() + StopSend + 'static) -> AktorStopGuard {
         match &self.0 {
-            #[cfg(any(aktor_dedicated, feature = "bevy"))]
+            #[cfg(any(aktor_threads, feature = "bevy"))]
             Stop::Native(native) => AktorStopGuard {
                 _registered: Guard::Native {
                     _guard: native.on_stop(callback),
@@ -51,7 +70,55 @@ impl AktorStopping {
                     _registered: Guard::Local { _guard: guard },
                 }
             }
+            #[cfg(aktor_works)]
+            Stop::Work(work) => AktorStopGuard {
+                _registered: Guard::Work {
+                    _guard: work_stop(work, callback),
+                },
+            },
         }
+    }
+}
+
+#[cfg(aktor_works)]
+fn work_stop(
+    work: &std::sync::Arc<crate::work::Work>,
+    callback: impl FnOnce() + StopSend + 'static,
+) -> Option<WorkStopGuard> {
+    #[cfg(aktor_browser_threads)]
+    if work.blocks() {
+        panic!(
+            "on_stop can't run in aktor_thread in the browser, nothing else runs on that thread. A wait on a bell or a slot hears the stop by itself."
+        );
+    }
+
+    #[cfg(all(target_family = "wasm", not(feature = "bevy")))]
+    let callback = crate::kept::local_callback(callback);
+    match work.stop.on_stop(Box::new(callback)) {
+        Ok(id) => Some(WorkStopGuard {
+            work: std::sync::Arc::downgrade(work),
+            id,
+        }),
+        Err(callback) => {
+            work.contain(crate::AktorAt::OnStop, callback);
+            None
+        }
+    }
+}
+#[cfg(aktor_works)]
+impl Drop for WorkStopGuard {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.upgrade() {
+            let removed = work.stop.unregister(self.id);
+            work.contain(crate::AktorAt::Drop, || drop(removed));
+        }
+    }
+}
+
+#[cfg(all(feature = "local", aktor_works))]
+impl Drop for LocalContextGuard {
+    fn drop(&mut self) {
+        drop(swap(self.0.take()));
     }
 }
 
@@ -65,7 +132,19 @@ impl Drop for LocalStopGuard {
     }
 }
 
-impl StopFlag {
+impl<C> Default for StopFlag<C> {
+    fn default() -> Self {
+        Self {
+            stopping: AtomicBool::new(false),
+            listeners: crate::lock::new(Listeners {
+                wakers: Few::default(),
+                callbacks: BTreeMap::new(),
+                next: 0,
+            }),
+        }
+    }
+}
+impl<C> StopFlag<C> {
     pub fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
@@ -77,60 +156,116 @@ impl StopFlag {
         }
     }
 
-    pub fn on_stop(&self, callback: Callback) -> Result<usize, Callback> {
-        let mut waits = self.lock();
+    pub fn listen(&self, id: &mut Option<usize>, cx: &Context<'_>) -> Poll<()> {
+        if self.is_stopping() {
+            return Poll::Ready(());
+        }
+
+        let waker = StoredWaker::of(cx);
+        let replaced = {
+            let mut listeners = self.lock();
+
+            if self.is_stopping() {
+                return Poll::Ready(());
+            }
+
+            let slot =
+                id.and_then(|id| listeners.wakers.iter_mut().find(|(entry, _)| *entry == id));
+            match slot {
+                Some((_, slot)) => Some(core::mem::replace(slot, waker)),
+                None => {
+                    let next = listeners.next;
+                    listeners.next += 1;
+                    listeners.wakers.push((next, waker));
+                    *id = Some(next);
+                    None
+                }
+            }
+        };
+
+        drop(replaced);
+        Poll::Pending
+    }
+
+    pub fn forget(&self, id: Option<usize>) {
+        let Some(id) = id else {
+            return;
+        };
+
+        let removed = self.lock().wakers.remove(|(entry, _)| *entry == id);
+
+        drop(removed);
+    }
+
+    #[cfg(aktor_works)]
+    pub fn raise(&self, caught: impl FnMut(Payload)) -> bool {
+        let Some(wakers) = self.close() else {
+            return false;
+        };
+
+        wake_all(wakers, caught);
+        true
+    }
+
+    pub fn on_stop(&self, callback: C) -> Result<usize, C> {
+        let mut listeners = self.lock();
 
         if self.is_stopping() {
             return Err(callback);
         }
 
-        let id = waits.next;
-        waits.next += 1;
-        waits.callbacks.insert(id, callback);
+        let id = listeners.next;
+        listeners.next += 1;
+        listeners.callbacks.insert(id, callback);
         Ok(id)
     }
 
-    pub fn unregister(&self, id: usize) -> Option<Callback> {
-        self.lock().callbacks.remove(&id)
-    }
-
-    pub fn close(&self) -> Option<Vec<Waker>> {
+    pub fn unregister(&self, id: usize) -> Option<C> {
+        let mut listeners = self.lock();
         if self.is_stopping() {
             return None;
         }
 
-        let mut waits = self.lock();
+        listeners.callbacks.remove(&id)
+    }
+
+    pub fn close(&self) -> Option<impl Iterator<Item = StoredWaker> + use<C>> {
+        if self.is_stopping() {
+            return None;
+        }
+
+        let mut listeners = self.lock();
 
         if self.stopping.swap(true, Ordering::AcqRel) {
             return None;
         }
 
-        let waiting = core::mem::take(&mut waits.waiting);
-        Some(waiting.into_iter().map(|(_, waker)| waker).collect())
+        let wakers = listeners.wakers.take();
+        Some(wakers.into_iter().map(|(_, waker)| waker))
     }
 
-    pub fn next_callback(&self) -> Option<Callback> {
+    pub fn next_callback(&self) -> Option<C> {
         self.lock()
             .callbacks
             .pop_first()
             .map(|(_, callback)| callback)
     }
 
-    #[cfg(aktor_dedicated)]
+    #[cfg(aktor_works)]
     pub fn has_callbacks(&self) -> bool {
         !self.lock().callbacks.is_empty()
     }
 
-    fn lock(&self) -> parking_lot::MutexGuard<'_, Waits> {
-        lock(&self.waits)
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Listeners<C>> {
+        lock(&self.listeners)
     }
 }
 
 #[cfg(feature = "local")]
 impl LocalStop {
-    #[cfg(all(aktor_browser, feature = "wasm_browser_worker_server"))]
+    #[cfg(aktor_worker_server)]
     pub fn stop_worker(self: &Arc<Self>) {
-        let Some(waiting) = self.flag.close() else {
+        let Some(wakers) = self.flag.close() else {
             return;
         };
 
@@ -138,17 +273,17 @@ impl LocalStop {
             while let Some(callback) = self.flag.next_callback() {
                 self.contain(callback);
             }
-            for waker in waiting {
-                self.contain(|| waker.wake());
-            }
+            wake_all(wakers, |payload| self.record_panic(payload));
         });
     }
 
     pub fn contain(&self, action: impl FnOnce()) {
-        let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) else {
-            return;
-        };
+        if let Err(payload) = crate::panic::catch(action) {
+            self.record_panic(payload);
+        }
+    }
 
+    fn record_panic(&self, payload: Payload) {
         let mut caught = self.caught();
         if !caught.finished {
             caught.panics.push(payload);
@@ -191,55 +326,22 @@ impl LocalStop {
     }
 }
 
-impl Future for StopWait<'_> {
+impl<C> Future for StopWait<'_, C> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.flag.is_stopping() {
-            return Poll::Ready(());
-        }
-
-        let waker = cx.waker().clone();
-        let replaced = {
-            let mut waits = self.flag.lock();
-
-            // We drain the wakers under this same lock, so we can't miss a stop between checking and registering.
-            if self.flag.is_stopping() {
-                return Poll::Ready(());
-            }
-
-            let slot = self
-                .id
-                .and_then(|id| waits.waiting.iter_mut().find(|(entry, _)| *entry == id));
-            match slot {
-                Some((_, slot)) => Some(core::mem::replace(slot, waker)),
-                None => {
-                    let id = waits.next;
-                    waits.next += 1;
-                    waits.waiting.push((id, waker));
-                    self.id = Some(id);
-                    None
-                }
-            }
-        };
-
-        drop(replaced);
-        Poll::Pending
+        let this = &mut *self;
+        this.flag.listen(&mut this.id, cx)
+    }
+}
+impl<C> Drop for StopWait<'_, C> {
+    fn drop(&mut self) {
+        self.flag.forget(self.id);
     }
 }
 
-impl Drop for StopWait<'_> {
-    fn drop(&mut self) {
-        let Some(id) = self.id else {
-            return;
-        };
-
-        let removed = {
-            let mut waits = self.flag.lock();
-            let at = waits.waiting.iter().position(|(entry, _)| *entry == id);
-            at.map(|at| waits.waiting.swap_remove(at))
-        };
-
-        drop(removed);
-    }
+shows! {
+    [] AktorStopping (stop => stopping: stop.is_stopping());
+    [] AktorStopGuard;
+    [C] StopFlag<C> (flag => stopping: flag.is_stopping());
 }

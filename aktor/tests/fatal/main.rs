@@ -5,6 +5,6 @@ use aktor::*;
 #[path = "../support/mod.rs"]
 pub mod support;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 mod task;

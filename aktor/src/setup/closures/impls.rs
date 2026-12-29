@@ -1,36 +1,50 @@
 use super::*;
+#[cfg(feature = "local")]
+use crate::setup::intervals::AktorLocalInterval;
+use crate::setup::seal::Token;
+#[cfg(aktor_threads)]
+use crate::setup::thread::AktorThreadInterval;
 
-#[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-impl<K, S: 'static, F, Fut> AktorIntervalShape<K, S, Leased> for F
+#[cfg(aktor_task)]
+impl<K, S: Send + 'static, F, Fut> AktorIntervalShape<K, S, Leased> for F
 where
     K: AktorMode<Interval<S> = dyn crate::task::hooks::AktorTaskInterval<S> + Send>,
-    F: FnMut(crate::AktorTaskState<S>) -> Fut + Send + 'static,
+    F: FnMut(crate::AktorOnTaskState<S>) -> Fut + Send + 'static,
     Fut: core::future::Future<Output = ()> + Send + 'static,
 {
-    fn boxed(
-        self,
-        _: super::super::seal::Token,
-    ) -> Box<dyn crate::task::hooks::AktorTaskInterval<S> + Send> {
+    fn boxed(self, _: Token) -> Box<dyn crate::task::hooks::AktorTaskInterval<S> + Send> {
         Box::new(self)
     }
 }
 
-impl<K, S: 'static, F> AktorIntervalShape<K, S, Borrowed> for F
-where
-    K: AktorMode<Interval<S> = dyn AktorIntervalLogic<S> + Send>,
-    F: for<'a> AsyncFnMut(&'a mut S) + Send + 'static,
-{
-    fn boxed(self, _: super::super::seal::Token) -> Box<dyn AktorIntervalLogic<S> + Send> {
-        Box::new(self)
-    }
-}
-
-impl<K, S: 'static, F> AktorIntervalShape<K, S, BorrowedHere> for F
+impl<K, S: 'static, F> AktorIntervalShape<K, S, BorrowedWorker> for F
 where
     K: AktorMode<Interval<S> = dyn AktorIntervalLogic<S>>,
     F: for<'a> AsyncFnMut(&'a mut S) + 'static,
 {
-    fn boxed(self, _: super::super::seal::Token) -> Box<dyn AktorIntervalLogic<S>> {
+    fn boxed(self, _: Token) -> Box<dyn AktorIntervalLogic<S>> {
+        Box::new(self)
+    }
+}
+
+#[cfg(feature = "local")]
+impl<K, S: 'static, F> AktorIntervalShape<K, S, BorrowedLocal> for F
+where
+    K: AktorMode<Interval<S> = dyn AktorLocalInterval<S>>,
+    F: for<'a> AsyncFnMut(&'a mut S) + 'static,
+{
+    fn boxed(self, _: Token) -> Box<dyn AktorLocalInterval<S>> {
+        Box::new(self)
+    }
+}
+
+#[cfg(aktor_threads)]
+impl<K, S: 'static, F> AktorIntervalShape<K, S, BorrowedThread> for F
+where
+    K: AktorMode<Interval<S> = dyn AktorThreadInterval<S> + Send>,
+    F: for<'a> AsyncFnMut(&'a mut S) + Send + 'static,
+{
+    fn boxed(self, _: Token) -> Box<dyn AktorThreadInterval<S> + Send> {
         Box::new(self)
     }
 }
@@ -41,29 +55,5 @@ where
 {
     fn run<'a>(&'a mut self, state: &'a mut S) -> LocalFuture<'a, ()> {
         Box::pin(self(state))
-    }
-}
-
-impl<T: ?Sized> EachHook<T> for () {
-    fn boxed(self) -> Option<Box<T>> {
-        None
-    }
-}
-
-impl<S, F> EachHook<dyn FnMut(&mut S, AktorOperation) + Send> for F
-where
-    F: FnMut(&mut S, AktorOperation) + Send + 'static,
-{
-    fn boxed(self) -> Option<Box<dyn FnMut(&mut S, AktorOperation) + Send>> {
-        Some(Box::new(self))
-    }
-}
-
-impl<S, F> EachHook<dyn FnMut(&mut S, AktorOperation)> for F
-where
-    F: FnMut(&mut S, AktorOperation) + 'static,
-{
-    fn boxed(self) -> Option<Box<dyn FnMut(&mut S, AktorOperation)>> {
-        Some(Box::new(self))
     }
 }

@@ -9,10 +9,10 @@ pub async fn household(
     cats: Vec<CatId>,
 ) -> Result<OwnerId> {
     let transaction = db.transaction()?;
-    let owner = post::owners::create(&*transaction, name.as_ref()).await?;
+    let owner = post::owners::create(&transaction, name).await?;
 
     for cat in cats {
-        update::cats::adopt(&*transaction, cat, owner).await?;
+        update::cats::adopt(&transaction, cat, owner).await?;
     }
 
     transaction.commit()?;

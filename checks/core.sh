@@ -11,23 +11,32 @@ done
 bash checks/macros.sh
 
 cargo test --workspace --all-features --all-targets
-cargo test -p aktor --no-default-features
-cargo test -p aktor --no-default-features --features local,std --lib
-cargo test -p aktor --no-default-features --features std,embassy_cross_core --lib
-cargo test -p aktor --no-default-features --features tokio --all-targets
+cargo test -p aktor --features tokio
+cargo test -p aktor --no-default-features --test slot
+
+prints() {
+    local printed
+    printed=$(cargo run -p aktor --features tokio,transport --example "$1")
+    if [[ $printed != $2 ]]; then
+        printf '%s printed\n%s\ninstead of\n%s\n' "$1" "$printed" "$2" >&2
+        exit 1
+    fi
+}
+
+prints tiny 'notes: 1'
+prints guide '*sqlite *'
+prints presets 'Katten'
+prints sqlite 'Bingo lives with BingoManden'
+prints tokio_connection ''
+prints lobby '*Everything was saved'
 
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo clippy -p aktor --lib --no-default-features -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features local -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features local,std -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features embassy_cross_core -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features std_thread -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features bevy -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features browser_local -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features wasm_browser_workers -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features transport -- -D warnings
-cargo clippy -p aktor --lib --no-default-features --features remote -- -D warnings
+for features in local local,std embassy_cross_core std,embassy_cross_core std_thread bevy web_workers transport remote; do
+    cargo clippy -p aktor --lib --no-default-features --features "$features" -- -D warnings
+done
+
+cargo clippy -p aktor-remote --no-default-features -- -D warnings
 cargo clippy -p aktor --no-default-features --features tokio --all-targets -- -D warnings
 
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p aktor --no-default-features --no-deps

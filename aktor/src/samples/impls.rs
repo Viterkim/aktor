@@ -56,8 +56,6 @@ impl AktorSampleWriter {
             place.store(sample.to_bits(), Relaxed);
         }
 
-        // A block can end between left and right. Only the writer sees
-        // that last frame until the next push fills it in.
         self.cursor = ring.advance(self.cursor, count);
         let written = ring.whole(self.cursor);
         if written != ring.written.load(Relaxed) {
@@ -112,9 +110,8 @@ impl AktorSampleReader {
             return result;
         }
 
-        // Before the reservation, repeated clears can wrap back to the
-        // same head. After it, a push after clear belongs to the next
-        // voice. Check both sides of the snapshot of written.
+        // Before we reserve the block, repeated clears can wrap back to the same head.
+        // Check again after reading `written` or we could mix in samples pushed after a clear.
         ring.copying.store(start, SeqCst);
         let reserved = ring.read.load(SeqCst);
         let written = ring.written.load(Acquire);
@@ -133,7 +130,7 @@ impl AktorSampleReader {
         result.frames = count / ring.channels;
         result.cut = head & CUT != 0;
 
-        // A cut during the copy belongs to the next block.
+        // A plain store would lose a cut that came in during the copy.
         let end = ring.advance(start, count);
         let advanced = ring.read.compare_exchange(head, end, Release, Relaxed);
         if advanced.is_ok() && !result.cut {
@@ -183,4 +180,9 @@ impl Ring {
 
         self.samples[start..].iter().chain(&self.samples[..start])
     }
+}
+
+shows! {
+    [] AktorSampleWriter (writer => channels: writer.ring.channels);
+    [] AktorSampleReader (reader => channels: reader.ring.channels);
 }

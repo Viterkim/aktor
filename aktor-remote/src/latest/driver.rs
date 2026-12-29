@@ -1,31 +1,21 @@
 use super::*;
-
-pub async fn drive<I: Send + 'static, O: Send + 'static>(
-    inner: Arc<Inner>,
-    shared: Arc<Shared<I, O>>,
-    operation: AktorOperation,
-    encode: fn(&I) -> CodecResult<Vec<u8>>,
-    decode: fn(&[u8]) -> CodecResult<O>,
-) {
-    run(&inner, &shared, operation, encode, decode).await;
-
-    shared.finish();
-}
+use crate::connection::spawn_drain;
 
 #[derive(Er)]
 pub struct LatestErr {
     pub outcome: AktorDeliveryOutcome,
-    pub cause: Cause,
+    pub cause: AktorRemoteCause,
     pub msg: &'static str,
     #[er(default, fmt_skip)]
-    pub rejection: Option<crate::Rejection>,
+    pub refusal: Option<AktorRefusal>,
     #[er(default, fmt_skip)]
     pub failure_id: Option<aktor::FailureId>,
 }
 
 #[derive(Er)]
 pub struct SessionErr {
-    pub cause: Cause,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
     pub msg: &'static str,
     #[er(default, fmt_skip)]
     pub rejected: Option<Rejected>,
@@ -33,147 +23,147 @@ pub struct SessionErr {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rejected {
-    outcome: AktorDeliveryOutcome,
-    id: Option<aktor::FailureId>,
-    reason: crate::Rejection,
+    pub outcome: AktorDeliveryOutcome,
+    pub failure_id: Option<aktor::FailureId>,
+    pub refusal: Option<AktorRefusal>,
 }
-
-async fn run<I: Send, O: Send>(
-    inner: &Inner,
-    shared: &Shared<I, O>,
-    operation: AktorOperation,
-    encode: fn(&I) -> CodecResult<Vec<u8>>,
-    decode: fn(&[u8]) -> CodecResult<O>,
-) {
-    let mut generation = 0_u64;
-    let mut session = None;
-
-    loop {
-        if shared.closing() {
-            break;
-        }
-
-        if shared.pending().is_none() {
-            shared.changed.notified().await;
-            continue;
-        }
-
-        let opened = match inner.take_idle() {
-            Ok(Some(active)) => Ok(active),
-            Ok(None) => budget(shared, inner.open())
-                .await
-                .er_with(|error| (error.cause(), "open latest connection"))
-                .and_then(|opened| {
-                    opened.er_with(|error| {
-                        (
-                            error.cause,
-                            "open latest connection",
-                            error.rejection.map(|reason| Rejected {
-                                outcome: AktorDeliveryOutcome::NotAdmitted,
-                                id: None,
-                                reason,
-                            }),
-                        )
-                    })
-                }),
-            Err(error) => Err(er_new!(
-                (Cause::Protocol, "unexpected data on an idle connection"),
-                error
-            )),
-        };
-
-        let result = match opened {
-            Ok(mut active) => {
-                let Some(next) = generation.checked_add(1) else {
-                    shared.fail(er_new!((
-                        AktorDeliveryOutcome::NotAdmitted,
-                        Cause::Closed,
-                        "latest connection generations exhausted"
-                    )));
-                    return;
-                };
-
-                generation = next;
-
-                let opening = negotiate(&mut active, inner, operation, &mut session, generation);
-                let opened = budget(shared, opening)
-                    .await
-                    .er_with(|error| (error.cause(), "negotiate latest session"))
-                    .and_then(|result| {
-                        result.er_with(|error| {
-                            (error.cause, "negotiate latest session", error.rejected)
-                        })
-                    });
-
-                match opened {
-                    Ok(session) => connected(active, shared, inner, encode, decode, session).await,
-                    Err(error) => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        };
-
-        if shared.closing() {
-            break;
-        }
-
-        let Err(error) = result else {
-            continue;
-        };
-        if let Some(rejected) = error.top.rejected {
-            let cause = error.top.cause;
-            shared.fail(er_new!(
-                LatestErr::new(
-                    rejected.outcome,
-                    cause,
-                    "server closed the latest session",
-                    rejected.reason,
-                    rejected.id
-                ),
-                error
-            ));
-            return;
-        }
-
-        let Some(current) = shared.pending() else {
-            let cause = error.top.cause;
-            shared.fail(er_new!(
-                (
-                    AktorDeliveryOutcome::OutcomeUnknown,
-                    cause,
-                    "lost the latest connection"
-                ),
-                error
-            ));
-            return;
-        };
-
-        if current.attempts == 0 {
-            continue;
-        }
-
-        let recoverable = match error.top.cause {
-            Cause::Connection | Cause::Timeout | Cause::Closed => true,
-            Cause::Codec | Cause::Protocol => false,
-        };
-
-        if !recoverable || current.attempts >= current.options.attempts.get() {
-            let cause = error.top.cause;
-            let error = er_new!((current.outcome, cause, "latest session"), error);
-
-            shared.publish(current.revision, Err(error));
-            continue;
-        }
-
-        if backoff(shared, current.revision, inner.options.retry_delay).await {
-            shared.retry(current.revision, error);
+impl From<&WireFailure> for Rejected {
+    fn from(failure: &WireFailure) -> Self {
+        Self {
+            outcome: failure.outcome,
+            failure_id: failure.failure_id,
+            refusal: failure.refusal,
         }
     }
 }
 
+pub async fn drive<I: Send, O: Send>(
+    inner: Arc<Inner>,
+    shared: Arc<Shared<I, O>>,
+    operation: AktorOperation,
+    codec: LatestCodec<I, O>,
+) {
+    let mut session = Session {
+        id: None,
+        generation: 0,
+        reset_attempts: false,
+    };
+
+    let mut attempts = 0;
+    let mut failures = FailedAttempts::default();
+
+    // Keep this outside the retry loop or an idle session won't reconnect.
+    while !shared.closing() && shared.pending_revision().is_none() {
+        shared.changed.notified().await;
+    }
+
+    while !shared.closing() {
+        let result = run_session(&mut session, &inner, &shared, operation, &codec).await;
+        if shared.closing() {
+            break;
+        }
+        let Err(error) = result else {
+            continue;
+        };
+
+        if core::mem::take(&mut session.reset_attempts) {
+            attempts = 0;
+            failures = FailedAttempts::default();
+        }
+        attempts += 1;
+
+        let failure_id = error.top.rejected.and_then(|rejected| rejected.failure_id);
+        if !can_retry(error.top.cause, failure_id) || attempts >= shared.max_attempts() {
+            let error = shared.session_error(error);
+            shared.fail(
+                error
+                    .er_add(failures.first)
+                    .er_add(failures.more.into_iter()),
+            );
+            break;
+        }
+        failures.push(error);
+
+        if !wait_for_retry(&shared, inner.options.retry_delay).await {
+            break;
+        }
+        shared.mark_retry();
+    }
+
+    shared.finish();
+}
+
+struct Session {
+    id: Option<[u8; 16]>,
+    generation: u64,
+    // Resetting on `seen` lets a busy sender retry forever without the actor finishing a single call.
+    reset_attempts: bool,
+}
+
+async fn run_session<I: Send, O: Send>(
+    session: &mut Session,
+    inner: &Inner,
+    shared: &Shared<I, O>,
+    operation: AktorOperation,
+    codec: &LatestCodec<I, O>,
+) -> ErResult<(), SessionErr> {
+    let attempt_deadline = shared.deadline()?;
+
+    let idle = inner.take_idle().er((
+        AktorRemoteCause::Protocol,
+        "unexpected data on an idle connection",
+    ))?;
+    let mut active = match idle {
+        Some(active) => active,
+        None => with_deadline(attempt_deadline, shared, inner.open())
+            .await
+            .er_with(|error| (error.cause(), "open latest connection"))?
+            .er_with(|error| {
+                (
+                    error.cause,
+                    "open latest connection",
+                    error.refusal.map(|refusal| Rejected {
+                        outcome: AktorDeliveryOutcome::NeverRan,
+                        failure_id: None,
+                        refusal: Some(refusal),
+                    }),
+                )
+            })?,
+    };
+
+    session.generation = session.generation.checked_add(1).er((
+        AktorRemoteCause::Setup,
+        "latest connection generations exhausted",
+    ))?;
+    let opening = negotiate(
+        &mut active,
+        inner,
+        operation,
+        &mut session.id,
+        session.generation,
+    );
+    let id = with_deadline(attempt_deadline, shared, opening)
+        .await
+        .er_with(|error| (error.cause(), "negotiate latest session"))?
+        .er_with(|error| (error.cause, "negotiate latest session", error.rejected))?;
+
+    session.reset_attempts = shared.pending_revision().is_none();
+    exchange_updates(
+        active,
+        shared,
+        inner,
+        codec,
+        id,
+        attempt_deadline,
+        &mut session.reset_attempts,
+    )
+    .await
+}
+
 #[derive(Er)]
 struct NegotiateErr {
-    cause: Cause,
+    #[er(fmt_skip)]
+    cause: AktorRemoteCause,
     step: &'static str,
     #[er(default, fmt_skip)]
     rejected: Option<Rejected>,
@@ -212,121 +202,97 @@ async fn negotiate(
                 return Ok(ready);
             }
             Message::LatestExpired if session.is_some() => *session = None,
-            Message::Reject(rejected) => {
-                let cause = rejected.cause;
-
-                er_bail!(
-                    NegotiateErr::new(
-                        cause,
-                        "the server refused the session",
-                        Rejected {
-                            outcome: rejected.outcome,
-                            id: rejected.failure_id,
-                            reason: rejected.reason
-                        }
-                    ),
-                    rejected.received()
-                );
-            }
-            _ => {
-                er_bail!((Cause::Protocol, "expected latest session acknowledgement"));
-            }
+            Message::Reject(failure) => er_bail!(
+                (
+                    failure.cause,
+                    "the server refused the session",
+                    Rejected::from(&failure)
+                ),
+                failure.received()
+            ),
+            other => er_bail!(
+                (AktorRemoteCause::Protocol, "read latest acknowledgement"),
+                other.unexpected("LatestReady, LatestExpired or Reject")
+            ),
         }
     }
 }
 
-async fn backoff<I, O>(shared: &Shared<I, O>, revision: u64, delay: std::time::Duration) -> bool {
-    let waiting = tokio::time::sleep(delay);
+async fn wait_for_retry<I, O>(shared: &Shared<I, O>, delay: Duration) -> bool {
+    let timer = tokio::time::sleep(delay);
+    tokio::pin!(timer);
 
-    tokio::pin!(waiting);
-
-    loop {
-        if shared.closing()
-            || !shared
-                .pending()
-                .is_some_and(|update| update.revision == revision)
-        {
-            return false;
-        }
-
+    while !shared.closing() {
         tokio::select! {
-            _ = &mut waiting => return true,
+            _ = &mut timer => return true,
             _ = shared.changed.notified() => {},
         }
     }
+    false
 }
 
 #[derive(Er)]
-enum BudgetErr {
+enum WaitErr {
     Closed,
-    Expired { revision: u64 },
+    Expired { timeout: Duration },
 }
-
-impl BudgetErr {
-    fn cause(&self) -> Cause {
+impl WaitErr {
+    fn cause(&self) -> AktorRemoteCause {
         match self {
-            Self::Closed => Cause::Closed,
-            Self::Expired { .. } => Cause::Timeout,
+            Self::Closed => AktorRemoteCause::Closed,
+            Self::Expired { .. } => AktorRemoteCause::Timeout,
         }
     }
 }
-
-async fn budget<I, O, T>(
+async fn with_deadline<I, O, T>(
+    deadline: Instant,
     shared: &Shared<I, O>,
     future: impl Future<Output = T>,
-) -> ErResult<T, BudgetErr> {
+) -> ErResult<T, WaitErr> {
     tokio::pin!(future);
-    let Update {
-        mut revision,
-        mut deadline,
-        ..
-    } = shared.pending().er(BudgetErr::closed)?;
-    shared.attempt(revision);
 
-    loop {
+    while !shared.closing() {
         tokio::select! {
             output = &mut future => return Ok(output),
             _ = shared.changed.notified() => {},
-            _ = sleep_until(deadline) => er_bail!(BudgetErr::expired(revision)),
-        }
-
-        let update = shared.pending().er(BudgetErr::closed)?;
-        if update.deadline < deadline {
-            deadline = update.deadline;
-            revision = update.revision;
-            shared.attempt(revision);
+            _ = sleep_until(deadline) => er_bail!(WaitErr::expired(shared.timeout)),
         }
     }
+    er_bail!(WaitErr::Closed)
 }
 
-fn acknowledge<I, O>(shared: &Shared<I, O>, revision: u64) {
-    if shared.seen.send_if_modified(|seen| {
-        if revision <= *seen {
-            return false;
-        }
-
-        *seen = revision;
-        true
+fn record_progress<I, O>(shared: &Shared<I, O>, update: Progress) {
+    if shared.progress.send_if_modified(|progress| {
+        let previous = *progress;
+        progress.seen = progress.seen.max(update.seen);
+        progress.done = progress.done.max(update.done);
+        *progress != previous
     }) {
         shared.changed.notify_one();
     }
 }
 
-async fn connected<I: Send, O: Send>(
+struct Sent {
+    revision: u64,
+    done: u64,
+    deadline: Instant,
+}
+
+async fn exchange_updates<I: Send, O: Send>(
     active: Active,
     shared: &Shared<I, O>,
     inner: &Inner,
-    encode: fn(&I) -> CodecResult<Vec<u8>>,
-    decode: fn(&[u8]) -> CodecResult<O>,
+    codec: &LatestCodec<I, O>,
     session: [u8; 16],
+    attempt_deadline: Instant,
+    reset_attempts: &mut bool,
 ) -> ErResult<(), SessionErr> {
     let limit = inner.options.max_frame;
-    let compress = active.compress;
     let (mut reader, mut writer) = tokio::io::split(active.stream);
 
-    shared.seen.send_replace(0);
+    shared.progress.send_replace(Progress::default());
 
-    let (result, abandoned): (ErResult<(), SessionErr>, bool) = {
+    let result: ErResult<(), SessionErr> = {
         let reading = async {
             loop {
                 let reply = inner
@@ -336,151 +302,170 @@ async fn connected<I: Send, O: Send>(
                     .er_with(|err| (err.cause, "read latest reply"))?;
 
                 match reply {
+                    Message::LatestClosed if shared.pending_revision().is_some() => er_bail!((
+                        AktorRemoteCause::Closed,
+                        "the actor closed before it answered the update"
+                    )),
+                    Message::LatestClosed if shared.max_attempts() > 1 => {
+                        er_bail!((AktorRemoteCause::Closed, "the server closed the session"))
+                    }
                     Message::LatestClosed => {
                         shared.finish();
                         return ErOk::<_, SessionErr>(());
                     }
-                    Message::LatestSeen { revision } => acknowledge(shared, revision),
+                    Message::Alive => {}
+                    Message::LatestProgress(progress) => {
+                        *reset_attempts |= progress.done > 0;
+                        record_progress(shared, progress);
+                    }
                     Message::LatestAnswer { revision, output } => {
-                        acknowledge(shared, revision);
+                        *reset_attempts = true;
+                        record_progress(
+                            shared,
+                            Progress {
+                                seen: revision,
+                                done: revision,
+                            },
+                        );
 
                         let output = match output {
                             Ok(_) if shared.discard_reply(revision) => continue,
-                            Ok(bytes) => decode(&bytes).er_fix(pakke::PakError::into_parts).er((
-                                AktorDeliveryOutcome::OutcomeUnknown,
-                                Cause::Codec,
+                            Ok(bytes) => (codec.decode)(&bytes).er((
+                                AktorDeliveryOutcome::MayHaveRun,
+                                AktorRemoteCause::Codec,
                                 "decode latest reply",
                             )),
-                            Err(failure) => {
-                                let (outcome, cause) = (failure.outcome, failure.cause);
-
-                                Err(er_new!(
-                                    LatestErr::new(
-                                        outcome,
-                                        cause,
-                                        "the server answered with a failure",
-                                        Some(failure.reason),
-                                        failure.failure_id
-                                    ),
-                                    failure.received()
-                                ))
-                            }
+                            Err(failure) => er_bail!(
+                                (
+                                    failure.cause,
+                                    "the server answered with a failure",
+                                    Rejected::from(&failure)
+                                ),
+                                failure.received()
+                            ),
                         };
 
                         shared.publish(revision, output);
                     }
-                    Message::Reject(rejected) => {
-                        let cause = rejected.cause;
-
-                        er_bail!(
-                            SessionErr::new(
-                                cause,
-                                "the server dropped the session",
-                                Rejected {
-                                    outcome: rejected.outcome,
-                                    id: rejected.failure_id,
-                                    reason: rejected.reason
-                                }
-                            ),
-                            rejected.received()
-                        );
-                    }
-                    _ => er_bail!((Cause::Protocol, "expected latest reply")),
+                    Message::Reject(failure) => er_bail!(
+                        (
+                            failure.cause,
+                            "the server dropped the session",
+                            Rejected::from(&failure)
+                        ),
+                        failure.received()
+                    ),
+                    other => er_bail!(
+                        (AktorRemoteCause::Protocol, "read latest reply"),
+                        other.unexpected("LatestAnswer, LatestProgress, LatestClosed or Reject")
+                    ),
                 }
             }
         };
 
         let writing = async {
-            let mut sent = None;
+            let mut sent = None::<Sent>;
 
             loop {
                 if shared.closing() {
                     return ErOk::<_, SessionErr>(());
                 }
 
-                let Some(update) = shared.pending() else {
+                let Some(revision) = shared.pending_revision() else {
                     shared.changed.notified().await;
                     continue;
                 };
 
-                if let Some((sent, deadline)) = sent
-                    && (sent == update.revision || *shared.seen.borrow() < sent)
-                {
-                    tokio::select! {
-                        _ = shared.changed.notified() => continue,
-                        _ = sleep_until(update.deadline.min(deadline)) => {
-                            if update.deadline < deadline {
-                                shared.attempt(update.revision);
-                            }
-                            er_bail!((Cause::Timeout, "remote latest update timed out"));
-                        },
+                let progress = *shared.progress.borrow();
+                if let Some(sent) = &mut sent {
+                    if progress.done > sent.done {
+                        sent.done = progress.done;
+                        sent.deadline = shared.deadline()?;
+                    }
+
+                    if sent.revision == revision || progress.seen < sent.revision {
+                        tokio::select! {
+                            _ = shared.changed.notified() => continue,
+                            _ = sleep_until(sent.deadline) => er_bail!(
+                                (AktorRemoteCause::Timeout, "remote latest update timed out"),
+                                WaitErr::expired(shared.timeout)
+                            ),
+                        }
                     }
                 }
 
-                let Some(update) = shared.encode(update.revision, encode) else {
+                let Some(Update {
+                    encoded: Some(input),
+                    outcome,
+                    deadline: update_deadline,
+                    ..
+                }) = shared.encode(revision, codec.encode)
+                else {
                     continue;
                 };
-                let Some(input) = update.input else {
-                    continue;
-                };
-
-                shared.attempt(update.revision);
 
                 let input = match input {
                     Ok(input) => input,
                     Err(error) => {
-                        let error =
-                            er_new!((update.outcome, Cause::Codec, "encode latest input"), error);
+                        let error = er_new!(
+                            (outcome, AktorRemoteCause::Codec, "encode latest input"),
+                            error
+                        );
 
-                        shared.publish(update.revision, Err(error));
+                        shared.publish(revision, Err(error));
                         continue;
                     }
                 };
 
                 let message = Message::Update {
                     session,
-                    revision: update.revision,
+                    revision,
                     input: input.as_slice().into(),
                 };
                 let bytes = match wire::Frame::encode(message, active.max_frame.min(limit)) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         let error = er_new!(
-                            (update.outcome, Cause::Codec, "encode latest update"),
+                            (outcome, AktorRemoteCause::Codec, "encode latest update"),
                             error
                         );
 
-                        shared.publish(update.revision, Err(error));
+                        shared.publish(revision, Err(error));
                         continue;
                     }
                 };
-                let bytes = bytes.compress(compress);
+                let bytes = bytes.compress(inner.options.compress);
 
-                let written = timeout_at(update.deadline, bytes.write(&mut writer))
+                let deadline = match &sent {
+                    Some(sent) if sent.done < sent.revision => sent.deadline,
+                    _ => update_deadline.max(attempt_deadline),
+                };
+                timeout_at(deadline, bytes.write(&mut writer))
                     .await
-                    .er((Cause::Timeout, "remote latest write timed out"))?;
+                    .er((AktorRemoteCause::Timeout, "remote latest write timed out"))?
+                    .er((AktorRemoteCause::Connection, "send latest update"))?;
 
-                written.er((Cause::Connection, "send latest update"))?;
-
-                let mut slot = shared.lock();
-
+                let mut slot = shared.slot.lock();
                 if let Some(pending) = &mut slot.pending
-                    && pending.update.revision == update.revision
+                    && pending.update.revision == revision
                 {
-                    pending.update.outcome = AktorDeliveryOutcome::OutcomeUnknown;
+                    pending.update.outcome = AktorDeliveryOutcome::MayHaveRun;
                 }
 
-                sent = Some((update.revision, update.deadline));
+                sent = Some(Sent {
+                    revision,
+                    done: progress.done,
+                    deadline,
+                });
             }
         };
 
         tokio::select! {
-            result = reading => (result, false),
-            result = writing => (result, true),
+            result = reading => return result,
+            result = writing => result,
         }
     };
-    if abandoned {
-        crate::connection::finish(reader.unsplit(writer), inner.options.timeout);
-    }
+
+    spawn_drain(reader.unsplit(writer), inner.options.timeout);
     result
 }

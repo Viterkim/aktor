@@ -9,7 +9,3 @@ esac
 bash checks/core.sh
 bash checks/integrations.sh
 bash checks/msrv.sh
-
-cargo run -p aktor --features tokio --example tokio_connection
-cargo run -p aktor --features tokio --example sqlite
-cargo run -p aktor --features tokio --example guide

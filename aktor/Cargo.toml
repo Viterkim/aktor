@@ -12,7 +12,7 @@ keywords = ["actor", "async", "concurrency", "tokio"]
 categories = ["asynchronous", "concurrency"]
 
 [package.metadata.docs.rs]
-features = ["tokio", "std_thread", "bevy", "embassy_cross_core", "remote", "arrayvec", "uuid", "jiff"]
+features = ["tokio", "std_thread", "bevy", "embassy_cross_core", "remote_server", "arrayvec", "uuid", "jiff", "zeroize"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [lib]
@@ -20,45 +20,49 @@ doctest = false
 
 [features]
 default = ["macros", "testing"]
-macros = ["dep:aktor-macros", "pakke/macros"]
-std = ["dep:parking_lot", "dep:crossbeam-utils", "pakke/std"]
+macros = ["dep:aktor-macros"]
+std = ["dep:getrandom", "dep:parking_lot", "dep:crossbeam-utils", "dep:aktor-alarm", "pakke?/std"]
 testing = []
 tokio = [
-    "std", "dep:tokio", "dep:futures-util", "dep:rustix",
+    "std", "dep:tokio", "dep:futures-util", "dep:rustix", "dep:slab",
     "tokio?/rt", "tokio?/time", "dep:futures-timer",
 ]
-std_thread = ["std", "dep:tokio", "dep:futures-util", "dep:rustix", "dep:futures-timer"]
+std_thread = ["std", "dep:tokio", "dep:futures-util", "dep:rustix", "dep:slab", "dep:futures-timer"]
 bevy = ["browser_local", "std_thread", "dep:bevy-tasks", "dep:bevy-platform"]
-local = ["dep:futures-core", "dep:rustix"]
+local = ["dep:futures-core"]
 embassy = ["local", "dep:embassy-time"]
 embassy_cross_core = ["embassy", "dep:embassy-sync"]
 browser_local = [
-    "dep:getrandom", "std", "local", "dep:tokio", "dep:futures-util", "dep:rustix",
+    "std", "local", "dep:tokio", "dep:futures-util",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:gloo-timers",
 ]
-wasm_threads = [
-    "browser_local", "dep:js-sys", "dep:web-sys",
+browser_threads = [
+    "browser_local", "dep:js-sys", "dep:web-sys", "dep:slab",
     "web-sys/AudioContext", "web-sys/AudioDestinationNode", "web-sys/AudioWorkletNode",
 ]
 remote = ["transport"]
-transport = ["std", "dep:tokio", "dep:aktor-macros", "dep:inventory", "pakke/macros"]
-arrayvec = ["pakke/arrayvec"]
-uuid = ["pakke/uuid"]
-jiff = ["pakke/jiff"]
-wasm_browser_workers = [
-    "dep:getrandom", "transport", "local", "dep:tokio", "tokio?/rt", "tokio?/time", "dep:futures-util", "dep:rustix",
+remote_server = ["remote"]
+transport = ["std", "dep:inventory", "dep:pakke", "pakke/macros"]
+arrayvec = ["pakke?/arrayvec"]
+uuid = ["pakke?/uuid"]
+jiff = ["pakke?/jiff"]
+zeroize = ["pakke?/zeroize"]
+web_workers = ["web_worker_runtime"]
+web_worker_server = ["web_worker_runtime"]
+web_worker_runtime = [
+    "transport", "local", "dep:tokio", "tokio?/rt", "tokio?/time", "dep:futures-util",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys", "dep:gloo-timers",
 ]
-wasm_browser_worker_server = ["wasm_browser_workers"]
 
 [dependencies]
 aktor-macros = { workspace = true, optional = true }
 er.workspace = true
-pakke.workspace = true
+pakke = { workspace = true, optional = true }
 pin-project-lite.workspace = true
 parking_lot = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+slab = { workspace = true, optional = true }
 bevy-tasks = { workspace = true, optional = true }
 futures-core = { workspace = true, optional = true }
 embassy-time = { workspace = true, optional = true }
@@ -66,7 +70,6 @@ embassy-sync = { workspace = true, optional = true }
 portable-atomic = { workspace = true, features = ["fallback"] }
 portable-atomic-util.workspace = true
 critical-section.workspace = true
-inventory = { workspace = true, optional = true }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 bevy-platform = { workspace = true, optional = true }
@@ -78,16 +81,23 @@ js-sys = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 bevy-tasks = { workspace = true, features = ["multi_threaded"], optional = true }
-futures-timer = { workspace = true, optional = true }
-
-[target.'cfg(any(not(target_family = "wasm"), target_feature = "atomics"))'.dependencies]
 crossbeam-utils = { workspace = true, optional = true }
+futures-timer = { workspace = true, optional = true }
+inventory = { workspace = true, optional = true }
+
+# Without `nightly` a thread that has to wait for a lock crashes on Wasm.
+[target.'cfg(all(target_family = "wasm", target_feature = "atomics"))'.dependencies]
+parking_lot = { workspace = true, features = ["nightly"], optional = true }
+crossbeam-utils = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+aktor-alarm = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_os = "none", all(target_family = "wasm", target_os = "unknown"))))'.dependencies]
-getrandom.workspace = true
+getrandom = { workspace = true, optional = true }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.getrandom]
 workspace = true
@@ -122,15 +132,11 @@ name = "guide"
 required-features = ["macros", "tokio"]
 
 [[example]]
-name = "group"
-required-features = ["macros", "tokio"]
+name = "lobby"
+required-features = ["macros", "tokio", "transport"]
 
 [[example]]
 name = "tiny"
-required-features = ["macros", "tokio"]
-
-[[example]]
-name = "counter"
 required-features = ["macros", "tokio"]
 
 [[example]]
@@ -169,11 +175,6 @@ required-features = ["tokio"]
 name = "runtime"
 path = "tests/runtime/main.rs"
 required-features = ["tokio"]
-
-[[test]]
-name = "split"
-path = "tests/split/main.rs"
-required-features = ["macros", "tokio"]
 
 [[test]]
 name = "lifecycle"

@@ -1,7 +1,6 @@
 use super::super::*;
 use crate::panic::panic_report;
-#[cfg(feature = "tokio")]
-use tokio::task;
+use std::time::{Duration, Instant};
 
 impl<T: Send + 'static> OwnerThread<T> {
     pub fn new(thread: thread::JoinHandle<T>, life: Option<ThreadLife>) -> Self {
@@ -51,7 +50,7 @@ impl<S: Send + 'static> Dedicated<S> {
         let owner: Box<dyn FnOnce() -> Option<S> + Send> = Box::new(owner);
         let thread = thread::Builder::new().name(name).spawn(owner)?;
 
-        // A guard inside the thread would let go before its thread local destructors ran.
+        // Keep `life` here. Inside the thread it would mark the actor finished before thread local destructors run.
         Ok(Self {
             thread: OwnerThread::new(thread, life),
             finished,
@@ -63,18 +62,12 @@ impl<S: Send + 'static> Dedicated<S> {
 pub(crate) enum DedicatedJoinError {
     Panicked,
     MissingState,
-    #[cfg(feature = "tokio")]
-    Join,
-    #[cfg(feature = "std_thread")]
     Reaper,
-    #[cfg(feature = "std_thread")]
     ReaperGone,
 }
 impl<S> Dedicated<S> {
     pub async fn wait(&mut self) {
-        match self.finished.changed().await {
-            Ok(()) | Err(_) => {}
-        }
+        let _ = self.finished.changed().await;
     }
 
     pub fn join(self) -> ErResult<S, DedicatedJoinError> {
@@ -85,19 +78,32 @@ impl<S> Dedicated<S> {
         }
     }
 
-    #[cfg(feature = "tokio")]
-    pub async fn join_async(mut self) -> ErResult<S, DedicatedJoinError>
+    pub async fn join_async(
+        mut self,
+        failed: impl FnOnce(ErTree<DedicatedJoinError>),
+    ) -> ErResult<S, DedicatedJoinError>
     where
         S: Send + 'static,
     {
         self.wait().await;
+        let (done, mut joined) = tokio::sync::oneshot::channel();
 
-        match task::spawn_blocking(move || self.join()).await {
-            Ok(joined) => joined,
-            Err(error) => match error.try_into_panic() {
-                Ok(payload) => er_bail!(DedicatedJoinError::Panicked, panic_report(payload)),
-                Err(error) => er_bail!(DedicatedJoinError::Join, error),
-            },
+        let started = crate::group::start_reaper(move || drop(done.send(self.join())));
+        if let Err(error) = started.er(DedicatedJoinError::reaper) {
+            failed(error);
+
+            loop {
+                let retry_at = Instant::now() + Duration::from_millis(50);
+                let waited = crate::group::shutdown::bounded(retry_at, &mut joined).await;
+                if let Some(joined) = waited {
+                    return joined.er(DedicatedJoinError::reaper_gone)?;
+                }
+                if crate::group::start_reaper(|| {}).is_ok() {
+                    break;
+                }
+            }
         }
+
+        joined.await.er(DedicatedJoinError::reaper_gone)?
     }
 }
