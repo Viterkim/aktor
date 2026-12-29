@@ -11,11 +11,11 @@ name = "aktor_thread_proof"
 path = "src/main.rs"
 
 [target.'cfg(all(target_family = "wasm", target_feature = "atomics"))'.dependencies]
-aktor = { workspace = true, features = ["macros", "wasm_threads"] }
+aktor = { workspace = true, features = ["macros", "browser_threads"] }
 er = { workspace = true, features = ["macros"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["AudioContext", "AudioDestinationNode", "MessageChannel", "MessagePort"] }
+web-sys = { workspace = true, features = ["AudioContext", "AudioDestinationNode", "MessageChannel", "MessagePort", "ReadableStream"] }
 gloo-timers.workspace = true
 js-sys.workspace = true
 futures-util.workspace = true
@@ -23,6 +23,3 @@ tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true
-
-[features]
-non-send = []

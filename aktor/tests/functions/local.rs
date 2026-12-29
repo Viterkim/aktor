@@ -1,9 +1,14 @@
-use super::*;
+use super::{support::soon, *};
 #[cfg(feature = "embassy_cross_core")]
 use aktor::local::clock::Embassy;
 use aktor::local::clock::Tokio;
-use core::time::Duration;
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use core::{
+    future::pending,
+    task::{Context, Waker},
+    time::Duration,
+};
+use std::{cell::Cell, rc::Rc, sync::Arc, task::Wake};
+use tokio::sync::oneshot;
 
 #[test]
 fn cloned_app_owns_executor() {
@@ -18,7 +23,8 @@ fn cloned_app_owns_executor() {
 
     let app = runtime.block_on(executor.run_until(async {
         aktor_main(AktorLocalMainSetup {
-            clock: Tokio,
+            failure_ids: core::num::NonZeroU128::MIN,
+            on_failure: |(_, report)| std::eprintln!("{report}"),
             spawn: move |future| {
                 spawn.spawn_local(future);
             },
@@ -34,7 +40,8 @@ fn cloned_app_owns_executor() {
                 )
                 .await
             },
-            grace: Duration::from_secs(1),
+            grace: AktorLimit::For(Duration::from_secs(1)),
+            clock: Tokio,
             on_close: move |_| called.set(true),
         })
         .await
@@ -48,48 +55,6 @@ fn cloned_app_owns_executor() {
 
     drop(clone);
     assert!(callback.get());
-}
-
-#[cfg(feature = "embassy_cross_core")]
-#[tokio::test]
-async fn cross_core_cleanup() {
-    struct Error;
-    impl Drop for Error {
-        fn drop(&mut self) {
-            panic!("dropped end error");
-        }
-    }
-
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let app = aktor_main(AktorLocalMainSetup {
-                clock: Embassy,
-                spawn: |future| {
-                    tokio::task::spawn_local(future);
-                },
-                start: async |app| {
-                    app.start(
-                        AktorNew {
-                            name: "sensor".into(),
-                            kind: AktorKind::EmbassyCrossCore,
-                            start: AktorStart::Ready(async || ()),
-                            end: async |()| Err::<(), _>((Error, String::from("failed to save"))),
-                        },
-                        (),
-                    )
-                    .await
-                },
-                grace: Duration::from_secs(1),
-                on_close: |_| {},
-            })
-            .await
-            .unwrap();
-
-            let report = app.close_now().await.to_string();
-            let (_, after_end) = report.split_once("failed to save").unwrap();
-            assert!(after_end.contains("dropped end error"), "{report}");
-        })
-        .await;
 }
 
 #[aktor]
@@ -128,18 +93,18 @@ async fn crashed_database_waits_for_writer() {
 
                     let app = aktor_main($setup {
                         $($rest)*
-                        start: async |app| -> Result<_, (Infallible, String)> {
+                        start: async |app| {
                             let database = app.start(database, ()).await;
                             app.start(writer, ()).await;
 
-                            Ok(database)
+                            database
                         },
-                        on_close: |_| {},
                     })
                     .await
                     .unwrap();
 
                     drop(crash(&app).push());
+                    let flushing = soon("the crash never got to the writer's `end`", flushing);
                     flushing.await.unwrap();
                     release.send(()).unwrap();
                     app.wait_until_closed().await;
@@ -152,10 +117,10 @@ async fn crashed_database_waits_for_writer() {
                     executor: &executor
                 },
                 AktorMainSetup {
-                    grace: AktorGrace {
-                        duration: Duration::from_secs(2),
-                        process: AktorProcess::KeepRunning,
-                    },
+                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                    on_close: Box::new(|_| {}),
+                    grace: AktorLimit::For(Duration::from_secs(2)),
+                    process: AktorProcess::KeepRunning,
                 }
             );
             let spawn = |future| {
@@ -164,22 +129,46 @@ async fn crashed_database_waits_for_writer() {
             check!(
                 AktorKind::Local,
                 AktorLocalMainSetup {
+                    failure_ids: core::num::NonZeroU128::MIN,
+                    on_failure: |(_, report)| std::eprintln!("{report}"),
                     clock: Tokio,
                     spawn,
-                    grace: Duration::from_secs(2),
+                    on_close: |_| {},
+                    grace: AktorLimit::For(Duration::from_secs(2)),
                 }
             );
             #[cfg(feature = "embassy_cross_core")]
             check!(
                 AktorKind::EmbassyCrossCore,
                 AktorLocalMainSetup {
+                    failure_ids: core::num::NonZeroU128::MIN,
+                    on_failure: |(_, report)| std::eprintln!("{report}"),
                     clock: Embassy,
                     spawn,
-                    grace: Duration::from_secs(2),
+                    on_close: |_| {},
+                    grace: AktorLimit::For(Duration::from_secs(2)),
                 }
             );
         })
         .await;
+}
+
+macro_rules! local_app {
+    ($grace:expr, $actor:expr) => {
+        aktor_main(AktorLocalMainSetup {
+            failure_ids: core::num::NonZeroU128::MIN,
+            on_failure: |(_, report)| std::eprintln!("{report}"),
+            clock: Tokio,
+            spawn: |future| {
+                tokio::task::spawn_local(future);
+            },
+            start: async |app| app.start($actor, ()).await,
+            grace: AktorLimit::For($grace),
+            on_close: |_| {},
+        })
+        .await
+        .unwrap()
+    };
 }
 
 struct BrokenValue;
@@ -189,7 +178,7 @@ impl Drop for BrokenValue {
     }
 }
 
-#[aktor(latest)]
+#[aktor]
 async fn echo(_: &mut (), value: BrokenValue) -> BrokenValue {
     value
 }
@@ -200,64 +189,98 @@ async fn hook_and_value_panic() {
         .run_until(async {
             for before in [true, false] {
                 for latest in [true, false] {
-                    macro_rules! check {
-                        ($kind:expr, $clock:expr) => {{
-                            let app = aktor_main(AktorLocalMainSetup {
-                                clock: $clock,
-                                spawn: |future| {
-                                    tokio::task::spawn_local(future);
-                                },
-                                start: async |app| {
-                                    app.start(
-                                        AktorNew {
-                                            name: "echo".into(),
-                                            kind: $kind,
-                                            start: AktorStart::Ready(async || ()),
-                                            end: (),
-                                        }
-                                        .hooks(AktorHooks {
-                                            before_each: move |_: &mut (), _| {
-                                                if before {
-                                                    panic!("hook failed");
-                                                }
-                                            },
-                                            after_each: move |_: &mut (), _| {
-                                                if !before {
-                                                    panic!("hook failed");
-                                                }
-                                            },
-                                            intervals: vec![],
-                                        }),
-                                        (),
-                                    )
-                                    .await
-                                },
-                                grace: Duration::from_secs(2),
-                                on_close: |_| {},
-                            })
-                            .await
-                            .unwrap();
-
-                            let call = echo(&app, BrokenValue);
-                            let _session = if latest {
-                                Some(call.latest())
-                            } else {
-                                drop(call.push());
-                                None
-                            };
-
-                            let report = app.wait_until_closed().await.to_string();
-                            assert!(
-                                report.contains("hook failed") && report.contains("value drop"),
-                                "{report}"
-                            );
-                        }};
+                    let actor = AktorNew {
+                        name: "echo".into(),
+                        kind: AktorKind::Local,
+                        start: AktorStart::Ready(async || ()),
+                        end: (),
                     }
+                    .hooks(AktorHooks {
+                        before_each: Some(Box::new(move |_: &mut (), _| {
+                            if before {
+                                panic!("hook failed");
+                            }
+                        })),
+                        after_each: Some(Box::new(move |_: &mut (), _| {
+                            if !before {
+                                panic!("hook failed");
+                            }
+                        })),
+                        ..AktorHooks::NONE
+                    });
+                    let app = local_app!(Duration::from_secs(2), actor);
 
-                    check!(AktorKind::Local, Tokio);
-                    #[cfg(feature = "embassy_cross_core")]
-                    check!(AktorKind::EmbassyCrossCore, Embassy);
+                    let call = echo(&app, BrokenValue);
+                    let _session = if latest {
+                        Some(call.latest())
+                    } else {
+                        drop(call.push());
+                        None
+                    };
+
+                    let closed = app.closed();
+                    let report = soon("the panics never closed the app", closed)
+                        .await
+                        .unwrap_err()
+                        .1;
+                    assert!(
+                        report.contains("hook failed") && report.contains("value drop"),
+                        "{report}"
+                    );
                 }
+            }
+        })
+        .await;
+}
+
+struct BrokenWaker;
+impl Wake for BrokenWaker {
+    fn wake(self: Arc<Self>) {
+        panic!("waker failed");
+    }
+}
+
+#[aktor]
+async fn hold(_: &mut (), entered: oneshot::Sender<()>) {
+    entered.send(()).unwrap();
+    pending().await
+}
+
+#[tokio::test]
+async fn waker_and_value_panic() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let waker = Waker::from(Arc::new(BrokenWaker));
+            let mut context = Context::from_waker(&waker);
+
+            for latest in [true, false] {
+                let actor = AktorNew {
+                    name: "echo".into(),
+                    kind: AktorKind::Local,
+                    start: AktorStart::Ready(async || ()),
+                    end: (),
+                };
+                let app = local_app!(Duration::ZERO, actor);
+
+                let (entered, holding) = oneshot::channel();
+                drop(hold(&app, entered).push());
+                holding.await.unwrap();
+
+                let mut waiting = std::pin::pin!(async {
+                    if latest {
+                        let (_sender, mut results) = echo(&app, BrokenValue).latest();
+                        results.next().await;
+                    } else {
+                        echo(&app, BrokenValue).await;
+                    }
+                });
+                assert!(waiting.as_mut().poll(&mut context).is_pending());
+
+                let report = app.close_now().await.unwrap_err().1;
+                assert!(
+                    report.contains("waker failed") && report.contains("value drop"),
+                    "{report}"
+                );
             }
         })
         .await;

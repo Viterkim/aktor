@@ -1,35 +1,48 @@
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 use super::AktorEndFuture;
-#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_threads))]
+#[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
 use crate::AktorCleanupFailure;
-use crate::AktorJobOutput;
+use crate::AktorOutput;
 use crate::setup::run_cleanup;
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+use crate::types::output::{ReturnedErr, returned};
+#[cfg(aktor_task)]
 use alloc::boxed::Box;
-use alloc::string::String;
 use core::{future::Future, marker::PhantomData};
 
+#[derive(Debug)]
 pub struct AktorNoCleanup;
+#[derive(Debug)]
 pub struct AktorCleanupCallback<Form>(PhantomData<Form>);
+#[derive(Debug)]
 pub struct AktorCleanupSync<Form>(PhantomData<Form>);
 
-#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_threads))]
-fn cleanup<E: 'static>(result: Result<(), (E, String)>) -> Result<(), AktorCleanupFailure> {
-    let Err((data, report)) = result else {
+#[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
+pub fn cleanup<E>(result: Result<(), ReturnedErr<E>>) -> Result<(), AktorCleanupFailure> {
+    let Err(ReturnedErr {
+        error: data,
+        report,
+        only_stops,
+    }) = result
+    else {
         return Ok(());
     };
 
+    #[cfg(not(feature = "std"))]
+    drop(data);
+
     Err(AktorCleanupFailure {
         report,
+        only_stops,
+        #[cfg(feature = "std")]
         dropped: crate::panic::drop_error(data),
     })
 }
 
 pub trait AktorEndCall<S, Mode> {
     type Err;
-    fn run_typed(self, state: S) -> impl Future<Output = Result<(), (Self::Err, String)>>;
+    fn run_typed(self, state: S) -> impl Future<Output = Result<(), ReturnedErr<Self::Err>>>;
 
-    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_threads))]
+    #[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
     fn run(self, state: S) -> impl Future<Output = Result<(), AktorCleanupFailure>>
     where
         Self: Sized,
@@ -41,7 +54,7 @@ pub trait AktorEndCall<S, Mode> {
 impl<S> AktorEndCall<S, AktorNoCleanup> for () {
     type Err = core::convert::Infallible;
 
-    async fn run_typed(self, state: S) -> Result<(), (Self::Err, String)> {
+    async fn run_typed(self, state: S) -> Result<(), ReturnedErr<Self::Err>> {
         drop(state);
         Ok(())
     }
@@ -49,31 +62,31 @@ impl<S> AktorEndCall<S, AktorNoCleanup> for () {
 impl<S, F, O, Form> AktorEndCall<S, AktorCleanupCallback<Form>> for F
 where
     F: AsyncFnOnce(S) -> O,
-    O: AktorJobOutput<Form, Value = ()>,
+    O: AktorOutput<Form, Value = ()>,
 {
     type Err = O::Err;
 
-    async fn run_typed(self, state: S) -> Result<(), (Self::Err, String)> {
-        run_cleanup(self(state)).await.into_job()
+    async fn run_typed(self, state: S) -> Result<(), ReturnedErr<Self::Err>> {
+        returned(run_cleanup(self(state)).await)
     }
 }
 impl<S, F, O, Form> AktorEndCall<S, AktorCleanupSync<Form>> for F
 where
     F: FnOnce(S) -> O,
-    O: AktorJobOutput<Form, Value = ()>,
+    O: AktorOutput<Form, Value = ()>,
 {
     type Err = O::Err;
 
-    async fn run_typed(self, state: S) -> Result<(), (Self::Err, String)> {
-        self(state).into_job()
+    async fn run_typed(self, state: S) -> Result<(), ReturnedErr<Self::Err>> {
+        returned(self(state))
     }
 }
 
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 pub trait AktorSendEnd<S, Mode>: Send + 'static {
     fn finish(self, state: S) -> AktorEndFuture;
 }
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<S: Send + 'static> AktorSendEnd<S, AktorNoCleanup> for () {
     fn finish(self, state: S) -> AktorEndFuture {
         Box::pin(async move {
@@ -82,28 +95,28 @@ impl<S: Send + 'static> AktorSendEnd<S, AktorNoCleanup> for () {
         })
     }
 }
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<S: Send + 'static, F, Fut, O, Form> AktorSendEnd<S, AktorCleanupCallback<Form>> for F
 where
     F: FnOnce(S) -> Fut + Send + 'static,
     Fut: Future<Output = O> + Send + 'static,
-    O: AktorJobOutput<Form, Value = ()> + 'static,
+    O: AktorOutput<Form, Value = ()> + 'static,
     O::Err: 'static,
 {
     fn finish(self, state: S) -> AktorEndFuture {
         let future = self(state);
 
-        Box::pin(async move { cleanup(run_cleanup(future).await.into_job()) })
+        Box::pin(async move { cleanup(returned(run_cleanup(future).await)) })
     }
 }
-#[cfg(any(aktor_dedicated, feature = "bevy"))]
+#[cfg(aktor_task)]
 impl<S: Send + 'static, F, O, Form> AktorSendEnd<S, AktorCleanupSync<Form>> for F
 where
     F: FnOnce(S) -> O + Send + 'static,
-    O: AktorJobOutput<Form, Value = ()> + 'static,
+    O: AktorOutput<Form, Value = ()> + 'static,
     O::Err: 'static,
 {
     fn finish(self, state: S) -> AktorEndFuture {
-        Box::pin(async move { cleanup(self(state).into_job()) })
+        Box::pin(async move { cleanup(returned(self(state))) })
     }
 }

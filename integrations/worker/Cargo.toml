@@ -12,14 +12,15 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 er = { workspace = true, features = ["macros"] }
 aktor = { workspace = true, features = ["testing", "macros"] }
-deser.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-aktor = { workspace = true, features = ["tokio"] }
+deser.workspace = true
+aktor = { workspace = true, features = ["tokio", "transport"] }
 rusqlite = { workspace = true, features = ["bundled"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+aktor = { workspace = true, features = ["zeroize"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
@@ -27,6 +28,7 @@ gloo-timers.workspace = true
 bevy_tasks = { workspace = true, optional = true }
 futures-util = { workspace = true, default-features = true, optional = true }
 tokio = { workspace = true, features = ["macros", "sync"], optional = true }
+deser = { workspace = true, optional = true }
 deser-json = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 sqlite-wasm-rs = { workspace = true, optional = true }
@@ -35,14 +37,13 @@ sqlite-wasm-vfs = { workspace = true, optional = true }
 [features]
 default = ["page"]
 page = [
-    "aktor/wasm_browser_workers", "aktor/browser_local", "aktor/bevy",
-    "dep:bevy_tasks", "dep:futures-util", "dep:tokio", "dep:deser-json",
+    "aktor/web_workers", "aktor/browser_local", "aktor/bevy",
+    "dep:bevy_tasks", "dep:futures-util", "dep:tokio", "dep:deser", "dep:deser-json",
 ]
 worker = [
-    "aktor/wasm_browser_worker_server",
+    "aktor/web_worker_server", "dep:deser",
     "dep:rusqlite", "dep:sqlite-wasm-rs", "dep:sqlite-wasm-vfs",
 ]
-wrong-role = ["page"]
 
 [lints]
 workspace = true

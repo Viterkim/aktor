@@ -1,0 +1,3 @@
+error[E0277]: a function you give to aktor can't return
+aktor_thread_async
+aborting due to 1 previous error

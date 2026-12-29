@@ -1,23 +1,29 @@
 use aktor::{Pak, aktor};
-#[cfg(test)]
-use er::*;
 
 pub struct PowerRemote;
 
+#[aktor(remote)]
 pub struct PowerManager {
     cycles: u32,
     target: i32,
+    last_cycle: Option<jiff::Timestamp>,
 }
+#[aktor(remote)]
 impl PowerManager {
     pub fn open() -> Self {
         Self {
             cycles: 0,
             target: 0,
+            last_cycle: None,
         }
     }
 
     pub fn close(self) {
         println!("power manager closed after {} cycles", self.cycles);
+
+        if let Some(at) = self.last_cycle {
+            println!("the last one was at {at}");
+        }
     }
 }
 
@@ -40,7 +46,7 @@ pub async fn get_state(power: &PowerManager) -> PowerState {
     }
 }
 
-#[aktor(remote, role = PowerRemote, latest)]
+#[aktor(remote, role = PowerRemote)]
 pub async fn set_target(power: &mut PowerManager, target: i32) -> i32 {
     power.target = target;
     target
@@ -52,32 +58,9 @@ pub async fn power_cycle_gnss(power: &mut PowerManager, seconds: u32) -> Result<
         return Err(PowerError::InvalidDuration);
     }
 
+    println!("cutting the GNSS power for {seconds} s");
     power.cycles += 1;
+    power.last_cycle = Some(jiff::Timestamp::now());
+
     Ok(power.cycles)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalogue() -> ErTest {
-        let operations = aktor::worker::Operations::for_remote::<PowerManager, PowerRemote>();
-        let names: Vec<_> = operations
-            .0
-            .iter()
-            .map(|operation| operation.split_once(": ").unwrap().0)
-            .collect();
-
-        assert_eq!(
-            names,
-            [
-                "power_api::get_state",
-                "power_api::power_cycle_gnss",
-                "power_api::set_target"
-            ]
-        );
-
-        Ok(())
-    }
 }

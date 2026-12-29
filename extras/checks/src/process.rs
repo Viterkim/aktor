@@ -48,19 +48,20 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // The parent can exit successfully and still leave children running.
         if let Err(error) = self.child.start_kill()
             && error.kind() != io::ErrorKind::NotFound
         {
             #[cfg(unix)]
-            let gone = error.raw_os_error() == Some(libc::ESRCH);
+            let already_exited = error.raw_os_error() == Some(libc::ESRCH);
             #[cfg(not(unix))]
-            let gone = false;
-            if !gone {
+            let already_exited = false;
+
+            if !already_exited {
                 crate::cleanup_failed(format_args!("child process kill: {error}"));
                 return;
             }
         }
+
         if let Err(error) = self.child.wait() {
             crate::cleanup_failed(format_args!("child process wait: {error}"));
         }

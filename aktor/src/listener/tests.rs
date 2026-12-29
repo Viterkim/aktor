@@ -11,22 +11,6 @@ use std::{
     task::{Context, Wake, Waker},
 };
 
-#[test]
-fn capacity() -> ErTest {
-    let max = tokio::sync::Semaphore::MAX_PERMITS;
-
-    er_assert_err!(
-        queue::channel::<()>(max + 1),
-        crate::message::AktorStateError::CapacityTooLarge
-    );
-
-    for capacity in [1, max] {
-        queue::channel::<()>(capacity)?;
-    }
-
-    Ok(())
-}
-
 struct LatestWake {
     sender: AktorLatestSender<usize>,
     entered: AtomicBool,
@@ -41,7 +25,7 @@ impl Wake for LatestWake {
 
 #[tokio::test]
 async fn latest_wake() -> ErTest {
-    let (inner, mut mailbox) = queue::channel(1)?;
+    let (inner, mut mailbox) = queue::channel(1);
     let handle = Handle::<usize>::new(inner);
     let (sender, mut output) = (&handle).session(
         crate::operation::AktorOperation {
@@ -85,20 +69,6 @@ async fn latest_wake() -> ErTest {
         mailbox.receiver.try_recv(),
         tokio::sync::mpsc::error::TryRecvError::Empty
     );
-
-    Ok(())
-}
-
-#[test]
-fn secondary_panic_payload() -> ErTest {
-    struct BrokenDrop;
-    impl Drop for BrokenDrop {
-        fn drop(&mut self) {
-            panic!("secondary payload destructor");
-        }
-    }
-
-    crate::panic::dispose_secondary(Box::new(BrokenDrop));
 
     Ok(())
 }

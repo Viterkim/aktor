@@ -11,8 +11,7 @@ use std::{
     time::Duration,
 };
 
-// Each thread's 2 MiB stack counts toward the 1 GiB cap on shared memory. Allocating past it aborts the page.
-const THREAD_FLAGS: &str = "-C target-feature=+atomics,+bulk-memory,+mutable-globals \
+const THREAD_FLAGS: &str = "-C panic=unwind -Zllvm-target-feature=+atomics \
     -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 \
     -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size \
     -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base";
@@ -37,12 +36,8 @@ fn prerequisites() -> ErResult<PathBuf, SetupErr> {
         .output()
         .er(&install)?;
 
-    if !bindgen.status.success()
-        || String::from_utf8_lossy(&bindgen.stdout)
-            .split_whitespace()
-            .nth(1)
-            != Some(version)
-    {
+    let output = String::from_utf8_lossy(&bindgen.stdout);
+    if !bindgen.status.success() || output.split_whitespace().nth(1) != Some(version) {
         er_bail!(install);
     }
 
@@ -94,7 +89,7 @@ fn page(web: &Path) -> ErResult<(), PageErr> {
             cargo
                 .env("RUSTC_BOOTSTRAP", "1")
                 .env("RUSTFLAGS", THREAD_FLAGS)
-                .arg("-Zbuild-std=std,panic_abort");
+                .arg("-Zbuild-std=std,panic_unwind");
         }
 
         build(&mut cargo).er(())?;

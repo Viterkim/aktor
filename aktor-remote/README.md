@@ -1,18 +1,24 @@
 # Aktor remote
 
-`aktor-remote` is remote IPC with the same patterns as normal `aktor`, letting one service own a resource while other processes call its functions over Unix sockets, TCP or UDP/uTP (Unix + Tokio).
+Call functions on an actor in another process over a Unix socket, TCP or UDP/uTP with Tokio.
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.19", features = ["tokio"] }
-aktor-remote = "0.0.19"
+aktor = { version = "0.0.20", features = ["tokio"] }
+aktor-remote = "0.0.20"
 ```
 
 ## Shared functions
 
-Your `#[aktor(remote)]` functions can live in a shared crate that both the server and client depend on.
+Share the actor and functions in a crate. Put `#[aktor(remote)]` above the state's derives and on each remote function. Plain `#[aktor]` stays local.
 
 ```rust
+#[aktor(remote)]
+pub struct PowerManager {
+    port: Box<dyn serialport::SerialPort>,
+    target: i32,
+}
+
 #[aktor(remote)]
 pub async fn set_target(power: &mut PowerManager, target: i32) -> i32 {
     power.target = target;
@@ -20,46 +26,92 @@ pub async fn set_target(power: &mut PowerManager, target: i32) -> i32 {
 }
 ```
 
-Your own arg and reply types just need `#[derive(Pak)]`, and normal `#[aktor]` functions stay local only.
+Derive `Pak` on arguments and replies. The handshake checks shapes for every function the client knows. A handwritten `impl Encode` hides the format, so bump `VERSION` on both ends when it changes (including the types inside yours).
 
 ## Client
 
+`AktorClient::new` checks your options and the first call opens the connection.
+
 ```rust
-let socket = Address::Unix("/run/power.sock".into());
-let power = Client::<PowerManager>::new(socket, ClientOptions {
+let socket = AktorAddress::Unix("/run/power.sock".into());
+let power = AktorClient::<PowerManager>::new(socket, AktorClientOptions {
     timeout: Duration::from_secs(5),
     retry_delay: Duration::from_millis(100),
-    max_frame: 4 * 1024 * 1024,
+    max_idle: 1,
+    compress: false,
+    max_frame: aktor_remote::MAX_FRAME,
 }).er(())?;
 
 let target = set_target(&power, 10).await.er(())?;
 ```
 
-Calls return whatever your function returned, wrapped in `Result<_, (AktorDeliveryError, String)>`. Check `error.outcome` to see whether the call was refused, dropped, or might have run.
+Here you get `Result<i32, (AktorDeliveryError, String)>`. If your query returns a `Result<T, E>`, you get that whole result inside `Ok`.
 
-A `#[aktor(remote, latest)]` stream ends on delivery failure, so just open a new session on the same client.
+```rust
+if let Err((error, _)) = set_target(&power, 10).await
+    && error.cause == AktorRemoteCause::Timeout
+{
+    show("the power board doesn't answer");
+}
+```
+
+`error.refusal` tells you if the server is full (`ConnectionLimit`) or a function didn't match (`UnsupportedOperation`).
 
 [Client example](https://github.com/Viterkim/aktor/blob/main/integrations/remote/src/bin/client.rs)
 
+### A client on its own
+
+To skip `serialport` on the client turn off the default features of `aktor-remote` and give the shared crate a `server` feature.
+
+```toml
+[features]
+server = ["aktor-remote/server", "dep:serialport"]
+
+[dependencies]
+aktor-remote = { version = "0.0.20", default-features = false }
+serialport = { version = "4", optional = true }
+```
+
+Build separately or Cargo enables `server` for both. The client compiles an empty `PowerManager`. Put `#[aktor(remote)]` on `impl PowerManager` to skip its methods.
+
 ### Retries
 
-The first call opens the connection. Each call gets one attempt with the timeout in `ClientOptions`. Give it more attempts when the operation is safe to repeat. `attempts` is a `NonZeroUsize`, like `max_connections` on the server.
+Only retry calls you can run twice! The first one might be running when you time out. `attempts` is a `NonZeroUsize` including the first try (default 1).
 
 ```rust
 let target = set_target(&power, 10)
-    .retry(AktorRetryOptions {
-        attempts,
-        timeout: Duration::from_secs(5),
-    })
+    .attempts(attempts)
     .await
     .er(())?;
 ```
 
-`attempts` includes the first try and the timeout is per attempt. After a timeout or a lost reply the call may have run already or still be running. Your function's own `Err` doesn't trigger a retry.
+`timeout` is per attempt (connection, queue and reply). Use a client with a longer timeout for slow calls. We don't retry your function's own `Err`.
+
+You only get `NeverRan` if none of the attempts could have run. If one reply was lost and the retry was refused, `error.outcome` stays `MayHaveRun`.
+
+### Latest
+
+Each `send` replaces any pending input and discards the unread reply.
+
+```rust
+let (slider, mut results) = set_target(&power, 10).latest();
+slider.send(20);
+slider.send(30);
+
+drop(slider);
+while let Some(result) = results.next().await {
+    let target = result.er(())?;
+    show_target(target);
+}
+```
+
+If you're saving, drop all senders and read `results` to `None` so you see delivery errors from the last save.
+
+After the session ends `slider.send(..)` does nothing. Start another session on the same client or use `.attempts(attempts).latest()` to reconnect even when idle. The limit counts consecutive failures.
 
 ## Server
 
-Start the socket right after the actor it serves so the socket closes first. The actor you serve needs its own thread, like a `TokioThread`, and the socket is a `TokioTask` or `TokioThread` with `listen` in its `start`.
+Start the actor (`TokioThread` or `StdThread` with `std_thread`) then call `listen` in the `start` of a `TokioTask` or `TokioThread`. That way the socket closes first and the actor can finish queued calls.
 
 ```rust
 #[derive(Er)]
@@ -67,22 +119,22 @@ struct BootErr(&'static str);
 async fn boot(app: &AktorMainStarting) -> ErResult<(), BootErr> {
     let power = app.start(power_actor, ()).await;
 
-    let address = Address::Unix(UnixListenerOptions {
+    let address = AktorListenAddress::Unix {
         path: "/run/power.sock".into(),
         permissions: 0o600,
-    });
+    };
     let socket = AktorNew {
         name: "power socket".into(),
         kind: AktorKind::TokioTask {
-            stuck: AktorStuck::Kill,
             runtime: tokio::runtime::Handle::current(),
         },
         start: AktorStart::Try(async move |power: Aktor<PowerManager>| {
-            aktor_remote::listen(address, &power, ServerOptions {
-                max_frame: 4 * 1024 * 1024,
+            aktor_remote::listen(address, &power, AktorListenOptions {
+                max_frame: aktor_remote::MAX_FRAME,
                 max_connections,
                 io_timeout: Duration::from_secs(5),
-                on_client_error: |report| eprintln!("{report}"),
+                compress: false,
+                on_client_error: |(_, report)| eprintln!("{report}"),
             }).await
         }),
         end: (),
@@ -94,22 +146,25 @@ async fn boot(app: &AktorMainStarting) -> ErResult<(), BootErr> {
 
 let app = aktor_main(AktorMainSetup {
     start: boot,
-    on_close: |report| eprintln!("{report}"),
-    grace: AktorGrace {
-        duration: Duration::from_secs(5),
-        process: AktorProcess::End,
-    },
+    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+    on_close: Box::new(|closed| if let Err((_, report)) = closed { eprintln!("{report}") }),
+    grace: AktorLimit::For(Duration::from_secs(5)),
+    process: AktorProcess::Exit,
 }).await.er(())?;
 
-app.close_with(tokio::signal::ctrl_c().await).await;
+app.close_with(tokio::signal::ctrl_c().await).await.er(())?;
 ```
 
 [Server example](https://github.com/Viterkim/aktor/blob/main/integrations/remote/src/bin/server.rs)
 
-Every connected client queues work on the same actor (or pass a testing `Mock` to the same listener). Client errors go to `on_client_error`. A broken listening socket closes the app.
+All clients queue calls on the same actor (or a testing `Mock`). Idle connections count towards `max_connections` (`NonZeroUsize`) so use `max_idle: 0` on the client to disconnect between calls.
+
+`on_client_error` gives you the report and the client if we know who sent it. Actor crashes and function mismatches are sent back to the client when the report fits in `max_frame`, and you can match a crash on both sides by `error.failure_id`.
+
+A broken listening socket closes the app. On Unix `permissions` sets the mode of the socket and its lock file.
 
 ## TCP / UDP
 
-For TCP you can pass `Address::Tcp("127.0.0.1:4700".parse()?)` on both sides, or `Address::Udp` for reliable ordered uTP (needs the `udp` feature). Neither TCP nor uTP has TLS or auth, and `UnixListenerOptions.permissions` sets the Unix socket and lock file mode.
+Use `AktorAddress::Tcp` on the client and `AktorListenAddress::Tcp` on the server or `Utp` on both for reliable ordered delivery over UDP. Each end can compress what it sends.
 
-The handshake checks the client's remote operations and derived `Pak` layouts automatically. Bump `Pak::VERSION` on both sides when you change a handwritten wire format or a type inside it.
+Anyone who can reach the port can call every remote function on the actor. There's no TLS or login so use SSH or WireGuard for access over the internet.

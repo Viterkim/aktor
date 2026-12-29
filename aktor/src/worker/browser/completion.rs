@@ -1,14 +1,20 @@
 use super::*;
-pub async fn observe<E: Clone + From<WireFailure>>(
-    mut result: watch::Receiver<Option<Result<(), E>>>,
-) -> Result<(), E> {
+use crate::{
+    AktorPhase, AktorWorkerPhase,
+    setup::{LaunchError, StartFailure},
+};
+use std::any::Any;
+
+pub async fn wait_ready(
+    mut result: watch::Receiver<Option<Result<(), ReadyFailure>>>,
+) -> Result<(), Box<ReadyFailure>> {
     loop {
         if let Some(result) = result.borrow().clone() {
-            return result;
+            return result.map_err(Box::new);
         }
 
         if result.changed().await.is_err() {
-            return Err(WireFailure::new(WorkerCause::Closed).into());
+            return Err(Box::new(WireFailure::new(WorkerCause::Closed).into()));
         }
     }
 }
@@ -16,13 +22,13 @@ pub async fn observe<E: Clone + From<WireFailure>>(
 impl From<WireFailure> for ReadyFailure {
     fn from(error: WireFailure) -> Self {
         Self {
-            reason: match error.error.cause {
-                WorkerCause::Closed => crate::AktorStartReason::Stopping,
-                WorkerCause::Setup => crate::AktorStartReason::Init,
-                _ => crate::AktorStartReason::WorkerHandshake,
+            reason: match error.cause {
+                WorkerCause::Closed => AktorStartReason::Stopping,
+                WorkerCause::Setup => AktorStartReason::Init,
+                _ => AktorStartReason::WorkerHandshake,
             },
             error,
-            evidence: crate::InitState::Unknown,
+            evidence: InitState::Unknown,
         }
     }
 }
@@ -30,41 +36,42 @@ impl From<WireFailure> for ReadyFailure {
 impl ReadyFailure {
     pub(crate) fn entered(error: WireFailure) -> Self {
         Self {
-            evidence: crate::InitState::Entered,
+            evidence: InitState::Entered,
             ..Self::from(error)
         }
     }
 
     pub(crate) fn not_run(error: WireFailure) -> Self {
         Self {
-            reason: match error.error.cause {
-                WorkerCause::InvalidSetup(reason) => crate::AktorStartReason::InvalidSetup(reason),
-                WorkerCause::Closed => crate::AktorStartReason::Stopping,
-                _ => crate::AktorStartReason::WorkerHandshake,
+            reason: match error.cause {
+                WorkerCause::InvalidSetup(reason) => AktorStartReason::InvalidSetup(reason),
+                WorkerCause::Closed => AktorStartReason::Stopping,
+                _ => AktorStartReason::WorkerHandshake,
             },
             error,
-            evidence: crate::InitState::NeverEntered,
+            evidence: InitState::NeverEntered,
         }
     }
 
-    pub fn startup<E: Pak + 'static>(self) -> crate::setup::StartFailure<E> {
-        let mut start = crate::setup::LaunchError::new(self.reason);
-        start.failure_id = self.error.failure_id;
+    pub(super) fn startup<E: Pak + 'static>(self, inner: &Inner) -> StartFailure<Box<dyn Any>> {
+        let mut start: LaunchError<Box<dyn Any>> = LaunchError {
+            reason: self.reason,
+            failure_id: self.error.failure_id,
+            init: None,
+        };
 
-        if self.evidence != crate::InitState::NeverEntered
-            && let Some(bytes) = self.error.error.data
+        if self.evidence != InitState::NeverEntered
+            && let Some(bytes) = self.error.data
         {
-            match pakke::decode_value(&bytes) {
-                Ok(data) => start.init = Some(data),
-                Err(codec) => {
-                    let error = WorkerError::<()>::new(WorkerCause::Codec)
-                        .er_save("received worker failure", self.error.report)
-                        .er_add(crate::worker::wire::codec_tree(codec));
-                    return er_new!(start, error);
+            match codec(|| decode::<E>(&bytes)) {
+                Ok(data) => start.init = Some(Box::new(data)),
+                Err(error) => {
+                    let phase = AktorPhase::Worker(AktorWorkerPhase::Setup);
+                    start.failure_id = Some(inner.record_at(phase, &WireFailure::from_tree(error)));
                 }
             }
         }
 
-        start.er_save("report", self.error.report)
+        start.er_save("what the worker reported", self.error.report)
     }
 }

@@ -13,13 +13,13 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["page"]
-page = ["aktor/wasm_browser_workers", "dep:gloo-worker", "dep:yew-agent", "dep:leptos_workers", "dep:js-sys"]
-worker = ["aktor/wasm_browser_worker_server", "dep:gloo-worker", "dep:yew-agent"]
-shared = ["aktor/wasm_threads"]
+page = ["aktor/web_workers", "dep:gloo-worker", "dep:yew-agent", "dep:leptos_workers", "dep:js-sys"]
+worker = ["aktor/web_worker_server", "dep:gloo-worker", "dep:yew-agent"]
+shared = ["aktor/browser_threads", "aktor/transport"]
 
 [dependencies]
 aktor = { path = "../../aktor", default-features = false, features = ["macros"] }
-er = "0.13"
+er = "0.14"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 serde = { version = "1", features = ["derive"] }

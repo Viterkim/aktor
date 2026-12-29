@@ -1,8 +1,5 @@
 use super::*;
-use crate::group::JsThrown;
-use rusqlite::OptionalExtension;
-use sqlite_wasm_vfs::sahpool::{OpfsSAHError, OpfsSAHPoolUtil};
-use std::cell::RefCell;
+use crate::preferences::{close, open};
 
 #[wasm_bindgen(inline_js = "
 export function hold_sqlite() {
@@ -21,103 +18,17 @@ extern "C" {
 }
 
 #[aktor]
-pub async fn timer(_: &Connection, millis: Rc<u32>) -> u32 {
+pub async fn timer(_: &Store, millis: Rc<u32>) -> u32 {
     gloo_timers::future::TimeoutFuture::new(*millis).await;
 
     *millis
 }
 
-#[derive(Er)]
-pub struct CloseErr;
-fn close_database(db: Connection, pool: &OpfsSAHPoolUtil) -> ErResult<(), CloseErr> {
-    let closed = match db.close() {
-        Ok(()) => Ok(()),
-        Err((_, error)) => Err(error),
-    };
-
-    er_all!((), [closed, pool.pause()])?;
-    Ok(())
-}
-
-#[derive(Er)]
-enum OpenErr {
-    Busy,
-    Storage,
-    Database,
-    Schema,
-}
-#[derive(Er)]
-struct ReadStorageName {
-    thrown: JsThrown,
-}
-
-async fn open_database() -> ErResult<(Connection, OpfsSAHPoolUtil, Opened), OpenErr> {
-    let pool = sqlite_wasm_vfs::sahpool::install::<sqlite_wasm_rs::WasmOsCallback>(
-        &sqlite_wasm_vfs::sahpool::OpfsSAHPoolCfg::default(),
-        true,
-    )
-    .await;
-    let pool = match pool {
-        Ok(pool) => pool,
-        Err(error) => {
-            if let OpfsSAHError::Opfs { value, .. } = &error {
-                match js_sys::Reflect::get(value, &JsValue::from_str("name")) {
-                    Ok(name)
-                        if name.as_string().as_deref() == Some("NoModificationAllowedError") =>
-                    {
-                        er_bail!(OpenErr::Busy, error);
-                    }
-                    Err(thrown) => {
-                        er_bail!(OpenErr::Storage, [error, ReadStorageName::new(thrown)]);
-                    }
-                    Ok(_) => {}
-                }
-            }
-            er_bail!(OpenErr::Storage, error);
-        }
-    };
-
-    let setup = (|| -> ErResult<(Connection, Opened), OpenErr> {
-        let db = Connection::open("preferences.sqlite").er(OpenErr::database)?;
-
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-            [],
-        )
-        .er(OpenErr::schema)?;
-
-        let volume = db
-            .query_row(
-                "SELECT value FROM preferences WHERE key = 'volume'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .er(OpenErr::database)?;
-        Ok((db, Opened { volume }))
-    })();
-    match setup {
-        Ok((db, opened)) => Ok((db, pool, opened)),
-        Err(error) => er_bail!(error, [pool.pause().er(OpenErr::storage)]),
-    }
-}
-
 #[wasm_bindgen]
 pub async fn start_worker() -> Result<(), JsValue> {
-    aktor_serve::<Database>(|()| {
-        let pool = Rc::new(RefCell::new(None));
-        let opened = pool.clone();
-        AktorServe {
-            start: AktorStart::TryOpened(async move || {
-                let (db, owner, ready) = open_database().await.er_with(|err| match err {
-                    OpenErr::Busy => DatabaseError::Busy,
-                    OpenErr::Storage | OpenErr::Database | OpenErr::Schema => DatabaseError::Open,
-                })?;
-                *opened.borrow_mut() = Some(owner);
-                Ok::<_, (DatabaseError, String)>(AktorReady { state: db, ready })
-            }),
-            end: move |db: Connection| close_database(db, &pool.take().unwrap()).er_split(),
-        }
+    aktor_serve::<Store>(AktorServe {
+        start: open,
+        end: close,
     })
     .await
     .er_report()?;

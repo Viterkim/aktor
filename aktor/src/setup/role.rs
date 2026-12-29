@@ -15,7 +15,7 @@ pub trait Bind<R> {
     fn bind(self) -> Self::Handle;
 }
 
-impl<G: AktorSetupGroup, A: Launch<G>, R> Launch<G> for AktorRole<A, R>
+impl<G: AktorSetupGroup, A: Launch<G>, R: 'static> Launch<G> for AktorRole<A, R>
 where
     A::Given: Bind<R, Handle: 'static>,
 {
@@ -36,13 +36,14 @@ where
     }
 
     fn launch(self, context: AktorStartContext<G>, inputs: A::Inputs) -> AktorLaunch<G, Self> {
-        let ready = self.actor.launch(context, inputs)?;
+        let ready = self.actor.launch_role::<R>(context, inputs)?;
         drop(self.role);
 
         Ok(BoundReady(ready, core::marker::PhantomData))
     }
 }
 
+#[derive(Debug)]
 pub struct BoundReady<F, R>(F, core::marker::PhantomData<fn() -> R>);
 impl<F, H, E, R> Future for BoundReady<F, R>
 where
@@ -61,10 +62,6 @@ where
     }
 }
 
-#[cfg(any(
-    aktor_dedicated,
-    all(feature = "wasm_browser_workers", target_family = "wasm")
-))]
 impl<H: Bind<R>, Ready, R> Bind<R> for (H, Ready) {
     type Handle = (H::Handle, Ready);
 
@@ -73,7 +70,16 @@ impl<H: Bind<R>, Ready, R> Bind<R> for (H, Ready) {
     }
 }
 
-#[cfg(aktor_dedicated)]
+#[cfg(aktor_browser_workers)]
+impl<S: crate::AktorWebWorkerContract, R> Bind<R> for crate::AktorWebWorker<S> {
+    type Handle = crate::AktorWebWorker<S, R>;
+
+    fn bind(self) -> Self::Handle {
+        self.bind_role()
+    }
+}
+
+#[cfg(aktor_threads)]
 impl<S: 'static, R> Bind<R> for crate::Aktor<S> {
     type Handle = crate::Aktor<S, R>;
 
@@ -82,9 +88,9 @@ impl<S: 'static, R> Bind<R> for crate::Aktor<S> {
     }
 }
 
-#[cfg(any(all(feature = "tokio", not(target_family = "wasm")), feature = "bevy"))]
-impl<S: 'static, R> Bind<R> for crate::AktorTask<S> {
-    type Handle = crate::AktorTask<S, R>;
+#[cfg(aktor_task)]
+impl<S: 'static, R> Bind<R> for crate::AktorOnTask<S> {
+    type Handle = crate::AktorOnTask<S, R>;
 
     fn bind(self) -> Self::Handle {
         self.bind_role()
@@ -96,7 +102,7 @@ impl<S, R> Bind<R> for crate::local::AktorLocal<S> {
     type Handle = crate::local::AktorLocal<S, R>;
 
     fn bind(self) -> Self::Handle {
-        self.bind_role()
+        self.typed()
     }
 }
 
@@ -107,4 +113,11 @@ impl<S, R> Bind<R> for crate::cross_core::AktorCrossCore<S> {
     fn bind(self) -> Self::Handle {
         self.bind_role()
     }
+}
+
+shows! {
+    [A: core::fmt::Debug, R] AktorRole<A, R> (role =>
+        actor: role.actor,
+        role: core::any::type_name::<R>()
+    );
 }

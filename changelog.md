@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.0.20
+
+You need Rust 1.100 now.
+
+`AktorWorkNew`, `aktor_browser_thread` and `aktor_browser_thread_tied` are gone, so switch those to [`aktor_thread`, `aktor_thread_async` or `aktor_task`](aktor/docs/threads-and-tasks.md) (or `aktor_blocking` if you just have one slow function).
+
+Change `work.reply.await.into_result()` to `work.answer.await`, and `abort()` to `stop()`.
+
+You now pass a third argument to `aktor_spawn` and `aktor_spawn_local` for what happens if the job ends on its own. Pass `AktorIfItEnds::OwnerGoesOn` to keep the app running.
+
+If you drop a call before it starts, aktor cancels it. Use `.push()` when it has to run.
+
+Set `grace` to `AktorLimit::For(duration)` or `AktorLimit::Wait` (one limit for the whole close), and delete `grace` from `AktorRunnerSetup`. `stuck` is gone as well, so write `AktorKind::TokioThread` without braces.
+
+`on_close`, `close_now()` and `close_with(..)` give you a `Result` now.
+
+For Web Workers you pass the same `start` and `end` as on desktop, and put the contract on your state (see the [worker README](integrations/worker/README.md)).
+
+In `aktor-remote`, add `Aktor` to the front of the type names and change `.retry(..)` to `.attempts(n)`. You can also build a client without pulling in the server.
+
+Enable the `transport` feature if you import `Pak` from aktor. Rename the features `wasm_threads`, `wasm_browser_workers` and `wasm_browser_worker_server` to `browser_threads`, `web_workers` and `web_worker_server`.
+
+If you don't need actors you can use `aktor_app`, or `aktor_empty_runner` to stop a group of threads or tasks together. In a library you can keep your own runner with `aktor_own_runner`. You can also start a thread outside the app with `aktor_beside` or run something later with `aktor_after`.
+
+Use `aktor_sleep` on a thread when you want a sleep that wakes on stop, `aktor_wait_for` or `aktor_block_for` to wait with a timeout, and `aktor_on_slow_stop` to log whatever is stuck on close.
+
+You can put `#[aktor]` on a normal `fn` now (no `async` needed). If you want to save changes in the background, `AktorHooks` has a `turn` hook that runs after each call.
+
+A `BrowserThread` gives you a normal `Aktor<S>` now, and you can move a canvas or port to another browser thread with `aktor_ticket`. `aktor_browser_sleep` and `aktor_browser_yield` return `bool` now instead of `AktorThreadState`. Browser threads and Web Workers can survive a panic if you build with the flags in the [threads README](integrations/threads/README.md).
+
+Renamed `AktorReady { state, ready }` to `AktorOpened { state, opened }`, `AktorProcess::End` to `Exit`, `AktorJob::DropAtStop` to `AktorAtStop::CanBeCut` and `FinishBeforeEnd` to `MustFinish`.
+
+Also renamed `AktorStartError::Application` to `Failed`, `AktorShutdownError` to `AktorCloseError`, `AktorJobError` to `AktorWentError`, `AktorTask` to `AktorOnTask`, `AktorRunnerHandle` to `AktorInRunner`, `AktorSlot` to `AktorSlotWriter`, `AktorNewest` to `AktorSlotReader` and `AktorWorkerNew` to `AktorWebWorkerNew` (same for the other worker types).
+
+Plus a pile of shutdown fixes, and less memory use.
+
 ## 0.0.19
 
 Actors start one at a time now, in a `start` function you pass to `aktor_main`. Each one can get the handles of the ones before it, and whatever `start` returns is what you get back, like `app.db`.
@@ -34,7 +70,7 @@ When a call finishes just as its runner closes, you get the result instead of `A
 
 When an actor ends by itself and closes the rest, the report says which one (`Shutdown complete after encoder ended`).
 
-You can pass any std error to `start`, `end`, `work`, jobs and `close_with` now, and you see its sources in the report. You can delete your `From<YourError> for (YourError, String)`, with it you get "type annotations needed" on `start` and `close_with`. You can't pass something that's only `Debug + Display` to `close_with` anymore, map an `anyhow::Error` into the pair like for `start`.
+You can pass any std error to `start`, `end`, `work`, jobs and `close_with` now, and you see its sources in the report. You can delete your `From<YourError> for (YourError, String)`, with it you get "type annotations needed" on `start` and `close_with`. You can't pass something that's only `Debug + Display` to `close_with` anymore.
 
 ## 0.0.16
 

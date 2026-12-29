@@ -1,4 +1,7 @@
-use core::{future::Future, pin::Pin};
+use core::{
+    future::{Future, poll_fn},
+    pin::Pin,
+};
 use er::*;
 use parking_lot::Mutex;
 
@@ -30,15 +33,19 @@ pub(crate) fn spawn(work: Work) -> ErResult<(), SharedErr> {
     crate::impls::spawn_thread(
         "aktor",
         Box::new(move || {
-            super::block_on(async move {
+            super::aktor_block_on(async move {
                 let mut running = FuturesUnordered::new();
 
-                core::future::poll_fn(|cx| {
+                poll_fn(|cx| {
                     while let core::task::Poll::Ready(Some(work)) = receiver.poll_recv(cx) {
-                        running.push(core::panic::AssertUnwindSafe(work).catch_unwind());
+                        let mut work = crate::panic::Caught::new(work);
+                        running.push(poll_fn(move |cx| {
+                            super::poll_job(cx.waker(), || work.poll_unpin(cx))
+                        }));
                     }
 
-                    while let core::task::Poll::Ready(Some(finished)) = running.poll_next_unpin(cx)
+                    while let core::task::Poll::Ready(Some(finished)) =
+                        super::poll_set(cx.waker(), || running.poll_next_unpin(cx))
                     {
                         if let Err(payload) = finished {
                             crate::panic::dispose_secondary(payload);

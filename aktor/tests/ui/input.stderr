@@ -1,1 +1,11 @@
-borrowed data escapes outside of function
+actor arguments must be owned or 'static, the actor can run the call after the caller is gone, take a `String` instead of `&str`
+take what's in the `Cow` instead, like a `String`
+only the struct of a browser worker or a remote server needs this
+an argument can't have attributes here, put it on the function
+actor outputs need a concrete type
+actor outputs cannot borrow the state
+worker and remote calls need a concrete signature
+actor state must be &T or &mut T
+actor state is borrowed for one call
+`str` is a type, and this function would replace it in the whole module
+aborting due to 10 previous errors

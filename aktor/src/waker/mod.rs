@@ -1,15 +1,51 @@
 mod impls;
+#[cfg(any(
+    aktor_dedicated,
+    feature = "bevy",
+    all(feature = "local", feature = "std")
+))]
+mod quiet;
 
+#[cfg(any(aktor_shared_group, aktor_task))]
+pub use impls::guarded_waker;
+pub use impls::report_waker_panic;
+#[cfg(aktor_dedicated)]
+pub use impls::same;
+#[cfg(any(aktor_threads, feature = "bevy"))]
+pub use impls::wake_atomic;
+#[cfg(aktor_works)]
+pub use impls::with_panic_handler;
+#[cfg(any(aktor_stopping, feature = "local"))]
+pub use impls::{wake_all, wake_current};
+#[cfg(any(
+    aktor_dedicated,
+    feature = "bevy",
+    all(feature = "local", feature = "std")
+))]
+pub use quiet::Quiet;
+
+#[cfg(any(aktor_cross_core, not(aktor_browser_threads)))]
 use crate::lock::Lock;
 use core::task::Waker;
 
-pub struct Waiter {
-    waker: Lock<Option<Waker>>,
+#[cfg(feature = "std")]
+pub type Payload = alloc::boxed::Box<dyn core::any::Any + Send>;
+#[cfg(not(feature = "std"))]
+pub type Payload = ();
+
+// Never store a plain `Waker`. Even dropping one can run user code and panic.
+#[derive(Debug, Default)]
+pub struct StoredWaker(Option<Waker>);
+
+#[cfg(aktor_works)]
+type PanicHandler = alloc::rc::Rc<dyn Fn(Payload)>;
+
+#[cfg(aktor_works)]
+std::thread_local! {
+    static PANIC_HANDLER: core::cell::RefCell<Option<PanicHandler>> = const { core::cell::RefCell::new(None) };
 }
 
-// Tokio's block_on waker and its clone can point at two copies of the same vtable,
-// then will_wake says no on every poll.
-#[inline]
-pub fn same(old: &Waker, new: &Waker) -> bool {
-    old.will_wake(new) || (old.data() == new.data() && old.vtable() == new.vtable())
+#[cfg(any(aktor_cross_core, not(aktor_browser_threads)))]
+pub struct Waiter {
+    waker: Lock<StoredWaker>,
 }

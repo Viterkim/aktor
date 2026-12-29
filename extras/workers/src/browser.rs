@@ -1,13 +1,8 @@
 use super::*;
-use std::convert::Infallible;
 
-pub struct Echo;
-impl AktorWorkerContract for Echo {
-    type State = ();
-    type Role = ();
+impl AktorWebWorkerContract for Echo {
     type Config = ();
-    type Ready = ();
-    type StartError = Infallible;
+    type Start = AktorWebWorkerStart::Ready;
 }
 
 #[gloo_worker::oneshot::oneshot(Gloo)]
@@ -40,8 +35,8 @@ mod server {
 
     #[wasm_bindgen]
     pub async fn serve() -> Result<(), String> {
-        aktor_serve::<Echo>(|()| AktorServe {
-            start: AktorStart::Ready(async || ()),
+        aktor_serve::<Echo>(AktorServe {
+            start: async || Echo,
             end: (),
         })
         .await

@@ -2,99 +2,111 @@ use super::*;
 use core::ops::{Deref, DerefMut};
 
 macro_rules! dispatch {
-    ($name:ident, $call:ident, $lease:ident, $($mutable:tt)?) => {
+    ($name:ident, $call:ident, $lease:ident) => {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(
-            note = "Check the actor's state type and role. An actor on another thread needs Send + 'static arguments and results. A remote client only takes #[aktor(remote)] functions. Derive Pak for the arguments and result of a worker call."
+            message = "`{Self}` can't run this function",
+            note = "Check the actor's state type. An actor on another thread needs Send + 'static arguments and results. A remote client only takes #[aktor(remote)] functions. Derive Pak for the arguments and result of a worker call."
         )]
-        pub trait $name<Mode, S: 'static, I, O: 'static, Role = (), Codec = DataCodec> {
-            type Lease: $lease<Target = S>;
-            type Request<Fut>;
+        pub trait $name<Mode, D: Described> {
+            type Lease: $lease<Target = D::State>;
+            type Request<F, Fut>: crate::call::Request;
 
-            fn request<F, Fut>(
+            fn request<F, W, Fut>(
                 self,
-                input: I,
+                input: D::Input,
                 operation: AktorOperation,
                 function: F,
-                factory: fn(Self::Lease, I) -> Fut,
-            ) -> Self::Request<Fut>
+                factory: W,
+            ) -> Self::Request<F, Fut>
             where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)? S, I) -> O + Send + 'static,
-                Fut: Future<Output = (Self::Lease, O)>;
+                D: 'static,
+                F: Body<D::State, D::Input, D::Output>,
+                W: FnOnce(Self::Lease, D::Input) -> Fut,
+                Fut: Future<Output = (Self::Lease, D::Output)>;
         }
 
-        impl<T, S: 'static, I, O: 'static, Role, Codec, Mode> $name<Native<Mode>, S, I, O, Role, Codec>
-            for T
+        impl<T, D, Mode> $name<Native<Mode>, D> for T
         where
-            T: $call<S, I, O, Role, Mode>,
+            D: Described,
+            T: $call<D::State, D::Input, D::Output, D::Role, Mode>,
         {
             type Lease = T::Lease;
-            type Request<Fut> = <T as $call<S, I, O, Role, Mode>>::Request<Fut>;
+            type Request<F, Fut> = T::Request<F, Fut>;
 
-            fn request<F, Fut>(
+            #[inline(always)]
+            fn request<F, W, Fut>(
                 self,
-                input: I,
+                input: D::Input,
                 operation: AktorOperation,
                 function: F,
-                factory: fn(Self::Lease, I) -> Fut,
-            ) -> Self::Request<Fut>
+                factory: W,
+            ) -> Self::Request<F, Fut>
             where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)? S, I) -> O + Send + 'static,
-                Fut: Future<Output = (Self::Lease, O)>,
+                D: 'static,
+                F: Body<D::State, D::Input, D::Output>,
+                W: FnOnce(Self::Lease, D::Input) -> Fut,
+                Fut: Future<Output = (Self::Lease, D::Output)>,
             {
-                <T as $call<S, I, O, Role, Mode>>::dispatch(self, operation, function, input, factory)
+                $call::dispatch(self, operation, function, input, factory)
             }
         }
-        impl<T, S: 'static, I, O: 'static, Role, Codec> $name<Remote, S, I, O, Role, Codec>
-            for T
+        impl<T, D> $name<Remote, D> for T
         where
-            T: Transport<S, I, O, Role, Codec>,
+            D: Described,
+            T: Transport<D::State, D::Input, D::Output, D::Role, D::Codec>,
         {
-            type Lease = OwnedState<S>;
-            type Request<Fut> = <T as Transport<S, I, O, Role, Codec>>::Request;
+            type Lease = OwnedState<D::State>;
+            type Request<F, Fut> = T::Request;
 
-            fn request<F, Fut>(
+            #[inline(always)]
+            fn request<F, W, Fut>(
                 self,
-                input: I,
+                input: D::Input,
                 operation: AktorOperation,
                 _: F,
-                _: fn(Self::Lease, I) -> Fut,
-            ) -> Self::Request<Fut>
+                _: W,
+            ) -> Self::Request<F, Fut>
             where
-                F: for<'s> AsyncFnOnce(&'s $($mutable)? S, I) -> O + Send + 'static,
-                Fut: Future<Output = (Self::Lease, O)>,
+                D: 'static,
+                F: Body<D::State, D::Input, D::Output>,
+                W: FnOnce(Self::Lease, D::Input) -> Fut,
+                Fut: Future<Output = (Self::Lease, D::Output)>,
             {
-                <T as Transport<S, I, O, Role, Codec>>::request(self, operation, input)
+                Transport::request(self, operation, input)
             }
         }
-
     };
 }
 
-dispatch!(ReadDispatch, ReadCall, Deref,);
-dispatch!(WriteDispatch, WriteCall, DerefMut, mut);
+dispatch!(ReadDispatch, ReadCall, Deref);
+dispatch!(WriteDispatch, WriteCall, DerefMut);
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct Borrowed;
 
-impl<'a, T, S: 'static, I, O: 'static, Role, Codec> ReadDispatch<Borrowed, S, I, O, Role, Codec>
-    for &'a T
+impl<'a, T, D> ReadDispatch<Borrowed, D> for &'a T
 where
-    T: Deref<Target = S>,
+    D: Described<State: 'a>,
+    T: Deref<Target = D::State>,
 {
-    type Lease = &'a S;
-    type Request<Fut> = Direct<Fut>;
+    type Lease = &'a D::State;
+    type Request<F, Fut> = Direct<Fut>;
 
-    fn request<F, Fut>(
+    #[inline(always)]
+    fn request<F, W, Fut>(
         self,
-        input: I,
+        input: D::Input,
         _: AktorOperation,
         _: F,
-        factory: fn(Self::Lease, I) -> Fut,
-    ) -> Self::Request<Fut>
+        factory: W,
+    ) -> Self::Request<F, Fut>
     where
-        F: for<'s> AsyncFnOnce(&'s S, I) -> O + Send + 'static,
-        Fut: Future<Output = (Self::Lease, O)>,
+        D: 'static,
+        F: Body<D::State, D::Input, D::Output>,
+        W: FnOnce(Self::Lease, D::Input) -> Fut,
+        Fut: Future<Output = (Self::Lease, D::Output)>,
     {
         Direct::new(factory(self, input))
     }

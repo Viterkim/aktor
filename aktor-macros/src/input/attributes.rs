@@ -1,44 +1,113 @@
-use syn::{Attribute, Meta, Token, parse_quote, punctuated::Punctuated};
+use syn::{Attribute, Meta, Path, Token, parse_quote, punctuated::Punctuated};
 
 pub fn wrapper(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
-    filter(attributes, |meta| {
-        meta.path().get_ident().is_some_and(|name| {
-            matches!(
-                name.to_string().as_str(),
-                "doc"
-                    | "cfg"
-                    | "allow"
-                    | "warn"
-                    | "deny"
-                    | "forbid"
-                    | "deprecated"
-                    | "must_use"
-                    | "inline"
-                    | "cold"
-            )
-        })
+    map(attributes, |meta| {
+        if meta.path().is_ident("expect") {
+            return expected(meta, on_signature);
+        }
+
+        let names = [
+            "doc",
+            "cfg",
+            "allow",
+            "warn",
+            "deny",
+            "forbid",
+            "deprecated",
+            "must_use",
+            "inline",
+            "cold",
+        ];
+        Ok(only(&names, meta))
     })
 }
 
-// Only copy allow and cfg to the generated module, deny or expect would trip on generated code.
+// deny and warn would trip on generated code.
 pub fn lints(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
-    filter(attributes, |meta| {
-        meta.path().is_ident("allow") || meta.path().is_ident("cfg")
+    map(attributes, |meta| {
+        if meta.path().is_ident("expect") {
+            return expected(meta, |_| false);
+        }
+
+        Ok(only(&["allow", "cfg"], meta))
+    })
+}
+
+pub fn select(attributes: &[Attribute], names: &[&str]) -> syn::Result<Vec<Attribute>> {
+    map(attributes, |meta| Ok(only(names, meta)))
+}
+
+pub fn hidden(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
+    map(attributes, |meta| {
+        let hidden = matches!(meta, Meta::List(list)
+            if list.path.is_ident("doc") && list.tokens.to_string() == "hidden");
+        Ok(hidden.then(|| meta.clone()).into_iter().collect())
     })
 }
 
 pub fn implementation(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
-    filter(attributes, |meta| {
-        let path = meta.path();
-        !path.is_ident("deprecated") && !path.is_ident("track_caller")
+    map(attributes, |meta| {
+        if meta.path().is_ident("expect") {
+            return expected(meta, |lint| !on_signature(lint));
+        }
+
+        let wrapper = ["deprecated", "track_caller", "must_use", "doc", "cfg"];
+        Ok(if wrapper.iter().any(|name| meta.path().is_ident(name)) {
+            Vec::new()
+        } else {
+            vec![meta.clone()]
+        })
     })
 }
 
-fn filter(attributes: &[Attribute], keep: fn(&Meta) -> bool) -> syn::Result<Vec<Attribute>> {
+fn only(names: &[&str], meta: &Meta) -> Vec<Meta> {
+    if names.iter().any(|name| meta.path().is_ident(name)) {
+        vec![meta.clone()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn on_signature(lint: &Path) -> bool {
+    let mut segments = lint.segments.iter();
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(name), None, _) => name.ident == "non_snake_case",
+        (Some(tool), Some(name), None) if tool.ident == "clippy" => {
+            name.ident == "too_many_arguments" || name.ident == "type_complexity"
+        }
+        _ => false,
+    }
+}
+
+// Duplicating `expect` triggers an unfulfilled lint warning on one of the functions.
+fn expected(meta: &Meta, should_expect: fn(&Path) -> bool) -> syn::Result<Vec<Meta>> {
+    let list = meta.require_list()?;
+    let arguments = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+    let (reason, lints): (Vec<_>, Vec<_>) = arguments
+        .into_iter()
+        .partition(|meta| matches!(meta, Meta::NameValue(_)));
+    let (expect, allow): (Vec<_>, Vec<_>) = lints
+        .into_iter()
+        .partition(|lint| should_expect(lint.path()));
+
+    let mut output = Vec::new();
+    if !expect.is_empty() {
+        output.push(parse_quote!(expect(#(#expect,)* #(#reason),*)));
+    }
+    if !allow.is_empty() {
+        output.push(parse_quote!(allow(#(#allow,)* #(#reason),*)));
+    }
+    Ok(output)
+}
+
+fn map(
+    attributes: &[Attribute],
+    filter: impl Fn(&Meta) -> syn::Result<Vec<Meta>>,
+) -> syn::Result<Vec<Attribute>> {
     let mut output = Vec::new();
 
     for attribute in attributes {
-        if let Some(meta) = filter_meta(&attribute.meta, keep)? {
+        for meta in map_meta(&attribute.meta, &filter)? {
             let mut attribute = attribute.clone();
             attribute.meta = meta;
             output.push(attribute);
@@ -48,27 +117,29 @@ fn filter(attributes: &[Attribute], keep: fn(&Meta) -> bool) -> syn::Result<Vec<
     Ok(output)
 }
 
-fn filter_meta(meta: &Meta, keep: fn(&Meta) -> bool) -> syn::Result<Option<Meta>> {
-    if let Meta::List(list) = meta
-        && list.path.is_ident("cfg_attr")
-    {
-        let arguments = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
-        let mut arguments = arguments.into_iter();
-        let Some(condition) = arguments.next() else {
-            return Err(syn::Error::new_spanned(list, "cfg_attr needs a condition"));
-        };
-        let mut attributes = Vec::new();
+fn map_meta(
+    meta: &Meta,
+    filter: &impl Fn(&Meta) -> syn::Result<Vec<Meta>>,
+) -> syn::Result<Vec<Meta>> {
+    let list = match meta {
+        Meta::List(list) if list.path.is_ident("cfg_attr") => list,
+        Meta::Path(_) | Meta::NameValue(_) | Meta::List(_) => return filter(meta),
+    };
 
-        for meta in arguments {
-            if let Some(meta) = filter_meta(&meta, keep)? {
-                attributes.push(meta);
-            }
-        }
+    let arguments = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+    let mut arguments = arguments.into_iter();
+    let Some(condition) = arguments.next() else {
+        return Err(syn::Error::new_spanned(list, "cfg_attr needs a condition"));
+    };
 
-        return Ok(
-            (!attributes.is_empty()).then(|| parse_quote!(cfg_attr(#condition, #(#attributes),*)))
-        );
+    let mut attributes = Vec::new();
+    for meta in arguments {
+        attributes.extend(map_meta(&meta, filter)?);
     }
 
-    Ok(keep(meta).then(|| meta.clone()))
+    Ok(if attributes.is_empty() {
+        Vec::new()
+    } else {
+        vec![parse_quote!(cfg_attr(#condition, #(#attributes),*))]
+    })
 }

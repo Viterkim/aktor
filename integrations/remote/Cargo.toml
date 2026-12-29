@@ -9,10 +9,19 @@ publish = false
 [lib]
 name = "power_api"
 
+[features]
+default = ["server"]
+server = ["aktor-remote/server", "dep:jiff"]
+
+[[bin]]
+name = "server"
+required-features = ["server"]
+
 [dependencies]
 aktor = { workspace = true, features = ["macros", "tokio", "transport"] }
-aktor-remote = { path = "../../aktor-remote" }
+aktor-remote = { path = "../../aktor-remote", default-features = false }
 er.workspace = true
+jiff = { version = "1.1", default-features = false, features = ["std"], optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]

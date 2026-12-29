@@ -1,67 +1,58 @@
+#[cfg(any(feature = "testing", feature = "local"))]
+mod admission;
 #[cfg(feature = "testing")]
 #[path = "../support/call.rs"]
 mod closure;
-use aktor::*;
-#[cfg(feature = "testing")]
-use closure::call;
-
-#[path = "../support/mod.rs"]
-pub mod support;
-
-#[cfg(any(feature = "macros", feature = "testing"))]
-use futures_util::FutureExt;
-use std::{convert::Infallible, time::Duration};
-#[cfg(any(feature = "testing", feature = "macros", feature = "local"))]
-use support::poll;
-
-#[cfg(any(feature = "testing", feature = "local"))]
-mod admission;
-mod deadlines;
 #[cfg(feature = "macros")]
 mod latest;
+#[cfg(feature = "local")]
+#[path = "../support/local_call.rs"]
+mod local_closure;
 mod loop_actor;
 mod outcome;
 #[cfg(any(feature = "testing", all(feature = "macros", feature = "local")))]
 mod ownership;
+#[cfg(feature = "testing")]
 mod retirement;
 #[cfg(all(feature = "macros", not(target_family = "wasm")))]
 mod setup;
 #[cfg(feature = "macros")]
 mod spawned;
-
+#[path = "../support/mod.rs"]
+pub mod support;
 #[cfg(feature = "macros")]
 mod task;
-
 #[cfg(all(feature = "macros", feature = "embassy_cross_core"))]
 mod teardown;
 
-type Closed = fn(AktorShutdownReport);
+#[cfg(feature = "local")]
+use aktor::call::PushRequest;
+use aktor::*;
+#[cfg(feature = "testing")]
+use closure::call;
+#[cfg(feature = "macros")]
+use futures_util::FutureExt;
+#[cfg(feature = "local")]
+use local_closure::local_call;
+use std::time::Duration;
+#[cfg(any(feature = "macros", feature = "testing", feature = "local"))]
+use support::main_setup;
+#[cfg(any(feature = "testing", all(feature = "macros", feature = "local")))]
+use support::poll;
+#[cfg(any(feature = "macros", feature = "testing"))]
+use support::soon;
+use support::{runner_setup, thread_setup};
 
-/// What a `start` returns when nothing it starts has an error of its own.
-type Boot<T> = Result<T, (Infallible, String)>;
+#[cfg(all(feature = "local", feature = "macros"))]
+type Closed = fn(AktorClosed);
 
-fn main_setup<F, S>(grace: Duration, start: F) -> AktorMainSetup<F, Closed, S>
-where
-    F: AsyncFnOnce(&AktorMainStarting) -> S,
-{
-    AktorMainSetup {
-        start,
-        on_close: |_| {},
-        grace: AktorGrace {
-            duration: grace,
-            process: AktorProcess::KeepRunning,
-        },
-    }
-}
-
-fn runner_setup<F, S>(grace: Duration, start: F) -> AktorRunnerSetup<F, Closed, S>
-where
-    F: AsyncFnOnce(&AktorRunnerStarting) -> S,
-{
-    AktorRunnerSetup {
-        start,
-        on_close: |_| {},
-        grace,
+fn task_setup(name: &str, at_stop: AktorAtStop) -> AktorTaskSetup {
+    AktorTaskSetup {
+        name: name.into(),
+        kind: AktorTaskKind::Tokio(tokio::runtime::Handle::current()),
+        stops: AktorStops::OnlyWithOwner,
+        if_it_ends: AktorIfItEnds::OwnerCloses,
+        at_stop,
     }
 }
 
@@ -79,13 +70,15 @@ where
     F: AsyncFnOnce(&local::AktorMainStarting<C>) -> S,
 {
     AktorLocalMainSetup {
+        failure_ids: core::num::NonZeroU128::MIN,
+        on_failure: |(_, report)| std::eprintln!("{report}"),
         clock,
         spawn: |future| {
             tokio::task::spawn_local(future);
         },
         start,
         on_close: |_| {},
-        grace,
+        grace: AktorLimit::For(grace),
     }
 }
 
@@ -94,12 +87,9 @@ async fn thread_actor<S: Send + 'static>(
     state: S,
     capacity: usize,
 ) -> (Aktor<S>, AktorMain<Aktor<S>>) {
-    let actor = support::thread_actor(state, capacity);
-    let app = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .unwrap();
+    let app = support::start(support::thread_definition(state, capacity))
+        .await
+        .unwrap();
 
     (Aktor::clone(&app), app)
 }

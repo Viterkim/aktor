@@ -1,6 +1,6 @@
 extern crate alloc;
 use aktor::{
-    AktorJobOutput, AktorLocalMainSetup, AktorMain, AktorShutdownReport, AktorStartError,
+    AktorClosed, AktorLimit, AktorLocalMainSetup, AktorMain, AktorOutput, AktorStartError,
     local::{AktorGroup, AktorMainStarting, clock::AktorGroupClock},
     message::LocalFuture,
 };
@@ -12,20 +12,17 @@ use core::{
 };
 
 type Opened<C, Started, Form> = Result<
-    AktorMain<<Started as AktorJobOutput<Form>>::Value, AktorGroup<C>>,
-    (
-        AktorStartError<<Started as AktorJobOutput<Form>>::Err>,
-        String,
-    ),
+    AktorMain<<Started as AktorOutput<Form>>::Value, AktorGroup<C>>,
+    (AktorStartError<<Started as AktorOutput<Form>>::Err>, String),
 >;
-type Driver = LocalFuture<'static, Option<AktorShutdownReport>>;
+type Driver = LocalFuture<'static, Option<AktorClosed>>;
 
 pub fn launch<C, S, Started, Form, F, O, M>(
     clock: C,
     start: S,
     grace: Duration,
     on_close: F,
-    #[cfg(target_family = "wasm")] producer: core::num::NonZeroU128,
+    failure_ids: core::num::NonZeroU128,
 ) -> (
     impl Future<Output = Opened<C, Started, Form>> + Unpin,
     Driver,
@@ -33,9 +30,9 @@ pub fn launch<C, S, Started, Form, F, O, M>(
 where
     C: AktorGroupClock,
     S: AsyncFnOnce(&AktorMainStarting<C>) -> Started,
-    Started: AktorJobOutput<Form>,
-    F: FnOnce(AktorShutdownReport) -> O + 'static,
-    O: aktor::AktorShutdownOutput<M>,
+    Started: AktorOutput<Form>,
+    F: FnOnce(AktorClosed) -> O + 'static,
+    O: aktor::AktorCloseOutput<M>,
     O::Future: 'static,
 {
     let scheduled = Rc::new(RefCell::new(None));
@@ -44,21 +41,20 @@ where
     let observed = snapshot.clone();
 
     let mut opening = Box::pin(aktor::aktor_main(AktorLocalMainSetup {
-        #[cfg(target_family = "wasm")]
-        producer,
+        on_failure: |(_, report)| std::eprintln!("{report}"),
+        failure_ids,
         clock,
         spawn: move |future| {
             *executor.borrow_mut() = Some(future);
         },
         start,
-        on_close: move |report: AktorShutdownReport| {
-            observed.set(report.clone()).unwrap();
-            on_close(report)
+        on_close: move |closed| {
+            observed.set(closed.clone()).unwrap();
+            on_close(closed)
         },
-        grace,
+        grace: AktorLimit::For(grace),
     }));
 
-    // The driver only exists after the first poll.
     let mut cx = Context::from_waker(Waker::noop());
     assert!(opening.as_mut().poll(&mut cx).is_pending());
     let driver = scheduled.borrow_mut().take().unwrap();

@@ -2,38 +2,31 @@
 use crate::message::LocalFuture;
 #[cfg(feature = "local")]
 use alloc::rc::Rc;
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-use core::marker::PhantomData;
 
 mod impls;
+#[doc(hidden)]
 pub use crate::types::execution::AktorExecution;
 #[cfg(feature = "local")]
 pub(crate) use impls::spawner;
 
+// Spell out the features so rustc can name the missing one.
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-mod tokio {
-    #[derive(Clone, Copy, Debug)]
-    pub struct TokioThread(pub crate::AktorStuck);
+#[derive(Clone, Copy, Debug)]
+pub struct TokioThread;
 
-    #[derive(Clone, Debug)]
-    pub struct TokioTask {
-        pub stuck: crate::AktorStuck,
-        pub runtime: ::tokio::runtime::Handle,
-    }
-
-    #[cfg(feature = "local")]
-    pub struct TokioLocal<'a> {
-        pub executor: &'a ::tokio::task::LocalSet,
-    }
+#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+#[derive(Clone, Debug)]
+pub struct TokioTask {
+    pub runtime: tokio::runtime::Handle,
 }
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-pub use tokio::*;
 
-#[cfg(aktor_browser_local)]
+#[cfg(all(feature = "tokio", feature = "local", not(target_family = "wasm")))]
+#[derive(Debug)]
+pub struct TokioLocal<'a> {
+    pub executor: &'a tokio::task::LocalSet,
+}
+
+#[cfg(all(feature = "browser_local", target_family = "wasm"))]
 #[derive(Clone, Copy, Debug)]
 pub struct BrowserLocal;
 
@@ -41,6 +34,7 @@ pub struct BrowserLocal;
 pub(crate) type LocalSpawner = Rc<dyn Fn(LocalFuture<'static, ()>) -> ErResult<(), SpawnErr>>;
 
 #[cfg(feature = "embassy")]
+#[derive(Debug)]
 pub struct EmbassyLocal;
 
 #[cfg(feature = "local")]
@@ -50,51 +44,49 @@ use er::*;
 pub(crate) struct SpawnErr;
 
 #[cfg(feature = "local")]
+#[derive(Debug)]
 pub struct Local;
 
 #[cfg(feature = "local")]
-pub struct Custom<Runner>(pub Runner);
+pub struct Custom<Serve> {
+    pub serve: Serve,
+}
 
 #[cfg(all(feature = "std_thread", not(target_family = "wasm")))]
 #[derive(Clone, Copy, Debug)]
-pub struct StdThread(pub crate::AktorStuck);
+pub struct StdThread;
 
 #[cfg(feature = "bevy")]
-mod bevy {
-    use bevy_tasks::TaskPool;
-
-    pub struct BevyTask<'a> {
-        pub stuck: crate::AktorStuck,
-        pub executor: &'a TaskPool,
-    }
-
-    pub struct BevyLocal<'a> {
-        pub executor: &'a TaskPool,
-    }
+#[derive(Debug)]
+pub struct BevyTask<'a> {
+    pub executor: &'a bevy_tasks::TaskPool,
 }
+
 #[cfg(feature = "bevy")]
-pub use bevy::*;
-
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
-pub struct BrowserWebWorker<C: crate::AktorWorkerContract> {
-    state: PhantomData<fn() -> C>,
+#[derive(Debug)]
+pub struct BevyLocal<'a> {
+    pub executor: &'a bevy_tasks::TaskPool,
 }
+
+#[doc(hidden)]
+#[cfg(aktor_browser_workers)]
+#[derive(Debug)]
+pub enum BrowserWebWorker {}
 
 #[cfg(feature = "embassy_cross_core")]
+#[derive(Debug)]
 pub struct EmbassyCrossCore;
 
+#[doc(hidden)]
 pub trait AktorMode {
     type Each<S: 'static>: ?Sized;
     type Interval<S: 'static>: ?Sized;
 
     const EXECUTION: AktorExecution;
-    const MAX_CAPACITY: usize = usize::MAX;
 }
 
-#[cfg(all(aktor_browser_threads, target_os = "unknown"))]
+/// A Web Worker that can share an `Arc` with the page. Use `try_lock()` or a slot on the page.
+/// The page can't block, so `lock()` crashes it if somebody else has the lock.
+#[cfg(all(feature = "browser_threads", target_family = "wasm"))]
 #[derive(Clone, Copy, Debug)]
-pub struct BrowserThread(pub crate::AktorStuck);
+pub struct BrowserThread;

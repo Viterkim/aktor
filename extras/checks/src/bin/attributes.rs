@@ -1,14 +1,15 @@
 use aktor_checks::{Result, process};
 use deser_value::Value;
+use er::*;
 use std::{
     collections::BTreeSet,
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
-fn checked(command: Command) -> Result<Vec<u8>> {
+fn rustc_output(command: Command) -> Result<Vec<u8>> {
     let output = process::output(command, Duration::from_secs(30))?;
 
     if !output.status.success() {
@@ -22,7 +23,7 @@ fn checked(command: Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn filename(name: &str, kind: &str, source: &Path) -> Result<String> {
+fn artifact_name(name: &str, kind: &str, source: &Path) -> Result<String> {
     let mut command = Command::new("rustc");
     command.args([
         "--crate-name",
@@ -34,14 +35,16 @@ fn filename(name: &str, kind: &str, source: &Path) -> Result<String> {
     ]);
     command.arg(source);
 
-    Ok(String::from_utf8(checked(command)?)?.trim().to_owned())
+    Ok(String::from_utf8(rustc_output(command)?)?.trim().to_owned())
 }
 
-fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
-    let messages = args.next().ok_or("usage: attributes CARGO_ARTIFACTS")?;
-    let messages = fs::read_to_string(messages)?;
-    let mut library = None;
+fn check() -> Result<()> {
+    let artifacts = env::args_os()
+        .nth(1)
+        .ok_or("usage: attributes CARGO_ARTIFACTS")?;
+    let messages = fs::read_to_string(artifacts)?;
+
+    let mut aktor = None;
     let mut er = None;
     let mut dependencies = BTreeSet::new();
 
@@ -66,35 +69,31 @@ fn main() -> Result<()> {
                 dependencies.insert(parent.to_path_buf());
             }
 
-            if message["target"]["name"] == "er"
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "rlib")
-            {
-                er = Some(path.to_path_buf());
+            if path.extension().is_none_or(|extension| extension != "rlib") {
+                continue;
             }
 
-            if message["target"]["name"] == "aktor"
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "rlib")
-            {
-                library = Some(path.to_path_buf());
+            if message["target"]["name"] == "er" {
+                er = Some(path.to_path_buf());
+            } else if message["target"]["name"] == "aktor" {
+                aktor = Some(path.to_path_buf());
             }
         }
     }
 
-    let library = library.ok_or("Cargo produced no Aktor library artifact")?;
+    let aktor = aktor.ok_or("Cargo produced no Aktor library artifact")?;
     let er = er.ok_or("Cargo produced no er library artifact")?;
+
     let directory = tempfile::tempdir()?;
     let probe_source = Path::new("aktor/tests/attributes/probe.rs");
     let calls_source = Path::new("aktor/tests/attributes/calls.rs");
     let probe = directory
         .path()
-        .join(filename("probe", "proc-macro", probe_source)?);
+        .join(artifact_name("probe", "proc-macro", probe_source)?);
     let composition = directory
         .path()
-        .join(filename("composition", "bin", calls_source)?);
+        .join(artifact_name("composition", "bin", calls_source)?);
+
     let mut command = Command::new("rustc");
     command.args([
         "--edition=2024",
@@ -102,10 +101,10 @@ fn main() -> Result<()> {
         "--crate-name=probe",
     ]);
     command.arg(probe_source).arg("-o").arg(&probe);
-    checked(command)?;
+    rustc_output(command)?;
 
     let manifest = fs::canonicalize("aktor")?;
-    let search = |command: &mut Command| {
+    let add_dependencies = |command: &mut Command| {
         command.env("CARGO_MANIFEST_DIR", &manifest);
         for directory in &dependencies {
             command
@@ -113,26 +112,30 @@ fn main() -> Result<()> {
                 .arg(format!("dependency={}", directory.display()));
         }
     };
+
     let mut command = Command::new("rustc");
     command.args(["--edition=2024", "--test", "--extern"]);
-    command.arg(format!("aktor={}", library.display()));
+    command.arg(format!("aktor={}", aktor.display()));
     command.arg("--extern").arg(format!("er={}", er.display()));
     command
         .arg("--extern")
         .arg(format!("probe={}", probe.display()));
-    search(&mut command);
+    add_dependencies(&mut command);
     command.arg(calls_source).arg("-o").arg(&composition);
+
     let compiled = process::output(command, Duration::from_secs(30))?;
     let diagnostics = String::from_utf8(compiled.stderr)?;
     let deprecations: Vec<_> = diagnostics
         .lines()
-        .filter(|line| line.starts_with("warning: use of deprecated function"))
+        .filter(|line| line.starts_with("warning: use of deprecated"))
         .collect();
     if !compiled.status.success()
+        || diagnostics.contains("unfulfilled")
         || deprecations
             != [
                 "warning: use of deprecated function `old`: use fresh",
                 "warning: use of deprecated function `old_generic`: use fresh",
+                "warning: use of deprecated type alias `old_generic`: use fresh",
             ]
     {
         return Err(format!("attribute diagnostics differed:\n{diagnostics}").into());
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
 
     let mut fixtures: Vec<PathBuf> = fs::read_dir("aktor/tests/ui")?
         .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<_>>()?;
+        .collect::<io::Result<_>>()?;
     fixtures.sort();
 
     for fixture in fixtures {
@@ -164,9 +167,10 @@ fn main() -> Result<()> {
 
         let mut command = Command::new("rustc");
         command.args(["--edition=2024", "--crate-type=lib", "--extern"]);
-        command.arg(format!("aktor={}", library.display()));
-        search(&mut command);
+        command.arg(format!("aktor={}", aktor.display()));
+        add_dependencies(&mut command);
         command.arg("--out-dir").arg(directory.path()).arg(&fixture);
+
         let output = process::output(command, Duration::from_secs(30))?;
         let expected = fs::read_to_string(fixture.with_extension("stderr"))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -190,5 +194,10 @@ fn main() -> Result<()> {
         println!("{}: rejected as expected", fixture.display());
     }
 
+    Ok(())
+}
+
+fn main() -> ErMain {
+    check().er(())?;
     Ok(())
 }

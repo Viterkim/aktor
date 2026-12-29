@@ -2,11 +2,11 @@ use super::*;
 use crate::{
     latest::Session,
     listener::Handle,
+    lock::lock,
     operation::AktorOperation,
+    panic::catch,
     queue::latest::{self, AktorLatestResults, AktorLatestSender},
 };
-use core::ops::AsyncFnOnce;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 struct LatestJob<S, I, O, F> {
     state: PhantomData<fn(S) -> S>,
@@ -16,7 +16,7 @@ struct LatestJob<S, I, O, F> {
 
 impl<S: 'static, I: Send + 'static, O: Send + 'static, F> Job for LatestJob<S, I, O, F>
 where
-    F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
+    F: Body<S, I, O> + Clone,
 {
     fn run<'a>(
         &'a self,
@@ -26,32 +26,65 @@ where
         _: bool,
     ) -> LocalFuture<'a, ()> {
         Box::pin(async move {
-            let state = state.downcast_mut::<S>().unwrap_or_else(|| consumed());
             let Some(input) = self.session.begin() else {
                 return;
             };
 
             let (input, function) = crate::panic::keep_during(input, || {
-                hooks.before(state, operation);
-
-                let function = self.function.lock().take().unwrap_or_else(|| consumed());
-                let cloned = catch_unwind(AssertUnwindSafe(|| function.clone()));
-                let previous = self.function.lock().replace(function);
+                let function = lock(&self.function).take().unwrap_or_else(|| consumed());
+                let cloned = catch(|| function.clone());
+                let previous = lock(&self.function).replace(function);
                 drop(previous);
 
                 match cloned {
                     Ok(function) => function,
-                    Err(payload) => resume_unwind(payload),
+                    Err(payload) => crate::panic::resume(payload),
                 }
             });
-            let output = function(state, input).await;
-            let (output, ()) = crate::panic::keep_during(output, || hooks.after(state, operation));
-            self.session.end(output);
+            let call = Packed::new(input, function.kept());
+            let around = Around {
+                hooks: hooks.around(),
+                operation,
+                answer: Some(&*self.session),
+            };
+
+            F::run(state, call, around).await;
         })
     }
 
     fn close(&self, _: bool) {
         self.session.lost();
+    }
+
+    #[cfg(aktor_remote)]
+    fn belongs_to(&self, session: *const ()) -> bool {
+        Arc::as_ptr(&self.session).cast::<()>() == session
+    }
+}
+
+#[cfg(aktor_remote)]
+impl<S, Role> Handle<S, Role> {
+    pub fn cancel<O>(&self, results: &AktorLatestResults<O>) {
+        let Some(session) = latest::cancel(results) else {
+            return;
+        };
+
+        let waiting = self
+            .inner
+            .sender
+            .withdraw_service(|message| message.job.belongs_to(session));
+        drop(waiting);
+    }
+
+    pub fn refused_call(&self) -> crate::message::ForwardError {
+        let crash = self.inner.admission.lost.get().cloned();
+        crate::queue::forward((AktorDeliveryOutcome::NeverRan, crash))
+    }
+}
+
+impl<I: Send + 'static, O: Send + 'static> Answers<O> for latest::Session<Message, I, O> {
+    fn answer(&self, output: O) {
+        self.end(output);
     }
 }
 
@@ -61,9 +94,9 @@ impl<S: 'static, I: Send + 'static, O: Send + 'static, Role: 'static> Session<S,
     type Sender = AktorLatestSender<I>;
     type Results = AktorLatestResults<O>;
 
-    fn session<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
+    fn open<F>(self, operation: AktorOperation, function: F) -> (Self::Sender, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
+        F: Body<S, I, O> + Clone,
     {
         let function = Arc::new(Mutex::new(Some(function)));
         let (_, sender, results) = latest::Session::open(
@@ -90,19 +123,18 @@ impl<S, I, O, Lease, Role, Wire> crate::latest::TypedSession<S, I, O, Lease, Rol
 where
     Self: Session<S, I, O, Role>,
 {
-    type Sender<Fut> = <Self as Session<S, I, O, Role>>::Sender;
+    type Sender<F, Fut> = <Self as Session<S, I, O, Role>>::Sender;
     type Results = <Self as Session<S, I, O, Role>>::Results;
 
+    #[inline(always)]
     fn session<F, Fut>(
         self,
         operation: AktorOperation,
         function: F,
-        _: fn(Lease, I) -> Fut,
-    ) -> (Self::Sender<Fut>, Self::Results)
+    ) -> (Self::Sender<F, Fut>, Self::Results)
     where
-        F: for<'s> AsyncFnOnce(&'s mut S, I) -> O + Clone + Send + 'static,
-        Fut: core::future::Future<Output = (Lease, O)>,
+        F: Body<S, I, O> + Clone,
     {
-        Session::session(self, operation, function)
+        Session::open(self, operation, function)
     }
 }

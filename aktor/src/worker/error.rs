@@ -1,14 +1,6 @@
 use super::*;
 
 #[derive(Clone, PartialEq, Eq, Er, pakke::Pak)]
-#[non_exhaustive]
-pub struct WorkerError<T = ()> {
-    pub cause: WorkerCause,
-    #[er(fmt_skip)]
-    pub data: Option<T>,
-}
-
-#[derive(Clone, PartialEq, Eq, Er, pakke::Pak)]
 pub enum WorkerCause {
     Closed,
     Full,
@@ -16,16 +8,35 @@ pub enum WorkerCause {
     Setup,
     Cleanup,
     Crashed,
-    Protocol,
     UnknownOperation(String),
     Transport,
-    Version { expected: u32, actual: u32 },
-    Build { different: String },
+    Version {
+        expected: u32,
+        actual: u32,
+    },
+    Build {
+        different: String,
+    },
     InvalidSetup(crate::AktorSetupError),
-}
-
-impl<T> WorkerError<T> {
-    pub fn new(cause: WorkerCause) -> Self {
-        Self { cause, data: None }
-    }
+    WrongType {
+        operation: String,
+        expected: String,
+    },
+    UnexpectedMessage {
+        message: String,
+        expected: String,
+        operation: Option<String>,
+    },
+    WrongCall {
+        message: String,
+        id: u64,
+        running: Option<u64>,
+        operation: Option<String>,
+    },
+    LostCall {
+        id: u64,
+    },
+    NoInput {
+        operation: String,
+    },
 }

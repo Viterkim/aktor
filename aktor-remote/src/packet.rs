@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 const MIN_SIZE: usize = 2048;
 const COMPRESSED: u8 = 255;
-// An LZ4 payload can grow to 255 times its size before we even start decoding the message.
+// LZ4 alone can expand the frame 255 times.
 const MAX_RATIO: usize = 32;
 
 pub fn encode(frame: Frame<'_>) -> Frame<'_> {
@@ -14,7 +14,6 @@ pub fn encode(frame: Frame<'_>) -> Frame<'_> {
     }
 
     let bytes = frame.joined();
-
     let mut packed = vec![0; 5 + lz4_flex::block::get_maximum_output_size(bytes.len())];
     let Ok(length) = lz4_flex::block::compress_into(&bytes, &mut packed[5..]) else {
         return Frame::from(bytes);
@@ -49,16 +48,14 @@ pub fn decode(bytes: &[u8], limit: usize) -> ErResult<Cow<'_, [u8]>, DecodePacke
         });
     }
 
-    if bytes.first() != Some(&COMPRESSED) {
+    let [COMPRESSED, rest @ ..] = bytes else {
         return Ok(Cow::Borrowed(bytes));
-    }
+    };
 
-    let header: [u8; 4] = bytes
-        .get(1..5)
-        .and_then(|bytes| bytes.try_into().ok())
+    let (header, body) = rest
+        .split_first_chunk()
         .er(|| DecodePacketErr::truncated(bytes.len()))?;
-    let length = u32::from_le_bytes(header) as usize;
-    let body = &bytes[5..];
+    let length = u32::from_le_bytes(*header) as usize;
     let decoded_limit = limit.min(body.len().saturating_mul(MAX_RATIO));
 
     if length > decoded_limit {
@@ -69,7 +66,6 @@ pub fn decode(bytes: &[u8], limit: usize) -> ErResult<Cow<'_, [u8]>, DecodePacke
     }
 
     let mut output = Vec::new();
-
     output
         .try_reserve_exact(length)
         .er(|| DecodePacketErr::reserve(length))?;
@@ -94,17 +90,17 @@ fn compressible(frame: &Frame<'_>) -> bool {
     let mut repeats = 0;
 
     for start in [0, (frame.len() - 512) / 2, frame.len() - 512] {
-        let mut seam = [0; 512];
+        let mut combined = [0; 512];
         let sample = if start >= frame.header.len() {
-            let at = start - frame.header.len();
-            &frame.payload[at..at + 512]
+            let offset = start - frame.header.len();
+            &frame.payload[offset..offset + 512]
         } else if let Some(sample) = frame.header.get(start..start + 512) {
             sample
         } else {
             let head = &frame.header[start..];
-            seam[..head.len()].copy_from_slice(head);
-            seam[head.len()..].copy_from_slice(&frame.payload[..512 - head.len()]);
-            &seam
+            combined[..head.len()].copy_from_slice(head);
+            combined[head.len()..].copy_from_slice(&frame.payload[..512 - head.len()]);
+            &combined
         };
 
         for word in sample.as_chunks::<4>().0 {

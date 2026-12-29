@@ -1,8 +1,6 @@
 # Embassy + alloc
 
-With the `embassy` feature and an allocator (`no_std` + `alloc`), `EmbassyLocal` keeps the actor on your executor so its state can hold `Rc`.
-
-Your board supplies the panic handler and `embassy-time` driver. Pass a fresh random `NonZeroU128` in `AktorLocalMainSetup.producer` so failure IDs stay unique across reboots. Leave `producer` out when you try it on your PC, the field only exists on a board.
+Enable `embassy` for `no_std` + `alloc`. `EmbassyLocal` runs on your executor so you can have an `Rc` in the sensor.
 
 ```rust
 use core::time::Duration;
@@ -15,20 +13,25 @@ async fn boot(app: &embassy::AktorMainStarting) -> AktorEmbassy<Sensor> {
 struct SpawnDriverErr;
 
 let app = aktor_main(AktorLocalMainSetup {
-    producer: boot_id,
+    on_failure: |(_, report)| log::warn!("{report}"),
+    failure_ids: boot_id,
     clock: local::clock::Embassy,
     spawn: move |driver| -> ErResult<(), SpawnDriverErr> {
         spawner.spawn(setup_driver(driver).er(())?);
         Ok(())
     },
     start: boot,
-    on_close: |report| close_application(report),
-    grace: Duration::from_secs(5),
+    on_close: |closed| if let Err((_, report)) = closed { log::error!("{report}") },
+    grace: AktorLimit::For(Duration::from_secs(5)),
 }).await.er(())?;
 
 let count = record_many(&app, [4, 5]).await.er(())?;
 ```
 
-`setup_driver` is an Embassy task of your own that takes the `LocalFuture` and awaits it. Keep polling the driver through shutdown. To call the actor from another core, enable `embassy_cross_core` with a cross core critical section (see `shared_sensor_setup` in the [example](src/lib.rs)).
+Write an Embassy task like `setup_driver` that just awaits the `LocalFuture` (keep polling it through shutdown).
 
-Run the checks from the repo root with `bash scripts/check.sh embassy`.
+Use a fresh random `NonZeroU128` for `boot_id` so failure IDs stay unique across reboots. Your board supplies the allocator, panic handler and `embassy-time` driver.
+
+If you need to call the sensor from another core enable `embassy_cross_core` with a cross core critical section (see `shared_sensor_setup` in [the example](src/lib.rs)).
+
+From the repo root run `bash scripts/check.sh embassy`.

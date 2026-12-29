@@ -1,16 +1,17 @@
 #[cfg(aktor_browser_local)]
 mod browser;
 mod impls;
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+#[cfg(aktor_tokio)]
 mod tokio_local;
 
-pub use impls::{launch_local, readiness};
+pub use impls::launch_local;
 
-use crate::{AktorKillSwitch, OwnerOutcome};
+use crate::{AktorExecution, AktorKillSwitch, OwnerOutcome};
 use tokio::sync::oneshot;
 
 struct Completion {
     name: String,
+    kind: AktorExecution,
     kill: AktorKillSwitch,
     completed: Option<oneshot::Sender<OwnerOutcome>>,
 }

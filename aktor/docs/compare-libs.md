@@ -1,6 +1,6 @@
 # Queries as functions
 
-With a SQLite connection on its own thread, you get the same SQLite result through an Aktor handle as on the connection.
+Put SQLite on its own thread and call your queries through an Aktor handle.
 
 ```rust
 let id = post::cat(&database, "Bingo".into()).await?;
@@ -9,7 +9,7 @@ let cat = get::cat(&database, id).await?;
 
 Go to `post::cat` and find the SQL. That's the bit i care about. Now try using that same insert inside a transaction.
 
-With tokio-rusqlite you send a closure with [`call`](https://docs.rs/tokio-rusqlite/0.9.0/tokio_rusqlite/struct.Connection.html#method.call). Either the query can fail or the thread can already be closed.
+With tokio-rusqlite you send a closure with [`call`](https://docs.rs/tokio-rusqlite/0.11.0/tokio_rusqlite/struct.Connection.html#method.call). Either the query can fail or the thread can already be closed.
 
 ```rust
 pub async fn cat(
@@ -29,11 +29,11 @@ With Aktor, the function itself takes the SQLite connection.
 
 ```rust
 #[aktor]
-pub async fn cat(connection: &Connection, name: String) -> rusqlite::Result<i64> {
+pub fn cat(connection: &Connection, name: String) -> rusqlite::Result<i64> {
     connection.execute("INSERT INTO cat (name) VALUES (?)", [name])?;
 
     Ok(connection.last_insert_rowid())
 }
 ```
 
-Inside a transaction, `post::cat(&transaction, name).await?` runs the very same function on the connection you already have. With tokio-rusqlite you'd pull the SQL into its own function and call it from the closure and the transaction.
+In a transaction it's just `post::cat(&transaction, name).await?`. With tokio-rusqlite you'd pull the SQL into its own function and call it from the closure and the transaction.

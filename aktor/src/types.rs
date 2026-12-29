@@ -1,18 +1,21 @@
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) mod group;
 pub mod output;
-#[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_threads))]
+#[cfg(feature = "transport")]
+pub(crate) mod worker_start;
+#[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
 pub(crate) use output::AktorCleanupFailure;
-pub use output::AktorJobOutput;
-pub use output::AktorShutdownOutput;
-pub use output::{AktorShutdownAsync, AktorShutdownSync};
-
+pub use output::AktorOutput;
 #[cfg(any(aktor_shared_group, feature = "local"))]
-use alloc::string::String;
-use alloc::vec::Vec;
+pub use output::{AktorCloseAsync, AktorCloseOutput, AktorCloseSync};
+#[cfg(feature = "transport")]
+pub use worker_start::variants as AktorWebWorkerStart;
+
+use alloc::{string::String, vec::Vec};
 use core::convert::Infallible;
 use er::*;
-use pakke::{Pak, PakError, Reader, Writer};
+#[cfg(feature = "transport")]
+use pakke::{Encode, Pak, PakError, Reader, Writer};
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 use crate::report::Stored;
@@ -23,7 +26,6 @@ pub(crate) use internal::{ActorId, AktorGroupError};
 #[cfg(any(aktor_shared_group, feature = "local"))]
 mod internal {
     use super::*;
-    use alloc::boxed::Box;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct ActorId(pub(crate) usize);
@@ -36,22 +38,69 @@ mod internal {
         ShutdownTaken,
         ListenerTaken,
         NoDefaultRuntime,
-        StartFailed { report: Box<AktorShutdownReport> },
     }
 }
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Copy, PartialEq, Eq, Er)]
 pub enum AktorSetupError {
     InvalidCapacity(usize),
-    InvalidByteBudget(usize),
     ZeroInterval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AktorJob {
-    FinishBeforeEnd,
-    DropAtStop,
+pub enum AktorAtStop {
+    /// Skip queued work. Poll a running task or async thread one last time so a bell or slot can return
+    /// `Stopped`, then drop the future. An actor can drop its jobs without that last poll.
+    ///
+    /// Blocking code has to return on its own. The next wait on a bell or slot returns `Stopped`.
+    CanBeCut,
+    /// Like `CanBeCut`, but start queued work. Async code gets at least one poll. The owner can refuse new work.
+    MustStart,
+    /// Wait up to the shutdown deadline. You can start a save in `end` and it shares that deadline.
+    ///
+    /// After `end` the actor can refuse new jobs as soon as the last one finishes. You can't start one once `on_close` runs.
+    /// A wait on an empty bell or slot returns `Stopped` as soon as you request a stop.
+    MustFinish,
+    /// For a thread blocked on stdin or a hung drive. Request a stop and run `end` without waiting for the body.
+    /// `StillRunning` in `end` is normal here and doesn't count as a failure.
+    ///
+    /// On an actor's job this is the same as `CanBeCut`. A blocking job holds up the whole actor.
+    CantStop,
+}
+
+/// What the app or runner does when a thread, a task or an actor's job ends on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AktorIfItEnds {
+    /// Handle the error in `end` or read the answer. Unread errors go to `on_failure`.
+    /// The close report includes any `MustFinish` that fails during shutdown.
+    OwnerGoesOn,
+    /// Close the app or runner with the result of the work. During startup we let `start` return first.
+    OwnerCloses,
+    /// Close with an error even on success, like an HTTP server that should run forever.
+    OwnerFails,
+}
+
+#[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
+#[derive(Clone, Copy)]
+pub struct JobRules {
+    pub at_stop: AktorAtStop,
+    pub if_it_ends: AktorIfItEnds,
+    pub caller: &'static core::panic::Location<'static>,
+}
+#[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
+impl JobRules {
+    pub fn failure_stops_owner(self) -> bool {
+        match self.if_it_ends {
+            AktorIfItEnds::OwnerGoesOn => false,
+            AktorIfItEnds::OwnerCloses | AktorIfItEnds::OwnerFails => true,
+        }
+    }
+
+    pub fn failure_counts(self, closing: bool) -> bool {
+        self.failure_stops_owner() || (closing && self.at_stop == AktorAtStop::MustFinish)
+    }
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -65,6 +114,7 @@ pub(crate) mod execution {
         Local,
         BrowserLocal,
         BrowserThread,
+        BrowserShared,
         BrowserWebWorker,
         EmbassyLocal,
         EmbassyCrossCore,
@@ -76,103 +126,150 @@ pub(crate) mod execution {
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) use execution::AktorExecution;
 
-/// Write this once next to the worker's state. The page and worker use the same contract,
-/// so sending the wrong config or returning the wrong ready payload is a compile error.
-pub trait AktorWorkerContract: 'static {
-    type State: 'static;
-    type Role: 'static;
+/// The page sends `Config` to the worker. `Start` says what to expect back, e.g. `TryOpened<Version, OpenError>`.
+#[cfg(feature = "transport")]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a worker's state yet",
+    label = "needs `impl AktorWebWorkerContract for {Self}`",
+    note = "it says what the page sends along as `Config` and how the worker comes up with `Start`"
+)]
+pub trait AktorWebWorkerContract: Sized + 'static {
     type Config: Pak + 'static;
-    type Ready: Pak + 'static;
-    type StartError: Pak + 'static;
+    type Start: worker_start::Start;
+
+    /// Every worker built from this crate includes this state's functions by default.
+    /// Use `cfg!(feature = "database-worker")` here to include them in just one.
+    const SERVED: bool = true;
 }
 
-#[derive(Clone, Er)]
-#[non_exhaustive]
-pub struct AktorShutdownError;
-
-#[cfg(all(aktor_shared_group, not(target_family = "wasm")))]
+#[cfg(aktor_shared_group)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorProcess {
     /// Return the close report to anyone waiting and keep the process alive.
     KeepRunning,
-    /// After `on_close` the process exits, so you never get past `close_now().await`.
-    End,
+    /// Exit after `on_close`. `close_now().await` never returns.
+    #[cfg(not(target_family = "wasm"))]
+    Exit,
 }
 
-/// Final report passed to `on_close` and returned by `wait_until_closed()`.
+/// The result of closing an app or runner. Print the `String` for the full report.
+pub type AktorClosed = Result<(), (AktorCloseError, String)>;
+
+#[derive(Clone, PartialEq, Eq, Er)]
+pub struct AktorCloseError {
+    /// Names of actors, threads and tasks that might still be running. Don't reuse their resources yet.
+    /// A `CantStop` thread can keep running without appearing here.
+    pub still_running: Vec<String>,
+    /// Actors, threads and tasks that failed the close for reasons other than a timeout.
+    /// A name can appear in both lists. An actor that timed out and stopped can be in neither.
+    pub broke: Vec<String>,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone)]
-pub struct AktorShutdownReport {
-    pub(crate) failures: Vec<AktorFailure>,
-    #[cfg(any(aktor_shared_group, feature = "local"))]
+pub struct CloseRecord {
+    pub(crate) failures: Vec<RecordedFailure>,
     pub(crate) actors: Vec<AktorOutcome>,
-    /// The actor that finished by itself, which closed the rest.
-    #[cfg(any(aktor_shared_group, feature = "local"))]
+    pub(crate) hanging: Vec<String>,
+    #[cfg(aktor_shared_group)]
+    pub(crate) forgotten: usize,
+    #[cfg(aktor_shared_group)]
+    pub(crate) runner: Option<er::ErSrcLocation>,
     pub(crate) ended: Option<String>,
+}
+#[cfg(any(aktor_shared_group, feature = "local"))]
+shows! {
+    [] CloseRecord;
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) struct Recorder {
     pub root: ActorId,
     #[cfg(aktor_shared_group)]
+    pub is_runner: bool,
+    #[cfg(aktor_shared_group)]
     pub publication_lost: bool,
-    #[cfg(aktor_host_producer)]
+    #[cfg(aktor_shared_group)]
+    pub forgotten: usize,
     pub producer: core::num::NonZeroU128,
     pub stop_cause: Option<StopCause>,
-    pub failures: Vec<AktorFailure>,
+    pub failures: Vec<RecordedFailure>,
     pub actors: Vec<AktorOutcome>,
+    pub hanging: Vec<String>,
     pub started_at: Vec<(ActorId, er::ErSrcLocation)>,
+    pub failed_starts: Vec<(ActorId, FailureId)>,
 }
 
+#[cfg(any(aktor_shared_group, feature = "local", feature = "std"))]
 mod failure_id {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub struct FailureId {
         pub(super) producer: [u8; 16],
         pub(super) counter: core::num::NonZeroU64,
     }
+    impl core::fmt::Debug for FailureId {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let producer = u128::from_le_bytes(self.producer);
+            write!(f, "FailureId({producer:032x}-{})", self.counter)
+        }
+    }
 }
 
-#[cfg(feature = "remote")]
+#[cfg(aktor_remote)]
 pub use failure_id::FailureId;
-#[cfg(not(feature = "remote"))]
+#[cfg(all(
+    not(aktor_remote),
+    any(aktor_shared_group, feature = "local", feature = "std")
+))]
 pub(crate) use failure_id::FailureId;
 
-impl Pak for FailureId {
+#[cfg(feature = "transport")]
+impl Encode for FailureId {
+    type Bytes = alloc::vec::Vec<u8>;
+
     const MEMORY: usize = 0;
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
         writer.write(&self.producer)?;
         writer.write(&self.counter.get())
     }
-
+}
+#[cfg(feature = "transport")]
+impl Pak for FailureId {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         let producer = reader.read()?;
         if producer == [0; 16] {
-            return Err(PakError::new("zero failure id"));
+            return Err(PakError::new("a failure id's producer is zero"));
         }
 
         core::num::NonZeroU64::new(reader.read()?)
             .map(|counter| Self { producer, counter })
-            .ok_or_else(|| PakError::new("zero failure id"))
+            .ok_or_else(|| PakError::new("a failure id's counter is zero"))
     }
 }
 
-#[cfg(any(aktor_shared_group, feature = "local"))]
-#[cfg(not(aktor_host_producer))]
+#[cfg(feature = "std")]
 static PRODUCER: portable_atomic::AtomicU128 = portable_atomic::AtomicU128::new(0);
 
-#[cfg(any(aktor_shared_group, feature = "local"))]
-impl FailureId {
-    #[cfg(not(aktor_host_producer))]
-    fn producer() -> u128 {
-        use portable_atomic::Ordering;
-        let existing = PRODUCER.load(Ordering::Acquire);
+/// Use this for `failure_ids` in `AktorLocalMainSetup`. Each process has its own random ID.
+#[cfg(feature = "std")]
+pub fn aktor_failure_ids() -> core::num::NonZeroU128 {
+    FailureId::producer()
+}
 
-        {
+#[cfg(feature = "std")]
+impl FailureId {
+    pub fn producer() -> core::num::NonZeroU128 {
+        use core::num::NonZeroU128;
+        use portable_atomic::Ordering;
+
+        loop {
+            let existing = PRODUCER.load(Ordering::Acquire);
             #[cfg(unix)]
-            let process = rustix::process::getpid().as_raw_nonzero().get() as u32;
-            if existing != 0 {
+            let process = std::process::id();
+            if let Some(existing) = NonZeroU128::new(existing) {
                 #[cfg(unix)]
-                if existing as u32 == process {
+                if existing.get() as u32 == process {
                     return existing;
                 }
                 #[cfg(not(unix))]
@@ -186,33 +283,34 @@ impl FailureId {
                 #[cfg(unix)]
                 bytes[..4].copy_from_slice(&process.to_le_bytes());
                 let value = u128::from_le_bytes(bytes);
-                if value != 0 {
+                if let Some(value) = NonZeroU128::new(value) {
                     break value;
                 }
             };
-            match PRODUCER.compare_exchange(
-                existing,
-                candidate,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => candidate,
-                Err(winner) => winner,
+            if PRODUCER
+                .compare_exchange(
+                    existing,
+                    candidate.get(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return candidate;
             }
         }
     }
-
-    pub(crate) fn next(#[cfg(aktor_host_producer)] producer: core::num::NonZeroU128) -> Self {
+}
+#[cfg(any(aktor_shared_group, feature = "local"))]
+impl FailureId {
+    pub(crate) fn next(producer: core::num::NonZeroU128) -> Self {
         use portable_atomic::{AtomicU64, Ordering};
 
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("failure IDs exhausted");
-        #[cfg(aktor_host_producer)]
         let producer = producer.get().to_le_bytes();
-        #[cfg(not(aktor_host_producer))]
-        let producer = Self::producer().to_le_bytes();
         Self {
             producer,
             counter: core::num::NonZeroU64::new(id).expect("failure IDs start at one"),
@@ -220,23 +318,51 @@ impl FailureId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Er)]
-pub enum AktorJobError<E = Infallible> {
-    Application(#[er(fmt_skip)] E),
-    /// It panicked or got cut short, the report beside it says which.
-    Unfinished,
+#[derive(Clone, Copy, PartialEq, Eq, ErFormat)]
+pub enum AktorWentError<E = Infallible> {
+    /// Your own error (the top error for an `ErResult`). The `String` has the full report.
+    Failed(#[er(fmt_skip)] E),
+    /// The work is gone. You or its owner stopped it, possibly before it started.
+    Stopped,
+    /// Startup failed or the owner refused a `MustStart` or `MustFinish`. Unread errors go to the app.
+    NeverRan,
+    /// A panic, a `MustFinish` that got cut, or a body that returned without calling `opened` in `aktor_open`.
+    Crashed,
+    /// The owner stopped waiting. The work may still be running, so don't reopen the device yet.
+    StillRunning,
+}
+impl<E> core::error::Error for AktorWentError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Stopped => Some(&crate::quit::AktorStop),
+            // Only the report distinguishes a normal `CantStop` from a save that ran out of time.
+            Self::StillRunning => None,
+            Self::Failed(_) | Self::NeverRan | Self::Crashed => None,
+        }
+    }
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopCause {
     Requested,
-    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
+    #[cfg(any(aktor_threads, feature = "bevy", aktor_browser_local))]
     Retired(ActorId),
     Failure(FailureId),
     StartupFailure(FailureId),
 }
+#[cfg(any(aktor_shared_group, feature = "local"))]
+impl StopCause {
+    pub fn of(failure: FailureId, startup: bool, counts: bool) -> Self {
+        match (startup, counts) {
+            (true, _) => Self::StartupFailure(failure),
+            (false, true) => Self::Failure(failure),
+            (false, false) => Self::Requested,
+        }
+    }
+}
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, ErFormat)]
 #[er(no_new)]
 pub(crate) struct Delivery(
@@ -244,16 +370,14 @@ pub(crate) struct Delivery(
     #[er(fmt_skip)] portable_atomic_util::Arc<dyn Recorded>,
 );
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) trait Recorded: Send + Sync {
     fn report(&self) -> alloc::string::String;
 
-    #[cfg(all(
-        any(feature = "local", aktor_dedicated),
-        not(target_has_atomic = "ptr")
-    ))]
+    #[cfg(all(any(feature = "local", aktor_threads), not(target_has_atomic = "ptr")))]
     fn snapshot(&self) -> ErSnapshot;
 
-    #[cfg(all(any(feature = "local", aktor_dedicated), target_has_atomic = "ptr"))]
+    #[cfg(all(any(feature = "local", aktor_threads), target_has_atomic = "ptr"))]
     fn branch(&self) -> ErBranch;
 }
 #[cfg(any(aktor_shared_group, feature = "local"))]
@@ -262,21 +386,18 @@ impl<E: core::error::Error + Send + Sync + 'static> Recorded for Stored<E> {
         crate::report::text(self.er_snapshot())
     }
 
-    #[cfg(all(
-        any(feature = "local", aktor_dedicated),
-        not(target_has_atomic = "ptr")
-    ))]
+    #[cfg(all(any(feature = "local", aktor_threads), not(target_has_atomic = "ptr")))]
     fn snapshot(&self) -> ErSnapshot {
         self.er_snapshot()
     }
 
-    #[cfg(all(any(feature = "local", aktor_dedicated), target_has_atomic = "ptr"))]
+    #[cfg(all(any(feature = "local", aktor_threads), target_has_atomic = "ptr"))]
     fn branch(&self) -> ErBranch {
         self.into_er_branch()
     }
 }
 
-#[cfg(any(feature = "local", aktor_dedicated))]
+#[cfg(any(feature = "local", aktor_threads))]
 pub(crate) fn below<E: core::error::Error + 'static>(
     parent: impl Into<ErTree<E>>,
     failure: &dyn Recorded,
@@ -284,11 +405,11 @@ pub(crate) fn below<E: core::error::Error + 'static>(
     #[cfg(target_has_atomic = "ptr")]
     return parent.into().er_add(failure.branch());
     #[cfg(not(target_has_atomic = "ptr"))]
-    return parent.into().er_save("report", failure.snapshot());
+    return parent.into().er_save("the crash", failure.snapshot());
 }
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl Delivery {
-    #[cfg(any(aktor_shared_group, feature = "local"))]
     pub(crate) fn new(id: FailureId, failure: impl Recorded + 'static) -> Self {
         let failure: alloc::boxed::Box<dyn Recorded> = alloc::boxed::Box::new(failure);
         Self(id, failure.into())
@@ -298,45 +419,114 @@ impl Delivery {
         self.1.report()
     }
 
-    #[cfg(any(feature = "local", aktor_dedicated))]
+    #[cfg(any(feature = "local", aktor_threads))]
     pub(crate) fn failure(&self) -> &dyn Recorded {
         &*self.1
     }
-
-    #[cfg(aktor_cross_core)]
-    pub(crate) fn reported(
-        receipt: Option<&Self>,
-    ) -> (crate::delivery::AktorDeliveryError, alloc::string::String) {
-        match receipt {
-            Some(receipt) => (crate::delivery::AktorDeliveryError, receipt.report()),
-            None => (
-                crate::delivery::AktorDeliveryError,
-                crate::report::text(
-                    er_new!(crate::delivery::AktorDeliveryError, "The actor is closed")
-                        .er_snapshot(),
-                ),
-            ),
-        }
-    }
 }
 
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl PartialEq for Delivery {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
+#[cfg(any(aktor_shared_group, feature = "local"))]
 impl Eq for Delivery {}
 
+/// Passed to `on_failure` along with the full report.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, PartialEq, Er)]
+#[er(no_new)]
+pub struct AktorFailure {
+    /// Name of the actor, thread or task that failed, including inside a runner. Empty if unnamed.
+    pub name: String,
+    pub what: AktorWhat,
+    pub how: AktorHow,
+    /// Where you started it. A runner's report points to the runner's start. `CallAfterClose` points to the call.
+    pub line: Option<&'static core::panic::Location<'static>>,
+    /// When aktor made this report. `on_failure` can run much later, e.g. when you drop an unread reply.
+    #[cfg(aktor_instant)]
+    #[er(fmt_skip)]
+    pub at: crate::AktorInstant,
+    pub panicked: bool,
+    /// Where the panic happened. `None` if your panic hook replaced aktor's without calling it.
+    pub panicked_at: Option<AktorPlace>,
+}
+
+/// Prints like `src/pump.rs:248:17`.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[cfg_attr(feature = "transport", derive(pakke::Pak))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AktorFailure {
+pub struct AktorPlace {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AktorHow {
+    /// Your code returned an error.
+    Failed,
+    NeverRan,
+    /// A panic or a forced stop.
+    Crashed,
+    /// Still running at the deadline.
+    StillRunning,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AktorWhat {
+    Actor,
+    Job,
+    Thread,
+    Task,
+    Runner,
+    /// A closed main actor can't reply. Awaiting the call can hang forever.
+    CallAfterClose,
+    /// An error from the app itself, e.g. `main` returning an error after Ctrl+C.
+    App,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedFailure {
     pub id: FailureId,
     pub(crate) delivery: Delivery,
     pub source: AktorFailureSource,
+    pub line: Option<er::ErSrcLocation>,
+    pub uncounted: Option<Uncounted>,
+    pub overdue: Overdue,
+    pub verdict: crate::report::Verdict,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncounted {
+    WhileClosing,
+    PassedOn,
+    #[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
+    BehindAnother,
+    #[cfg(aktor_dedicated)]
+    Note,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Overdue {
+    No,
+    #[cfg(aktor_works)]
+    Running,
+    Unsaved,
+    LastInput,
+    Dependency,
 }
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Er, PartialEq, Eq)]
-pub(crate) enum AktorFailureSource<Id = ActorId> {
+pub enum AktorFailureSource<Id = ActorId> {
     Actor {
         #[er(fmt_skip)]
         id: Id,
@@ -344,8 +534,20 @@ pub(crate) enum AktorFailureSource<Id = ActorId> {
         kind: crate::AktorExecution,
         phase: AktorPhase,
     },
-    #[cfg(any(aktor_dedicated, feature = "bevy"))]
-    ApplicationTask,
+    #[cfg(aktor_works)]
+    Thread {
+        name: String,
+        kind: crate::AktorExecution,
+        at: AktorAt,
+    },
+    #[cfg(aktor_works)]
+    Task {
+        name: String,
+        kind: crate::AktorExecution,
+        at: AktorAt,
+    },
+    #[cfg(aktor_dedicated)]
+    Runner,
     AppFailed {
         error_type: &'static str,
     },
@@ -353,43 +555,76 @@ pub(crate) enum AktorFailureSource<Id = ActorId> {
     ShutdownCallback,
 }
 
-#[cfg(not(any(aktor_shared_group, feature = "local")))]
-#[derive(Clone, Er, PartialEq, Eq)]
-pub(crate) struct AktorFailureSource;
-
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Er, PartialEq, Eq)]
-pub(crate) enum AktorPhase {
+pub enum AktorPhase {
     Start,
-    #[cfg(feature = "std")]
     Call {
         name: alloc::borrow::Cow<'static, str>,
         #[er(fmt_skip)]
         caller: Option<&'static core::panic::Location<'static>>,
     },
-    #[cfg(feature = "std")]
     Interval,
     Background,
     Runner,
+    #[cfg(feature = "std")]
+    Turn,
     End,
     Drop,
-    #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
+    #[cfg(any(aktor_threads, feature = "bevy", aktor_browser_local))]
     Join,
-    #[cfg(all(
-        feature = "wasm_browser_workers",
-        target_family = "wasm",
-        target_os = "unknown"
-    ))]
+    #[cfg(aktor_browser_workers)]
     Worker(AktorWorkerPhase),
 }
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+/// How long to wait for an app or runner to close.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AktorLimit {
+    /// Wait indefinitely. Use `running()` to see what's left.
+    Wait,
+    /// One stuck actor can use up the whole deadline and leave the others no time for `end`.
+    /// `on_close` has its own limit of the same duration (one second if you passed zero).
+    For(core::time::Duration),
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
+impl AktorLimit {
+    pub(crate) fn duration(self) -> Option<core::time::Duration> {
+        match self {
+            Self::Wait => None,
+            Self::For(duration) => Some(duration),
+        }
+    }
+}
+
+/// Prints like `save drawing (thread from src/save.rs:12:5) in its end, asked to stop 12 s ago`.
+#[cfg(any(aktor_shared_group, feature = "local"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AktorRunning {
+    pub name: String,
+    pub what: AktorWhat,
+    pub line: Option<&'static core::panic::Location<'static>>,
+    pub at: AktorAt,
+    /// Time of the first stop request, or `Some(())` on a platform without a clock.
+    pub stopping: Option<crate::AktorInstant>,
+    /// `Some` for threads, tasks and jobs.
+    pub at_stop: Option<AktorAtStop>,
+}
+
+#[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, ErFormat, PartialEq, Eq)]
-pub(crate) enum AktorWorkerPhase {
+pub enum AktorAt {
+    Start,
+    Body,
+    OnStop,
+    Drop,
+    End,
+}
+
+#[cfg(aktor_browser_workers)]
+#[derive(Clone, Copy, ErFormat, PartialEq, Eq)]
+pub enum AktorWorkerPhase {
     Setup,
     Transport,
     Cleanup,
@@ -415,15 +650,8 @@ pub(crate) enum OwnerExit {
     EndNotStarted,
 }
 
-/// Use `Kill` to cut stuck work at the actor's grace or `Leave` to wait up to the group's hard deadline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AktorStuck {
-    Kill,
-    Leave,
-}
-
 #[cfg(any(aktor_shared_group, feature = "local"))]
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct OwnerOutcome {
     pub retirement: OwnerExit,
     pub init: InitState,
@@ -436,6 +664,7 @@ pub(crate) struct AktorOutcome {
     pub id: ActorId,
     pub name: String,
     pub owner: Option<AktorOwnerOutcome>,
+    pub stopping: Option<crate::AktorInstant>,
     pub kind: crate::AktorExecution,
     pub init: InitState,
 }
@@ -454,19 +683,34 @@ mod prepared {
     use core::time::Duration;
 
     pub(crate) use crate::setup::LaunchError;
-    pub use crate::setup::{AktorKind, AktorStart, AktorStartError};
 
-    /// `state` stays with the actor, and you get `ready` next to its handle when you start it.
-    pub struct AktorReady<S, R> {
+    /// The actor keeps `state`. You get `opened` alongside the handle.
+    pub struct AktorOpened<S, R> {
         pub state: S,
-        pub ready: R,
+        pub opened: R,
+    }
+    shows! {
+        [S, R] AktorOpened<S, R>;
     }
 
-    /// For intervals alone you can use `..AktorHooks::NONE`.
-    pub struct AktorHooks<S: 'static, Kind: AktorMode, Before = (), After = ()> {
+    /// Set the ones you need and write `..AktorHooks::NONE` for the rest.
+    pub struct AktorHooks<S: 'static, Kind: AktorMode> {
         pub intervals: Vec<AktorInterval<S, Kind>>,
-        pub before_each: Before,
-        pub after_each: After,
+        /// `Some(Box::new(|state: &mut Lobby, call: AktorOperation| ..))` to time calls etc.
+        pub before_each: Option<Box<Kind::Each<S>>>,
+        pub after_each: Option<Box<Kind::Each<S>>>,
+        /// Runs after startup, after each call and at the time you return with `AktorNext::At`.
+        pub turn: Option<fn(&mut S) -> AktorNext>,
+    }
+
+    /// A queued call runs before an extra `turn`. The usual `turn` after the call runs either way.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AktorNext {
+        Now,
+        /// A time in the past runs `turn` again right away. Doing that every time can keep a core busy.
+        #[cfg(aktor_instant)]
+        At(crate::AktorInstant),
+        AfterCall,
     }
 
     pub struct AktorInterval<S: 'static, Kind: AktorMode> {
@@ -474,7 +718,6 @@ mod prepared {
         pub(crate) run: Box<Kind::Interval<S>>,
     }
 
-    // No builders except `.capacity(n)` and `.hooks(..)` since almost nobody sets those.
     pub struct AktorNew<S: 'static, Start, Kind: AktorMode, End = (), Signature = ()> {
         pub name: String,
         pub kind: Kind,
@@ -482,31 +725,14 @@ mod prepared {
         pub end: <() as crate::setup::EndCallback<End, (S, Signature)>>::Function,
     }
 
-    pub struct AktorConfigured<
-        S: 'static,
-        Start,
-        Kind: AktorMode,
-        End,
-        Signature,
-        Before = (),
-        After = (),
-    > {
+    pub struct AktorConfigured<S: 'static, Start, Kind: AktorMode, End, Signature> {
         pub(crate) name: String,
         pub(crate) kind: Kind,
         pub(crate) start: Start,
         pub(crate) end: <() as crate::setup::EndCallback<End, Signature>>::Function,
-        pub(crate) hooks: AktorHooks<S, Kind, Before, After>,
+        pub(crate) hooks: AktorHooks<S, Kind>,
         pub(crate) capacity: usize,
     }
-
-    #[cfg(aktor_dedicated)]
-    #[derive(Clone, Copy, Debug)]
-    pub struct AktorGrace {
-        pub duration: Duration,
-        pub process: crate::AktorProcess,
-    }
-
-    pub use crate::setup::AktorMain;
 }
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub use prepared::*;

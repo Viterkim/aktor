@@ -18,16 +18,9 @@ fn expand(folder: &Path, source: &str) -> ErResult<usize, ExpandErr> {
 
     let output = Command::new(env!("CARGO"))
         .current_dir(folder)
-        .args([
-            "rustc",
-            "--offline",
-            "--quiet",
-            "--lib",
-            "--target-dir",
-            "..",
-            "--",
-            "-Zunpretty=expanded",
-        ])
+        .args(["rustc", "--offline", "--quiet", "--lib", "--target-dir"])
+        .arg(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "..".into()))
+        .args(["--", "-Zunpretty=expanded"])
         .env("RUSTC_BOOTSTRAP", "1")
         .stderr(Stdio::inherit())
         .output()
@@ -63,7 +56,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-aktor = { path = "../../../aktor", features = ["tokio"] }
+aktor = { path = "../../../aktor", features = ["tokio", "transport"] }
 
 [workspace]
 "#,
@@ -79,11 +72,6 @@ aktor = { path = "../../../aktor", features = ["tokio"] }
 
     for (name, attr, source) in [
         ("#[aktor] function", "#[aktor::aktor]", function),
-        (
-            "#[aktor(latest)] function",
-            "#[aktor::aktor(latest)]",
-            function,
-        ),
         (
             "Pak struct, 2 fields",
             derive,

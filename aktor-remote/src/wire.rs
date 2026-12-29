@@ -1,20 +1,22 @@
-use crate::{Cause, WireFailure, lock::Mutex, packet};
+use crate::{AktorRemoteCause, WireFailure, lock::Mutex, packet};
 use aktor::{
     Pak,
-    frame::{Payload, PayloadRange},
+    frame::{Payload, before_payload, header_of},
     worker::Operations,
 };
 use er::*;
-use std::{borrow::Cow, io, time::Duration};
-use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::timeout,
+use std::{borrow::Cow, io};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 4;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MIN_FRAME: usize = 128;
 pub const MAX_HANDSHAKE: usize = 1024 * 1024;
+
+// Don't allocate the whole claimed length before the bytes arrive.
+const FIRST_RESERVE: usize = 256 * 1024;
 
 pub type Message<'a> = Envelope<'a, Payload<'a>>;
 
@@ -52,17 +54,47 @@ pub enum Envelope<'a, P> {
         revision: u64,
         input: P,
     },
-    LatestSeen {
-        revision: u64,
-    },
+    LatestProgress(Progress),
     LatestAnswer {
         revision: u64,
         output: Result<P, WireFailure>,
     },
     LatestClosed,
+    Alive,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Pak)]
+pub struct Progress {
+    pub seen: u64,
+    pub done: u64,
+}
+
+#[derive(Er)]
+pub struct UnexpectedMessageErr {
+    pub expected: &'static str,
+    pub received: &'static str,
+}
 impl<'a, P> Envelope<'a, P> {
+    pub fn unexpected(&self, expected: &'static str) -> UnexpectedMessageErr {
+        let received = match self {
+            Self::Hello { .. } => "Hello",
+            Self::Ready { .. } => "Ready",
+            Self::Reject(_) => "Reject",
+            Self::Call { .. } => "Call",
+            Self::Answer { .. } => "Answer",
+            Self::Latest { .. } => "Latest",
+            Self::LatestReady { .. } => "LatestReady",
+            Self::LatestExpired => "LatestExpired",
+            Self::Update { .. } => "Update",
+            Self::LatestProgress(_) => "LatestProgress",
+            Self::LatestAnswer { .. } => "LatestAnswer",
+            Self::LatestClosed => "LatestClosed",
+            Self::Alive => "Alive",
+        };
+
+        UnexpectedMessageErr::new(expected, received)
+    }
+
     fn payload(&self) -> Option<&P> {
         match self {
             Self::Call { input, .. } | Self::Update { input, .. } => Some(input),
@@ -117,12 +149,13 @@ impl<'a, P> Envelope<'a, P> {
                 revision,
                 input: payload(input),
             },
-            Self::LatestSeen { revision } => Envelope::LatestSeen { revision },
+            Self::LatestProgress(progress) => Envelope::LatestProgress(progress),
             Self::LatestAnswer { revision, output } => Envelope::LatestAnswer {
                 revision,
                 output: output.map(payload),
             },
             Self::LatestClosed => Envelope::LatestClosed,
+            Self::Alive => Envelope::Alive,
         }
     }
 }
@@ -188,13 +221,23 @@ impl<'a> Frame<'a> {
         payload: Payload<'a>,
         limit: usize,
     ) -> ErResult<Self, EncodeFrameErr> {
-        let header = pakke::encode(header).er(EncodeFrameErr::encode)?;
+        let has_payload = header.payload().is_some();
+        let header = pakke::encode(header)
+            .er_report()
+            .er(EncodeFrameErr::encode)?;
+        let header = if has_payload {
+            before_payload(&header)
+        } else {
+            header
+        };
+
         let frame = Self { header, payload };
         let size = frame.len();
 
         if size > limit {
             er_bail!(EncodeFrameErr::TooLarge { size, limit });
         }
+
         Ok(frame)
     }
 
@@ -211,111 +254,54 @@ impl<'a> Frame<'a> {
         if enabled { packet::encode(self) } else { self }
     }
 
-    pub async fn write<W: AsyncWrite + Unpin>(
-        &self,
-        stream: &mut W,
-    ) -> ErResult<(), WriteBytesErr> {
-        write_parts(stream, &self.header, &self.payload).await
-    }
-}
+    pub async fn write<W: AsyncWrite + Unpin>(&self, stream: &mut W) -> io::Result<()> {
+        let header = &self.header;
+        let payload = &self.payload;
+        let prefix = (self.len() as u32).to_be_bytes();
 
-#[cfg(test)]
-pub fn encode(message: &Message<'_>, limit: usize) -> ErResult<Vec<u8>, EncodeFrameErr> {
-    let bytes = pakke::encode(message).er(EncodeFrameErr::encode)?;
-    if bytes.len() > limit {
-        er_bail!(EncodeFrameErr::TooLarge {
-            size: bytes.len(),
-            limit
-        });
+        if !stream.is_write_vectored() {
+            let mut first = [0; 1024];
+            first[..4].copy_from_slice(&prefix);
+            let head = header.len().min(first.len() - 4);
+            first[4..4 + head].copy_from_slice(&header[..head]);
+            let body = payload.len().min(first.len() - 4 - head);
+            first[4 + head..4 + head + body].copy_from_slice(&payload[..body]);
+
+            stream.write_all(&first[..4 + head + body]).await?;
+            stream.write_all(&header[head..]).await?;
+            return stream.write_all(&payload[body..]).await;
+        }
+
+        let mut parts = [
+            io::IoSlice::new(&prefix),
+            io::IoSlice::new(header),
+            io::IoSlice::new(payload),
+        ];
+        let mut remaining = &mut parts[..];
+        while !remaining.is_empty() {
+            let count = stream.write_vectored(remaining).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            io::IoSlice::advance_slices(&mut remaining, count);
+        }
+
+        Ok(())
     }
-    Ok(bytes)
 }
 
 #[derive(Er)]
 pub struct WriteFrameErr {
-    pub cause: Cause,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
 }
 pub async fn write<W: AsyncWrite + Unpin>(
     stream: &mut W,
     message: Message<'_>,
     limit: usize,
 ) -> ErResult<(), WriteFrameErr> {
-    let frame = Frame::encode(message, limit).er(Cause::Codec)?;
-    frame.write(stream).await.er(Cause::Connection)
-}
-
-#[derive(Er)]
-pub enum WriteBytesErr {
-    Write,
-    WriteZero,
-}
-async fn write_parts<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    header: &[u8],
-    payload: &[u8],
-) -> ErResult<(), WriteBytesErr> {
-    let prefix = ((header.len() + payload.len()) as u32).to_be_bytes();
-    if !stream.is_write_vectored() {
-        let mut first = [0; 1024];
-        first[..4].copy_from_slice(&prefix);
-        let head = header.len().min(first.len() - 4);
-        first[4..4 + head].copy_from_slice(&header[..head]);
-        let body = payload.len().min(first.len() - 4 - head);
-        first[4 + head..4 + head + body].copy_from_slice(&payload[..body]);
-
-        stream
-            .write_all(&first[..4 + head + body])
-            .await
-            .er(WriteBytesErr::write)?;
-        stream
-            .write_all(&header[head..])
-            .await
-            .er(WriteBytesErr::write)?;
-        return stream
-            .write_all(&payload[body..])
-            .await
-            .er(WriteBytesErr::write);
-    }
-
-    let mut parts = [
-        io::IoSlice::new(&prefix),
-        io::IoSlice::new(header),
-        io::IoSlice::new(payload),
-    ];
-    let mut remaining = &mut parts[..];
-    while !remaining.is_empty() {
-        let count = stream
-            .write_vectored(remaining)
-            .await
-            .er(WriteBytesErr::write)?;
-        if count == 0 {
-            er_bail!(WriteBytesErr::WriteZero);
-        }
-        io::IoSlice::advance_slices(&mut remaining, count);
-    }
-    Ok(())
-}
-
-#[derive(Er)]
-pub struct WriteReplyErr {
-    pub cause: Cause,
-}
-pub async fn write_reply<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    frame: &Frame<'_>,
-    duration: Duration,
-) -> ErResult<(), WriteReplyErr> {
-    let written = timeout(duration, frame.write(stream))
-        .await
-        .er(Cause::Timeout)?;
-
-    written.er(Cause::Connection)
-}
-
-#[derive(Er)]
-struct FrameSizeErr {
-    size: usize,
-    limit: usize,
+    let frame = Frame::encode(message, limit).er(AktorRemoteCause::Codec)?;
+    frame.write(stream).await.er(AktorRemoteCause::Connection)
 }
 
 #[derive(Default)]
@@ -324,7 +310,8 @@ pub struct FrameReader {
 }
 #[derive(Er)]
 pub struct ReadFrameErr {
-    pub cause: Cause,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
     pub msg: &'static str,
 }
 impl FrameReader {
@@ -336,7 +323,7 @@ impl FrameReader {
         let length = stream
             .read_u32()
             .await
-            .er((Cause::Connection, "read frame length"))? as usize;
+            .er((AktorRemoteCause::Connection, "read frame length"))? as usize;
 
         self.read_body(stream, length, limit, true)
             .await
@@ -346,7 +333,8 @@ impl FrameReader {
 
 #[derive(Er)]
 pub struct ReadHandshakeErr {
-    pub cause: Cause,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
     pub msg: &'static str,
 }
 impl FrameReader {
@@ -357,7 +345,7 @@ impl FrameReader {
         let buffered = stream
             .fill_buf()
             .await
-            .er((Cause::Connection, "read handshake"))?;
+            .er((AktorRemoteCause::Connection, "read handshake"))?;
         if buffered.is_empty() {
             return Ok(None);
         }
@@ -365,7 +353,8 @@ impl FrameReader {
         let length = stream
             .read_u32()
             .await
-            .er((Cause::Connection, "read handshake length"))? as usize;
+            .er((AktorRemoteCause::Connection, "read handshake length"))?
+            as usize;
 
         self.read_body(stream, length, MAX_HANDSHAKE, false)
             .await
@@ -375,51 +364,15 @@ impl FrameReader {
 }
 
 #[derive(Er)]
-pub struct ReadIdleErr {
-    pub cause: Cause,
-    pub msg: &'static str,
-}
-impl FrameReader {
-    pub async fn read_idle<R: AsyncRead + Unpin>(
-        &self,
-        stream: &mut R,
-        limit: usize,
-        duration: Duration,
-    ) -> ErResult<Option<Message<'static>>, ReadIdleErr> {
-        let mut first = [0];
-        let read = stream
-            .read(&mut first)
-            .await
-            .er((Cause::Connection, "read frame"))?;
-        if read == 0 {
-            return Ok(None);
-        }
-
-        timeout(duration, async {
-            let mut prefix = [first[0], 0, 0, 0];
-
-            stream
-                .read_exact(&mut prefix[1..])
-                .await
-                .er((Cause::Connection, "read frame length"))?;
-
-            self.read_body(stream, u32::from_be_bytes(prefix) as usize, limit, true)
-                .await
-                .er_with(|err| ReadIdleErr::new(err.cause, "read idle frame body"))
-        })
-        .await
-        .er((Cause::Timeout, "remote frame timed out"))?
-        .map(Some)
-    }
-}
-
-#[derive(Er)]
 pub struct ReadBodyErr {
-    pub cause: Cause,
+    #[er(fmt_skip)]
+    pub cause: AktorRemoteCause,
     pub msg: &'static str,
+    pub length: usize,
+    pub limit: usize,
 }
 impl FrameReader {
-    async fn read_body<R: AsyncRead + Unpin>(
+    pub async fn read_body<R: AsyncRead + Unpin>(
         &self,
         stream: &mut R,
         length: usize,
@@ -427,19 +380,23 @@ impl FrameReader {
         compressed: bool,
     ) -> ErResult<Message<'static>, ReadBodyErr> {
         if length > limit {
-            er_bail!(
-                ReadBodyErr::new(Cause::Protocol, "remote frame exceeds the configured limit"),
-                FrameSizeErr::new(length, limit)
-            );
+            er_bail!((
+                AktorRemoteCause::Protocol,
+                "remote frame exceeds the configured limit",
+                length,
+                limit
+            ));
         }
 
         let mut small = [0; 64];
         let mut large = Vec::new();
         let buffer = if let Some(bytes) = small.get_mut(..length) {
-            stream
-                .read_exact(bytes)
-                .await
-                .er((Cause::Connection, "read frame"))?;
+            stream.read_exact(bytes).await.er((
+                AktorRemoteCause::Connection,
+                "read frame",
+                length,
+                limit,
+            ))?;
             bytes
         } else {
             large = std::mem::take(&mut *self.cached.lock());
@@ -447,29 +404,33 @@ impl FrameReader {
             while large.len() < length {
                 let remaining = length - large.len();
 
-                if large.len() == large.capacity() {
+                if large.is_empty() || large.len() == large.capacity() {
                     let additional = large
                         .len()
                         .saturating_mul(3)
-                        .saturating_add(64)
-                        .max(4096)
+                        .max(FIRST_RESERVE)
                         .min(remaining);
 
-                    large
-                        .try_reserve_exact(additional)
-                        .er((Cause::Codec, "reserve frame"))?;
+                    large.try_reserve_exact(additional).er((
+                        AktorRemoteCause::Codec,
+                        "reserve frame",
+                        length,
+                        limit,
+                    ))?;
                 }
 
                 let read = stream
                     .take(remaining as u64)
                     .read_buf(&mut large)
                     .await
-                    .er((Cause::Connection, "read frame"))?;
+                    .er((AktorRemoteCause::Connection, "read frame", length, limit))?;
 
                 if read == 0 {
-                    er_bail!(ReadBodyErr::new(
-                        Cause::Connection,
-                        "remote stream ended inside a frame"
+                    er_bail!((
+                        AktorRemoteCause::Connection,
+                        "remote stream ended inside a frame",
+                        length,
+                        limit
                     ));
                 }
             }
@@ -477,28 +438,60 @@ impl FrameReader {
             &mut large
         };
 
-        let bytes = match compressed {
-            true => packet::decode(buffer, limit).er((Cause::Codec, "unpack frame"))?,
-            false => Cow::Borrowed(&*buffer),
+        let bytes = if compressed {
+            packet::decode(buffer, limit).er((
+                AktorRemoteCause::Codec,
+                "unpack frame",
+                length,
+                limit,
+            ))?
+        } else {
+            Cow::Borrowed(&*buffer)
         };
-        let message = match bytes {
-            Cow::Borrowed(bytes) if length <= 64 => {
-                pakke::decode(bytes).er((Cause::Protocol, "decode frame"))?
-            }
-            bytes => {
-                let header: Envelope<'_, PayloadRange> =
-                    pakke::decode(&bytes).er((Cause::Protocol, "decode frame"))?;
-                let mut payload = Payload::default();
-                if let Some(range) = header.payload() {
-                    let frame = match bytes {
-                        Cow::Owned(frame) => frame,
-                        Cow::Borrowed(_) => std::mem::take(&mut large),
-                    };
-                    payload = range.own(frame).er((Cause::Protocol, "decode payload"))?;
-                }
-                header.map(|_| payload)
-            }
-        };
+
+        // An older Hello may be undecodable past the version. Send ProtocolMismatch anyway.
+        if let [0, version @ ..128, ..] = *bytes
+            && u32::from(version) != VERSION
+        {
+            return Ok(Message::Hello {
+                version: version.into(),
+                operations: Operations(Vec::new()),
+                max_frame: MAX_HANDSHAKE as u32,
+            });
+        }
+
+        let part =
+            header_of(&bytes).er((AktorRemoteCause::Protocol, "split frame", length, limit))?;
+        let header: Envelope<'_, usize> = pakke::decode(&bytes[part.clone()]).er_report().er((
+            AktorRemoteCause::Protocol,
+            "decode frame",
+            length,
+            limit,
+        ))?;
+
+        let mut payload = Payload::default();
+        if let Some(&len) = header.payload() {
+            let frame = match bytes {
+                Cow::Owned(frame) => frame,
+                Cow::Borrowed(bytes) if length <= 64 => bytes.to_vec(),
+                Cow::Borrowed(_) => std::mem::take(&mut large),
+            };
+            payload = Payload::from(frame).behind(&part, len).er((
+                AktorRemoteCause::Protocol,
+                "read payload",
+                length,
+                limit,
+            ))?;
+        } else if part.end != bytes.len() {
+            er_bail!((
+                AktorRemoteCause::Protocol,
+                "bytes behind a header without a payload",
+                length,
+                limit
+            ));
+        }
+
+        let message = header.map(|_| payload);
 
         if large.capacity() != 0 && large.capacity() <= MAX_FRAME {
             large.clear();
@@ -514,7 +507,7 @@ impl FrameReader {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 pub async fn read<R: AsyncRead + Unpin>(
     stream: &mut R,
     limit: usize,

@@ -1,51 +1,46 @@
 mod impls;
 
 use super::*;
+use crate::kept::Kept;
 use crate::worker::browser::{WorkerControl, opened};
 use crate::{
-    AktorFailureInput, AktorGroup, AktorPhase, AktorStuck, AktorWorkerContract, AktorWorkerPhase,
-    OwnerOutcome,
-    worker::{AktorWorker, AktorWorkerOptions},
+    AktorFailureInput, AktorGroup, AktorGroupError, AktorPhase, AktorWebWorkerContract,
+    AktorWorkerPhase, OwnerOutcome,
+    group::{Owned, shutdown::on_this_thread},
+    worker::{AktorWebWorker, WorkerCause},
 };
-use alloc::rc::Rc;
-use core::cell::Cell;
 
-pub struct AktorWorkerNew<C: AktorWorkerContract> {
+pub struct AktorWebWorkerNew<S: AktorWebWorkerContract> {
     pub name: String,
     pub program: String,
-    pub stuck: AktorStuck,
-    pub config: C::Config,
-    pub options: AktorWorkerOptions,
+    pub config: S::Config,
 }
 
-pub struct AktorWorkerOpened<C: AktorWorkerContract>(pub AktorWorkerNew<C>);
+pub struct AktorWebWorkerConfigured<S: AktorWebWorkerContract> {
+    setup: AktorWebWorkerNew<S>,
+    capacity: usize,
+}
 
-#[diagnostic::on_unimplemented(
-    message = "this worker opens with a `{Self}`",
-    label = "start `worker.opened()` to get `(worker, ready)`"
-)]
-pub trait AktorWorkerNoReady {}
-impl AktorWorkerNoReady for () {}
-
-fn launch_worker<C: AktorWorkerContract>(
-    setup: AktorWorkerNew<C>,
+fn launch_worker<S: AktorWebWorkerContract, R: 'static>(
+    AktorWebWorkerConfigured { setup, capacity }: AktorWebWorkerConfigured<S>,
     context: AktorStartContext<AktorGroup>,
-) -> Result<AktorWorker<C>, StartFailure<C::StartError>> {
+) -> Result<AktorWebWorker<S>, StartFailure> {
     let kill = context.group.killswitch();
     let caller = context.caller;
-    let worker = AktorWorker::configured(
+    let worker = AktorWebWorker::configured::<R>(
         &setup.program,
-        setup.options,
+        capacity,
         &setup.config,
-        setup.stuck,
         (&setup.name, kill.clone()),
     );
     let worker = match worker {
         Ok(worker) => worker,
         Err(error) => {
             let kind = AktorExecution::BrowserWebWorker;
-            context.group.validate_attempt(&setup.name, kind);
-            let error = error.er_with(|cause| cause.public()).er_share();
+            context.group.record_unstarted(&setup.name, kind);
+            let error = error
+                .er_with::<WorkerCause>(|cause| cause.public())
+                .er_share();
             let source = crate::AktorFailureSource::actor(
                 (),
                 setup.name,
@@ -56,65 +51,60 @@ fn launch_worker<C: AktorWorkerContract>(
             let id = kill.observe_failure(AktorFailureInput::from_tree(failure));
             kill.stop_startup(id);
 
-            let mut start = LaunchError::new(AktorStartReason::WorkerHandshake);
-            start.failure_id = Some(id);
+            let start = LaunchError {
+                reason: AktorStartReason::WorkerHandshake,
+                failure_id: Some(id),
+                init: None,
+            };
             return Err(er_new!(start, error));
         }
     };
-    register_worker(worker.control(), setup.name, setup.stuck, context)
+    register_worker(worker.control(), setup.name, context)
         .inspect_err(|_| worker.control().shutdown())
-        .er_with(|err| LaunchError::new(err.reason))?;
+        .er_with(|err| err.start_reason())?;
 
     Ok(worker)
 }
 
-#[derive(Er)]
-struct RegisterWorkerErr {
-    reason: AktorStartReason,
+struct OwnedWorker {
+    // Keep a second copy for `cut`, a panic in `shutdown` empties its `Kept`.
+    closing: Kept<WorkerControl>,
+    ending: Kept<WorkerControl>,
 }
+impl Owned for OwnedWorker {
+    fn close(&self) {
+        self.closing.with(|control| control.shutdown());
+    }
+
+    fn cut(&self) -> bool {
+        self.ending.with(|control| control.cut()).unwrap_or(false)
+    }
+}
+
 fn register_worker(
-    control: WorkerControl,
+    owner: WorkerControl,
     name: String,
-    stuck: AktorStuck,
     mut context: AktorStartContext<AktorGroup>,
-) -> ErResult<(), RegisterWorkerErr> {
-    let shutdown = control.clone();
-    let cancel = control.clone();
-    let abandoned = control.clone();
-    let owner = control;
-    let timed_out = Rc::new(Cell::new(false));
-    let forced = timed_out.clone();
+) -> ErResult<(), AktorGroupError> {
+    let owned = OwnedWorker {
+        closing: Kept::new(owner.clone()),
+        ending: Kept::new(owner.clone()),
+    };
 
-    context
-        .group
-        .register_owner(
-            crate::group::shutdown::OwnerRegistration {
-                name,
-                kind: AktorExecution::BrowserWebWorker,
-                stuck,
-                #[cfg(aktor_browser_threads)]
-                release_parent: None,
-            },
-            Box::new(move || {
-                shutdown.shutdown();
-            }),
-            Box::new(move |last_cut| match stuck {
-                AktorStuck::Leave if last_cut => abandoned.abandon(),
-                AktorStuck::Leave | AktorStuck::Kill => {}
-            }),
-            Some(Box::new(move || {
-                forced.set(true);
-                cancel.give_up(stuck)
-            })),
-            Box::pin(async move {
-                let retirement = owner.retirement().await;
+    context.group.register_owner(
+        crate::group::shutdown::OwnerRegistration {
+            name,
+            kind: AktorExecution::BrowserWebWorker,
+        },
+        Box::new(owned),
+        on_this_thread(async move {
+            let retirement = owner.retirement().await;
 
-                OwnerOutcome {
-                    retirement,
-                    init: owner.init(),
-                    ran_past_grace: timed_out.get(),
-                }
-            }),
-        )
-        .er_with(|error| RegisterWorkerErr::new(error.start_reason()))
+            OwnerOutcome {
+                retirement,
+                init: owner.init(),
+                ran_past_grace: owner.past_grace(),
+            }
+        }),
+    )
 }

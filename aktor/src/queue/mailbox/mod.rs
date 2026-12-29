@@ -6,10 +6,10 @@ use super::{Admission, HandleInner};
 use crate::{
     AktorOperation,
     lock::{Mutex, lock},
-    panic::Failure,
-    report::{PushWatch, Stuck, piled_up},
+    report::{PushWatch, PushesNeverRan, Stuck, piled_up},
+    serve::Mail,
+    waker::StoredWaker,
 };
-use core::task::Waker;
 use std::{
     collections::VecDeque,
     sync::{
@@ -26,24 +26,27 @@ struct Queue<M> {
     completed: portable_atomic::AtomicBool,
     prepared: AtomicBool,
     senders_closed: AtomicBool,
+    #[cfg(aktor_browser_threads)]
+    running: Mutex<Option<M>>,
 }
 
 struct Entries<M> {
     receiving: bool,
-    places: usize,
-    granted: u128,
-    callers: VecDeque<(u128, Option<Waker>)>,
+    available: usize,
+    last_call: u64,
+    waiting_calls: VecDeque<(u64, M)>,
     messages: VecDeque<(M, Slot)>,
     services: usize,
     watch: PushWatch,
-    waiting: Option<Arc<Waker>>,
+    receiver_waker: Option<Arc<StoredWaker>>,
     nudged: bool,
-    watching: Option<Waker>,
+    nudge_waker: StoredWaker,
+    pushes_reported: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Slot {
-    Call,
+    Call(u64),
     Pushed,
     Service,
 }
@@ -56,19 +59,22 @@ pub enum Received<M> {
 
 #[must_use]
 pub struct Ready {
-    owner: Option<Arc<Waker>>,
-    cancelled: bool,
+    owner: Option<Arc<StoredWaker>>,
+    skip_wake: bool,
 }
 
 pub struct Sender<M>(Arc<Queue<M>>);
 
+#[cfg(aktor_browser_threads)]
+pub struct InCall<M>(Arc<Queue<M>>);
+
 pub struct Receiver<M> {
     queue: Arc<Queue<M>>,
-    wake: Option<Arc<Waker>>,
+    wake: Option<Arc<StoredWaker>>,
 }
 
-pub struct Waiting<M> {
-    sender: Arc<HandleInner<M>>,
-    ticket: u128,
-    message: Option<M>,
+pub struct Queued<M: Mail> {
+    handle: Arc<HandleInner<M>>,
+    call: u64,
+    answered: bool,
 }

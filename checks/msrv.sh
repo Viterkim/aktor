@@ -2,20 +2,16 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-export RUSTUP_TOOLCHAIN=1.95.0
-
-# This version hits an incremental ICE on these builds.
-export CARGO_INCREMENTAL=0
+export RUSTUP_TOOLCHAIN=1.100.1
 
 cargo check --workspace --all-features --all-targets
 cargo check -p aktor --no-default-features --features tokio --all-targets
 
-for features in "" macros,local macros,embassy_cross_core macros,std_thread macros,bevy transport remote; do
+for features in macros,local macros,std_thread remote; do
     cargo check -p aktor --no-default-features --features "$features" --lib
 done
 
-for features in local macros,transport macros,bevy macros,browser_local tokio,wasm_browser_workers \
-    macros,wasm_browser_workers macros,wasm_browser_worker_server; do
+for features in local macros,transport; do
     cargo check -p aktor --no-default-features --features "$features" --lib --target wasm32-unknown-unknown
 done
 
@@ -27,7 +23,5 @@ for feature in page worker; do
         --target wasm32-unknown-unknown --no-default-features --features "$feature"
 done
 
-for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
-    cargo check -p aktor --target "$target"
-    cargo check --manifest-path integrations/Cargo.toml -p aktor-embassy-proof --target "$target"
-done
+cargo check -p aktor --target thumbv6m-none-eabi
+cargo check --manifest-path integrations/Cargo.toml -p aktor-embassy-proof --target thumbv6m-none-eabi

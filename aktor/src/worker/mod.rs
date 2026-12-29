@@ -1,134 +1,115 @@
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
 pub(crate) mod browser;
+#[cfg(any(aktor_remote_server, aktor_browser_workers))]
+mod error;
+#[cfg(target_family = "wasm")]
+mod exports;
+#[cfg(aktor_browser_workers)]
 mod impls;
 mod registry;
 mod wire;
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
 pub use browser::{
-    AktorLatestResults, AktorWorker, AktorWorkerLatestSender, AktorWorkerReply, AktorWorkerRequest,
+    AktorBrowserLatestResults, AktorWebWorker, AktorWebWorkerLatestSender, AktorWebWorkerReply,
+    AktorWebWorkerRequest,
 };
-#[cfg(all(
-    feature = "wasm_browser_worker_server",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_worker_server)]
 pub use browser::{AktorServe, AktorServeError, AktorServeWithHooks, aktor_serve};
+#[cfg(any(aktor_remote_server, aktor_browser_workers))]
+pub use error::WorkerCause;
+#[cfg(target_family = "wasm")]
+#[doc(hidden)]
+pub use exports::register;
+#[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
 pub use inventory;
+#[cfg(any(aktor_remote_server, aktor_worker_server))]
+pub use registry::AktorRegistry;
+#[cfg(aktor_remote_server)]
+#[doc(hidden)]
+pub use registry::DispatchErr;
 pub use registry::Operations;
-#[cfg(any(
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(feature = "wasm_browser_worker_server", target_family = "wasm")
-))]
-pub use registry::Registry;
 #[doc(hidden)]
 pub use registry::{Exporter, Register, Registered, Registration};
+#[doc(hidden)]
+pub use wire::Answer;
 pub use wire::Codec;
 
-#[cfg(any(
-    test,
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(feature = "wasm_browser_workers", target_family = "wasm")
-))]
+#[cfg(any(aktor_remote_server, aktor_browser_workers))]
+use crate::frame::Payload;
+#[cfg(any(aktor_remote_server, aktor_browser_workers))]
 use er::*;
-
-pub const VERSION: u32 = 1;
-
-#[derive(Debug, Clone, pakke::Pak)]
-pub struct AktorWorkerOptions {
-    /// Queued and running calls. `push()` and `latest()` don't count towards either limit.
-    pub max_outstanding_calls: usize,
-    /// Soft byte budget for admitted calls. Oversized calls use the whole budget. Waiting inputs don't count.
-    pub max_outstanding_bytes: usize,
-}
-
-#[cfg(any(
-    test,
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(feature = "wasm_browser_workers", target_family = "wasm")
-))]
-mod error;
-#[cfg(any(
-    test,
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(feature = "wasm_browser_workers", target_family = "wasm")
-))]
-pub use error::{WorkerCause, WorkerError};
-
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
 use wire::WireFailure;
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+pub const VERSION: u32 = 8;
+
+#[cfg(aktor_browser_workers)]
 #[derive(pakke::Pak)]
-enum Incoming<P = Vec<u8>> {
+enum Incoming<P = Payload<'static>> {
     Call {
         id: u64,
         operation: std::borrow::Cow<'static, str>,
         input: P,
     },
     Shutdown {
-        deadline_ns: u128,
+        deadline_ns: Option<u128>,
     },
     Initialize {
-        options: AktorWorkerOptions,
         config: P,
     },
     Closing,
+    GaveUp {
+        id: u64,
+    },
 }
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
+#[derive(pakke::Pak)]
+struct Frame<M> {
+    // Keep `message` first so the page can read an older worker's version.
+    message: M,
+    // The receiver must wipe the bytes.
+    secret: bool,
+}
+
+#[cfg(aktor_browser_workers)]
 #[derive(Clone, Copy, PartialEq, pakke::Pak)]
 enum ScriptExit {
     Running,
     Aborted,
 }
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
+#[derive(Clone, Copy, Default, pakke::Pak)]
+enum Polled {
+    #[default]
+    Nothing,
+    Actor,
+    Call(u64),
+    Turn,
+    End,
+}
+
+#[cfg(aktor_browser_workers)]
 #[derive(Clone, pakke::Pak)]
 struct WorkerBuild {
     contract: u64,
     operations: Vec<(String, u64)>,
 }
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
 impl WorkerBuild {
-    // The worker can have functions of its own, the page only needs the ones it can call.
     fn supports(&self, page: &Self) -> Result<(), WorkerCause> {
         if self.contract != page.contract {
-            return Err(WorkerCause::build("Config, Ready or StartError"));
+            return Err(WorkerCause::build("Config or Start"));
         }
 
         for operation in &page.operations {
             if self.operations.binary_search(operation).is_err() {
-                return Err(WorkerCause::build(&operation.0));
+                let worker = self.operations.iter().map(|(call, _)| call.into());
+                let different = registry::difference(&operation.0, worker, "in the worker");
+                return Err(WorkerCause::build(different));
             }
         }
 
@@ -136,21 +117,28 @@ impl WorkerBuild {
     }
 }
 
-#[cfg(all(
-    feature = "wasm_browser_workers",
-    target_family = "wasm",
-    target_os = "unknown"
-))]
+#[cfg(aktor_browser_workers)]
 #[derive(Clone, pakke::Pak)]
-enum Outgoing<P = Vec<u8>> {
+enum Crash {
+    Panicked(Vec<crate::report::Panicked>),
+    Threw(String),
+}
+
+#[cfg(aktor_browser_workers)]
+#[derive(Clone, pakke::Pak)]
+enum Outgoing<P = Payload<'static>> {
     Configure {
         version: u32,
         build: WorkerBuild,
     },
     Ready {
+        says_started: bool,
         payload: P,
     },
-    SetupFailed(WireFailure),
+    SetupFailed {
+        error: WireFailure,
+        data: Option<P>,
+    },
     Started {
         id: u64,
     },
@@ -158,7 +146,10 @@ enum Outgoing<P = Vec<u8>> {
         id: u64,
         output: Result<P, WireFailure>,
     },
-    Finished(Result<(), WireFailure>),
+    Finished {
+        result: Result<(), WireFailure>,
+        past_grace: bool,
+    },
     SetupRetired,
     InitNotRun {
         version: u32,
@@ -167,9 +158,10 @@ enum Outgoing<P = Vec<u8>> {
     ReadyFailed(WireFailure),
     EndReturned(WireFailure),
     Retired,
-    Panic {
-        report: String,
+    Crashed {
+        crash: Crash,
         exit: ScriptExit,
+        polled: Polled,
     },
     OperationFailed(WireFailure),
     TurnLost {
@@ -177,38 +169,7 @@ enum Outgoing<P = Vec<u8>> {
     },
     IntervalCut,
     EndWaiting(Option<String>),
-}
-
-#[cfg(any(
-    test,
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(target_family = "wasm", feature = "wasm_browser_worker_server")
-))]
-use crate::frame::Payload;
-
-#[cfg(any(
-    test,
-    all(feature = "remote", unix, not(target_family = "wasm")),
-    all(target_family = "wasm", feature = "wasm_browser_worker_server")
-))]
-async fn run_export<E, C>(
-    export: E,
-    state: &mut E::State,
-    bytes: Payload<'static>,
-) -> ErResult<Vec<u8>, WorkerError>
-where
-    E: crate::dispatch::Export<C>,
-    C: Codec<E::Input> + Codec<E::Output>,
-{
-    let input = crate::worker::wire::codec(<C as Codec<E::Input>>::decode(&bytes), || {
-        WorkerError::new(WorkerCause::Codec)
-    })?;
-
-    drop(bytes);
-
-    let output = export.run(state, input).await;
-
-    crate::worker::wire::codec(<C as Codec<E::Output>>::encode(&output), || {
-        WorkerError::new(WorkerCause::Codec)
-    })
+    Withdrawn {
+        id: u64,
+    },
 }
