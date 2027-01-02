@@ -112,32 +112,20 @@ Before `start` the page checks the contract and the functions it needs. Extra fu
 
 ## Start the app
 
-`app.start` returns the handle and `DbInfo` with the saved volume, or `OpenError` and the report.
+`aktor_start` returns the handle and `DbInfo` with the saved volume, or `OpenError` and the report.
 
 ```rust
-struct App {
-    db: Database,
-    opened: DbInfo,
-}
-
-#[derive(Er)]
-struct BootErr(&'static str);
-async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
-    let config = OpenConfig { file: "main.sqlite".into() };
-    let (db, opened) = app.start(database(config), ()).await.er("open the database")?;
-
-    Ok(App { db, opened })
-}
-
-let app = aktor_main(AktorMainSetup {
-    start: boot,
+let app = aktor_app(AktorAppSetup {
     on_failure: Box::new(|(_, report)| log::error!("{report}")),
     on_close: Box::new(|closed| if let Err((_, report)) = closed { log::error!("{report}") }),
     grace: AktorLimit::For(Duration::from_secs(5)),
     process: AktorProcess::KeepRunning,
-}).await.er(())?;
+});
 
-save(&app.db, "volume".into(), "0.7".into()).await.er(())?;
+let config = OpenConfig { file: "main.sqlite".into() };
+let (db, opened) = aktor_start(&app, database(config)).await.er(())?;
+
+save(&db, "volume".into(), "0.7".into()).await.er(())?;
 ```
 
 ## In the worker
@@ -164,13 +152,11 @@ pub async fn start_worker() -> Result<(), JsValue> {
 - `Try<OpenError>` for `Ok(store)` and `impl AktorTryDefinition<Database, OpenError>`
 - `Opened<DbInfo>` for `AktorOpened { state, opened }` and `impl AktorDefinition<(Database, DbInfo)>`
 
-If `open` can't fail (`Ready` or `Opened`) leave the `.er("open the database")?` off `app.start(..).await`.
-
 If you have two roles on the same store wrap `AktorWebWorkerNew` and `AktorServe` in `AktorRole { role: Archive, actor: .. }` and use `#[aktor(worker, role = Archive)]` on the queries.
 
 ## Shutdown
 
-Use `aktor_runner(&app, setup)` if you can lose a worker like the archive indexer and keep going.
+Use `aktor_runner` if you can lose a worker like the archive indexer and keep going.
 
 `app.close_now().await` stops runners first and main actors in reverse start order. At the deadline aktor terminates remaining Web Workers and can skip `close`.
 

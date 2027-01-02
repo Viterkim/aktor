@@ -22,7 +22,7 @@ fn cloned_app_owns_executor() {
     let called = callback.clone();
 
     let app = runtime.block_on(executor.run_until(async {
-        aktor_main(AktorLocalMainSetup {
+        aktor_local_app(AktorLocalAppSetup {
             failure_ids: core::num::NonZeroU128::MIN,
             on_failure: |(_, report)| std::eprintln!("{report}"),
             spawn: move |future| {
@@ -68,19 +68,19 @@ async fn crashed_database_waits_for_writer() {
     executor
         .run_until(async {
             macro_rules! check {
-                ($kind:expr, $setup:ident { $($rest:tt)* }) => {{
+                ($kind:expr, |$database:ident, $writer:ident| $open:expr) => {{
                     let (entered, flushing) = tokio::sync::oneshot::channel();
                     let (release, released) = tokio::sync::oneshot::channel();
                     let order = Rc::new(std::cell::RefCell::new(Vec::new()));
                     let closed = order.clone();
-                    let database = AktorNew {
+                    let $database = AktorNew {
                         name: "database".into(),
                         kind: $kind,
                         start: AktorStart::Ready(async || ()),
                         end: move |()| closed.borrow_mut().push("database"),
                     };
                     let flushed = order.clone();
-                    let writer = AktorNew {
+                    let $writer = AktorNew {
                         name: "writer".into(),
                         kind: $kind,
                         start: AktorStart::Ready(async || ()),
@@ -91,20 +91,13 @@ async fn crashed_database_waits_for_writer() {
                         },
                     };
 
-                    let app = aktor_main($setup {
-                        $($rest)*
-                        start: async |app| {
-                            let database = app.start(database, ()).await;
-                            app.start(writer, ()).await;
+                    let (database, app) = $open;
 
-                            database
-                        },
-                    })
-                    .await
-                    .unwrap();
-
-                    drop(crash(&app).push());
-                    let flushing = soon("the crash never got to the writer's `end`", flushing);
+                    drop(crash(&database).push());
+                    let flushing = soon(
+                        "writer's `end` did not start after the database crash",
+                        flushing,
+                    );
                     flushing.await.unwrap();
                     release.send(()).unwrap();
                     app.wait_until_closed().await;
@@ -116,46 +109,65 @@ async fn crashed_database_waits_for_writer() {
                 AktorKind::TokioLocal {
                     executor: &executor
                 },
-                AktorMainSetup {
-                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                    on_close: Box::new(|_| {}),
-                    grace: AktorLimit::For(Duration::from_secs(2)),
-                    process: AktorProcess::KeepRunning,
+                |database, writer| {
+                    let app = test_app(Duration::from_secs(2));
+                    let database = aktor_start(&app, database).await.unwrap();
+                    aktor_start(&app, writer).await.unwrap();
+
+                    (database, app)
                 }
             );
             let spawn = |future| {
                 tokio::task::spawn_local(future);
             };
-            check!(
-                AktorKind::Local,
-                AktorLocalMainSetup {
+            check!(AktorKind::Local, |database, writer| {
+                let app = aktor_local_app(AktorLocalAppSetup {
                     failure_ids: core::num::NonZeroU128::MIN,
                     on_failure: |(_, report)| std::eprintln!("{report}"),
                     clock: Tokio,
                     spawn,
+                    start: async |app| {
+                        let database = app.start(database, ()).await;
+                        app.start(writer, ()).await;
+
+                        database
+                    },
                     on_close: |_| {},
                     grace: AktorLimit::For(Duration::from_secs(2)),
-                }
-            );
+                })
+                .await
+                .unwrap();
+
+                ((*app).clone(), app)
+            });
             #[cfg(feature = "embassy_cross_core")]
-            check!(
-                AktorKind::EmbassyCrossCore,
-                AktorLocalMainSetup {
+            check!(AktorKind::EmbassyCrossCore, |database, writer| {
+                let app = aktor_local_app(AktorLocalAppSetup {
                     failure_ids: core::num::NonZeroU128::MIN,
                     on_failure: |(_, report)| std::eprintln!("{report}"),
                     clock: Embassy,
                     spawn,
+                    start: async |app| {
+                        let database = app.start(database, ()).await;
+                        app.start(writer, ()).await;
+
+                        database
+                    },
                     on_close: |_| {},
                     grace: AktorLimit::For(Duration::from_secs(2)),
-                }
-            );
+                })
+                .await
+                .unwrap();
+
+                ((*app).clone(), app)
+            });
         })
         .await;
 }
 
 macro_rules! local_app {
     ($grace:expr, $actor:expr) => {
-        aktor_main(AktorLocalMainSetup {
+        aktor_local_app(AktorLocalAppSetup {
             failure_ids: core::num::NonZeroU128::MIN,
             on_failure: |(_, report)| std::eprintln!("{report}"),
             clock: Tokio,
@@ -219,7 +231,7 @@ async fn hook_and_value_panic() {
                     };
 
                     let closed = app.closed();
-                    let report = soon("the panics never closed the app", closed)
+                    let report = soon("app still open after the panics", closed)
                         .await
                         .unwrap_err()
                         .1;

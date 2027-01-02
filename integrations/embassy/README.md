@@ -5,14 +5,14 @@ Enable `embassy` for `no_std` + `alloc`. `EmbassyLocal` runs on your executor so
 ```rust
 use core::time::Duration;
 
-async fn boot(app: &embassy::AktorMainStarting) -> AktorEmbassy<Sensor> {
+async fn boot(app: &embassy::AktorStarting) -> AktorEmbassy<Sensor> {
     app.start(sensor_setup(), ()).await
 }
 
 #[derive(Er)]
 struct SpawnDriverErr;
 
-let app = aktor_main(AktorLocalMainSetup {
+let app = aktor_local_app(AktorLocalAppSetup {
     on_failure: |(_, report)| log::warn!("{report}"),
     failure_ids: boot_id,
     clock: local::clock::Embassy,

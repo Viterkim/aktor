@@ -8,7 +8,7 @@ impl<D: Described, X> AktorLatestOf<D, X> {
         }
     }
 
-    /// For storing a sender from `your_function::latest(&task)` as `AktorLatestOf<your_function>`.
+    /// Convert the sender from `your_function::latest(&task)` to `AktorLatestOf<your_function>`.
     pub fn stored(self) -> AktorLatestOf<D, X::Stored>
     where
         X: InstallSender<D::Input>,

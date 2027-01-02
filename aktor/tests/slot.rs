@@ -7,8 +7,8 @@ fn shared_bell() {
 
     let limit = Duration::from_secs(5);
     let mut bell = AktorBell::new();
-    let (mut wanted, mut wanted_in) = aktor_slot_with(&bell);
-    let (mut frames, mut frames_in) = aktor_slot_with(&bell);
+    let (mut wanted, mut wanted_in) = aktor_latest_with(&bell);
+    let (mut frames, mut frames_in) = aktor_latest_with(&bell);
 
     wanted.send("camera");
     assert_eq!(bell.wait_for(limit), AktorRang::Yes);
@@ -24,7 +24,11 @@ fn shared_bell() {
 
     frames.change(|count| *count.get_or_insert(0) += 1);
     let woke = reader.recv_timeout(limit);
-    assert_eq!(woke, Ok((true, Some(1))), "nobody woke the reader");
+    assert_eq!(
+        woke,
+        Ok((true, Some(1))),
+        "reader did not receive the frame update"
+    );
 }
 
 #[test]
@@ -67,7 +71,7 @@ fn samples_cut() {
 
 #[tokio::test]
 async fn closed() {
-    let (slot, mut newest) = aktor_slot::<()>();
+    let (slot, mut newest) = aktor_latest::<()>();
     let (end, ()) = tokio::join!(biased; newest.next(), async { drop(slot) });
 
     assert_eq!(end, AktorWait::WriterGone);

@@ -2,6 +2,6 @@ use aktor::*;
 
 struct Database;
 
-async fn boot(app: &AktorMainStarting) {
-    drop(app.start(Database, ()).await);
+async fn start(app: &AktorApp) {
+    drop(aktor_start(app, Database).await);
 }

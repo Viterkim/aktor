@@ -1,4 +1,7 @@
-use aktor::{Aktor, AktorKind, AktorLimit, AktorMainSetup, AktorNew, aktor, aktor_main};
+use aktor::{
+    Aktor, AktorApp, AktorAppSetup, AktorKind, AktorLimit, AktorNew, AktorProcess, AktorStart,
+    aktor, aktor_app, aktor_start,
+};
 use er::*;
 use std::sync::Mutex;
 
@@ -78,33 +81,21 @@ async fn hold(_: &mut u32, gate: std::sync::mpsc::Receiver<()>) {
     gate.recv().unwrap();
 }
 
-async fn counter() -> (
-    Aktor<u32>,
-    aktor::AktorMain<Aktor<u32>>,
-    std::sync::mpsc::Sender<()>,
-) {
+async fn counter() -> (Aktor<u32>, AktorApp, std::sync::mpsc::Sender<()>) {
     let (release, gate) = std::sync::mpsc::channel();
-    let started = aktor_main(AktorMainSetup {
-        start: async |app| {
-            app.start(
-                AktorNew {
-                    name: "attribute probe".into(),
-                    kind: AktorKind::TokioThread,
-                    start: aktor::AktorStart::Ready(async || 0_u32),
-                    end: (),
-                },
-                (),
-            )
-            .await
-        },
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|_| {}),
         grace: AktorLimit::For(std::time::Duration::from_secs(5)),
-        process: aktor::AktorProcess::KeepRunning,
+        process: AktorProcess::KeepRunning,
     });
-
-    let app = started.await.unwrap();
-    let handle = (*app).clone();
+    let probe = AktorNew {
+        name: "attribute probe".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Ready(async || 0_u32),
+        end: (),
+    };
+    let handle = aktor_start(&app, probe).await.unwrap();
     drop(hold(&handle, gate).push());
 
     (handle, app, release)

@@ -28,7 +28,7 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const FIN_TIMEOUT: Duration = Duration::from_secs(1);
 const RECEIVE_WINDOW: usize = 1024 * 1024;
 
-// Keep this below IDLE to avoid reusing a connection the server is closing.
+// Keep REUSE_TIMEOUT below IDLE so the client won't reuse a connection the server is closing.
 const REUSE_TIMEOUT: Duration = limit(20, 700);
 pub const INACTIVITY_TIMEOUT: Duration = limit(60, 2000);
 
@@ -236,7 +236,7 @@ impl AsyncWrite for Stream {
         if let Some(stream) = inner {
             ready!(Pin::new(stream).poll_flush(cx))?;
 
-            // An idle stream only sends its FIN once it's dropped.
+            // uTP only sends FIN for an idle stream when we drop the stream.
             inner.take();
         }
 

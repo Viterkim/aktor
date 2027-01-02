@@ -9,9 +9,12 @@ publish.workspace = true
 [features]
 default = ["std_thread", "bevy"]
 std_thread = ["aktor/std_thread"]
+tokio = ["aktor/tokio", "dep:tokio", "tokio/macros", "tokio/rt-multi-thread"]
 bevy = ["aktor/bevy", "dep:bevy_tasks", "dep:tokio"]
 
 [dependencies]
+er = { workspace = true, features = ["macros"] }
+futures-util = { workspace = true, features = ["alloc"] }
 aktor = { workspace = true, features = ["macros"] }
 bevy_tasks = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync"], optional = true }

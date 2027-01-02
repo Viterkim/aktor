@@ -20,7 +20,7 @@ pub type AktorLaunch<G, A> = Result<<A as Launch<G>>::Ready, StartFailure>;
     message = "`{Self}` can't start here",
     label = "expected an `AktorNew` whose kind runs in this app",
     note = "in `AktorNew`, use `start: AktorStart::Ready(init)` or `start: AktorStart::Try(init)`",
-    note = "`AktorStart::Opened(init)` and `TryOpened(init)` also give something back"
+    note = "use `AktorStart::Opened(init)` or `TryOpened(init)` to return a value alongside the handle"
 )]
 pub trait Launch<G: AktorSetupGroup>: Sized {
     type Inputs;
@@ -104,12 +104,14 @@ pub trait AktorSetupGroup: Sized + Unpin + StartScope + 'static {
     #[track_caller]
     fn track_member(&mut self);
     fn record_unstarted(&self, name: &str, kind: AktorExecution);
+    fn refuses(&self, _: AktorExecution) -> Option<&'static str> {
+        None
+    }
 
     fn killswitch(&self, _: crate::start_context::GroupCreation) -> Self::AktorKillSwitch;
     fn wait_rollback(&self) -> Self::Completion;
 
     fn set_start_poll(kill: &Self::AktorKillSwitch, now: StartPoll);
-    fn mark_start_blocked(kill: &Self::AktorKillSwitch);
     fn stop(kill: &Self::AktorKillSwitch);
     fn is_stopping(kill: &Self::AktorKillSwitch) -> bool;
     fn wait_stopping(kill: &Self::AktorKillSwitch) -> Self::Ready<()>;
@@ -130,7 +132,7 @@ pub trait AktorSetupGroup: Sized + Unpin + StartScope + 'static {
         self,
         guard: StartupGuard<Self>,
         exit: StartExit,
-        runner: Option<&'static core::panic::Location<'static>>,
+        caller: Option<&'static core::panic::Location<'static>>,
     ) -> Self::Ready<Rollback>;
     fn record_start_failure(
         kill: &Self::AktorKillSwitch,
@@ -164,10 +166,10 @@ macro_rules! startup_failures {
             self,
             guard: crate::setup::starting::StartupGuard<Self>,
             exit: crate::setup::starting::failed::StartExit,
-            runner: Option<&'static core::panic::Location<'static>>,
+            caller: Option<&'static core::panic::Location<'static>>,
         ) -> Self::Ready<crate::setup::starting::failed::Rollback> {
             alloc::boxed::Box::pin(crate::setup::starting::failed::rollback(
-                self, guard, exit, runner,
+                self, guard, exit, caller,
             ))
         }
 
@@ -305,6 +307,13 @@ impl AktorSetupGroup for crate::AktorGroup {
         self.killswitch().record_unstarted(name, kind);
     }
 
+    #[cfg(aktor_browser_threads)]
+    fn refuses(&self, kind: AktorExecution) -> Option<&'static str> {
+        self.is_out_of_reach(kind).then_some(
+            "this kind has to start on the thread that created the app or runner. Use `BrowserThread` or create the runner here",
+        )
+    }
+
     fn killswitch(&self, _: crate::start_context::GroupCreation) -> Self::AktorKillSwitch {
         self.killswitch()
     }
@@ -315,10 +324,6 @@ impl AktorSetupGroup for crate::AktorGroup {
 
     fn set_start_poll(kill: &Self::AktorKillSwitch, now: StartPoll) {
         kill.set_start_poll(now);
-    }
-
-    fn mark_start_blocked(kill: &Self::AktorKillSwitch) {
-        kill.mark_start_blocked();
     }
 
     fn stop(kill: &Self::AktorKillSwitch) {

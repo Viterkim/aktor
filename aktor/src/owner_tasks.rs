@@ -311,7 +311,7 @@ struct JobOutput<T, E> {
 pub(crate) struct Shared {
     pub(crate) rules: JobRules,
     result: Mutex<JobResult>,
-    // Only changes with `result` locked.
+    // Only update `unanswered` while holding the `result` lock.
     unanswered: AtomicBool,
     stopping: Mutex<Option<AktorInstant>>,
     aborted: AtomicBool,
@@ -779,7 +779,7 @@ impl Shared {
         *lock(&self.result) = JobResult::Broke(JobBroke::Crashed, Told::Recorded(delivery));
 
         self.stop(Some(owner));
-        // Tracked::drop skips the wake if it sees Cutting.
+        // Tracked::drop skips the wake while the job is in the Cutting state.
         if self.finished.load(Ordering::Acquire) {
             self.publish(owner);
         }
@@ -876,7 +876,7 @@ impl Shared {
                     let failure = er_new!(
                         owner.source(AktorPhase::Background),
                         failed
-                            .er_save("what your job returned", report.clone())
+                            .er_save("job error", report.clone())
                             .er_add(DidntFinish::of(job.rules.at_stop, only_stops))
                             .er_at(job.rules.caller)
                     )
@@ -1170,7 +1170,7 @@ impl<W: Work> Spawned<W> {
     }
 
     pub fn wake_jobs(&self) {
-        // A dead call can't wake its job, and FuturesUnordered only polls jobs that wake.
+        // A job waiting for a lost reply won't wake on its own. FuturesUnordered only polls woken jobs.
         for job in self
             .running
             .iter()

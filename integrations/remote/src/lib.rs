@@ -22,7 +22,7 @@ impl PowerManager {
         println!("power manager closed after {} cycles", self.cycles);
 
         if let Some(at) = self.last_cycle {
-            println!("the last one was at {at}");
+            println!("last power cycle at {at}");
         }
     }
 }

@@ -34,22 +34,15 @@ async fn local_call_to_closed_dependency() -> ErTest {
                     end: move |()| notify_end.notify_one(),
                 };
 
-                let app = aktor_main(main_setup(Duration::from_secs(30), async |app| {
-                    let caller = app.start(caller, ()).await;
-                    let dependency = app.start(dependency, ()).await;
-
-                    (caller, dependency)
-                }))
-                .await
-                .er_test()?;
-
-                let dependency = app.1.clone();
+                let app = support::test_app(Duration::from_secs(30));
+                let caller = aktor_start(&app, caller).await.er_test()?;
+                let dependency = aktor_start(&app, dependency).await.er_test()?;
                 let call_closed = async move { local_call(&dependency, async |_| {}).await };
                 let release = Arc::new(Notify::new());
                 let released = release.clone();
 
                 let waiting = if job {
-                    let job = app.0.spawn(
+                    let job = caller.spawn(
                         async move {
                             aktor_stopping().stopped().await;
                             call_closed.await;
@@ -59,7 +52,7 @@ async fn local_call_to_closed_dependency() -> ErTest {
                     drop(job);
                     None
                 } else {
-                    let call = local_call(&app.0, async move |_| {
+                    let call = local_call(&caller, async move |_| {
                         released.notified().await;
                         call_closed.await;
                     });
@@ -134,18 +127,11 @@ async fn stranded_turn() -> ErTest {
         end: move |state| ended.send(state).unwrap(),
     };
     let dependency = support::thread_definition((), 1);
-    let app = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        let writer = app.start(writer, ()).await;
-        let dependency = app.start(dependency, ()).await;
-
-        (writer, dependency)
-    }))
-    .await
-    .er_test()?;
-
-    let dependency = app.1.clone();
+    let app = support::test_app(Duration::from_secs(5));
+    let writer = aktor_start(&app, writer).await.er_test()?;
+    let dependency = aktor_start(&app, dependency).await.er_test()?;
     drop(
-        call(&app.0, async move |state| {
+        call(&writer, async move |state| {
             *state = 85;
             let mut calls = futures_util::stream::FuturesUnordered::new();
             calls.push(call(&dependency, async |_| panic!("database crashed")));

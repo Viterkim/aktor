@@ -30,12 +30,12 @@ async fn queued_inputs_drop_before_end() -> ErTest {
         end: move |_| end.send(count.load(Ordering::SeqCst)).unwrap(),
     };
 
-    let actors = support::start(actor).await.er_test()?;
+    let (actor, app) = support::start(actor).await.er_test()?;
 
     let (entered, running) = oneshot::channel();
     let (release, released) = oneshot::channel();
     drop(
-        call(&actors, async move |_| {
+        call(&actor, async move |_| {
             entered.send(()).unwrap();
             released.await.unwrap();
             panic!("operation failed");
@@ -45,12 +45,12 @@ async fn queued_inputs_drop_before_end() -> ErTest {
     running.await.er_test()?;
 
     let first = Notice(dropped.clone(), true);
-    drop(call(&actors, async move |_| drop(first)).push());
+    drop(call(&actor, async move |_| drop(first)).push());
     let second = Notice(dropped, false);
-    drop(call(&actors, async move |_| drop(second)).push());
+    drop(call(&actor, async move |_| drop(second)).push());
 
     release.send(()).er_test()?;
-    actors.wait_until_closed().await;
+    app.wait_until_closed().await;
     assert_eq!(cleaned.await.er_test()?, 2);
 
     Ok(())

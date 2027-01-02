@@ -105,10 +105,12 @@ pub fn header_of(frame: &[u8]) -> Result<Range<usize>, PakError> {
 
     let (len, rest) = rest
         .split_first_chunk()
-        .ok_or_else(|| broken("it ends inside the length of its header"))?;
+        .ok_or_else(|| broken("truncated frame header length (expected 4 bytes)"))?;
     let len = u32::from_le_bytes(*len) as usize;
     if len > rest.len() {
-        return Err(broken("its header is longer than the frame"));
+        return Err(broken(
+            "the declared header length exceeds the remaining frame size",
+        ));
     }
 
     Ok(5..5 + len)
@@ -117,7 +119,7 @@ pub fn header_of(frame: &[u8]) -> Result<Range<usize>, PakError> {
 impl Payload<'static> {
     pub fn behind(mut self, header: &Range<usize>, len: usize) -> Result<Self, PakError> {
         if self.bytes.len().checked_sub(header.end) != Some(len) {
-            let msg = "its payload has another length than the header says";
+            let msg = "payload length differs from the length in the frame header";
             return Err(PakError::new(SplitFrameErr::new(self.bytes.len(), msg)));
         }
 

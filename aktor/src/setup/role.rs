@@ -8,7 +8,7 @@ pub struct AktorRole<A, R> {
 
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't have a role",
-    label = "a role decides which functions you can call, and there's nothing to call here"
+    label = "roles restrict which functions you can call on an actor handle"
 )]
 pub trait Bind<R> {
     type Handle;

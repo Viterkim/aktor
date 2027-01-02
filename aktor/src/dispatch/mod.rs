@@ -47,7 +47,7 @@ pub struct RemoteCodec<C>(core::marker::PhantomData<fn() -> C>);
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't run this function",
     note = "Check the actor's state type. Derive Pak for the arguments and result of a worker call.",
-    note = "A build that only calls, like a page or a remote client, has no body to run on the state itself or on an actor of its own."
+    note = "Client builds omit the function body, so a page or remote client cannot run the function on local state or a local actor."
 )]
 pub trait Transport<S, I, O, Role = (), Codec = DataCodec, Mode = Remote> {
     type Request: crate::call::Start;

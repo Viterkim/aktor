@@ -8,7 +8,7 @@ mod startup;
 pub mod support;
 mod watchdog;
 
-use aktor::{AktorKind, AktorLimit, AktorMainSetup, AktorNew, AktorOnClose, aktor_main};
+use aktor::*;
 use closure::call;
 use er::*;
 use std::{
@@ -18,7 +18,7 @@ use std::{
     },
     time::Duration,
 };
-use support::start;
+use support::{start, test_app};
 #[cfg(feature = "testing")]
 use tokio::sync::Notify;
 
@@ -27,7 +27,7 @@ async fn close_with() {
     #[derive(Er)]
     struct AppErr(&'static str);
 
-    let app = support::runner_app().await;
+    let app = test_app(Duration::from_secs(1));
     let error = er_new!(AppErr::new("disk full"));
     let report = app.close_with(Err::<(), _>(error)).await.unwrap_err().1;
 
@@ -37,16 +37,16 @@ async fn close_with() {
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn stop_failure() -> ErTest {
-    let started = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "late failure".into(),
         kind: AktorKind::TokioThread,
-        start: aktor::AktorStart::Ready(async || 0usize),
+        start: AktorStart::Ready(async || 0usize),
         end: |_| (),
     })
     .await
     .unwrap();
 
-    let kill = started.clone();
+    let kill = app.clone();
     let entered = Arc::new(Notify::new());
     let proceed = Arc::new(Notify::new());
 
@@ -60,14 +60,14 @@ async fn stop_failure() -> ErTest {
     });
 
     drop(
-        call(&started, async move |_| {
+        call(&actor, async move |_| {
             task_entered.notify_one();
             task_proceed.notified().await;
             panic!("crashed after the killswitch");
         })
         .push(),
     );
-    let result = started.closed().await.unwrap_err().1;
+    let result = app.closed().await.unwrap_err().1;
 
     trigger.await.er_test()?;
     assert!(result.contains("crashed after the killswitch"), "{result}");
@@ -80,18 +80,11 @@ async fn close_deadline() -> ErTest {
     let actor = AktorNew {
         name: "writer".into(),
         kind: AktorKind::TokioThread,
-        start: aktor::AktorStart::Ready(async || ()),
+        start: AktorStart::Ready(async || ()),
         end: (),
     };
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| app.start(actor, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::ZERO),
-        process: aktor::AktorProcess::KeepRunning,
-    })
-    .await
-    .er_test()?;
+    let app = test_app(Duration::ZERO);
+    let writer = aktor_start(&app, actor).await.er_test()?;
 
     let (entered, running) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel::<()>();
@@ -99,7 +92,7 @@ async fn close_deadline() -> ErTest {
         entered.send(()).unwrap();
         let _ = blocked.recv();
     };
-    drop(call(&app, hang).push());
+    drop(call(&writer, hang).push());
     running.await?;
 
     let (error, report) = app.close_now().await.unwrap_err();
@@ -147,10 +140,10 @@ async fn latest_failure() -> ErTest {
         task::{Context, Waker},
     };
 
-    let started = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "latest search".into(),
         kind: AktorKind::TokioThread,
-        start: aktor::AktorStart::Ready(async || 0u32),
+        start: AktorStart::Ready(async || 0u32),
         end: |_| (),
     })
     .await
@@ -165,8 +158,8 @@ async fn latest_failure() -> ErTest {
     {
         let release = Arc::new(Notify::new());
         let inside = release.clone();
-        let (sender, mut results) = started.session(
-            aktor::AktorOperation {
+        let (sender, mut results) = actor.session(
+            AktorOperation {
                 name: "failing search",
                 caller: std::panic::Location::caller(),
             },
@@ -198,7 +191,7 @@ async fn latest_failure() -> ErTest {
 
         drop(resume);
     }
-    let result = started.closed().await.unwrap_err().1;
+    let result = app.closed().await.unwrap_err().1;
 
     assert!(result.contains("search handler exploded"), "{result}");
 

@@ -348,7 +348,7 @@ pub fn poll_job<R>(waker: &Waker, poll: impl FnOnce() -> R) -> R {
 
 /// Block on a future, e.g. `aktor_block_on(app.close_now())`. Use `.await` in async code.
 pub fn aktor_block_on<F: Future>(future: F) -> F::Output {
-    // Nested block_on or user parks can eat the thread's park token, so track wakes per call.
+    // Track wakes per call because a nested block_on or thread::park can consume the thread's token.
     let wake = Arc::new(ThreadWake {
         parker: Parker::current(),
         notified: AtomicBool::new(false),
@@ -418,7 +418,7 @@ pub fn in_async_code() -> bool {
 }
 
 // Checking for a runtime would count `spawn_blocking` as async. Only a task runs out of budget.
-// Dropping the guards restores it.
+// Dropping the guards restores the task's budget.
 #[cfg(aktor_tokio)]
 fn tokio_polls(cx: &mut Context<'_>, remaining: u32) -> bool {
     match tokio::task::coop::poll_proceed(cx) {

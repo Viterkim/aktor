@@ -10,6 +10,7 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use clock::AktorGroupClock;
 use core::{future::poll_fn, time::Duration};
+pub(super) use driver::{capture, contain};
 
 pub struct AktorGroup<Clock: AktorGroupClock> {
     stop_on_drop: bool,
@@ -32,6 +33,7 @@ struct Control<Clock: AktorGroupClock> {
     stopping: Cell<bool>,
     observer: Cell<Observer>,
     ended_early: Cell<Option<StopCause>>,
+    ended_task: RefCell<Option<String>>,
     listening: Cell<bool>,
     driver_loss: Cell<Option<FailureId>>,
     final_hook: RefCell<Option<ShutdownFuture>>,
@@ -46,6 +48,7 @@ struct Control<Clock: AktorGroupClock> {
     warned: RefCell<alloc::collections::BTreeSet<&'static core::panic::Location<'static>>>,
     changed: Event,
     report: RefCell<crate::Recorder>,
+    tasks: work::Tasks,
     job_owners: RefCell<Vec<Weak<Completion>>>,
 }
 

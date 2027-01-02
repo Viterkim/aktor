@@ -1,4 +1,4 @@
-//! A high resolution timer for Windows. Call `ring()` from another thread to wake up early.
+//! A high resolution timer for Windows. Another thread can call `ring()` to end the wait early.
 #![cfg(windows)]
 #![deny(missing_debug_implementations)]
 
@@ -10,15 +10,42 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0},
+    Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_FAILED, WAIT_OBJECT_0},
     System::Threading::{
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
-        SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+        GetCurrentThread, GetThreadTimes, INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
+        WaitForMultipleObjects,
     },
 };
 
 /// How early [`Until::Exactly`] switches from sleeping to spinning.
 pub const TICK: Duration = Duration::from_micros(500);
+
+/// CPU time used by the calling thread, including kernel time.
+pub fn thread_cpu() -> Option<Duration> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+
+    // SAFETY: The pseudo handle stays on this thread and each output has its own FILETIME.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
 
 /// How long to wait for [`Alarm::ring`].
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +57,7 @@ pub enum Until {
     Exactly(Instant),
 }
 
-/// One thread can wait, any thread can ring.
+/// Only one thread can wait at a time. Any thread can ring the alarm.
 #[derive(Debug)]
 pub struct Alarm {
     rang: OwnedHandle,
@@ -39,7 +66,7 @@ pub struct Alarm {
     broke: AtomicI32,
 }
 impl Alarm {
-    /// Returns `Ok(None)` on Windows versions before Windows 10 1803.
+    /// Creates an alarm. Returns `Ok(None)` on Windows versions before Windows 10 1803.
     pub fn new() -> io::Result<Option<Self>> {
         // SAFETY: Null selects the default security attributes and an unnamed timer.
         let timer = unsafe {
@@ -126,7 +153,7 @@ impl Alarm {
         let handles = [self.rang.as_raw_handle(), self.timer.as_raw_handle()];
         let count = match deadline {
             Some(deadline) => {
-                // Negative counts from now, in steps of 100 ns.
+                // Windows interprets negative due times as delays in units of 100 ns.
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let steps = remaining.as_nanos().div_ceil(100).max(1);
                 let due = -i64::try_from(steps).unwrap_or(i64::MAX);

@@ -1,6 +1,4 @@
 use super::{running::Running, *};
-#[cfg(aktor_browser_threads)]
-use crate::threads::Place;
 use crate::{
     AktorAt, AktorInstant, AktorKillSwitch, AktorOutput, AktorWentError,
     group::shutdown::timer_at,
@@ -8,8 +6,10 @@ use crate::{
     panic::lines,
     quit::AktorStop,
     report::{Verdict, text},
-    setup::{GroupCreation, group::SharedSend},
-    start_context::Application,
+    setup::{
+        group::SharedSend,
+        task_setup::{StartTask, TaskResult},
+    },
     types::output::returned,
 };
 use core::{
@@ -23,9 +23,9 @@ use std::rc::Rc;
 
 type Opened<Ready, T, E> = Result<(AktorWork<T, E>, Ready), (AktorWentError<E>, String)>;
 
-/// Wait for a thread or task to call `opened(value)`. If it fails first you get its error,
-/// even if a worker crash skipped destructors. Returning successfully without calling `opened`
-/// counts as `AktorWentError::Crashed`.
+/// Start a thread or task and wait for `opened(value)`. Returns the work and the value together.
+/// If startup fails first, you get the error even if a worker crash skipped destructors.
+/// Returning successfully without calling `opened` counts as `AktorWentError::Crashed`.
 #[track_caller]
 pub fn aktor_open<Ready: Send + 'static, T, E: 'static>(
     start: impl FnOnce(Box<dyn FnOnce(Ready) + Send>) -> AktorWork<T, E>,
@@ -56,17 +56,17 @@ pub fn aktor_open<Ready: Send + 'static, T, E: 'static>(
         }
 
         work.answer.await?;
-        let missing = "it returned without calling `opened`";
+        let missing = "the thread or task returned successfully without calling `opened`";
         Err(er_new!(AktorWentError::<E>::Crashed, missing)
             .er_at(caller)
             .er_split())
     }
 }
 
-/// Start a thread outside the app. Dropping the handle leaves it running and nothing waits for it on exit.
-/// Errors sent to [`AktorToApp`] or a dropped answer go to the first open app or stderr.
+/// Start a thread outside the app. Dropping the handle doesn't stop the thread. Aktor won't wait for the thread on exit.
+/// With [`AktorToApp`] or a dropped answer, aktor reports errors to the first open app or stderr.
 ///
-/// Use [`aktor_thread`] in an app or an [`aktor_own_runner`](crate::aktor_own_runner) for work that has to finish.
+/// Use [`aktor_thread`] in an app or an [`AktorRunnerSetup::Alone`](crate::AktorRunnerSetup) runner for work that has to finish.
 #[cfg(aktor_threads)]
 #[track_caller]
 pub fn aktor_beside<Out, Form, Left>(
@@ -105,7 +105,7 @@ where
 }
 
 /// Run blocking code on its own thread. Check `stop.is_stopping()` in your loop.
-/// A stop wakes a thread waiting on a bell or slot.
+/// A stop wakes a thread waiting on a bell or [`aktor_latest`](crate::aktor_latest).
 ///
 /// Pass [`AktorReturn`], [`AktorToApp`] or a function for `end`. A panic in the body gives [`AktorWent::Crashed`].
 ///
@@ -161,13 +161,15 @@ where
     })
 }
 
-/// Start a thread right away. Dropping the [`AktorAnswer`] leaves it running and sends failures to the app.
+/// Run one blocking function. Dropping the [`AktorAnswer`]
+/// leaves it running and sends unread failures to the app.
 ///
-/// `at_stop` decides how long shutdown waits for the thread.
+/// `CanBeCut` and `CantStop` reuse workers. `MustStart` and `MustFinish` get their own
+/// thread so a blocked worker can't keep the call from starting.
 ///
 /// - `MustFinish` waits up to the shutdown deadline. Use it for a save.
-/// - `CanBeCut` and `CantStop` skip queued work and return `AktorWentError::StillRunning` for a call in progress.
-/// - `MustStart` waits for the call to start, then leaves it running. A closed owner can refuse it.
+/// - At shutdown `CanBeCut` and `CantStop` skip queued work and return `AktorWentError::StillRunning` for a call in progress.
+/// - `MustStart` waits for the call to start. The call can keep running after shutdown. A closed owner can refuse the call.
 ///
 /// [`AktorAnswer::stop`] can't interrupt a blocking read. You can await the result as long as the owner stays open.
 ///
@@ -184,14 +186,14 @@ where
     Out: AktorOutput<Form, Value: Send + 'static, Err: Send + 'static>,
 {
     #[cfg(not(target_family = "wasm"))]
-    let kind = AktorExecution::StdThread;
+    let kind = AktorExecution::Task;
     #[cfg(target_family = "wasm")]
-    let kind = AktorExecution::BrowserThread;
+    let kind = AktorExecution::BrowserShared;
 
-    let thread = begin(
+    let task = begin(
         owner.owner(),
         name.into(),
-        kind,
+        plain_execution(kind, at_stop),
         WorkRules {
             stops: AktorStops::OnlyWithOwner,
             if_it_ends: AktorIfItEnds::OwnerGoesOn,
@@ -201,144 +203,88 @@ where
     );
     let body: ThreadBody = Box::new(move || box_result(body()));
 
-    let work = thread.open(AktorReturn, |running| {
-        #[cfg(not(target_family = "wasm"))]
-        return native::thread(running, body);
-        #[cfg(target_family = "wasm")]
-        threads::thread(running, body)
-    });
+    let work = task.open(AktorReturn, |running| managed(running, body));
     work.answer
 }
 
-/// Run async code on its own thread. The future can hold an `Rc` or JS objects across an await.
-/// Before cutting a running future, aktor polls it once more so bells and slots can return `Stopped`.
-///
-/// Pass [`AktorReturn`], [`AktorToApp`] or a function for `end`. A panic in the body gives [`AktorWent::Crashed`].
-///
-/// `end` runs once, normally on the same thread after the future drops. Shutdown can run it early
-/// on another thread with [`AktorWent::StillRunning`]. A worker trap skips destructors and the page runs `end`.
-///
-/// `spawn_blocking` can outlive `end`. With `Tokio`, `close_now().await` can only return `AktorGone::Yes`
-/// after those jobs finish. `TokioOn` leaves them to your runtime.
-///
-/// Don't hold a lock `end` needs. If the owner is closed or the thread can't start,
-/// `end` can run before `aktor_thread_async` returns.
-#[cfg(any(aktor_tokio, aktor_browser_threads))]
-#[track_caller]
-pub fn aktor_thread_async<Fut, Out, Form, Left>(
-    owner: &(impl AktorOwner + ?Sized),
-    setup: AktorThreadAsyncSetup,
-    body: impl FnOnce(AktorStopping) -> Fut + Send + 'static,
-    end: impl FnOnce(AktorWent<Out::Value, Out::Err>) -> Left + Send + 'static,
-) -> Left::Started
+#[cfg(aktor_threads)]
+fn plain_execution(kind: AktorExecution, at_stop: AktorAtStop) -> AktorExecution {
+    if matches!(at_stop, AktorAtStop::MustStart | AktorAtStop::MustFinish) {
+        return match kind {
+            AktorExecution::Task => AktorExecution::StdThread,
+            AktorExecution::BrowserShared => AktorExecution::BrowserThread,
+            other => other,
+        };
+    }
+    kind
+}
+
+#[cfg(aktor_threads)]
+pub(super) fn managed(running: Running, body: ThreadBody) -> Launcher {
+    running.work().block();
+
+    #[cfg(aktor_dedicated)]
+    if running.work().kind == AktorExecution::StdThread {
+        native::dedicated(running, body)
+    } else {
+        native::pooled(running, Box::pin(async move { body() }))
+    }
+
+    #[cfg(aktor_browser_threads)]
+    if running.work().kind == AktorExecution::BrowserThread {
+        threads::thread(running, body)
+    } else {
+        threads::pooled_async(running, Box::new(move || Box::pin(async move { body() })))
+    }
+}
+
+impl<Owner, Kind, Body, R, Out, Form, Left, Mode, End>
+    StartTask<Kind, Body, End, (crate::AktorGroup, Mode, Form)> for Owner
 where
-    Fut: Future<Output = Out> + 'static,
-    Out: AktorOutput<Form, Value: Send + 'static, Err: Send + 'static>,
+    Owner: AktorOwner + ?Sized,
+    Body: FnOnce(AktorStopping) -> R,
+    R: TaskResult<Mode, Output = Out>,
+    Out: AktorOutput<Form>,
+    Kind: AktorTaskPlace<Body, R, Out, Form, Mode>,
+    End: FnOnce(AktorWent<Out::Value, Out::Err>) -> Left + Send + 'static,
     Left: AktorWorkEnd<Out::Value, Out::Err>,
 {
-    let AktorThreadAsyncSetup {
-        name,
-        kind,
-        stops,
-        if_it_ends,
-        at_stop,
-    } = setup;
-    let execution = match kind {
-        #[cfg(not(target_family = "wasm"))]
-        AktorThreadAsyncKind::Tokio | AktorThreadAsyncKind::TokioOn(_) => {
-            AktorExecution::TokioThread
-        }
-        #[cfg(target_family = "wasm")]
-        AktorThreadAsyncKind::Browser => AktorExecution::BrowserThread,
-    };
-    let thread = begin(
-        owner.owner(),
-        name,
-        execution,
-        WorkRules {
+    type Started = Left::Started;
+
+    fn start_task(&self, setup: AktorTaskSetup<Kind>, body: Body, end: End) -> Self::Started {
+        let AktorTaskSetup {
+            name,
+            kind,
             stops,
             if_it_ends,
             at_stop,
-            blind: false,
-        },
-    );
+        } = setup;
+        let execution = Kind::EXECUTION;
+        #[cfg(aktor_threads)]
+        let execution = if R::PLAIN {
+            plain_execution(execution, at_stop)
+        } else {
+            execution
+        };
 
-    let body = local_body(thread.work.clone(), body);
-    thread.open(end, |running| match kind {
-        #[cfg(not(target_family = "wasm"))]
-        AktorThreadAsyncKind::Tokio => native::thread_async(running, None, body),
-        #[cfg(not(target_family = "wasm"))]
-        AktorThreadAsyncKind::TokioOn(runtime) => {
-            native::thread_async(running, Some(runtime), body)
-        }
-        #[cfg(target_family = "wasm")]
-        AktorThreadAsyncKind::Browser => threads::thread_async(running, Place::Own, body),
-    })
+        let task = begin(
+            self.owner(),
+            name,
+            execution,
+            WorkRules {
+                stops,
+                if_it_ends,
+                at_stop,
+                blind: false,
+            },
+        );
+
+        task.open(end, |running| kind.launcher(running, body))
+    }
 }
 
-/// Run async code like socket I/O on a shared thread. Heavy work blocks the other tasks.
-/// Before cutting a running future, aktor polls it once more so bells and slots can return `Stopped`.
-///
-/// Pass [`AktorReturn`], [`AktorToApp`] or a function for `end`. A panic in the body gives [`AktorWent::Crashed`].
-///
-/// `end` runs once, normally after the future drops, without waiting for `spawn_blocking`.
-/// Shutdown can run it early with [`AktorWent::StillRunning`]. A worker trap skips destructors and the page runs `end`.
-///
-/// Don't hold a lock `end` needs. If the runtime or owner is closed, `end` can run before `aktor_task` returns.
-#[cfg(any(aktor_tokio, aktor_browser_threads))]
-#[track_caller]
-pub fn aktor_task<Fut, Out, Form, Left>(
-    owner: &(impl AktorOwner + ?Sized),
-    setup: AktorTaskSetup,
-    body: impl FnOnce(AktorStopping) -> Fut + Send + 'static,
-    end: impl FnOnce(AktorWent<Out::Value, Out::Err>) -> Left + Send + 'static,
-) -> Left::Started
-where
-    Fut: Future<Output = Out> + SharedSend + 'static,
-    Out: AktorOutput<Form, Value: Send + 'static, Err: Send + 'static>,
-    Left: AktorWorkEnd<Out::Value, Out::Err>,
-{
-    let AktorTaskSetup {
-        name,
-        kind,
-        stops,
-        if_it_ends,
-        at_stop,
-    } = setup;
-    let execution = match kind {
-        #[cfg(not(target_family = "wasm"))]
-        AktorTaskKind::Tokio(_) => AktorExecution::TokioTask,
-        #[cfg(target_family = "wasm")]
-        AktorTaskKind::BrowserShared { .. } => AktorExecution::BrowserShared,
-    };
-    let task = begin(
-        owner.owner(),
-        name,
-        execution,
-        WorkRules {
-            stops,
-            if_it_ends,
-            at_stop,
-            blind: false,
-        },
-    );
-
-    let inside = task.work.clone();
-    task.open(end, |running| match kind {
-        #[cfg(not(target_family = "wasm"))]
-        AktorTaskKind::Tokio(runtime) => {
-            let body = async move { box_result(body(AktorStopping::of(inside)).await) };
-            native::task(running, runtime, Box::pin(body))
-        }
-        #[cfg(target_family = "wasm")]
-        AktorTaskKind::BrowserShared { workers } => {
-            threads::thread_async(running, Place::Shared(workers), local_body(inside, body))
-        }
-    })
-}
-
-#[cfg(any(aktor_tokio, aktor_browser_threads))]
-fn local_body<Fut, Out, Form>(
+#[cfg(aktor_threads)]
+pub fn local_body<Fut, Out, Form>(
     work: Arc<Work>,
     body: impl FnOnce(AktorStopping) -> Fut + Send + 'static,
 ) -> AsyncBody
@@ -349,50 +295,7 @@ where
     Box::new(move || Box::pin(async move { box_result(body(AktorStopping::of(work)).await) }))
 }
 
-/// Run async code on the current thread so you can keep using the page's JS objects.
-///
-/// `end` runs once on this thread, or on the page if this worker crashes. Closing the page can skip `end`.
-/// Don't hold a lock `end` needs. In a closed app it runs before `aktor_task_local` returns.
-///
-/// Pass [`AktorReturn`], [`AktorToApp`] or a function for `end`. A panic in the body gives [`AktorWent::Crashed`].
-#[cfg(aktor_browser_local)]
-#[track_caller]
-pub fn aktor_task_local<Fut, Out, Form, Left>(
-    owner: &(impl AktorOwner + ?Sized),
-    setup: AktorTaskLocalSetup,
-    body: impl FnOnce(AktorStopping) -> Fut + 'static,
-    end: impl FnOnce(AktorWent<Out::Value, Out::Err>) -> Left + Send + 'static,
-) -> Left::Started
-where
-    Fut: Future<Output = Out> + 'static,
-    Out: AktorOutput<Form, Value: 'static, Err: 'static>,
-    Left: AktorWorkEnd<Out::Value, Out::Err>,
-{
-    let AktorTaskLocalSetup {
-        name,
-        kind: AktorTaskLocalKind::Browser,
-        stops,
-        if_it_ends,
-        at_stop,
-    } = setup;
-    let task = begin(
-        owner.owner(),
-        name,
-        AktorExecution::BrowserLocal,
-        WorkRules {
-            stops,
-            if_it_ends,
-            at_stop,
-            blind: false,
-        },
-    );
-
-    let stop = AktorStopping::of(task.work.clone());
-    let body = async move { box_result(body(stop).await) };
-    task.open(end, |running| browser::task(running, Box::pin(body)))
-}
-
-fn box_result<Out, Form>(out: Out) -> Returned
+pub fn box_result<Out, Form>(out: Out) -> Returned
 where
     Out: AktorOutput<Form, Value: SharedSend + 'static, Err: SharedSend + 'static>,
 {
@@ -433,7 +336,7 @@ impl PendingWork {
         let Self { kill, work } = self;
         let (started, finish) = Left::prepare(AktorWorkHandle { work: work.clone() }, end);
 
-        // Register with the page before `attach_work` so it can run `end` if this worker traps.
+        // Register before `attach_work` so the page can run `end` if this worker traps.
         let launch = launcher(Running::new(work.clone(), finish));
 
         if kill.as_ref().is_some_and(|kill| !kill.attach_work(&work)) {
@@ -445,15 +348,15 @@ impl PendingWork {
             AktorStops::OnlyWithOwner => {}
         }
 
-        // Call `launch` even after `reject_start` or we skip `end`.
+        // Even after `reject_start` we need `launch` to run `end`.
         launch();
         started
     }
 }
 
-impl<T: Application> AktorOwner for T {
+impl<T: AktorOwner + ?Sized> AktorOwner for &T {
     fn owner(&self) -> AktorKillSwitch {
-        self.application(GroupCreation)
+        (**self).owner()
     }
 }
 impl<T: AktorOwner + ?Sized> AktorOwner for Arc<T> {
@@ -464,43 +367,6 @@ impl<T: AktorOwner + ?Sized> AktorOwner for Arc<T> {
 impl<T: AktorOwner + ?Sized> AktorOwner for Rc<T> {
     fn owner(&self) -> AktorKillSwitch {
         (**self).owner()
-    }
-}
-
-impl<T, E> AktorWent<T, E> {
-    /// `None` on `Done` or `Stopped`. [`StillRunning`](Self::StillRunning) has a report even on a `CantStop` thread.
-    pub fn report(&self) -> Option<&str> {
-        match self {
-            Self::Failed(_, report)
-            | Self::NeverRan(report)
-            | Self::Crashed(report)
-            | Self::StillRunning(report) => Some(report),
-            Self::Done(_) | Self::Stopped => None,
-        }
-    }
-
-    /// Like awaiting an [`AktorAnswer`]. For `Stopped` the report is just the stop message.
-    pub fn into_result(self) -> Result<T, (AktorWentError<E>, String)> {
-        let (error, report) = match self {
-            Self::Done(value) => return Ok(value),
-            Self::Stopped => (AktorWentError::Stopped, AktorStop::TEXT.into()),
-            Self::Failed(error, report) => (AktorWentError::Failed(error), report),
-            Self::NeverRan(report) => (AktorWentError::NeverRan, report),
-            Self::Crashed(report) => (AktorWentError::Crashed, report),
-            Self::StillRunning(report) => (AktorWentError::StillRunning, report),
-        };
-        Err((error, report))
-    }
-
-    pub fn map<U>(self, done: impl FnOnce(T) -> U) -> AktorWent<U, E> {
-        match self {
-            Self::Done(value) => AktorWent::Done(done(value)),
-            Self::Failed(error, report) => AktorWent::Failed(error, report),
-            Self::Stopped => AktorWent::Stopped,
-            Self::NeverRan(report) => AktorWent::NeverRan(report),
-            Self::Crashed(report) => AktorWent::Crashed(report),
-            Self::StillRunning(report) => AktorWent::StillRunning(report),
-        }
     }
 }
 
@@ -599,13 +465,13 @@ impl AktorWorkHandle {
         self.work.running()
     }
 
-    /// True when the thread or task is gone or its owner stopped waiting. Before reusing a device check
+    /// True when the thread or task has stopped or the owner stopped waiting. Before reusing a device check
     /// for `AktorGone::Yes` from `close_now().await`. See [`aktor_open`] for waiting on startup.
     pub fn is_finished(&self) -> bool {
         self.work.is_finished()
     }
 
-    /// Request a stop immediately. Await it for `AktorGone::Yes` after the join or `StillRunning` at the deadline.
+    /// Request a stop immediately. Await `close_now()` for `AktorGone::Yes` after the join or `StillRunning` at the deadline.
     /// Doesn't wait for a `CantStop` body.
     pub fn close_now(&self) -> AktorWorkClosed {
         self.work.request_stop();
@@ -675,7 +541,7 @@ impl<T, E> AktorAnswer<T, E> {
         Self(From::Job(job))
     }
 
-    /// `StillRunning` counts as an answer. Stays true after you take it.
+    /// True once the answer is ready, even for `StillRunning`. Reading the answer doesn't reset this flag.
     pub fn is_finished(&self) -> bool {
         match &self.0 {
             From::Work(work) => work.is_finished(),
@@ -701,8 +567,17 @@ impl<T, E> AktorAnswer<T, E> {
         }
     }
 
-    /// Ask the work to stop. Unlike dropping a [`WhenDropped`](AktorStops::WhenDropped) handle,
-    /// this signals `stop` even after `end`. A blocking call has to return on its own.
+    /// Still available after taking the answer.
+    pub fn worker_crash(&self) -> Option<&crate::AktorWorkerCrash> {
+        #[cfg(aktor_browser_threads)]
+        if let From::Work(work) = &self.0 {
+            return work.answer.work.worker_crash.get();
+        }
+        None
+    }
+
+    /// Request a stop for the thread, task or job. This signals `stop` even after `end`, when dropping
+    /// a [`WhenDropped`](AktorStops::WhenDropped) handle has no effect. A blocking call has to return on its own.
     ///
     /// An actor drops the job without another poll. Await the answer to tell whether it finished,
     /// was dropped (`Stopped`) or was stuck at the shutdown deadline (`StillRunning`).
@@ -791,7 +666,7 @@ impl<T, E> Drop for Answer<T, E> {
     fn drop(&mut self) {
         let state = self.state.get_mut();
         if let Some(report) = state.unreported.take() {
-            self.work.report_to_app(report);
+            self.work.report_unread(report);
         }
         drop_result(&self.work, state.went.take());
     }

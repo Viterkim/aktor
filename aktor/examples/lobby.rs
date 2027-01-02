@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    runtime::Handle,
     sync::mpsc::{UnboundedSender, unbounded_channel},
     time::sleep,
 };
@@ -117,7 +116,7 @@ fn settle(lobby: &mut Lobby) -> AktorNext {
 struct Disk {
     file: PathBuf,
     unsaved: Option<Saved>,
-    saved_tx: AktorSlotWriter<ErResult<u64, WriteErr>>,
+    saved_tx: AktorLatestWriter<ErResult<u64, WriteErr>>,
 }
 
 #[aktor]
@@ -163,9 +162,9 @@ fn close_disk(disk: Disk) -> ErResult<(), CloseDiskErr> {
 
 #[derive(Er)]
 struct BootErr;
-async fn boot(app: &AktorMainStarting, file: PathBuf) -> ErResult<Aktor<Lobby>, BootErr> {
+async fn boot(app: &AktorApp, file: PathBuf) -> ErResult<Aktor<Lobby>, BootErr> {
     let saved = read(&file).er(())?;
-    let (saved_tx, mut results) = aktor_slot();
+    let (saved_tx, mut results) = aktor_latest();
 
     let disk = AktorNew {
         name: "disk".into(),
@@ -177,7 +176,7 @@ async fn boot(app: &AktorMainStarting, file: PathBuf) -> ErResult<Aktor<Lobby>, 
         }),
         end: close_disk,
     };
-    let disk = app.start(disk, ()).await;
+    let disk = aktor_start(app, disk).await.er(())?;
     let (disk, _) = save::latest(&disk);
 
     let lobby = AktorNew {
@@ -199,18 +198,12 @@ async fn boot(app: &AktorMainStarting, file: PathBuf) -> ErResult<Aktor<Lobby>, 
         turn: Some(settle),
         ..AktorHooks::NONE
     });
-    let lobby = app.start(lobby, ()).await;
+    let lobby = aktor_start(app, lobby).await.er(())?;
 
     let updates = lobby.clone();
     aktor_task(
         app,
-        AktorTaskSetup {
-            name: "save results".into(),
-            kind: AktorTaskKind::Tokio(Handle::current()),
-            stops: AktorStops::OnlyWithOwner,
-            if_it_ends: AktorIfItEnds::OwnerGoesOn,
-            at_stop: AktorAtStop::CanBeCut,
-        },
+        "save results",
         async move |_| {
             while let AktorWait::Ready(result) = results.next().await {
                 save_finished(&updates, result).await;
@@ -227,11 +220,7 @@ async fn main() -> ErMain {
     let folder = env::temp_dir().join(format!("aktor-lobby-{}", process::id()));
     let file = folder.join("lobby");
 
-    let app = aktor_main(AktorMainSetup {
-        start: {
-            let file = file.clone();
-            async move |app: &AktorMainStarting| boot(app, file).await
-        },
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|closed| {
             if let Err((_, report)) = closed {
@@ -240,20 +229,19 @@ async fn main() -> ErMain {
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
         process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er(())?;
+    });
+    let lobby = boot(&app, file.clone()).await.er(())?;
 
     let (to_katten, mut katten) = unbounded_channel();
     let (to_bingo, mut bingo) = unbounded_channel();
-    join(&app, "Katten".into(), to_katten).await.er(())?;
-    join(&app, "BingoManden".into(), to_bingo).await.er(())?;
+    join(&lobby, "Katten".into(), to_katten).await.er(())?;
+    join(&lobby, "BingoManden".into(), to_bingo).await.er(())?;
 
-    new_key(&app, "Katten".into()).await;
-    ban(&app, "BingoManden".into()).await;
+    new_key(&lobby, "Katten".into()).await;
+    ban(&lobby, "BingoManden".into()).await;
     assert_eq!(bingo.recv().await, None);
 
-    while !retry_pending(&app).await {
+    while !retry_pending(&lobby).await {
         sleep(Duration::from_millis(1)).await;
     }
     assert!(katten.try_recv().is_err());
@@ -262,7 +250,7 @@ async fn main() -> ErMain {
     assert_eq!(katten.recv().await.as_deref(), Some("your key is 1"));
     assert_eq!(read(&file).er(())?.keys["Katten"], 1);
 
-    drop(ban(&app, "HaandboldFuglen".into()).push());
+    drop(ban(&lobby, "HaandboldFuglen".into()).push());
     assert!(app.close_now().await.is_ok());
     assert!(read(&file).er(())?.bans.contains("HaandboldFuglen"));
 

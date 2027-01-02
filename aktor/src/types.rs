@@ -37,6 +37,7 @@ mod internal {
         Stopped,
         ShutdownTaken,
         ListenerTaken,
+        #[cfg(aktor_tokio)]
         NoDefaultRuntime,
     }
 }
@@ -51,17 +52,19 @@ pub enum AktorSetupError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorAtStop {
-    /// Skip queued work. Poll a running task or async thread one last time so a bell or slot can return
+    /// Skip queued work. Poll a running task one last time so a bell or `aktor_latest` can return
     /// `Stopped`, then drop the future. An actor can drop its jobs without that last poll.
     ///
-    /// Blocking code has to return on its own. The next wait on a bell or slot returns `Stopped`.
+    /// Blocking code has to return on its own. The next wait on a bell or `aktor_latest` returns `Stopped`.
     CanBeCut,
-    /// Like `CanBeCut`, but start queued work. Async code gets at least one poll. The owner can refuse new work.
+    /// Like `CanBeCut`, except aktor starts queued work and polls async code at least once.
+    /// The owner can refuse new work.
     MustStart,
-    /// Wait up to the shutdown deadline. You can start a save in `end` and it shares that deadline.
+    /// Wait up to the shutdown deadline, even for a save you start in `end`.
     ///
-    /// After `end` the actor can refuse new jobs as soon as the last one finishes. You can't start one once `on_close` runs.
-    /// A wait on an empty bell or slot returns `Stopped` as soon as you request a stop.
+    /// After `end` the actor can refuse new jobs as soon as the last job finishes. Once `on_close` runs,
+    /// you can't start another job.
+    /// A wait on an empty bell or `aktor_latest` returns `Stopped` as soon as you request a stop.
     MustFinish,
     /// For a thread blocked on stdin or a hung drive. Request a stop and run `end` without waiting for the body.
     /// `StillRunning` in `end` is normal here and doesn't count as a failure.
@@ -70,13 +73,13 @@ pub enum AktorAtStop {
     CantStop,
 }
 
-/// What the app or runner does when a thread, a task or an actor's job ends on its own.
+/// How the app or runner responds when a thread, task or actor job ends without a stop request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorIfItEnds {
-    /// Handle the error in `end` or read the answer. Unread errors go to `on_failure`.
+    /// Keep the app or runner open. Handle errors in `end` or read the answer. Aktor reports unread errors to `on_failure`.
     /// The close report includes any `MustFinish` that fails during shutdown.
     OwnerGoesOn,
-    /// Close the app or runner with the result of the work. During startup we let `start` return first.
+    /// Close the app or runner with the result of the work. During startup, aktor waits for `start` to return first.
     OwnerCloses,
     /// Close with an error even on success, like an HTTP server that should run forever.
     OwnerFails,
@@ -111,6 +114,7 @@ pub(crate) mod execution {
         TokioTask,
         TokioLocal,
         StdThread,
+        Task,
         Local,
         BrowserLocal,
         BrowserThread,
@@ -126,12 +130,12 @@ pub(crate) mod execution {
 #[cfg(any(aktor_shared_group, feature = "local"))]
 pub(crate) use execution::AktorExecution;
 
-/// The page sends `Config` to the worker. `Start` says what to expect back, e.g. `TryOpened<Version, OpenError>`.
+/// The page sends `Config` to the worker. `Start` describes the worker's reply, e.g. `TryOpened<Version, OpenError>`.
 #[cfg(feature = "transport")]
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` isn't a worker's state yet",
+    message = "`{Self}` doesn't implement `AktorWebWorkerContract`",
     label = "needs `impl AktorWebWorkerContract for {Self}`",
-    note = "it says what the page sends along as `Config` and how the worker comes up with `Start`"
+    note = "set `Config` to the type the page sends and `Start` to the worker's startup result type"
 )]
 pub trait AktorWebWorkerContract: Sized + 'static {
     type Config: Pak + 'static;
@@ -145,7 +149,7 @@ pub trait AktorWebWorkerContract: Sized + 'static {
 #[cfg(aktor_shared_group)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorProcess {
-    /// Return the close report to anyone waiting and keep the process alive.
+    /// Return the close report to all waiters and keep the process alive.
     KeepRunning,
     /// Exit after `on_close`. `close_now().await` never returns.
     #[cfg(not(target_family = "wasm"))]
@@ -251,7 +255,7 @@ impl Pak for FailureId {
 #[cfg(feature = "std")]
 static PRODUCER: portable_atomic::AtomicU128 = portable_atomic::AtomicU128::new(0);
 
-/// Use this for `failure_ids` in `AktorLocalMainSetup`. Each process has its own random ID.
+/// Use this for `failure_ids` in `AktorLocalAppSetup`. Each process has its own random ID.
 #[cfg(feature = "std")]
 pub fn aktor_failure_ids() -> core::num::NonZeroU128 {
     FailureId::producer()
@@ -322,11 +326,11 @@ impl FailureId {
 pub enum AktorWentError<E = Infallible> {
     /// Your own error (the top error for an `ErResult`). The `String` has the full report.
     Failed(#[er(fmt_skip)] E),
-    /// The work is gone. You or its owner stopped it, possibly before it started.
+    /// You or the owner cancelled the work, possibly before startup. The work has stopped.
     Stopped,
-    /// Startup failed or the owner refused a `MustStart` or `MustFinish`. Unread errors go to the app.
+    /// Startup failed or the owner refused `MustStart` or `MustFinish` work. Aktor reports unread errors to the app.
     NeverRan,
-    /// A panic, a `MustFinish` that got cut, or a body that returned without calling `opened` in `aktor_open`.
+    /// A panic, interrupted `MustFinish` work or a successful return without calling `opened` in `aktor_open`.
     Crashed,
     /// The owner stopped waiting. The work may still be running, so don't reopen the device yet.
     StillRunning,
@@ -346,7 +350,12 @@ impl<E> core::error::Error for AktorWentError<E> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopCause {
     Requested,
-    #[cfg(any(aktor_threads, feature = "bevy", aktor_browser_local))]
+    #[cfg(any(
+        aktor_threads,
+        feature = "bevy",
+        aktor_browser_local,
+        feature = "local"
+    ))]
     Retired(ActorId),
     Failure(FailureId),
     StartupFailure(FailureId),
@@ -443,7 +452,7 @@ pub struct AktorFailure {
     pub name: String,
     pub what: AktorWhat,
     pub how: AktorHow,
-    /// Where you started it. A runner's report points to the runner's start. `CallAfterClose` points to the call.
+    /// Where you started the work or runner. `CallAfterClose` points to the call site.
     pub line: Option<&'static core::panic::Location<'static>>,
     /// When aktor made this report. `on_failure` can run much later, e.g. when you drop an unread reply.
     #[cfg(aktor_instant)]
@@ -484,9 +493,9 @@ pub enum AktorWhat {
     Thread,
     Task,
     Runner,
-    /// A closed main actor can't reply. Awaiting the call can hang forever.
+    /// A closed actor in the app can't reply. Awaiting the call can hang forever.
     CallAfterClose,
-    /// An error from the app itself, e.g. `main` returning an error after Ctrl+C.
+    /// An error from the app itself, e.g. a late error from `close_with`.
     App,
 }
 
@@ -540,7 +549,7 @@ pub enum AktorFailureSource<Id = ActorId> {
         kind: crate::AktorExecution,
         at: AktorAt,
     },
-    #[cfg(aktor_works)]
+    #[cfg(any(aktor_works, feature = "local"))]
     Task {
         name: String,
         kind: crate::AktorExecution,
@@ -581,9 +590,9 @@ pub enum AktorPhase {
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorLimit {
-    /// Wait indefinitely. Use `running()` to see what's left.
+    /// Wait indefinitely. Use `running()` to see which tasks, threads and actors are still running.
     Wait,
-    /// One stuck actor can use up the whole deadline and leave the others no time for `end`.
+    /// All actors share one deadline. A stuck actor can use up all the time before other actors run `end`.
     /// `on_close` has its own limit of the same duration (one second if you passed zero).
     For(core::time::Duration),
 }
@@ -693,10 +702,11 @@ mod prepared {
         [S, R] AktorOpened<S, R>;
     }
 
-    /// Set the ones you need and write `..AktorHooks::NONE` for the rest.
+    /// Set the hooks you need and write `..AktorHooks::NONE` for the rest.
     pub struct AktorHooks<S: 'static, Kind: AktorMode> {
         pub intervals: Vec<AktorInterval<S, Kind>>,
-        /// `Some(Box::new(|state: &mut Lobby, call: AktorOperation| ..))` to time calls etc.
+        /// To time calls, start a timer in `Some(Box::new(|state: &mut Lobby, call: AktorOperation| ..))`
+        /// and stop the timer in `after_each`.
         pub before_each: Option<Box<Kind::Each<S>>>,
         pub after_each: Option<Box<Kind::Each<S>>>,
         /// Runs after startup, after each call and at the time you return with `AktorNext::At`.
@@ -707,7 +717,7 @@ mod prepared {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum AktorNext {
         Now,
-        /// A time in the past runs `turn` again right away. Doing that every time can keep a core busy.
+        /// With a deadline in the past, aktor runs `turn` again immediately. Repeating this can keep a core busy.
         #[cfg(aktor_instant)]
         At(crate::AktorInstant),
         AfterCall,

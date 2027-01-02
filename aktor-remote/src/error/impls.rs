@@ -13,7 +13,7 @@ pub fn can_retry(cause: AktorRemoteCause, failure_id: Option<FailureId>) -> bool
     }
 }
 
-// Both ends have to agree or one waits on a connection the other closed.
+// The client and server must agree on reuse or one will wait on a connection the other closed.
 pub fn can_reuse_connection(cause: AktorRemoteCause) -> bool {
     match cause {
         AktorRemoteCause::Connection

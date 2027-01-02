@@ -17,7 +17,7 @@ Workers share globals, so single threaded SQLite breaks here even with one conne
 
 ## Locks
 
-Don't use `lock()` on the page, a busy lock can stop it with `Atomics.wait cannot be called in this context` (including with a std mutex). Use `try_lock()` or a [slot](../../aktor/docs/examples.md#slots).
+Don't use `lock()` on the page, a busy lock can stop it with `Atomics.wait cannot be called in this context` (including with a std mutex). Use `try_lock()` or [`aktor_latest`](../../aktor/docs/reference.md#aktor_latest).
 
 Workers can wait for each other. Aktor enables `nightly` for `parking_lot` 0.13. If a dependency uses 0.12 enable `nightly` on that version as well or the waiting worker can crash.
 
@@ -29,9 +29,9 @@ Out of memory, stack overflow and `unreachable` kill the whole worker. With `pan
 
 A trap skips destructors. You can start another worker.
 
-- An actor loses `end`. The page runs `end` for the threads and tasks that died with the worker.
-- A mutex it held stays locked until reload.
-- If it had the writer for a slot you won't get `WriterGone`. A `.latest()` reader can wait forever.
+- The page runs `end` for threads and tasks that crashed with the worker. Actors on that worker skip `end`.
+- Any mutex the worker held stays locked until reload.
+- If the worker owned an `AktorLatestWriter`, the reader won't get `WriterGone`. A `.latest()` reader can wait forever.
 
 A crash closes runners started on that worker. If you passed one in, close it yourself. Use `runner.wait_until_closed().await`, `on_close` on the dead worker can't send you anything. Stuck synchronous code needs a reload.
 

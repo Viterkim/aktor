@@ -10,13 +10,15 @@ mod signature;
 use proc_macro::TokenStream;
 use quote::quote;
 
-/// Put `#[aktor]` on a `fn` or `async fn` with `&State` or `&mut State` as its first argument.
-/// Pass a handle to queue the call or the state to run it directly. Use `.await` on either to get the result.
+/// Makes a `fn` or `async fn` callable through an actor handle.
+/// Declare the first argument as `&State` or `&mut State`. At the call site, pass a handle
+/// to queue the call or a state reference to run the function directly. Use `.await` in both cases.
 ///
 /// You can use `role = Type`, `worker`, `remote`, `name = "..."` and `crate = path`.
 ///
 /// Put `#[aktor(worker)]` or `#[aktor(remote)]` above the derives on the state.
-/// The macro replaces it with an empty enum on the page or client so you can leave out the field dependencies.
+/// The macro generates an empty enum in place of the state type on the page or client.
+/// That way you can omit the dependencies for the state fields.
 /// Use the same attribute on an `impl` to omit its methods.
 #[proc_macro_attribute]
 pub fn aktor(options: TokenStream, item: TokenStream) -> TokenStream {

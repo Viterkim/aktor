@@ -1,15 +1,15 @@
 # In the browser
 
-## Thread
+Enable `browser_local` to [draw](#drawing) or run [tasks on the page](#on-the-thread-youre-on). With `browser_threads` and [shared Wasm memory](https://github.com/Viterkim/aktor/blob/main/integrations/threads/README.md), Aktor shares Web Workers between tasks. You'll need that build for dedicated threads and audio worklets too.
 
-Enable `browser_local` to [draw](#drawing) or run [tasks on the page](#on-the-thread-youre-on). Threads, shared tasks and audio worklets need `browser_threads` and [shared Wasm memory](https://github.com/Viterkim/aktor/blob/main/integrations/threads/README.md).
+## Shared tasks
 
-A browser thread is a Web Worker sharing your Rust heap. Use the same [threads and tasks](https://github.com/Viterkim/aktor/blob/main/aktor/docs/threads-and-tasks.md) as on desktop, just change the `kind`.
+```rust,ignore
+let download = aktor_task(&app, "download", move |_| fetch_film(url), AktorReturn);
+let film = download.answer.await.er(())?;
+```
 
-- `AktorThreadKind::Browser` for blocking work like decoding
-- `AktorThreadAsyncKind::Browser` for async work on its own worker
-- `AktorTaskKind::BrowserShared { workers: 4 }` to share workers
-- `AktorTaskLocalKind::Browser` to stay on this thread
+Each download stays on one worker, so you can keep JS objects across awaits. Decoding the film there would block other downloads on that worker. Start another task with a regular function for one picture, like `move |_| decode(bytes)`, or give the whole loop its own worker with `aktor_thread` and `AktorThreadKind::Browser`.
 
 Use `AktorProcess::KeepRunning` and `app.close_now().await` on Quit. Don't rely on `end` for saves, closing the tab can kill every worker.
 
@@ -17,16 +17,16 @@ Use `AktorProcess::KeepRunning` and `app.close_now().await` on Quit. Don't rely 
 
 `OffscreenCanvas` isn't `Send` so we send a ticket for it (enable `HtmlCanvasElement` and `OffscreenCanvas` in `web-sys`).
 
-```rust
+```rust,ignore
 let offscreen = canvas.transfer_control_to_offscreen()?;
 let ticket = aktor_ticket(offscreen).er_report()?;
-let (mut frames, newest) = aktor_slot::<Frame>();
+let (mut frames, newest) = aktor_latest::<Frame>();
 
-let AktorWork { handle: painter, answer } = aktor_thread_async(
+let AktorWork { handle: painter, answer } = aktor_task(
     &app,
-    AktorThreadAsyncSetup {
+    AktorTaskSetup {
         name: "painter".into(),
-        kind: AktorThreadAsyncKind::Browser,
+        kind: AktorTaskKind::Thread,
         stops: AktorStops::WhenDropped,
         if_it_ends: AktorIfItEnds::OwnerGoesOn,
         at_stop: AktorAtStop::CanBeCut,
@@ -41,11 +41,11 @@ let AktorWork { handle: painter, answer } = aktor_thread_async(
 );
 ```
 
-Keep `painter` in the window! Drop stops it and you'll need a new canvas to start over.
+Keep `painter` in the window! Dropping it stops the worker and you'll need a new canvas to start over.
 
-Use `AktorReturn` to show errors on the page (no `document` in the worker where `end` normally runs).
+The worker has no `document`, so we used `AktorReturn` to read the error on the page.
 
-```rust
+```rust,ignore
 wasm_bindgen_futures::spawn_local(async move {
     match answer.await {
         Ok(()) | Err((AktorWentError::Stopped, _)) => {}
@@ -54,9 +54,9 @@ wasm_bindgen_futures::spawn_local(async move {
 });
 ```
 
-Ports and streams work the same way. Call `ticket.take().await` in an async thread, task, actor `start` or call. A blocking thread can't receive the page's reply.
+Ports and streams work the same way. Call `ticket.take().await` in a task, actor `start` or call. A blocking thread can't receive the page's reply.
 
-```rust
+```rust,ignore
 #[aktor]
 async fn set_microphone(phone: &mut Phone, stream: AktorTicket<ReadableStream>) -> ErResult<(), PhoneErr> {
     phone.microphone = stream.take().await.er(())?;
@@ -74,8 +74,8 @@ Don't send a ticket per frame, you'd have to wait for the page every time. Use `
 
 Draw inside `requestAnimationFrame` with `aktor_browser_frames` (time in milliseconds, runs until you stop the painter). If you `.await` the frame and draw afterwards Chromium can show it a whole refresh late.
 
-```rust
-async fn paint_loop(canvas: OffscreenCanvas, mut newest: AktorSlotReader<Frame>) {
+```rust,ignore
+async fn paint_loop(canvas: OffscreenCanvas, mut newest: AktorLatestReader<Frame>) {
     aktor_browser_frames(move |time| {
         if let Some(frame) = newest.take() {
             paint(&canvas, frame, time);
@@ -84,39 +84,18 @@ async fn paint_loop(canvas: OffscreenCanvas, mut newest: AktorSlotReader<Frame>)
 }
 ```
 
-## Shared tasks
-
-Each download stays on one worker so you can keep JS objects across awaits.
-
-```rust
-let download = aktor_task(
-    &app,
-    AktorTaskSetup {
-        name: "download".into(),
-        kind: AktorTaskKind::BrowserShared { workers: 4 }, // Up to 4 for the whole app
-        stops: AktorStops::OnlyWithOwner,
-        if_it_ends: AktorIfItEnds::OwnerGoesOn,
-        at_stop: AktorAtStop::CanBeCut,
-    },
-    async move |_| fetch_film(url).await,
-    AktorReturn,
-);
-
-let film = download.answer.await.er(())?;
-```
-
-Don't decode the film here, you'd block the other downloads on that worker. Use [`aktor_blocking`](https://github.com/Viterkim/aktor/blob/main/aktor/docs/threads-and-tasks.md#aktor_blocking) for one picture or `aktor_thread` for the whole loop.
-
 ## On the thread you're on
 
-Use `aktor_task_local` for a socket you opened on the page. Then `end` runs there and `show_error` can use `document`.
+Even with `browser_threads`, you can keep a task on the page with `BrowserLocal`. Start it there so it can use the socket you opened and `show_error` can use `document`.
 
-```rust
-aktor_task_local(
+For a `BrowserLocal` actor, call `aktor_start` on the thread that created its app or runner. Another thread can't reach its JS objects during shutdown, so the start returns `NeverRan`.
+
+```rust,ignore
+aktor_task(
     &app,
-    AktorTaskLocalSetup {
+    AktorTaskSetup {
         name: "socket".into(),
-        kind: AktorTaskLocalKind::Browser,
+        kind: AktorTaskKind::BrowserLocal,
         stops: AktorStops::OnlyWithOwner,
         if_it_ends: AktorIfItEnds::OwnerGoesOn,
         at_stop: AktorAtStop::CanBeCut,
@@ -128,21 +107,21 @@ aktor_task_local(
 );
 ```
 
-## Workers get used again
+## Worker reuse
 
-Reset thread locals on startup or you can get the last thread's values. `spawn_local` keeps the worker busy. Only the page can open a worker.
+Only the page can open a worker. Tasks on the same worker share its thread locals, even while one is waiting for a reply. Keep your own data in the task. A task you start with `spawn_local` keeps the worker busy.
 
 ## Crashes
 
 After a task panics, [`panic=unwind`](https://github.com/Viterkim/aktor/blob/main/integrations/threads/README.md#catching-panics) lets other tasks keep running. A panic with `panic=abort`, running out of memory, a stack overflow or `unreachable` kills the whole worker.
 
-On a crash `end` receives `AktorWent::Crashed` (on the page if the worker died). A dead worker's locks stay locked until reload.
+If the worker dies, the page calls `end` for each task it lost. In `AktorWent::Crashed(report)`, `report.worker_crash()` gives you the same crash as `answer.worker_crash()`. Call `crash.take_report()` to show one report for all of them. Only the first call gets it. A dead worker's locks stay locked until reload.
 
 ## Audio in the browser
 
 Create or resume your `AudioContext` in the Play click handler or the browser can keep it silent. An `AudioWorklet` reads straight from the decoder's buffer without waiting for the page.
 
-```rust
+```rust,ignore
 let room = AktorBell::new();
 let (writer, mut samples) = aktor_samples(2_400, 2, &room);
 let decoder = start_decoder(writer, room);
@@ -175,7 +154,7 @@ wasm_bindgen_futures::spawn_local(async move {
 });
 ```
 
-Keep `player` and `decoder` alive. Check the decoder's `end`, a crash just sounds like silence.
+Keep `player` and `decoder` alive. Check the decoder's `end` because a crash just sounds like silence.
 
 Drop `player` to stop playback or await `player.close_now()` for disconnect. Closing the context stops all its players. A normal stop returns `AktorWentError::Stopped`.
 
@@ -190,6 +169,8 @@ You have about 3 ms for 128 frames at 48 kHz. Never wait, allocate, free memory 
 `aktor_samples` rings the bell before the first `push` (same on desktop). Use `wait()` in an `aktor_thread`. The page can't block, use `next().await` there.
 
 ```rust
+use aktor::{AktorBell, AktorSampleWriter};
+
 fn play_song(mut writer: AktorSampleWriter, mut room: AktorBell, mut rest: &[f32]) {
     while !rest.is_empty() && room.wait() && !writer.is_finished() {
         rest = writer.push(rest);
@@ -209,13 +190,13 @@ For microphone input put the writer in the callback and wait on the bell in the 
 
 ### Settings and meters
 
-Use `gains.borrow()` for the latest settings. The writer gets the old `Vec` back so you don't free it in the audio callback.
+Read the latest settings with `gains.borrow()`. The writer drops the previous `Vec` so the audio callback can switch settings without freeing memory.
 
-An `f32` has nothing to free so the meter can just use a slot (`meter.next().await` on the page).
+An `f32` has nothing to free so the meter can just use `aktor_latest` (`meter.next().await` on the page).
 
-```rust
+```rust,ignore
 let (mut volume, mut gains) = aktor_audio_settings::<Vec<f32>>();
-let (mut levels, mut meter) = aktor_slot::<f32>();
+let (mut levels, mut meter) = aktor_latest::<f32>();
 
 // On the page
 volume.send(vec![0.5, 0.8]);
@@ -232,10 +213,10 @@ levels.send(peak(output));
 
 [Good and bad](https://github.com/Viterkim/aktor/blob/main/aktor/docs/good-and-bad.md)
 
-[The same SQLite query with tokio-rusqlite and Aktor](https://github.com/Viterkim/aktor/blob/main/aktor/docs/compare-libs.md)
+[SQLite in a Web Worker with its own memory](https://github.com/Viterkim/aktor/blob/main/integrations/worker/README.md)
 
 [Remote services](https://github.com/Viterkim/aktor/blob/main/aktor-remote/README.md)
 
-[Performance](https://github.com/Viterkim/aktor/blob/main/aktor/docs/performance.md)
+[SQLite with tokio-rusqlite and Aktor, plus benchmarks](https://github.com/Viterkim/aktor/blob/main/aktor/docs/compare.md)
 
 [Changelog](https://github.com/Viterkim/aktor/blob/main/changelog.md)

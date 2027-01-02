@@ -130,7 +130,7 @@ impl AktorSampleReader {
         result.frames = count / ring.channels;
         result.cut = head & CUT != 0;
 
-        // A plain store would lose a cut that came in during the copy.
+        // A plain store would overwrite the CUT bit if the writer called clear() during the copy.
         let end = ring.advance(start, count);
         let advanced = ring.read.compare_exchange(head, end, Release, Relaxed);
         if advanced.is_ok() && !result.cut {

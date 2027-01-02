@@ -115,7 +115,7 @@ impl Parker {
 
         let first = !self.alarm_error_reported.swap(true, Ordering::Relaxed);
         if first {
-            eprintln!("Aktor: Windows' timer broke, waits here can be 15 ms late now: {error}");
+            eprintln!("Aktor: Windows timer failed ({error}). This thread may wake 15 ms late.");
         }
         first
     }

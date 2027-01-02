@@ -136,7 +136,7 @@ pub(crate) fn launch(
         lost: Box::new(move |why, unrun| page.lost(why, unrun)),
     });
 
-    // A close just before we set `parts` would have missed this job.
+    // Shutdown may have started before we registered the job in `parts`.
     if launched.handle.admission.is_closed() {
         job.lose(Lost::Unstarted);
     } else {
@@ -188,7 +188,7 @@ impl OnPage {
                 report_start_failure(&self.owner, error.er_share());
                 unstarted()
             }
-            Lost::Trapped(error) => self.trapped(error),
+            Lost::Trapped(crash) => self.trapped(crash.error.clone()),
         };
 
         // Report the outcome first. Dropping the unstarted job can trap this thread.

@@ -26,7 +26,7 @@ fn turn(busy: &mut Busy) -> AktorNext {
 }
 
 macro_rules! check {
-    ($setup:ident($($clock:expr)?), $kind:expr) => {{
+    ($on:tt, $kind:expr) => {{
         let log = Arc::new(Mutex::new(Vec::new()));
         let ready = Arc::new(Notify::new());
         let busy = Busy {
@@ -45,15 +45,11 @@ macro_rules! check {
         });
 
         let timeout = Duration::from_secs(5);
-        let app = aktor_main($setup($($clock,)? timeout, async |app| {
-            app.start(actor, ()).await
-        }))
-        .await
-        .er_test()?;
+        let (actor, app) = start_on!($on, timeout, actor)?;
         tokio::time::timeout(timeout, ready.notified()).await?;
 
-        drop(note(&app).push());
-        drop(note(&app).push());
+        drop(note(&actor).push());
+        drop(note(&actor).push());
         app.close_now().await.er_test()?;
 
         assert_eq!(
@@ -67,15 +63,15 @@ macro_rules! check {
 
 #[tokio::test]
 async fn shared_kinds() -> ErTest {
-    check!(main_setup(), AktorKind::TokioThread);
+    check!(app, AktorKind::TokioThread);
     check!(
-        main_setup(),
+        app,
         AktorKind::TokioTask {
             runtime: tokio::runtime::Handle::current(),
         }
     );
     #[cfg(feature = "std_thread")]
-    check!(main_setup(), AktorKind::StdThread);
+    check!(app, AktorKind::StdThread);
 
     #[cfg(feature = "local")]
     {
@@ -83,7 +79,7 @@ async fn shared_kinds() -> ErTest {
         executor
             .run_until(async {
                 check!(
-                    main_setup(),
+                    app,
                     AktorKind::TokioLocal {
                         executor: &executor,
                     }
@@ -100,9 +96,9 @@ async fn shared_kinds() -> ErTest {
 async fn local_kinds() -> ErTest {
     tokio::task::LocalSet::new()
         .run_until(async {
-            check!(local_setup(local::clock::Tokio), AktorKind::Local);
+            check!(local, AktorKind::Local);
             check!(
-                local_setup(local::clock::Tokio),
+                local,
                 AktorKind::Custom {
                     serve: local::serve,
                 }
@@ -135,10 +131,10 @@ async fn crash() -> ErTest {
             ..AktorHooks::NONE
         });
 
-        let app = support::start(actor);
-        let report = match app.await {
-            Ok(app) => {
-                drop(count(&app).push());
+        let started = support::start(actor).await;
+        let report = match started {
+            Ok((actor, app)) => {
+                drop(count(&actor).push());
                 app.closed().await.unwrap_err().1
             }
             Err((_, report)) => report,

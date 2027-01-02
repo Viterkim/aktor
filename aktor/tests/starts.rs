@@ -5,21 +5,16 @@ pub mod support;
 use aktor::*;
 use er::*;
 use std::{
-    error::Error,
     future::pending,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use support::{main_setup, process, runner_app, runner_setup, soon, thread_setup};
-use tokio::{
-    sync::oneshot,
-    time::{sleep, timeout},
-};
+use support::{process, soon, task_setup, test_app, test_runner};
+use tokio::{sync::oneshot, time::sleep};
 
 type Log = Arc<Mutex<Vec<&'static str>>>;
 
 struct Part(&'static str);
-type PartActor = Aktor<Part>;
 
 #[aktor]
 async fn crash(part: &Part) -> usize {
@@ -31,18 +26,10 @@ async fn length(part: &Part) -> usize {
     part.0.len()
 }
 
-#[aktor]
-async fn hang(_: &Part) {
-    pending().await
-}
-
 #[derive(Er)]
 struct OpenErr;
 
-#[derive(Er)]
-struct BootErr(&'static str);
-
-fn part(name: &'static str, log: &Log) -> impl AktorDefinition<PartActor> + use<> {
+fn part(name: &'static str, log: &Log) -> impl AktorDefinition<Aktor<Part>> + use<> {
     let log = log.clone();
 
     AktorNew {
@@ -53,7 +40,7 @@ fn part(name: &'static str, log: &Log) -> impl AktorDefinition<PartActor> + use<
     }
 }
 
-fn slow(name: &'static str, log: &Log) -> impl AktorDefinition<PartActor> + use<> {
+fn slow(name: &'static str, log: &Log) -> impl AktorDefinition<Aktor<Part>> + use<> {
     let log = log.clone();
 
     AktorNew {
@@ -67,274 +54,261 @@ fn slow(name: &'static str, log: &Log) -> impl AktorDefinition<PartActor> + use<
     }
 }
 
-fn broken(name: &'static str) -> impl AktorTryDefinition<PartActor, OpenErr, PartActor> {
+fn broken() -> impl AktorTryDefinition<Aktor<Part>, OpenErr> {
     AktorNew {
-        name: name.into(),
+        name: "files".into(),
         kind: AktorKind::TokioThread,
-        start: AktorStart::Try(async move |_: PartActor| -> ErResult<Part, OpenErr> {
+        start: AktorStart::Try(async || -> ErResult<Part, OpenErr> {
             er_bail!(OpenErr, "the folder is read only")
         }),
         end: (),
     }
 }
 
-fn pending_start(name: &'static str) -> impl AktorDefinition<PartActor, PartActor> {
+fn stuck() -> impl AktorDefinition<Aktor<Part>> {
     AktorNew {
-        name: name.into(),
+        name: "stuck".into(),
         kind: AktorKind::TokioThread,
-        start: AktorStart::Ready(async |_: PartActor| pending::<Part>().await),
+        start: AktorStart::Ready(async || pending::<Part>().await),
         end: (),
     }
 }
 
-fn crash_report<T, E>(started: Result<T, (AktorStartError<E>, String)>) -> String {
-    let Err((AktorStartError::Crashed, text)) = started else {
-        panic!("expected AktorStartError::Crashed");
-    };
+#[tokio::test]
+async fn failed_start_keeps_the_app() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let db = aktor_start(&app, part("db", &Log::default()))
+        .await
+        .er_test()?;
 
-    text
+    let (error, report) = aktor_start(&app, broken()).await.err().unwrap();
+    assert!(matches!(error, AktorStartError::Failed(OpenErr)));
+    assert!(report.contains("read only"), "{report}");
+
+    assert_eq!(length(&db).await, 2);
+    app.close_now().await.er_test()?;
+    Ok(())
 }
-
-fn start_error<T, E>(started: Result<T, (AktorStartError<E>, String)>) -> (E, String) {
-    let Err((AktorStartError::Failed(error), text)) = started else {
-        panic!("expected the function's own error");
-    };
-
-    (error, text)
-}
-
-#[derive(Er)]
-struct FlushErr;
 
 #[tokio::test]
-async fn failed_start_closes_the_rest() {
-    let log = Log::default();
-    let closing = log.clone();
-    let history = AktorNew {
-        name: "history".into(),
+async fn failed_start_keeps_the_runner() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let runner = test_runner(&app);
+    let db = aktor_start(&runner, part("db", &Log::default()))
+        .await
+        .er_test()?;
+
+    let (sent, failed) = oneshot::channel();
+    let files = AktorNew {
+        name: "files".into(),
+        kind: AktorKind::TokioTask {
+            runtime: tokio::runtime::Handle::current(),
+        },
+        start: AktorStart::Try(async move || -> ErResult<(), OpenErr> {
+            sent.send(()).unwrap();
+            er_bail!(OpenErr)
+        }),
+        end: (),
+    };
+
+    let starting = aktor_start(&runner, files);
+    failed.await?;
+    let (error, _) = starting.await.err().unwrap();
+    assert!(matches!(error, AktorStartError::Failed(OpenErr)));
+    assert_eq!(length(&db).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn panic_in_start_keeps_the_app() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let db = aktor_start(&app, part("db", &Log::default()))
+        .await
+        .er_test()?;
+    let bad = AktorNew {
+        name: "bad".into(),
         kind: AktorKind::TokioThread,
-        start: AktorStart::Ready(async || Part("history")),
-        end: async move |_| {
-            sleep(Duration::from_millis(50)).await;
-            closing.lock().unwrap().push("history");
-            ErResult::<(), FlushErr>::Err(er_new!(FlushErr))
-        },
+        start: AktorStart::Ready(async || -> Part { panic!("no such folder") }),
+        end: (),
     };
 
-    let started = aktor_runner(
-        &runner_app().await,
-        runner_setup(async |server| -> ErResult<(), BootErr> {
-            let history = server.start(history, ()).await;
-            let files: Result<_, (OpenErr, String)> = server.start(broken("files"), &history).await;
-            files.er("files")?;
+    let (error, report) = aktor_start(&app, bad).await.err().unwrap();
+    assert!(matches!(error, AktorStartError::Crashed), "{error:?}");
+    assert!(report.contains("no such folder"), "{report}");
 
-            Ok(())
+    assert_eq!(length(&db).await, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_start_keeps_the_app() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let db = aktor_start(&app, part("db", &Log::default()))
+        .await
+        .er_test()?;
+
+    let polled = tokio::time::timeout(Duration::from_millis(20), aktor_start(&app, stuck())).await;
+    assert!(polled.is_err());
+    drop(aktor_start(&app, stuck()));
+
+    assert_eq!(length(&db).await, 2);
+    soon("a cancelled start held the app open", app.close_now())
+        .await
+        .er_test()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_start_reports_its_error() -> ErTest {
+    let (sent, mut failures) = tokio::sync::mpsc::unbounded_channel();
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(move |(_, report)| sent.send(report).unwrap()),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: AktorProcess::KeepRunning,
+    });
+    let (up, started) = oneshot::channel();
+    let db = AktorNew {
+        name: "db".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Try(async move || -> ErResult<Part, OpenErr> {
+            up.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            er_bail!(OpenErr, "the disk is gone")
         }),
-    )
-    .await;
-
-    let (BootErr(step), text) = start_error(started);
-    assert_eq!(step, "files");
-    assert!(
-        text.contains("read only") && text.contains("FlushErr"),
-        "{text}"
-    );
-    assert_eq!(*log.lock().unwrap(), ["history"]);
-}
-
-#[tokio::test]
-async fn rollback_timeout_keeps_start_error() {
-    let app = runner_app().await;
-
-    for start_fails in [true, false] {
-        let log = Log::default();
-        let setup = runner_setup(async |server| -> ErResult<(), BootErr> {
-            let history = server.start(part("history", &log), ()).await;
-            drop(hang(&history).push());
-
-            if start_fails {
-                server.start(broken("files"), &history).await.er("mine")?;
-            }
-            "nope".parse::<u16>().er("mine")?;
-
-            Ok(())
-        });
-        let started = aktor_runner(&app, setup).await;
-
-        assert_eq!(start_error(started).0.0, "mine");
-    }
-}
-
-#[tokio::test]
-async fn crash_cancels_pending_start() {
-    let log = Log::default();
-    let started = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-        let db = app.start(part("db", &log), ()).await;
-        drop(crash(&db).push());
-
-        pending::<()>().await
-    }));
-
-    let text = crash_report(timeout(Duration::from_secs(5), started).await.unwrap());
-    let first = text.lines().next().unwrap();
-    assert!(
-        first.contains("\"db\"") && first.contains("crash"),
-        "{text}"
-    );
-}
-
-#[tokio::test]
-async fn crash_in_awaited_call() {
-    let app = runner_app().await;
-
-    for _ in 0..200 {
-        let log = Log::default();
-        let started = aktor_runner(
-            &app,
-            runner_setup(async |server| -> ErResult<(), BootErr> {
-                let history = server.start(part("history", &log), ()).await;
-                crash(&history).await.er("read the history")?;
-
-                Ok(())
-            }),
-        )
-        .await;
-
-        let text = crash_report(started);
-        assert!(text.contains("history lost its disk"), "{text}");
-    }
-}
-
-#[tokio::test]
-async fn question_mark_closes_main() {
-    let log = Log::default();
-    let started = aktor_main(main_setup(
-        Duration::from_secs(1),
-        async |app| -> ErResult<(), BootErr> {
-            app.start(part("db", &log), ()).await;
-            "nope".parse::<u16>().er("read the port")?;
-
-            Ok(())
-        },
-    ))
-    .await;
-
-    assert_eq!(start_error(started).0.0, "read the port");
-    assert_eq!(*log.lock().unwrap(), ["db"]);
-}
-
-#[tokio::test]
-async fn foreign_handle() {
-    let app = runner_app().await;
-    let log = Log::default();
-    let first = aktor_runner(
-        &app,
-        runner_setup(async |server| server.start(part("history", &log), ()).await),
-    )
-    .await
-    .unwrap();
-
-    let started = aktor_runner(
-        &app,
-        runner_setup(async |server| server.start(broken("files"), &*first).await),
-    )
-    .await;
-
-    let Err((AktorStartError::NeverRan, text)) = started else {
-        panic!("files started with another runner's handle");
+        end: (),
     };
-    assert!(text.contains("files") && text.contains("history"), "{text}");
+
+    let starting = aktor_start(&app, db);
+    started.await?;
+    drop(starting);
+
+    let report = soon("nobody heard about the failed start", failures.recv()).await;
+    assert!(report.unwrap().contains("the disk is gone"));
+    Ok(())
 }
 
 #[tokio::test]
-async fn work_ends_during_start() {
+async fn cancel_after_start_runs_end() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let (up, started) = oneshot::channel();
+    let (ending, ended) = oneshot::channel();
+    let db = AktorNew {
+        name: "db".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Ready(async move || up.send(()).unwrap()),
+        end: move |()| ending.send(()).unwrap(),
+    };
+
+    let starting = aktor_start(&app, db);
+    started.await?;
+    drop(starting);
+
+    soon("`end` never ran", ended).await?;
+    assert!(!app.is_closed());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_start_waits_for_cleanup() {
+    struct Lock(Log);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+            self.0.lock().unwrap().push("unlocked");
+        }
+    }
+
+    let app = test_app(Duration::from_secs(5));
     let log = Log::default();
-    let mut running = aktor_runner(
-        &runner_app().await,
-        runner_setup(async |server| {
-            let numbers = aktor_thread_async(
-                server,
-                thread_setup("numbers", AktorAtStop::MustFinish),
-                async |_| ErOk::<_, OpenErr>(5),
-                AktorReturn,
-            );
-            let late = server.start(slow("late", &log), ()).await;
-            assert_eq!(length(&late).await.unwrap(), 4);
-
-            numbers
+    let lock = Lock(log.clone());
+    let db = AktorNew {
+        name: "db".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Try(async move || -> ErResult<Part, OpenErr> {
+            let _lock = lock;
+            er_bail!(OpenErr, "already open")
         }),
-    )
-    .await
-    .unwrap();
+        end: (),
+    };
 
-    let missing = "the work ended during the start and never closed its runner";
-    soon(missing, running.closed()).await.unwrap();
-    assert!(matches!((&mut running.answer).await, Ok(5)));
+    assert!(aktor_start(&app, db).await.is_err());
+    assert_eq!(*log.lock().unwrap(), ["unlocked"]);
 }
 
 #[tokio::test]
-async fn start_can_wait_for_work() {
-    let (send, answer) = oneshot::channel();
-    let app = runner_app().await;
-    let started = aktor_runner(
-        &app,
-        runner_setup(async |server| -> ErResult<_, BootErr> {
-            aktor_thread_async(
-                server,
-                thread_setup("lobby", AktorAtStop::CanBeCut),
-                async move |_| {
-                    let _ = send.send("ready");
-                    pending::<()>().await
-                },
-                |_| {},
-            );
-            answer.await.er("the lobby never answered")
-        }),
+async fn crash_closes_the_app() {
+    let app = test_app(Duration::from_secs(5));
+    let log = Log::default();
+    let _files = aktor_start(&app, part("files", &log)).await.unwrap();
+    let db = aktor_start(&app, part("db", &log)).await.unwrap();
+
+    drop(crash(&db).push());
+    let (_, report) = soon("the crash left the app open", app.closed())
+        .await
+        .unwrap_err();
+    assert!(report.contains("db lost its disk"), "{report}");
+    assert!(log.lock().unwrap().contains(&"files"));
+}
+
+#[tokio::test]
+async fn crash_closes_the_runner() {
+    let app = test_app(Duration::from_secs(5));
+    let runner = test_runner(&app);
+    let db = aktor_start(&runner, part("db", &Log::default()))
+        .await
+        .unwrap();
+
+    assert_eq!(crash(&db).await, Err(AktorRunnerEnded));
+    let (_, report) = soon("the crash left the runner open", runner.closed())
+        .await
+        .unwrap_err();
+    assert!(report.contains("db lost its disk"), "{report}");
+    assert!(!app.is_closed());
+}
+
+#[tokio::test]
+async fn closed_app_starts_nothing() {
+    let app = test_app(Duration::from_secs(5));
+    drop(app.close_now().await);
+
+    let (error, _) = aktor_start(&app, part("late", &Log::default()))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, AktorStartError::Stopped), "{error:?}");
+}
+
+#[tokio::test]
+async fn close_cancels_a_pending_start() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let starting = aktor_start(&app, stuck());
+    let closing = app.close_now();
+
+    let (error, _) = soon("the start kept waiting", starting)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, AktorStartError::Stopped), "{error:?}");
+    soon("the app kept waiting", closing).await.er_test()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn closes_in_call_order() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let log = Log::default();
+
+    let (first, second) = tokio::join!(
+        aktor_start(&app, slow("first", &log)),
+        aktor_start(&app, part("second", &log)),
     );
-    let running = timeout(Duration::from_secs(5), started).await.unwrap();
-    assert_eq!(*running.unwrap(), "ready");
-}
+    first.er_test()?;
+    second.er_test()?;
 
-#[tokio::test]
-async fn join_closes_in_call_order() {
-    let log = Log::default();
-    let running = aktor_runner(
-        &runner_app().await,
-        runner_setup(async |server| {
-            tokio::join!(
-                server.start(slow("first", &log), ()),
-                server.start(part("second", &log), ()),
-            )
-        }),
-    )
-    .await
-    .unwrap();
-
-    running.close_now().await.unwrap();
+    app.close_now().await.er_test()?;
     assert_eq!(*log.lock().unwrap(), ["second", "first"]);
-}
-
-#[tokio::test]
-async fn failed_start_cancels_sibling() {
-    let log = Log::default();
-    let app = runner_app().await;
-    let started = aktor_runner(
-        &app,
-        runner_setup(async |server| -> ErResult<(), BootErr> {
-            let history = server.start(part("history", &log), ()).await;
-            let (files, _) = tokio::join!(
-                server.start(broken("files"), &history),
-                server.start(pending_start("other"), &history),
-            );
-            files.er("files")?;
-
-            Ok(())
-        }),
-    );
-
-    let missing = "the start next to the failed one never ended";
-    let text = crash_report(soon(missing, started).await);
-    assert!(text.contains("read only"), "{text}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -346,247 +320,58 @@ async fn failed_start_keeps_the_process() {
         return;
     }
 
-    let started = aktor_main(AktorMainSetup {
-        start: async |app| -> ErResult<(), BootErr> {
-            let db = app.start(part("db", &Log::default()), ()).await;
-            app.start(broken("ui"), &db).await.er("ui")?;
-
-            Ok(())
-        },
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|_| {}),
         grace: AktorLimit::For(Duration::from_millis(300)),
         process: AktorProcess::Exit,
-    })
-    .await;
-    start_error(started);
+    });
+    assert!(aktor_start(&app, broken()).await.is_err());
 
     sleep(Duration::from_secs(2)).await;
     println!("still here");
 }
 
 #[tokio::test]
-async fn stuck_end_during_rollback() {
-    if std::env::var_os("AKTOR_TEST_CASE").is_none() {
-        let output = process::run_process("stuck_end_during_rollback", "rollback");
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            printed.contains("left running at shutdown for db"),
-            "{printed}"
-        );
-        return;
-    }
-
-    let db = AktorNew {
-        name: "db".into(),
-        kind: AktorKind::TokioThread,
-        start: AktorStart::Ready(async || Part("db")),
-        end: |_| std::thread::sleep(Duration::from_secs(5)),
-    };
-    let started = aktor_main(AktorMainSetup {
-        start: async |app| -> ErResult<(), BootErr> {
-            let db = app.start(db, ()).await;
-            app.start(broken("ui"), &db).await.er("ui")?;
-
-            Ok(())
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_millis(150)),
-        process: AktorProcess::Exit,
-    })
-    .await;
-
-    println!("{}", start_error(started).1);
-}
-
-#[tokio::test]
-async fn cancelled_boot_reports_drop_panic() {
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            panic!("boot cleanup failed");
-        }
-    }
-
-    let (sent, closed) = oneshot::channel();
-    let mut starting = Box::pin(aktor_main(AktorMainSetup {
-        start: async |_| {
-            let _guard = Guard;
-            pending::<()>().await
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(move |closed| sent.send(closed).unwrap()),
-        grace: AktorLimit::For(Duration::from_secs(1)),
-        process: AktorProcess::KeepRunning,
-    }));
-
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(starting.as_mut().poll(&mut cx).is_pending());
-    drop(starting);
-    let report = closed.await.unwrap().unwrap_err().1;
-    assert!(report.contains("boot cleanup failed"), "{report}");
-}
-
-#[tokio::test]
-async fn dropped_start() {
-    let app = runner_app().await;
-    let log = Log::default();
-
-    for propagate_timeout in [true, false] {
-        let started = aktor_runner(
-            &app,
-            runner_setup(async |server| -> ErResult<(), BootErr> {
-                let history = server.start(part("history", &log), ()).await;
-                let files = server.start(pending_start("files"), &history);
-
-                let result = timeout(Duration::from_millis(50), files).await;
-                if propagate_timeout {
-                    result.er("files took too long")?;
-                }
-                Ok(())
-            }),
-        )
-        .await;
-
-        if propagate_timeout {
-            assert_eq!(start_error(started).0.0, "files took too long");
-        } else {
-            let text = crash_report(started);
-            assert!(text.contains("\"files\""), "{text}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn dropped_from_outside() {
-    let log = Log::default();
-    let (notify, failed) = oneshot::channel();
-    let (ready, history_started) = oneshot::channel();
-    let app = runner_app().await;
-    let started = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |server| {
-                let history = server.start(part("history", &log), ()).await;
-                ready.send(()).unwrap();
-                server.start(pending_start("files"), &history).await;
-            },
-            on_close: AktorOnClose::Tell(Box::new(|closed| notify.send(closed.is_err()).unwrap())),
-        },
-    );
-
-    tokio::select! {
-        _ = started => panic!("files came up"),
-        result = history_started => result.unwrap(),
-    }
-    assert!(!failed.await.unwrap());
-    assert_eq!(*log.lock().unwrap(), ["history"]);
-}
-
-#[tokio::test]
-async fn swallowed_failure() {
-    let log = Log::default();
-    let started = aktor_runner(
-        &runner_app().await,
-        runner_setup(async |server| {
-            let history = server.start(part("history", &log), ()).await;
-            let _ = server.start(broken("files"), &history).await;
-        }),
-    )
-    .await;
-
-    let text = crash_report(started);
-    assert!(text.contains("read only"), "{text}");
-}
-
-#[tokio::test]
-async fn panic_during_boot() {
-    let log = Log::default();
-    let closing = log.clone();
-    let started = tokio::spawn(aktor_main(main_setup(
-        Duration::from_secs(1),
-        async move |app| -> () {
-            app.start(part("db", &closing), ()).await;
-            panic!("bad boot");
-        },
-    )));
-
-    assert!(started.await.is_err_and(|error| error.is_panic()));
-    assert_eq!(*log.lock().unwrap(), ["db"]);
-}
-
-#[derive(Debug)]
-enum OwnError {
-    Open,
-}
-impl std::fmt::Display for OwnError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-impl Error for OwnError {}
-impl From<(OpenErr, String)> for OwnError {
-    fn from(_: (OpenErr, String)) -> Self {
-        Self::Open
-    }
-}
-
-#[tokio::test]
-async fn custom_error_keeps_report() {
-    let log = Log::default();
-    let started = aktor_runner(
-        &runner_app().await,
-        runner_setup(async |server| -> Result<(), OwnError> {
-            let history = server.start(part("history", &log), ()).await;
-            server.start(broken("files"), &history).await?;
-
-            Ok(())
-        }),
-    )
-    .await;
-
-    let (OwnError::Open, text) = start_error(started);
-    assert!(text.contains("read only"), "{text}");
-}
-
-#[tokio::test]
-async fn boxed_error() {
-    let started = aktor_main(main_setup(
-        Duration::from_secs(1),
-        async |_| -> Result<(), Box<dyn Error>> {
-            "nope".parse::<u16>()?;
-            Ok(())
-        },
-    ))
-    .await;
-
-    let (_, text) = start_error(started);
-    assert!(text.contains("invalid digit"), "{text}");
-}
-
-async fn boot(server: &AktorRunnerStarting) -> AktorInRunner<PartActor> {
-    let log = Log::default();
-    server.start(part("history", &log), ()).await
-}
-
-#[tokio::test]
-async fn drop_player_stops_runner() {
+async fn single_actor_runner() -> ErTest {
     struct Player {
-        runner: AktorRunnerOf<Part>,
+        history: AktorRunnerOf<Part>,
     }
 
-    let app = runner_app().await;
-    let starting = tokio::spawn(async move { aktor_runner(&app, runner_setup(boot)).await });
+    let app = test_app(Duration::from_secs(5));
+    let history = aktor_start(test_runner(&app), part("history", &Log::default()));
     let player = Player {
-        runner: starting.await.unwrap().unwrap(),
+        history: history.await.er_test()?,
     };
-    let history = (*player.runner).clone();
-    assert_eq!(length(&player.runner).await.unwrap(), 7);
+    let handle = (*player.history).clone();
+    assert_eq!(length(&player.history).await?, 7);
 
     drop(player);
-    let ended = async { while length(&history).await.is_ok() {} };
-    timeout(Duration::from_secs(5), ended).await.unwrap();
+    let ended = async { while length(&handle).await.is_ok() {} };
+    soon("dropping the runner left the actor running", ended).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inside_checks_the_runner() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
+    let (one, two) = (test_runner(&app), test_runner(&app));
+    let db = aktor_start(&one, part("db", &Log::default()))
+        .await
+        .er_test()?;
+
+    let inside = one.inside(&db);
+    let setup = task_setup("asks", AktorTaskKind::TokioThread, AktorAtStop::CanBeCut);
+    let asks = async move |_| AktorDone(length(&inside).await);
+    assert_eq!(
+        aktor_task(&one, setup, asks, AktorReturn).answer.await,
+        Ok(2)
+    );
+
+    two.inside(&db);
+    let (_, report) = two.closed().await.unwrap_err();
+    assert!(report.contains("another app or runner"), "{report}");
+    Ok(())
 }
 
 struct Spare;
@@ -597,7 +382,8 @@ async fn spare_length(part: &Part) -> usize {
 }
 
 #[tokio::test]
-async fn roles_and_ready_values() {
+async fn roles_and_ready_values() -> ErTest {
+    let app = test_app(Duration::from_secs(5));
     let first = AktorNew {
         name: "first".into(),
         kind: AktorKind::TokioThread,
@@ -609,22 +395,14 @@ async fn roles_and_ready_values() {
         }),
         end: (),
     };
+    let (_, ready) = aktor_start(&app, first).await.er_test()?;
+    assert_eq!(ready, 85);
 
-    let running = aktor_runner(
-        &runner_app().await,
-        runner_setup(async |server| {
-            let (_, ready) = server.start(first, ()).await.unwrap();
-            assert_eq!(ready, 85);
-
-            let spare = AktorRole {
-                actor: part("spare", &Log::default()),
-                role: Spare,
-            };
-            server.start(spare, ()).await
-        }),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(spare_length(&running).await.unwrap(), 5);
+    let spare = AktorRole {
+        actor: part("spare", &Log::default()),
+        role: Spare,
+    };
+    let spare = aktor_start(&app, spare).await.er_test()?;
+    assert_eq!(spare_length(&spare).await, 5);
+    Ok(())
 }

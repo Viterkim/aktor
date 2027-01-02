@@ -107,7 +107,7 @@ fn teardown() -> ErTest {
             let executor = tokio::task::LocalSet::new();
             let started = executor
                 .run_until(async {
-                    aktor_main(local_setup(
+                    aktor_local_app(local_setup(
                         local::clock::Embassy,
                         Duration::from_secs(5),
                         async |app| app.start(setup, ()).await,
@@ -174,12 +174,9 @@ fn teardown() -> ErTest {
                 ..AktorHooks::NONE
             });
 
-            let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-                app.start(setup, ()).await
-            }))
-            .await
-            .unwrap();
-            let report = actors.close_now().await.unwrap_err().1;
+            let app = support::test_app(Duration::from_secs(5));
+            let _actor = aktor_start(&app, setup).await.unwrap();
+            let report = app.close_now().await.unwrap_err().1;
             assert_eq!(
                 report.matches("independent destructor").count(),
                 2,

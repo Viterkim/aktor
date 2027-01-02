@@ -6,7 +6,10 @@ use crate::{
     dispatch::{OnHandle, ReadCall, ReadState, WriteCall, WriteState},
     message::{body::Body, consumed},
     operation::AktorOperation,
-    setup::{AktorClosing, Exclusive},
+    setup::{
+        AktorClosing, Exclusive,
+        starting::needs::{AktorPlainHandle, check_inside},
+    },
 };
 use core::{
     future::Future,
@@ -48,6 +51,31 @@ impl<T> AktorRunner<T> {
         }
     }
 
+    pub(in crate::setup) fn kill(&self) -> &AktorKillSwitch {
+        &self.lifetime.kill
+    }
+
+    pub(in crate::setup) fn with_value<U>(self, value: U) -> AktorRunner<U> {
+        AktorRunner {
+            lifetime: self.lifetime,
+            value,
+        }
+    }
+
+    /// Return a plain handle for the runner's own threads, tasks and actors. Calls return the function's result
+    /// without `AktorRunnerEnded`.
+    ///
+    /// Keep the handle inside the runner! Calling it after the runner closed panics. An actor from another runner
+    /// closes this one with an error.
+    #[track_caller]
+    pub fn inside<H: AktorPlainHandle>(&self, actor: &AktorInRunner<H>) -> H {
+        if let Err(foreign) = check_inside(actor, &self.lifetime.kill) {
+            self.lifetime.kill.fail(foreign);
+        }
+
+        actor.handle.clone()
+    }
+
     /// Doesn't compile on purpose. Through `Deref`, `runner.clone()` would only clone the inner value and that
     /// won't keep the runner alive. Use `(*runner).clone()` for the value or share the runner in an `Arc` or `Rc`.
     #[allow(clippy::should_implement_trait)]
@@ -58,7 +86,7 @@ impl<T> AktorRunner<T> {
         Clone::clone(self)
     }
 
-    /// Includes work past the shutdown deadline.
+    /// List running work in the runner, even past the shutdown deadline.
     pub fn running(&self) -> Vec<crate::AktorRunning> {
         self.lifetime.kill.running_now()
     }
@@ -87,7 +115,7 @@ impl<T> AktorRunner<T> {
         }
     }
 
-    /// Use `on_close` or [`closed`](Self::closed) for the report.
+    /// Wait for the runner to close. Use `on_close` or [`closed`](Self::closed) for the report.
     pub fn wait_until_closed(&self) -> impl Future<Output = ()> + Send + use<T> {
         self.lifetime.kill.completion()
     }
@@ -102,13 +130,6 @@ impl<T> AktorRunner<T> {
 impl<T> crate::setup::work::AktorOwner for AktorRunner<T> {
     fn owner(&self) -> AktorKillSwitch {
         self.lifetime.kill.clone()
-    }
-}
-
-#[cfg(aktor_works)]
-impl<T> crate::setup::work::AktorOwner for &AktorRunner<T> {
-    fn owner(&self) -> AktorKillSwitch {
-        (**self).owner()
     }
 }
 
@@ -182,8 +203,6 @@ impl<S: 'static, Role> AktorInRunner<crate::local::AktorLocal<S, Role>> {
             .admit_job(work, rules, crate::local::JobFrom::Runner)
     }
 }
-
-impl<T: crate::start_context::Application> AktorApp for T {}
 
 impl<H> Target<H> for AktorInRunner<H> {
     fn target(&self) -> &H {

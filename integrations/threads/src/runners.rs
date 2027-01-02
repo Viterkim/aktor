@@ -1,4 +1,4 @@
-use crate::browser::{echo_port, empty_app, round_trip, thread_async};
+use crate::browser::{echo_port, empty_app, round_trip, thread_task};
 use aktor::*;
 use core::{
     future::pending,
@@ -73,6 +73,7 @@ async fn all_runners() -> ErResult<(), RunnersErr> {
     threads_on_starter_crash(&app).await?;
     traps_in_start(&app).await?;
     app_on_owner_crash(&app).await?;
+    page_actor_from_worker(&app).await?;
 
     app.close_now().await.er("close app")?;
     Ok(())
@@ -137,8 +138,15 @@ async fn broken_job(_: &Archive) {
 
 type Opened = AktorRunnerOf<Archive>;
 
+fn new_runner(app: &AktorApp) -> AktorRunner {
+    aktor_runner(AktorRunnerSetup::InApp {
+        app,
+        on_close: AktorOnClose::Return,
+    })
+}
+
 async fn open(
-    app: &AktorMain,
+    app: &AktorApp,
     saved_at_end: Arc<AtomicUsize>,
 ) -> ErResult<(Opened, oneshot::Receiver<AktorClosed>), RunnersErr> {
     let (notify, closed) = oneshot::channel();
@@ -151,15 +159,11 @@ async fn open(
         },
     };
 
-    let runner = aktor_runner(
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
         app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(archive, ()).await,
-            on_close: AktorOnClose::Tell(Box::new(move |closed| drop(notify.send(closed)))),
-        },
-    )
-    .await
-    .er("open the archive")?;
+        on_close: AktorOnClose::Tell(Box::new(move |closed| drop(notify.send(closed)))),
+    });
+    let runner = aktor_start(runner, archive).await.er("open the archive")?;
 
     Ok((runner, closed))
 }
@@ -177,7 +181,7 @@ fn three_turns(turns: &mut (u32, Option<oneshot::Sender<()>>)) -> AktorNext {
     }
 }
 
-async fn scheduled_turns(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn scheduled_turns(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let (third, ran) = oneshot::channel();
     let actor = AktorNew {
         name: "turns".into(),
@@ -189,56 +193,53 @@ async fn scheduled_turns(app: &AktorMain) -> ErResult<(), RunnersErr> {
         turn: Some(three_turns),
         ..AktorHooks::NONE
     });
-    let runner = aktor_runner(
-        app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(actor, ()).await,
-            on_close: AktorOnClose::Return,
-        },
-    )
-    .await
-    .er("start it")?;
+    let runner = aktor_start(new_runner(app), actor)
+        .await
+        .er("start runner")?;
 
     let ran = pin!(ran);
     let timeout = pin!(aktor_browser_sleep(Duration::from_secs(5)));
     if let Either::Right(_) = select(ran, timeout).await {
-        er_bail!("the turn never came");
+        er_bail!("turn hook did not run three times within 5 seconds");
     }
 
-    runner.close_now().await.er("close it")?;
+    runner.close_now().await.er("close runner")?;
     Ok(())
 }
 
 async fn restart_after_crash(
-    app: &AktorMain,
+    app: &AktorApp,
     expected: &str,
     crash: impl AsyncFnOnce(&Opened) -> Result<(), AktorRunnerEnded>,
 ) -> ErResult<(), RunnersErr> {
     let saved_at_end = Arc::new(AtomicUsize::new(usize::MAX));
     let (archive, report) = open(app, saved_at_end.clone()).await?;
     if crash(&archive).await != Err(AktorRunnerEnded) {
-        er_bail!("a crashed runner answered");
+        er_bail!("expected AktorRunnerEnded after the crash");
     }
 
     let Err((_, report)) = report.await.er("the crash had no report")? else {
-        er_bail!("a crashed runner closed fine");
+        er_bail!("runner reported success after a crash");
     };
     if !report.contains(expected) {
-        er_bail!("the report lost the panic", report);
+        er_bail!("runner report omitted the crash reason", report);
     }
 
     let end_ran = saved_at_end.load(Ordering::SeqCst) == 0;
     if end_ran != cfg!(panic = "unwind") {
-        er_bail!("only a panic that unwinds gets to `end`", report);
+        er_bail!(
+            "expected `end` after a crash only with panic=unwind",
+            report
+        );
     }
 
     let (archive, _) = open(app, Arc::default()).await?;
     let count = import(&archive, vec![1]).await.er("import after a crash")?;
     if count != 1 {
-        er_bail!("the new archive has the old one's files");
+        er_bail!("expected one file in the reopened archive");
     }
 
-    archive.close_now().await.er("close it")?;
+    archive.close_now().await.er("close runner")?;
     Ok(())
 }
 
@@ -255,14 +256,14 @@ async fn close_during_call() -> ErResult<(), RunnersErr> {
         let (closed, call_error, end_error) = if close_app {
             (
                 app.close_now().await,
-                "a cut call wasn't told when the app closed",
-                "`end` ran when the app closed over a hanging call",
+                "expected app shutdown to fail and the interrupted call to return AktorRunnerEnded",
+                "`end` ran during app shutdown despite a blocked call",
             )
         } else {
             (
                 archive.close_now().await,
-                "a cut call wasn't told",
-                "`end` ran after the cut call",
+                "expected failed runner shutdown and AktorRunnerEnded for the interrupted call",
+                "`end` ran after runner shutdown interrupted the call",
             )
         };
 
@@ -280,7 +281,7 @@ async fn close_during_call() -> ErResult<(), RunnersErr> {
     Ok(())
 }
 
-async fn jobs(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn jobs(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let saved_at_end = Arc::new(AtomicUsize::new(0));
     let (archive, _) = open(app, saved_at_end.clone()).await?;
     save_later(&archive).await.er("spawn both jobs")?;
@@ -290,7 +291,7 @@ async fn jobs(app: &AktorMain) -> ErResult<(), RunnersErr> {
         er_bail!("wrong job result");
     }
 
-    archive.close_now().await.er("close it")?;
+    archive.close_now().await.er("close runner")?;
     if saved_at_end.load(Ordering::SeqCst) != 1 {
         er_bail!("`end` ran before the save was done");
     }
@@ -302,16 +303,16 @@ async fn jobs(app: &AktorMain) -> ErResult<(), RunnersErr> {
         archive
             .spawn(async {}, AktorAtStop::MustFinish)
             .await
-            .er("a broken job took its actor along")?;
-        archive.close_now().await.er("close it")?;
+            .er("actor stopped accepting jobs after a job panicked")?;
+        archive.close_now().await.er("close runner")?;
         return Ok(());
     }
 
     let Err((_, report)) = report.await.er("no report")? else {
-        er_bail!("a runner with a broken job closed fine");
+        er_bail!("runner reported success after a job aborted the worker");
     };
     if !report.contains("broken job") {
-        er_bail!("the report lost a job's panic", report);
+        er_bail!("runner report omitted the job panic", report);
     }
 
     Ok(())
@@ -340,7 +341,7 @@ async fn take_date(_: &Socket, date: AktorTicket<js_sys::Date>) -> Option<AktorT
     Some(error)
 }
 
-async fn tuple_tickets(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn tuple_tickets(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let watched = watched_stream();
     let stream = watched.get(0).unchecked_into::<web_sys::ReadableStream>();
     let ticket = aktor_ticket((echo_port(), stream, echo_port())).er("ticket for three")?;
@@ -356,25 +357,32 @@ async fn tuple_tickets(app: &AktorMain) -> ErResult<(), RunnersErr> {
         }
         Ok((locked, answers))
     };
-    let taker = aktor_thread_async(
+    let taker = aktor_task(
         app,
-        thread_async("taker", AktorAtStop::CanBeCut),
+        thread_task("taker", AktorAtStop::CanBeCut),
         body,
         AktorReturn,
     );
     match taker.answer.await {
         Ok((false, answers)) if answers == [Some(85.0); 2] => {}
-        other => er_bail!("three things didn't come over", format!("{other:?}")),
+        other => er_bail!(
+            "expected unlocked stream and two replies of 85",
+            format!("{other:?}")
+        ),
     }
 
     let port = echo_port();
     let refused = aktor_ticket((port.clone(), js_sys::Date::new_0())).err();
     if refused.is_none_or(|(error, _)| error != AktorTicketError::NotTransferable) {
-        er_bail!("a date went over");
+        er_bail!("expected NotTransferable for a Date");
     }
     let answer = JsFuture::from(round_trip(&port)).await;
-    if answer.er_val(|_| "the port died with the date")?.as_f64() != Some(85.0) {
-        er_bail!("the port went without the date");
+    if answer
+        .er_val(|_| "port failed after Date rejection")?
+        .as_f64()
+        != Some(85.0)
+    {
+        er_bail!("wrong port reply after the browser rejected the Date");
     }
 
     let port = echo_port();
@@ -382,23 +390,27 @@ async fn tuple_tickets(app: &AktorMain) -> ErResult<(), RunnersErr> {
     let locked = watched.get(0).unchecked_into::<web_sys::ReadableStream>();
     let _reader = locked.get_reader();
     if aktor_ticket((port.clone(), locked)).is_ok() {
-        er_bail!("a stream somebody reads went over");
+        er_bail!("aktor_ticket accepted a locked stream");
     }
     let answer = JsFuture::from(round_trip(&port)).await;
-    if answer.er_val(|_| "the port died with the stream")?.as_f64() != Some(85.0) {
-        er_bail!("the port went without the stream");
+    if answer
+        .er_val(|_| "port failed after stream rejection")?
+        .as_f64()
+        != Some(85.0)
+    {
+        er_bail!("wrong port reply after aktor_ticket rejected the locked stream");
     }
 
     let wrong = aktor_ticket((echo_port(), echo_port().unchecked_into::<js_sys::Date>()));
     let wrong = wrong.er("ticket for the wrong pair")?;
     match wrong.take().await {
         Err((AktorTicketError::WrongType, _)) => Ok(()),
-        Err((_, report)) => er_bail!("another error for the wrong pair", report),
-        Ok(_) => er_bail!("took a port for a date in a pair"),
+        Err((_, report)) => er_bail!("expected WrongType for the second tuple item", report),
+        Ok(_) => er_bail!("ticket accepted a MessagePort as the tuple's Date"),
     }
 }
 
-async fn port_tickets(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn port_tickets(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let ticket = aktor_ticket(echo_port()).er("ticket for the first port")?;
     let socket = AktorNew {
         name: "socket".into(),
@@ -406,34 +418,28 @@ async fn port_tickets(app: &AktorMain) -> ErResult<(), RunnersErr> {
         start: AktorStart::Try(async || ticket.take().await.map(Socket)),
         end: (),
     };
-    let socket = aktor_runner(
-        app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(socket, ()).await,
-            on_close: AktorOnClose::Return,
-        },
-    )
-    .await
-    .er("open the socket")?;
+    let socket = aktor_start(new_runner(app), socket)
+        .await
+        .er("open the socket")?;
 
     if ask(&socket).await != Ok(Some(85.0)) {
-        er_bail!("the actor didn't get its port");
+        er_bail!("wrong or missing reply from the actor's initial port");
     }
 
     let ticket = aktor_ticket(echo_port()).er("ticket for a port")?;
     let changed = change_port(&socket, ticket).await.er("socket ended")?;
     changed.er("take the port")?;
     if ask(&socket).await != Ok(Some(85.0)) {
-        er_bail!("the port from the ticket doesn't answer");
+        er_bail!("wrong or missing reply from the replacement port");
     }
 
     let port = echo_port().unchecked_into::<js_sys::Date>();
     let ticket = aktor_ticket(port).er("ticket for the wrong type")?;
     if take_date(&socket, ticket).await != Ok(Some(AktorTicketError::WrongType)) {
-        er_bail!("took a port for a date");
+        er_bail!("expected WrongType for a MessagePort cast to a Date");
     }
 
-    socket.close_now().await.er("close it")?;
+    socket.close_now().await.er("close runner")?;
     Ok(())
 }
 
@@ -442,7 +448,7 @@ struct Starter;
 #[aktor]
 async fn open_from_here(
     _: &Starter,
-    app: AktorMain,
+    app: AktorApp,
     saved_at_end: Arc<AtomicUsize>,
 ) -> ErResult<Opened, RunnersErr> {
     let (archive, _) = open(&app, saved_at_end).await?;
@@ -460,7 +466,7 @@ async fn trap_with(_: &Starter, stream: AktorTicket<js_sys::Object>) {
     core::arch::wasm32::unreachable()
 }
 
-async fn starter(app: &AktorMain) -> ErResult<AktorRunnerOf<Starter>, RunnersErr> {
+async fn starter(app: &AktorApp) -> ErResult<AktorRunnerOf<Starter>, RunnersErr> {
     let starter = AktorNew {
         name: "starter".into(),
         kind: AktorKind::BrowserThread,
@@ -468,18 +474,14 @@ async fn starter(app: &AktorMain) -> ErResult<AktorRunnerOf<Starter>, RunnersErr
         end: (),
     };
 
-    aktor_runner(
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
         app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(starter, ()).await,
-            on_close: AktorOnClose::ToApp,
-        },
-    )
-    .await
-    .er("start the starter")
+        on_close: AktorOnClose::ToApp,
+    });
+    aktor_start(runner, starter).await.er("start the starter")
 }
 
-async fn release_ticket_on_crash(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn release_ticket_on_crash(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let starter = starter(app).await?;
     let watched = watched_stream();
     let ticket = aktor_ticket(watched.get(0).unchecked_into::<js_sys::Object>())
@@ -487,14 +489,14 @@ async fn release_ticket_on_crash(app: &AktorMain) -> ErResult<(), RunnersErr> {
     let stopped = JsFuture::from(watched.get(1).unchecked_into::<js_sys::Promise>());
 
     if trap_with(&starter, ticket).await != Err(AktorRunnerEnded) {
-        er_bail!("a trapped thread answered");
+        er_bail!("expected AktorRunnerEnded after the worker trapped");
     }
 
     let timeout = aktor_browser_sleep(Duration::from_secs(30));
     match select(pin!(stopped), pin!(timeout)).await {
         Either::Left((Ok(_), _)) => Ok(()),
         Either::Left((Err(_), _)) | Either::Right(_) => {
-            er_bail!("the page kept the stream of a dead thread")
+            er_bail!("stream cancellation failed or timed out after the worker crashed")
         }
     }
 }
@@ -505,26 +507,26 @@ type Entered = tokio::sync::mpsc::UnboundedSender<()>;
 #[aktor]
 async fn start_threads(
     _: &Starter,
-    app: AktorMain,
+    app: AktorApp,
     (release, sent): Kept,
     entered: Entered,
 ) -> [AktorWork<u32>; 2] {
-    let kept = AktorThreadAsyncSetup {
+    let kept = AktorTaskSetup {
         stops: AktorStops::OnlyWithOwner,
-        ..thread_async("kept", AktorAtStop::CanBeCut)
+        ..thread_task("kept", AktorAtStop::CanBeCut)
     };
     let answers = async move |_| {
         if release.await.is_ok() {
             let _ = sent.send(85);
         }
     };
-    drop(aktor_thread_async(&app, kept, answers, |_| {}));
+    drop(aktor_task(&app, kept, answers, |_| {}));
 
     [AktorAtStop::CanBeCut, AktorAtStop::MustFinish].map(|at_stop| {
         let entered = entered.clone();
-        aktor_thread_async(
+        aktor_task(
             &app,
-            thread_async("moved", at_stop),
+            thread_task("moved", at_stop),
             async move |stop: AktorStopping| {
                 let _ = entered.send(());
                 match at_stop {
@@ -541,7 +543,7 @@ async fn start_threads(
     })
 }
 
-async fn threads_on_starter_crash(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn threads_on_starter_crash(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let starter = starter(app).await?;
     let (release, released) = oneshot::channel();
     let (send, sent) = oneshot::channel();
@@ -557,23 +559,34 @@ async fn threads_on_starter_crash(app: &AktorMain) -> ErResult<(), RunnersErr> {
 
     match dropped.answer.await {
         Err((AktorWentError::Crashed, report))
-            if report.contains("the browser thread that started it crashed")
+            if report.contains("the browser thread that launched this work crashed")
                 && report.contains("unreachable") => {}
-        other => er_bail!("nobody stopped that thread", format!("{other:?}")),
+        other => er_bail!(
+            "CanBeCut thread did not report the starter crash",
+            format!("{other:?}")
+        ),
     }
     match finishes.answer.await {
         Ok(17) => {}
-        other => er_bail!("it didn't get to finish", format!("{other:?}")),
+        other => er_bail!(
+            "expected 17 from the MustFinish thread",
+            format!("{other:?}")
+        ),
     }
 
-    release.send(()).er_val(|()| "the kept one went too")?;
+    release
+        .send(())
+        .er_val(|()| "OnlyWithOwner thread stopped before release")?;
     match sent.await {
         Ok(85) => Ok(()),
-        other => er_bail!("the kept one stopped", format!("{other:?}")),
+        other => er_bail!(
+            "expected 85 from the OnlyWithOwner thread",
+            format!("{other:?}")
+        ),
     }
 }
 
-async fn runner_on_starter_crash(app: &AktorMain, closing: bool) -> ErResult<(), RunnersErr> {
+async fn runner_on_starter_crash(app: &AktorApp, closing: bool) -> ErResult<(), RunnersErr> {
     let starter = starter(app).await?;
     let saved_at_end = Arc::new(AtomicUsize::new(0));
 
@@ -592,41 +605,41 @@ async fn runner_on_starter_crash(app: &AktorMain, closing: bool) -> ErResult<(),
     let printed = take_console_errors();
     let prefix = "Aktor: the browser thread with this `on_close` trapped";
     if !matches!(printed.as_slice(), [line] if line.starts_with(prefix)) {
-        er_bail!("the lost `on_close` has to be on the console", printed);
+        er_bail!(
+            "expected one console error for the skipped `on_close`",
+            printed
+        );
     }
     if !report.contains("OpeningThreadCrashed")
         || report.contains("left running")
         || saved_at_end.load(Ordering::SeqCst) != 1
     {
-        er_bail!("the page didn't close it", report);
+        er_bail!(
+            "expected archive cleanup and a starter crash report",
+            report
+        );
     }
 
     Ok(())
 }
 
-async fn traps_in_start(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn traps_in_start(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let actor = AktorNew {
         name: "traps".into(),
         kind: AktorKind::BrowserThread,
         start: AktorStart::Ready(async || -> Starter { core::arch::wasm32::unreachable() }),
         end: (),
     };
-    let starting = aktor_runner(
-        app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(actor, ()).await,
-            on_close: AktorOnClose::Return,
-        },
-    );
+    let starting = aktor_start(new_runner(app), actor);
 
     match aktor_wait_for(Duration::from_secs(3), starting).await {
         AktorWaited::Ready(Err(_)) => Ok(()),
         AktorWaited::Ready(Ok(_)) => er_bail!("started an actor that trapped"),
-        AktorWaited::TimedOut | AktorWaited::Stopped => er_bail!("a trap in `start` hangs"),
+        AktorWaited::TimedOut | AktorWaited::Stopped => er_bail!("unfinished startup after trap"),
     }
 }
 
-async fn app_on_owner_crash(app: &AktorMain) -> ErResult<(), RunnersErr> {
+async fn app_on_owner_crash(app: &AktorApp) -> ErResult<(), RunnersErr> {
     let (send, opened) = oneshot::channel();
     let body = async move |_| {
         let inner = aktor_app(AktorAppSetup {
@@ -639,23 +652,58 @@ async fn app_on_owner_crash(app: &AktorMain) -> ErResult<(), RunnersErr> {
             stop.stopped().await;
             Err::<(), _>(std::io::Error::other("chat broke"))
         };
-        let chat = thread_async("chat", AktorAtStop::MustStart);
-        let chat = aktor_thread_async(&inner, chat, fails, AktorToApp);
+        let chat = thread_task("chat", AktorAtStop::MustStart);
+        let chat = aktor_task(&inner, chat, fails, AktorToApp);
         let _ = send.send((inner, chat));
 
         let _ = aktor_browser_sleep(Duration::from_millis(100)).await;
         core::arch::wasm32::unreachable()
     };
     capture_console_errors();
-    let owner = thread_async("app owner", AktorAtStop::CanBeCut);
-    let _owner = aktor_thread_async(app, owner, body, |_: AktorWent| {});
+    let owner = thread_task("app owner", AktorAtStop::CanBeCut);
+    let _owner = aktor_task(app, owner, body, |_: AktorWent| {});
 
     let (inner, _chat) = opened.await.er("the app never opened")?;
     let closed = aktor_wait_for(Duration::from_secs(3), inner.closed()).await;
     drop(take_console_errors());
     match closed {
         AktorWaited::Ready(Err(_)) => Ok(()),
-        AktorWaited::Ready(Ok(())) => er_bail!("the crash isn't in the report"),
-        AktorWaited::TimedOut | AktorWaited::Stopped => er_bail!("the app of a dead thread hangs"),
+        AktorWaited::Ready(Ok(())) => er_bail!("app reported success after owner crash"),
+        AktorWaited::TimedOut | AktorWaited::Stopped => {
+            er_bail!("app still open after owner crash")
+        }
     }
+}
+
+async fn page_actor_from_worker(app: &AktorApp) -> ErResult<(), RunnersErr> {
+    let inside = app.clone();
+    let body = async move |_| {
+        let actor = AktorNew {
+            name: "page actor".into(),
+            kind: AktorKind::BrowserLocal,
+            start: AktorStart::Ready(async || Starter),
+            end: (),
+        };
+        AktorDone(aktor_start(&inside, actor).await.err())
+    };
+    let setup = thread_task("starts a page actor", AktorAtStop::CanBeCut);
+    let started = aktor_task(app, setup, body, AktorReturn).answer.await;
+
+    if !matches!(started, Ok(Some((AktorStartError::NeverRan, _)))) {
+        er_bail!(
+            "expected NeverRan for a page actor on a worker",
+            format!("{started:?}")
+        );
+    }
+
+    let actor = AktorNew {
+        name: "page actor".into(),
+        kind: AktorKind::BrowserLocal,
+        start: AktorStart::Ready(async || Starter),
+        end: (),
+    };
+    aktor_start(app, actor)
+        .await
+        .er("start the actor on the page")?;
+    Ok(())
 }

@@ -20,6 +20,7 @@ impl<Clock: AktorGroupClock> Drop for Driver<Clock> {
         )));
 
         control.driver_loss.set(Some(loss));
+        control.tasks.cancel();
 
         let entries = core::mem::take(&mut *self.owners.borrow_mut());
 
@@ -123,7 +124,7 @@ pub fn contain(action: impl FnOnce(), mut record: impl FnMut(Vec<crate::report::
     capture(action, |_, error| record(error));
 }
 
-pub(super) fn capture<T>(
+pub(in crate::local) fn capture<T>(
     action: impl FnOnce() -> T,
     record: impl FnMut(bool, Vec<crate::report::Panicked>),
 ) -> Option<T> {
@@ -153,6 +154,7 @@ pub fn poll_owners<Clock: AktorGroupClock>(
     cx: &mut core::task::Context<'_>,
 ) {
     let Driver { kill, owners } = driver;
+    kill.control.tasks.poll(cx, || kill.control.expired());
     let mut entries = core::mem::take(&mut *owners.borrow_mut());
 
     for entry in &mut entries {

@@ -23,9 +23,9 @@ let rawExports;
 let stackBroken = false;
 const checked = new Promise(resolve => { authorize = resolve; });
 
-// self.close() skips the message the page is waiting for.
+// self.close() would stop the worker before it could report completion or a crash to the page.
 const close = self.close.bind(self);
-self.close = () => { throw new Error('self.close() on a browser thread. Return from its body instead.'); };
+self.close = () => { throw new Error('Cannot call self.close() on a browser thread. Return from the thread function to finish the job.'); };
 
 // A worker blocked in Atomics.wait can't run pending wasm-bindgen tasks.
 const pending = new Set();
@@ -59,12 +59,12 @@ function withTempStack(run) {
         if (!state) break;
         if (state === 2) {
             stackBroken = true;
-            throw new Error('An earlier browser thread broke while it started, mostly because the memory was full. No new one can start until you reload the page.');
+            throw new Error('A browser thread failed during startup, usually because Wasm ran out of memory. Reload the page before starting another thread.');
         }
         Atomics.wait(stackGate, 0, 1);
     }
 
-    // A trap keeps wasm-bindgen's lock. State 2 stops the next worker from waiting forever.
+    // After a trap wasm-bindgen's stack remains locked. State 2 prevents the next worker from waiting forever.
     let releaseState = 2;
     try {
         const result = run();
@@ -76,7 +76,7 @@ function withTempStack(run) {
     }
 }
 
-// Stack overflows can arrive as plain text instead of a WebAssembly.RuntimeError.
+// Browsers can report a stack overflow as plain text or a WebAssembly.RuntimeError.
 function isTrap(error) {
     return error instanceof WebAssembly.RuntimeError
         || /^(Uncaught )?RuntimeError|Maximum call stack|too much recursion/.test(error?.message ?? error);
@@ -101,11 +101,11 @@ function exception(value) {
 }
 
 async function initialize(data) {
-    // An entry can start init() without awaiting it. wasm-bindgen reuses that promise.
+    // The app entry point can call init() without awaiting it. wasm-bindgen reuses that promise.
     const { Instance, instantiate, instantiateStreaming } = WebAssembly;
 
     function earlyInit() {
-        throw new Error('The module tried to start Wasm on its own in a worker.');
+        throw new Error('The module tried to start Wasm before Aktor initialized the worker.');
     }
 
     try {
@@ -173,7 +173,7 @@ async function work(id) {
                 // Promise.race adds another callback to each pending promise on every pass.
                 await new Promise(resolve => { signalProgress = resolve; });
                 await turn();
-                // Don't sleep yet. The browser reports traps after the first turn.
+                // Wait a second turn because the browser reports traps after the first.
                 await turn();
             }
             bindings.__aktor_thread_rest(id);
@@ -216,7 +216,7 @@ function resumeAfterError(error) {
     if (error?.name === 'PanicError') {
         console.error('Aktor: a task or callback panicked on a browser thread\\n' + exception(error).message);
     } else if (ready && unwinds && !isTrap(error)) {
-        console.error('Aktor: nobody caught this on a browser thread', error);
+        console.error('Aktor: uncaught exception or rejected promise on a browser thread', error);
     } else {
         return false;
     }
@@ -274,11 +274,11 @@ self.onmessage = async ({ data }) => {
 
 let caught;
 
-export function recordPanic(message, file, line, column) {
+export function recordPanic(message, file, line, column, task) {
     const thread = globalThis[Symbol.for('aktor.thread')] ?? globalThis[Symbol.for('aktor.audio')] ?? caught;
     if (!thread) return;
 
-    thread.panics = [...(thread.panics ?? []).slice(-7), { message, place: { file, line, column }, at: Date.now() }];
+    thread.panics = [...(thread.panics ?? []).slice(-7), { message, place: { file, line, column }, task, at: Date.now() }];
     thread.panicOf = panicOf;
 }
 
@@ -293,17 +293,18 @@ function panicOf(error, dying) {
 
         // The same message from two locations is ambiguous.
         if (matches.length && matches.every(panic => panic.message === matches[0].message)) {
-            return { ...matches[0], panicked: true };
+            return { ...matches.at(-1), panicked: true };
         }
         return { message: 'panicked' + suffix, panicked: true };
     }
     if (!dying) return;
 
     // A panic in Drop during unwinding aborts the thread. std omits the original panic.
-    const recent = this.panics.filter(panic => last.at - panic.at < 50).slice(-3);
+    const recent = this.panics.filter(panic => panic.task === last.task && last.at - panic.at < 50).slice(-3);
     return {
         message: recent.map(panic => panic.message).join('\n'),
         place: recent.length === 1 ? last.place : undefined,
+        task: last.task,
         panicked: true,
     };
 }
@@ -410,12 +411,12 @@ async function checkProgram(program, required) {
         // An explicit URL might need its first download.
         if (globalThis.aktorProgram == null) {
             pending.push(new Promise((_, reject) => {
-                // Count sleep as one tick. A single timeout fires when the laptop wakes up.
+                // Count system sleep as one tick. A single timeout would fire as soon as the system wakes.
                 let ticks = 0;
                 timer = setInterval(() => {
                     ticks += 1;
                     if (ticks === 50) reject(new Error(
-                        'Still waiting for the module to load. Is the app awaiting startup at the top level?'
+                        'Module load timed out. Check for a top level await that depends on thread startup.'
                     ));
                 }, 100);
             }));
@@ -444,7 +445,7 @@ export async function audioProgram(program) {
 const workers = new Map();
 
 const tickets = new Map();
-// Messages from different workers are unordered. A pickup can arrive first.
+// The page may receive a request for a ticket before another worker sends the object.
 const pickups = new Map();
 const swept = new Set();
 
@@ -484,7 +485,7 @@ async function stop(objects = []) {
         try {
             await stopper(object)?.call(object);
         } catch (error) {
-            console.error('Aktor: could not stop what a dropped ticket was for', error);
+            console.error('Aktor: failed to release an object from a dropped ticket', error);
         }
     }));
 }
@@ -511,7 +512,7 @@ function nextTurn(run) {
     port2.postMessage(null);
 }
 
-// We can't identify tickets lost on a dead stack. Give live threads 5 seconds to claim theirs.
+// The page can't tell which tickets a crashed worker held. Give other threads 5 seconds to claim theirs.
 export function sweepTickets(before) {
     setTimeout(() => {
         for (const [id, { port, staysOn }] of tickets) {
@@ -528,7 +529,7 @@ export function putTicket(id, objects) {
     const { port1, port2 } = new MessageChannel();
     const staysOn = objects.some(object => stopper(object) !== undefined);
     // Check all streams first. postMessage can detach earlier objects before failing on a locked stream.
-    if (objects.some(object => object?.locked)) throw new TypeError('Somebody still reads this stream');
+    if (objects.some(object => object?.locked)) throw new TypeError('Cannot transfer a locked stream');
     port1.postMessage(objects, objects);
 
     if (threadId()) self.postMessage({ type: 'aktor-ticket', ticket: id, port: port2, staysOn }, [port2]);
@@ -558,7 +559,7 @@ export function takeTicket(id, maker) {
         return take.objects;
     });
 
-    // A stream can arrive late. Keep the worker awake to cancel it.
+    // Keep the worker awake to cancel any stream the page delivers after cancellation.
     thread?.trackPending(take.object);
     return take;
 }
@@ -570,7 +571,7 @@ export function leaveTicket(take) {
 
 export function needsSharedMemory(what, memory, flags) {
     if (memory.buffer.constructor.name !== 'SharedArrayBuffer') {
-        throw new Error(what + ' need shared Wasm memory, and this one was built without it. Build it with ' + flags);
+        throw new Error(what + ' require shared Wasm memory. Rebuild this module with ' + flags);
     }
 }
 
@@ -616,8 +617,8 @@ export function openThread(id, name, program, module, memory, stackAddress, unwi
 
     // A slow download and a stuck import look the same, so only warn.
     const slow = setTimeout(() => {
-        console.warn('Aktor: ' + JSON.stringify(name) + ' still waits for its browser thread to load ' + program + ' after 10 seconds. '
-            + 'It can be a slow download, or a snippet that awaits something only a page has, like DOMContentLoaded.');
+        console.warn('Aktor: ' + JSON.stringify(name) + ' has been loading ' + program + ' for 10 seconds. '
+            + 'The download may be slow, or a worker snippet may be waiting for a page event like DOMContentLoaded.');
     }, 10000);
 
     function unregister() {
@@ -651,7 +652,7 @@ export function openThread(id, name, program, module, memory, stackAddress, unwi
                 keepTicket(data.ticket, data.port, data.staysOn);
                 break;
             case 'aktor-ticket-take':
-                // Give crash reports one turn to arrive or a dead worker can keep the port open.
+                // Wait one turn for crash reports to avoid keeping the port open on a crashed worker.
                 nextTurn(() => pickUp(data.ticket, data.maker, port => {
                     if (workers.has(id)) worker.postMessage({ ticket: data.ticket, port }, port ? [port] : []);
                     else releaseTicket(port);
@@ -672,6 +673,8 @@ export function openThread(id, name, program, module, memory, stackAddress, unwi
     };
 }
 
+export function parallelism() { return globalThis.navigator?.hardwareConcurrency || 2; }
+
 export function threadId() { return globalThis[Symbol.for('aktor.thread')]?.id ?? 0; }
 
 // postMessage works even if the requesting worker never returns to its event loop.
@@ -681,7 +684,13 @@ export function askPage(job) {
 "#)]
 extern "C" {
     #[wasm_bindgen(js_name = recordPanic)]
-    pub fn record_panic(message: &str, file: Option<&str>, line: Option<u32>, column: Option<u32>);
+    pub fn record_panic(
+        message: &str,
+        file: Option<&str>,
+        line: Option<u32>,
+        column: Option<u32>,
+        task: Option<u32>,
+    );
 
     #[wasm_bindgen(js_name = catchTrap)]
     pub fn catch_trap(
@@ -699,6 +708,8 @@ extern "C" {
 
     #[wasm_bindgen(js_name = audioProgram)]
     pub fn audio_program(program: &str) -> js_sys::Promise;
+
+    pub fn parallelism() -> usize;
 
     #[wasm_bindgen(js_name = threadId)]
     pub fn thread() -> u32;

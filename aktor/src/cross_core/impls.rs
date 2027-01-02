@@ -413,7 +413,7 @@ impl Completion {
         #[cfg(not(target_has_atomic = "ptr"))]
         let tree = secondary.into_iter().fold(
             kind.er_save("the first failure", report.er_snapshot()),
-            |tree, error| tree.er_save("a later one", error.er_snapshot()),
+            |tree, error| tree.er_save("a later failure", error.er_snapshot()),
         );
 
         Err(tree.er_split())

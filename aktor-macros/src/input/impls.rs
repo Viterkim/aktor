@@ -48,7 +48,7 @@ impl Parse for Options {
                 "latest" => {
                     return Err(syn::Error::new(
                         option.span(),
-                        "every #[aktor] function has `.latest()`, remove `latest` from the options",
+                        "remove `latest` from the options. Every #[aktor] function supports `.latest()`",
                     ));
                 }
                 _ => {
@@ -104,7 +104,7 @@ impl Parse for OwnedState {
             return Err(syn::Error::new_spanned(
                 generics,
                 format!(
-                    "whoever calls it has to name this type too, so it can't have parameters. Write the ones you use into a struct of its own, like `struct Database({name}<Sqlite>);`"
+                    "callers need a concrete state type. Wrap `{name}` in a struct with fixed arguments, for example `struct Database({name}<Sqlite>);`"
                 ),
             ));
         }

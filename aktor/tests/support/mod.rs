@@ -70,47 +70,29 @@ pub fn thread_definition<S: Send + 'static>(
     .capacity(capacity)
 }
 
-#[cfg(feature = "tokio")]
-pub fn main_setup<F, S>(grace: Duration, start: F) -> AktorMainSetup<F, S>
-where
-    F: AsyncFnOnce(&AktorMainStarting) -> S,
-{
-    AktorMainSetup {
-        start,
+#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+pub fn test_app(grace: Duration) -> AktorApp {
+    aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|_| {}),
         grace: AktorLimit::For(grace),
         process: AktorProcess::KeepRunning,
-    }
+    })
 }
 
-#[cfg(feature = "tokio")]
-pub fn runner_setup<F, S>(start: F) -> AktorRunnerSetup<F, S>
-where
-    F: AsyncFnOnce(&AktorRunnerStarting) -> S,
-{
-    AktorRunnerSetup {
-        start,
+#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
+pub fn test_runner(app: &AktorApp) -> AktorRunner {
+    aktor_runner(AktorRunnerSetup::InApp {
+        app,
         on_close: AktorOnClose::Return,
-    }
+    })
 }
 
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-pub fn thread_setup(name: &str, at_stop: AktorAtStop) -> AktorThreadAsyncSetup {
-    AktorThreadAsyncSetup {
-        name: name.into(),
-        kind: AktorThreadAsyncKind::Tokio,
-        stops: AktorStops::OnlyWithOwner,
-        if_it_ends: AktorIfItEnds::OwnerCloses,
-        at_stop,
-    }
-}
-
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-pub fn task_setup(name: &str, at_stop: AktorAtStop) -> AktorTaskSetup {
+pub fn task_setup<Kind>(name: &str, kind: Kind, at_stop: AktorAtStop) -> AktorTaskSetup<Kind> {
     AktorTaskSetup {
         name: name.into(),
-        kind: AktorTaskKind::Tokio(tokio::runtime::Handle::current()),
+        kind,
         stops: AktorStops::OnlyWithOwner,
         if_it_ends: AktorIfItEnds::OwnerGoesOn,
         at_stop,
@@ -120,16 +102,9 @@ pub fn task_setup(name: &str, at_stop: AktorAtStop) -> AktorTaskSetup {
 #[cfg(all(feature = "tokio", not(target_family = "wasm")))]
 pub async fn start<S: 'static>(
     actor: impl AktorDefinition<Aktor<S>>,
-) -> Result<AktorMain<Aktor<S>>, (AktorStartError<Infallible>, String)> {
-    aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-}
+) -> Result<(Aktor<S>, AktorApp), (AktorStartError<Infallible>, String)> {
+    let app = test_app(Duration::from_secs(5));
+    let actor = aktor_start(&app, actor).await?;
 
-#[cfg(feature = "tokio")]
-pub async fn runner_app() -> AktorMain<()> {
-    aktor_main(main_setup(Duration::from_secs(1), async |_| {}))
-        .await
-        .unwrap()
+    Ok((actor, app))
 }

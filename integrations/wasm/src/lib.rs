@@ -173,7 +173,7 @@ async fn grouped(failure_ids: NonZeroU128) -> ErResult<(), GroupedErr> {
     callback.er("group callback")?;
 
     if !cleaned.get() {
-        er_bail!("local group cleanup");
+        er_bail!("local group cleanup did not run");
     }
 
     let stuck = lines("stuck cleanup", async |_| pending().await);
@@ -197,7 +197,7 @@ async fn grouped(failure_ids: NonZeroU128) -> ErResult<(), GroupedErr> {
     result?;
 
     if timed.er("timeout callback")?.is_ok() {
-        er_bail!("group timeout outcome");
+        er_bail!("group reported success after timeout");
     }
 
     Ok(())
@@ -219,7 +219,7 @@ async fn local_setup(failure_ids: NonZeroU128) -> ErResult<(), LocalSetupErr> {
         },
     };
     let work = async move {
-        let app = aktor_main(AktorLocalMainSetup {
+        let app = aktor_local_app(AktorLocalAppSetup {
             on_failure: |(_, report)| std::eprintln!("{report}"),
             failure_ids,
             clock: local::clock::Embassy,
@@ -242,11 +242,11 @@ async fn local_setup(failure_ids: NonZeroU128) -> ErResult<(), LocalSetupErr> {
             .er("host latest append")?;
 
         if latest != "b" {
-            er_bail!("host latest input");
+            er_bail!("expected b from the latest call");
         }
 
         if append(&app, "c".into()).await.er("host append")? != "bc" {
-            er_bail!("host ordinary input");
+            er_bail!("expected bc after appending c");
         }
 
         app.close_now().await.er("host cleanup")?;
@@ -266,7 +266,7 @@ async fn local_setup(failure_ids: NonZeroU128) -> ErResult<(), LocalSetupErr> {
     .await?;
 
     if !cleaned.get() {
-        er_bail!("host cleanup");
+        er_bail!("host cleanup did not run");
     }
 
     Ok(())
@@ -318,11 +318,11 @@ async fn exercise(failure_ids: NonZeroU128) -> ErResult<(), CheckErr> {
         release.signal(());
 
         if running.await != "a" {
-            er_bail!("running output");
+            er_bail!("expected a from the running call");
         }
 
         if waiting.await.er("queued call")? != "abc" {
-            er_bail!("queued output");
+            er_bail!("expected abc from the queued call");
         }
 
         let last = append(&actor, "d".into()).push();
@@ -330,7 +330,7 @@ async fn exercise(failure_ids: NonZeroU128) -> ErResult<(), CheckErr> {
         drop(actor);
 
         if last.await.er("last call")? != "abcd" {
-            er_bail!("last output");
+            er_bail!("expected abcd from the last call");
         }
 
         ErOk::<_, CheckErr>(())
@@ -342,7 +342,7 @@ async fn exercise(failure_ids: NonZeroU128) -> ErResult<(), CheckErr> {
     callback.er("close callback")?;
 
     if !cleaned.get() {
-        er_bail!("cleanup");
+        er_bail!("cleanup did not run");
     }
 
     #[derive(Er)]
@@ -371,7 +371,7 @@ async fn exercise(failure_ids: NonZeroU128) -> ErResult<(), CheckErr> {
 
     let closed = closed.er("backup callback")?;
     if !closed.is_err_and(|(_, report)| report.contains("backup folder is read only")) {
-        er_bail!("cleanup diagnostics");
+        er_bail!("cleanup report omitted the backup folder error");
     }
 
     listening(failure_ids).await.er("listening")?;

@@ -1,4 +1,0 @@
-error[E0277]: `start` takes a function
-start: boot
-!AsyncFnOnce
-aborting due to 2 previous errors

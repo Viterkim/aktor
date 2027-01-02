@@ -2,40 +2,8 @@ use super::*;
 use er::*;
 
 #[tokio::test]
-async fn failed_start_skips_shutdown() -> ErTest {
-    let (sent, received) = tokio::sync::oneshot::channel();
-    let started = aktor_main(AktorMainSetup {
-        start: async |app| {
-            app.start(
-                AktorNew {
-                    name: "database".into(),
-                    kind: AktorKind::TokioTask {
-                        runtime: tokio::runtime::Handle::current(),
-                    },
-                    start: aktor::AktorStart::Try(async || {
-                        Err::<(), _>(((), String::from("open refused")))
-                    }),
-                    end: (),
-                },
-                (),
-            )
-            .await
-        },
-        grace: AktorLimit::For(Duration::from_secs(1)),
-        process: aktor::AktorProcess::KeepRunning,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(move |_| sent.send(()).unwrap()),
-    });
-    assert!(started.await.is_err());
-    assert!(received.await.is_err());
-    Ok(())
-}
-
-#[tokio::test]
 async fn cancel_after_acquire() -> ErTest {
-    use futures_util::{FutureExt, future::Either};
-
-    let main = start(support::thread_definition((), 1)).await.unwrap();
+    let (_actor, main) = start(support::thread_definition((), 1)).await.unwrap();
 
     for runner in [false, true] {
         let (acquired, held) = tokio::sync::oneshot::channel();
@@ -44,9 +12,7 @@ async fn cancel_after_acquire() -> ErTest {
         let database = AktorNew {
             name: "database".into(),
             kind: AktorKind::TokioThread,
-            start: aktor::AktorStart::Ready(async || {
-                rusqlite::Connection::open_in_memory().unwrap()
-            }),
+            start: AktorStart::Ready(async || rusqlite::Connection::open_in_memory().unwrap()),
             end: move |db: rusqlite::Connection| {
                 db.close().unwrap();
                 ending.send(()).unwrap();
@@ -58,54 +24,47 @@ async fn cancel_after_acquire() -> ErTest {
             kind: AktorKind::TokioTask {
                 runtime: tokio::runtime::Handle::current(),
             },
-            start: aktor::AktorStart::Ready(async move || {
+            start: AktorStart::Ready(async move || {
                 acquired.send(()).unwrap();
                 core::future::pending::<()>().await
             }),
             end: (),
         };
-        let shutdown = move |closed| reported.send(closed).unwrap();
-        let mut starting = Box::pin(if runner {
-            Either::Left(
-                aktor::aktor_runner(
-                    &main,
-                    aktor::AktorRunnerSetup {
-                        start: async |runner| {
-                            runner.start(database, ()).await;
-                            runner.start(waiting, ()).await;
-                        },
-                        on_close: AktorOnClose::Tell(Box::new(shutdown)),
-                    },
-                )
-                .map(drop),
-            )
-        } else {
-            Either::Right(
-                aktor_main(AktorMainSetup {
-                    start: async |app| {
-                        app.start(database, ()).await;
-                        app.start(waiting, ()).await;
-                    },
-                    grace: AktorLimit::For(Duration::from_secs(1)),
-                    process: aktor::AktorProcess::KeepRunning,
-                    on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                    on_close: Box::new(shutdown),
-                })
-                .map(drop),
-            )
-        });
-
-        tokio::select! {
-            _ = &mut starting => panic!("the waiting start finished"),
-            held = tokio::time::timeout(Duration::from_secs(3), held) => held??,
-        }
+        let on_close = Box::new(move |closed| reported.send(closed).unwrap());
 
         if runner {
+            let room = aktor_runner(AktorRunnerSetup::InApp {
+                app: &main,
+                on_close: AktorOnClose::Tell(on_close),
+            });
+            aktor_start(&room, database).await.er_test()?;
+
+            let mut starting = Box::pin(aktor_start(&room, waiting));
+            tokio::select! {
+                _ = &mut starting => panic!("the waiting start finished"),
+                held = tokio::time::timeout(Duration::from_secs(3), held) => held??,
+            }
+
             main.close_now();
             tokio::time::timeout(Duration::from_secs(3), ended).await??;
             drop(starting);
         } else {
+            let app = aktor_app(AktorAppSetup {
+                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+                on_close,
+                grace: AktorLimit::For(Duration::from_secs(1)),
+                process: AktorProcess::KeepRunning,
+            });
+            aktor_start(&app, database).await.er_test()?;
+
+            let mut starting = Box::pin(aktor_start(&app, waiting));
+            tokio::select! {
+                _ = &mut starting => panic!("the waiting start finished"),
+                held = tokio::time::timeout(Duration::from_secs(3), held) => held??,
+            }
+
             drop(starting);
+            app.close_now();
             tokio::time::timeout(Duration::from_secs(3), ended).await??;
         }
 

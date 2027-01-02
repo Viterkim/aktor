@@ -1,6 +1,6 @@
 #[cfg(not(test))]
-use aktor::{AktorKind, AktorMainStarting, AktorNew, AktorStart};
-use aktor::{AktorLimit, AktorMain, AktorMainSetup, AktorProcess, aktor, aktor_main};
+use aktor::{AktorApp, AktorKind, AktorNew, AktorStart, aktor_run};
+use aktor::{AktorAppSetup, AktorLimit, AktorProcess, aktor, aktor_app, aktor_start};
 use er::*;
 use rusqlite::Connection;
 use std::time::Duration;
@@ -10,8 +10,8 @@ type Database = aktor::Aktor<Connection>;
 #[cfg(test)]
 type Database = aktor::testing::Mock<Connection>;
 
-struct App {
-    database: AktorMain<Database>,
+struct Users {
+    database: Database,
 }
 
 #[derive(Er)]
@@ -19,7 +19,7 @@ enum AddUserErr {
     Insert,
     Load,
 }
-impl App {
+impl Users {
     async fn add_user(&self, name: String) -> ErResult<String, AddUserErr> {
         let id = insert(&self.database, name).await.er(AddUserErr::insert)?;
         load(&self.database, id).await.er(AddUserErr::load)
@@ -41,23 +41,27 @@ fn load(database: &Connection, id: i64) -> rusqlite::Result<String> {
 
 #[cfg(not(test))]
 #[derive(Er)]
-struct BootErr;
+struct RunErr;
 #[cfg(not(test))]
-async fn boot(app: &AktorMainStarting) -> ErResult<Database, BootErr> {
+async fn run(app: &AktorApp) -> ErResult<(), RunErr> {
     let sqlite = AktorNew {
         name: "sqlite".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Try(open),
         end: (),
     };
-    app.start(sqlite, ()).await.er(())
+    let users = Users {
+        database: aktor_start(app, sqlite).await.er(())?,
+    };
+
+    println!("{}", users.add_user("Katten".into()).await.er(())?);
+    Ok(())
 }
 
 #[cfg(not(test))]
 #[tokio::main]
 async fn main() -> ErMain {
-    let database = aktor_main(AktorMainSetup {
-        start: boot,
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|closed| {
             if let Err((_, report)) = closed {
@@ -66,18 +70,9 @@ async fn main() -> ErMain {
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
         process: AktorProcess::Exit,
-    })
-    .await
-    .er(())?;
+    });
 
-    let app = App { database };
-    let added = app.add_user("Katten".into()).await;
-    if let Ok(name) = &added {
-        println!("{name}");
-    }
-
-    app.database.close_with(added).await.er(())?;
-
+    aktor_run(app, run).await.er(())?;
     Ok(())
 }
 
@@ -108,20 +103,19 @@ mod tests {
             insert::handler(async |_| Ok(7)),
             load::handler(async |_| Err(rusqlite::Error::InvalidQuery)),
         ]);
-        let database = aktor_main(AktorMainSetup {
-            start: async |app| app.start(handlers, ()).await,
+        let app = aktor_app(AktorAppSetup {
             on_failure: Box::new(|(_, report)| eprintln!("{report}")),
             on_close: Box::new(|_| {}),
             grace: AktorLimit::For(Duration::from_secs(5)),
             process: AktorProcess::KeepRunning,
-        })
-        .await
-        .er_test()?;
-        let app = App { database };
+        });
+        let users = Users {
+            database: aktor_start(&app, handlers).await.er_test()?,
+        };
 
-        let result = drive(&app.database, app.add_user("Katten".into())).await;
+        let result = drive(&app, users.add_user("Katten".into())).await;
         er_assert_err!(result, AddUserErr::Load);
-        app.database.close_now().await.er_test()?;
+        app.close_now().await.er_test()?;
 
         Ok(())
     }

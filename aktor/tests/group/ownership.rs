@@ -25,27 +25,14 @@ async fn blocked_owner_isolation() -> ErTest {
         let actor = || AktorNew {
             name: "blocked owner".into(),
             kind: AktorKind::StdThread,
-            start: aktor::AktorStart::Ready(async || ()),
+            start: AktorStart::Ready(async || ()),
             end: (),
         };
-        let blocked = aktor_main(AktorMainSetup {
-            start: async |app| app.start(actor(), ()).await,
-            process: aktor::AktorProcess::KeepRunning,
-            grace: AktorLimit::For(Duration::from_millis(80)),
-            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-            on_close: Box::new(|_| {}),
-        })
-        .await
-        .er_test()?;
-        let other = aktor_main(AktorMainSetup {
-            start: async |app| app.start(actor(), ()).await,
-            process: aktor::AktorProcess::KeepRunning,
-            grace: AktorLimit::For(Duration::from_secs(5)),
-            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-            on_close: Box::new(|_| {}),
-        })
-        .await
-        .er_test()?;
+        let blocked_app = test_app(Duration::from_millis(80));
+        let blocked = aktor_start(&blocked_app, actor()).await.er_test()?;
+        let other_app = test_app(Duration::from_secs(5));
+        aktor_start(&other_app, actor()).await.er_test()?;
+
         let (release, hold) = std::sync::mpsc::channel();
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let guard = call(&blocked, async move |_| {
@@ -53,7 +40,7 @@ async fn blocked_owner_isolation() -> ErTest {
                 EXIT.set(Some(ThreadExit(hold, Some(entered))));
                 None
             } else {
-                Some(aktor::aktor_stopping().on_stop(move || {
+                Some(aktor_stopping().on_stop(move || {
                     entered.send(()).unwrap();
                     hold.recv().unwrap();
                 }))
@@ -61,9 +48,9 @@ async fn blocked_owner_isolation() -> ErTest {
         })
         .await;
 
-        let closing = blocked.close_now();
+        let closing = blocked_app.close_now();
         waiting.await?;
-        tokio::time::timeout(Duration::from_secs(5), other.close_now())
+        tokio::time::timeout(Duration::from_secs(5), other_app.close_now())
             .await?
             .er_test()?;
         let closed = tokio::time::timeout(Duration::from_secs(2), closing).await?;
@@ -77,11 +64,10 @@ async fn blocked_owner_isolation() -> ErTest {
 
 #[tokio::test]
 async fn drop_group() -> ErTest {
-    let started = start(support::thread_definition((), 1)).await.unwrap();
-    let actor = (*started).clone();
+    let (actor, app) = start(support::thread_definition((), 1)).await.unwrap();
 
-    drop(started);
-    let answer = actor.spawn(async { aktor::AktorDone(85) }, aktor::AktorAtStop::CanBeCut);
+    drop(app);
+    let answer = actor.spawn(async { AktorDone(85) }, AktorAtStop::CanBeCut);
     assert_eq!(answer.await, Ok(85));
 
     Ok(())
@@ -91,10 +77,10 @@ async fn drop_group() -> ErTest {
 async fn closed_actor_refuses_jobs() -> ErTest {
     let (ending, entered) = tokio::sync::oneshot::channel();
     let (release, wait) = tokio::sync::oneshot::channel();
-    let actors = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "closed jobs".into(),
         kind: AktorKind::TokioThread,
-        start: aktor::AktorStart::Ready(async || ()),
+        start: AktorStart::Ready(async || ()),
         end: async move |()| {
             ending.send(()).unwrap();
             wait.await.unwrap();
@@ -103,15 +89,15 @@ async fn closed_actor_refuses_jobs() -> ErTest {
     .await
     .unwrap();
 
-    let closing = actors.close_now();
+    let closing = app.close_now();
     entered.await.er_test()?;
-    let during_end = actors.spawn(async {}, aktor::AktorAtStop::CanBeCut).await;
+    let during_end = actor.spawn(async {}, AktorAtStop::CanBeCut).await;
     release.send(()).er_test()?;
     closing.await.er_test()?;
 
-    let after_end = actors.spawn(async {}, aktor::AktorAtStop::MustFinish).await;
-    assert_eq!(during_end.unwrap_err().0, aktor::AktorWentError::Stopped);
-    assert_eq!(after_end.unwrap_err().0, aktor::AktorWentError::NeverRan);
+    let after_end = actor.spawn(async {}, AktorAtStop::MustFinish).await;
+    assert_eq!(during_end.unwrap_err().0, AktorWentError::Stopped);
+    assert_eq!(after_end.unwrap_err().0, AktorWentError::NeverRan);
 
     Ok(())
 }
@@ -136,33 +122,25 @@ async fn late_runner_callback() -> ErTest {
     };
 
     let panics = case == "panic";
-    let app = aktor_main(AktorMainSetup {
-        start: async |_| {},
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|_| {}),
         grace: AktorLimit::For(Duration::from_secs(1)),
-        process: aktor::AktorProcess::Exit,
-    })
-    .await
-    .er_test()?;
+        process: AktorProcess::Exit,
+    });
 
-    let runner = aktor::aktor_runner(
-        &app,
-        aktor::AktorRunnerSetup {
-            start: async |_| {},
-            on_close: AktorOnClose::Tell(Box::new(move |_| {
-                if panics {
-                    panic!("runner close handler failed");
-                }
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
+        on_close: AktorOnClose::Tell(Box::new(move |_| {
+            if panics {
+                panic!("runner close handler failed");
+            }
 
-                loop {
-                    std::thread::park();
-                }
-            })),
-        },
-    )
-    .await
-    .er_test()?;
+            loop {
+                std::thread::park();
+            }
+        })),
+    });
 
     let finished = runner.wait_until_closed();
     let cancelled = (case == "cancelled wait").then(|| runner.closed());
@@ -191,9 +169,8 @@ async fn concurrent_late_failures() -> ErTest {
         return Ok(());
     }
 
-    let (sent, received) = std::sync::mpsc::channel::<aktor::AktorMain<()>>();
-    let app = aktor_main(AktorMainSetup {
-        start: async |_| {},
+    let (sent, received) = std::sync::mpsc::channel::<AktorApp>();
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(move |_| {
             let app = received.recv().unwrap();
@@ -207,10 +184,8 @@ async fn concurrent_late_failures() -> ErTest {
             });
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
-        process: aktor::AktorProcess::Exit,
-    })
-    .await
-    .er_test()?;
+        process: AktorProcess::Exit,
+    });
 
     sent.send(app.clone())?;
     let error = std::io::Error::other("disk full");
@@ -229,15 +204,15 @@ async fn error_after_on_close() -> ErTest {
     }
 
     let (notify, closed) = tokio::sync::oneshot::channel();
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| app.start(support::thread_definition((), 1), ()).await,
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(move |_| notify.send(()).unwrap()),
         grace: AktorLimit::For(Duration::from_secs(2)),
-        process: aktor::AktorProcess::Exit,
-    })
-    .await
-    .er_test()?;
+        process: AktorProcess::Exit,
+    });
+    aktor_start(&app, support::thread_definition((), 1))
+        .await
+        .er_test()?;
 
     let signal = app.clone();
     tokio::spawn(async move { signal.close_now().await });

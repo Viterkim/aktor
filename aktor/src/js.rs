@@ -20,7 +20,8 @@ pub fn report_panic(panic: Panicked) {
         let file = place.map(|place| place.file.as_str());
         let line = place.map(|place| place.line);
         let column = place.map(|place| place.column);
-        crate::threads::record_panic(&panic.text, file, line, column);
+        let task = crate::work::Work::current_context().map(|work| work.id.0 as u32);
+        crate::threads::record_panic(&panic.text, file, line, column, task);
     }
 
     #[cfg(aktor_worker_server)]
@@ -39,7 +40,7 @@ pub fn refuse(message: &str) -> ! {
     wasm_bindgen::throw_str(message)
 }
 
-#[derive(Clone, ErFormat)]
+#[derive(Clone, Default, ErFormat)]
 #[er(fmt = Self::text)]
 pub(crate) struct JsData {
     pub message: String,
@@ -60,6 +61,14 @@ struct PropertyError {
 }
 
 impl JsData {
+    #[cfg(aktor_browser_threads)]
+    pub fn message(message: String) -> Self {
+        Self {
+            message,
+            ..Self::default()
+        }
+    }
+
     fn has_message(&self, stack: &str) -> bool {
         // Chrome starts with the message. In Firefox a match can just be a function name.
         let header = |text: &str| {

@@ -77,10 +77,10 @@ pub fn difference<'a>(
 
     match available.find(|candidate| name(candidate) == name(call)) {
         Some(found) if found == call => {
-            format!("`{call}` takes or returns other types {place}")
+            format!("the argument or return format for `{call}` differs {place}")
         }
         Some(found) => format!("`{call}` is `{found}` {place}"),
-        None => format!("there's no `{call}` {place}"),
+        None => format!("`{call}` is missing {place}"),
     }
 }
 

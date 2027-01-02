@@ -378,8 +378,9 @@ impl<S: Send + 'static> Job for IntervalJob<S> {
 }
 
 #[cfg(any(aktor_threads, aktor_browser_workers))]
-impl<S, R> crate::start_context::Application for AktorOnTask<S, R> {
-    fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
+#[cfg(aktor_works)]
+impl<S, R> crate::AktorOwner for AktorOnTask<S, R> {
+    fn owner(&self) -> crate::AktorKillSwitch {
         self.kill.clone()
     }
 }

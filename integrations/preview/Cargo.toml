@@ -1,0 +1,21 @@
+[package]
+name = "preview"
+license.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+er = { workspace = true, features = ["macros"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aktor = { workspace = true, features = ["macros", "std_thread"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+aktor = { workspace = true, features = ["macros", "browser_threads"] }
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["console"] }
+
+[lints]
+workspace = true

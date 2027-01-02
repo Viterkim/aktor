@@ -7,7 +7,7 @@ use er::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AktorStop;
 impl AktorStop {
-    // Pick something nobody would write by accident. In a printed report we only have the text to go by.
+    // In printed reports we identify AktorStop by this exact text. Keep the wording distinctive.
     pub const TEXT: &str = "part of a normal aktor stop";
 }
 impl fmt::Display for AktorStop {
@@ -106,7 +106,7 @@ fn walk_only_stops(walk: ErWalkTree<'_>) -> bool {
     true
 }
 
-// Er saves the report of an `(Error, String)` under the error's type. `.er_save("film", "batman")` is no cause.
+// Er titles `(Error, String)` reports with the type path. Ignore context like `.er_save("film", "batman")`.
 fn is_report(saved: &ErSaved) -> bool {
     saved.title.contains("::")
 }

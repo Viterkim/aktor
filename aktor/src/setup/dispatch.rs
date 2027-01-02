@@ -1,4 +1,4 @@
-use super::{AktorMain, group::AktorSetupGroup};
+use super::{AktorApp, group::AktorSetupGroup};
 use crate::dispatch::{
     HandleMode, OnHandle, ReadCall, ReadState, Transport, WriteCall, WriteState,
 };
@@ -9,15 +9,15 @@ use core::future::Future;
 
 macro_rules! dispatch {
     ($access:ident, $call:ident) => {
-        impl<'a, G: AktorSetupGroup, H, S, R> $access<S, R, AktorMain<H, G>> for &'a AktorMain<H, G>
+        impl<'a, G: AktorSetupGroup, H, S, R> $access<S, R, AktorApp<H, G>> for &'a AktorApp<H, G>
         where
             &'a H: $access<S, R, OnHandle>,
         {
             type Lease = <&'a H as $access<S, R, OnHandle>>::Lease;
         }
 
-        impl<'a, G: AktorSetupGroup, I, O, H, S, R> $call<S, I, O, R, AktorMain<H, G>>
-            for &'a AktorMain<H, G>
+        impl<'a, G: AktorSetupGroup, I, O, H, S, R> $call<S, I, O, R, AktorApp<H, G>>
+            for &'a AktorApp<H, G>
         where
             &'a H: $call<S, I, O, R, OnHandle>,
         {
@@ -45,13 +45,13 @@ macro_rules! dispatch {
     };
 }
 
-impl<H, G: AktorSetupGroup> HandleMode for AktorMain<H, G> {}
+impl<H, G: AktorSetupGroup> HandleMode for AktorApp<H, G> {}
 
 dispatch!(ReadState, ReadCall);
 dispatch!(WriteState, WriteCall);
 
 impl<'a, G: AktorSetupGroup, H, S, I, O, L, R, C> TypedSession<S, I, O, L, R, C>
-    for &'a AktorMain<H, G>
+    for &'a AktorApp<H, G>
 where
     &'a H: TypedSession<S, I, O, L, R, C>,
 {
@@ -72,7 +72,7 @@ where
 }
 
 impl<'a, H, G: AktorSetupGroup, S, I, O, Role, Codec> Transport<S, I, O, Role, Codec>
-    for &'a AktorMain<H, G>
+    for &'a AktorApp<H, G>
 where
     &'a H: Transport<S, I, O, Role, Codec>,
 {
@@ -84,7 +84,7 @@ where
 }
 
 impl<'a, H, G: AktorSetupGroup, S, I, O, Role, C> WorkerSession<S, I, O, Role, C>
-    for &'a AktorMain<H, G>
+    for &'a AktorApp<H, G>
 where
     &'a H: WorkerSession<S, I, O, Role, C>,
 {

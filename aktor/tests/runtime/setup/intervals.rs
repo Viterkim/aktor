@@ -23,11 +23,8 @@ async fn hung_interval() -> ErTest {
                 ..AktorHooks::NONE
             });
 
-            let app = aktor_main(main_setup(Duration::from_millis(200), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
+            let app = support::test_app(Duration::from_millis(200));
+            let _actor = aktor_start(&app, actor).await.er_test()?;
             ticked.notified().await;
 
             let report = app.close_now().await.unwrap_err().1;

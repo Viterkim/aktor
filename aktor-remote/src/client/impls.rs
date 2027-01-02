@@ -22,7 +22,7 @@ pub enum AktorClientOptionsError {
     RetryDelayOverflow,
 }
 impl<S: 'static, Role: 'static> AktorClient<S, Role> {
-    /// Checks the options. The first call opens the connection.
+    /// Validates the options and creates a client. The client connects on the first remote call.
     pub fn new(
         address: AktorAddress,
         options: AktorClientOptions,
@@ -396,7 +396,7 @@ impl Inner {
         let bytes = bytes.compress(self.options.compress);
         let previous_outcome = *outcome;
 
-        // Close on cancellation or the next call can read our reply.
+        // On cancellation, close the connection so the next call can't read the cancelled call's reply.
         let mut exchange = Exchange {
             client: self,
             active: None,

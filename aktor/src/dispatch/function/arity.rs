@@ -14,7 +14,7 @@ macro_rules! arity {
             Self: Described<Export = E, State = S, Input = $type, Output = O, Role = R> + 'static,
             E: Export<Function = Self>,
         {
-            /// A test response for this function in a preset.
+            /// Create a preset handler that answers calls to this function in tests.
             pub fn handler(
                 mut function: impl AsyncFnMut($($argument),*) -> O + Send + 'static,
             ) -> crate::testing::Handler<S, R> {
@@ -52,7 +52,7 @@ macro_rules! generic {
             Self: 'static,
             E: $export<Function = Self>,
         {
-            /// Call it with its generics written out.
+            /// Call the function with explicit generic arguments, e.g. `read::<u8>::call(&actor)`.
             #[track_caller]
             #[allow(clippy::too_many_arguments)]
             pub fn call<'f, T, Mode, Actual: 'static>(

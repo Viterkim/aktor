@@ -9,6 +9,7 @@ mod clock;
 #[cfg(aktor_dedicated)]
 mod dropped;
 mod impls;
+mod joining;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 mod observer;
@@ -21,6 +22,8 @@ mod shared;
 mod slow;
 #[cfg(aktor_browser_threads)]
 mod takeover;
+#[cfg(aktor_dedicated)]
+mod workers;
 #[cfg(aktor_works)]
 mod works;
 
@@ -29,6 +32,7 @@ pub(crate) use calls::CallWait;
 #[cfg(target_family = "wasm")]
 pub use clock::Instant;
 pub(crate) use impls::{AktorKillSwitch, shutdown_deadline};
+pub(crate) use joining::StartCaller;
 #[cfg(aktor_dedicated)]
 pub(crate) use native::start_reaper;
 pub(crate) use parent::WeakKill;
@@ -45,15 +49,11 @@ use crate::{
 };
 use core::{future::Future, pin::Pin};
 use reach::{Controls, WeakControls};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[cfg(not(target_family = "wasm"))]
-use std::time::Instant;
 use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 pub struct AktorGroup {
@@ -75,18 +75,23 @@ struct Closing {
 }
 
 pub struct Control {
+    /// Set once an actor from `aktor_start` is up and belongs to its app or runner.
+    joined: SetOnce<Controls>,
     stopping: SetOnce<Instant>,
     #[cfg(aktor_dedicated)]
     slow: SetOnce<Arc<Mutex<Vec<crate::AktorRinger>>>>,
+    #[cfg(aktor_dedicated)]
+    task_runtime: SetOnce<crate::AktorRuntime>,
     state: Mutex<State>,
     actors: std::sync::Weak<Owners>,
     signals: Arc<Signals>,
-    start_blocked: AtomicBool,
     late_calls: crate::report::LateCalls,
     failures: SetOnce<Arc<failures::FailureQueue>>,
     #[cfg(aktor_dedicated)]
     callers: calls::Callers,
     grace: crate::AktorLimit,
+    #[cfg(aktor_browser_threads)]
+    thread: u32,
     process: SetOnce<crate::AktorProcess>,
     #[cfg(not(target_family = "wasm"))]
     main_waits: AtomicBool,
@@ -100,18 +105,26 @@ pub struct Signals {
 }
 
 pub struct State {
+    run_polls: Option<usize>,
     ended_early: Option<StopCause>,
     #[cfg(aktor_works)]
     works: BTreeMap<crate::ActorId, Arc<crate::work::Work>>,
     #[cfg(aktor_works)]
     work_registration_closed: bool,
+    #[cfg(aktor_threads)]
+    watching_tasks: bool,
+    #[cfg(aktor_dedicated)]
+    workers: workers::Workers,
     #[cfg(aktor_works)]
     refused_by: WeakControls,
     #[cfg(aktor_browser_threads)]
     idle: Vec<crate::threads::SharedWorker>,
     #[cfg(aktor_browser_threads)]
     hosts: Vec<Arc<crate::threads::Host>>,
+    #[cfg(aktor_browser_threads)]
+    retry_worker: [Option<Instant>; crate::work::Pool::MANAGED.len()],
     runners: Runners,
+    joined: Vec<Arc<Signals>>,
     parent: Option<Parent>,
     closed_first: bool,
     runner_report: failures::RunnerReport,
@@ -143,6 +156,7 @@ pub struct State {
 struct Parent {
     group: WeakControls,
     registration: crate::ActorId,
+    joins: bool,
 }
 
 type Runners = BTreeMap<crate::ActorId, AktorKillSwitch>;

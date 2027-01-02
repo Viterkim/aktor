@@ -28,6 +28,9 @@ mod remote;
 mod secrets;
 #[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
 mod setup;
+#[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
+#[path = "../../squares/host.rs"]
+mod squares;
 
 #[cfg(all(
     target_family = "wasm",
@@ -54,26 +57,32 @@ fn worker_setup<S: AktorWebWorkerContract>(
 }
 
 #[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
-async fn open_worker<T: AktorMainGiven + 'static, E: 'static>(
-    worker: impl AktorTryDefinition<T, E>,
-    grace: std::time::Duration,
-    on_close: impl FnOnce(AktorClosed) + 'static,
-) -> Result<AktorMain<T>, (AktorStartError<E>, String)> {
-    aktor_main(AktorMainSetup {
-        start: async |app| app.start(worker, ()).await,
+fn page_app(grace: std::time::Duration) -> AktorApp {
+    aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(on_close),
+        on_close: Box::new(|_| {}),
         grace: AktorLimit::For(grace),
         process: AktorProcess::KeepRunning,
     })
-    .await
+}
+
+#[cfg(all(feature = "page", target_family = "wasm", target_os = "unknown"))]
+async fn open_worker<T: AktorMainGiven, E>(
+    worker: impl AktorTryDefinition<T, E>,
+    grace: std::time::Duration,
+) -> Result<(T, AktorApp), (AktorStartError<E>, String)> {
+    let app = page_app(grace);
+    let worker = aktor_start(&app, worker).await?;
+
+    Ok((worker, app))
 }
 
 #[cfg(test)]
 mod tests {
     use super::preferences::{OpenConfig, StorageError, close, open, read::read, write::write};
     use aktor::{
-        AktorKind, AktorLimit, AktorMainSetup, AktorNew, AktorProcess, AktorStart, aktor_main,
+        AktorAppSetup, AktorKind, AktorLimit, AktorNew, AktorProcess, AktorStart, aktor_app,
+        aktor_start,
     };
     use er::*;
     use std::time::Duration;
@@ -89,21 +98,17 @@ mod tests {
             start: AktorStart::TryOpened(async move || open(config).await),
             end: close,
         };
-        let app = aktor_main(AktorMainSetup {
-            start: async |app| app.start(database, ()).await,
+        let app = aktor_app(AktorAppSetup {
             on_failure: Box::new(|(_, report)| eprintln!("{report}")),
             on_close: Box::new(|_| {}),
             grace: AktorLimit::For(Duration::from_secs(5)),
             process: AktorProcess::KeepRunning,
-        })
-        .await
-        .er_test()?;
+        });
+        let (db, _) = aktor_start(&app, database).await.er_test()?;
 
-        let (db, _) = &*app;
-
-        write(db, "volume".into(), "0.7".into()).await.er_test()?;
-        assert_eq!(read(db, "volume".into()).await.er_test()?, "0.7");
-        er_assert_err!(read(db, "absent".into()).await, StorageError::Missing(key) if key == "absent");
+        write(&db, "volume".into(), "0.7".into()).await.er_test()?;
+        assert_eq!(read(&db, "volume".into()).await.er_test()?, "0.7");
+        er_assert_err!(read(&db, "absent".into()).await, StorageError::Missing(key) if key == "absent");
 
         app.close_now().await.er_test()?;
         Ok(())

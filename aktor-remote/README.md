@@ -4,15 +4,15 @@ Call functions on an actor in another process over a Unix socket, TCP or UDP/uTP
 
 ```toml
 [dependencies]
-aktor = { version = "0.0.20", features = ["tokio"] }
-aktor-remote = "0.0.20"
+aktor = { version = "0.0.21", features = ["tokio"] }
+aktor-remote = "0.0.21"
 ```
 
 ## Shared functions
 
 Share the actor and functions in a crate. Put `#[aktor(remote)]` above the state's derives and on each remote function. Plain `#[aktor]` stays local.
 
-```rust
+```rust,ignore
 #[aktor(remote)]
 pub struct PowerManager {
     port: Box<dyn serialport::SerialPort>,
@@ -32,7 +32,7 @@ Derive `Pak` on arguments and replies. The handshake checks shapes for every fun
 
 `AktorClient::new` checks your options and the first call opens the connection.
 
-```rust
+```rust,ignore
 let socket = AktorAddress::Unix("/run/power.sock".into());
 let power = AktorClient::<PowerManager>::new(socket, AktorClientOptions {
     timeout: Duration::from_secs(5),
@@ -45,9 +45,9 @@ let power = AktorClient::<PowerManager>::new(socket, AktorClientOptions {
 let target = set_target(&power, 10).await.er(())?;
 ```
 
-Here you get `Result<i32, (AktorDeliveryError, String)>`. If your query returns a `Result<T, E>`, you get that whole result inside `Ok`.
+`set_target(&power, 10).await` returns `Result<i32, (AktorDeliveryError, String)>`. If your query returns a `Result<T, E>`, you get that whole result inside `Ok`.
 
-```rust
+```rust,ignore
 if let Err((error, _)) = set_target(&power, 10).await
     && error.cause == AktorRemoteCause::Timeout
 {
@@ -68,7 +68,7 @@ To skip `serialport` on the client turn off the default features of `aktor-remot
 server = ["aktor-remote/server", "dep:serialport"]
 
 [dependencies]
-aktor-remote = { version = "0.0.20", default-features = false }
+aktor-remote = { version = "0.0.21", default-features = false }
 serialport = { version = "4", optional = true }
 ```
 
@@ -78,7 +78,7 @@ Build separately or Cargo enables `server` for both. The client compiles an empt
 
 Only retry calls you can run twice! The first one might be running when you time out. `attempts` is a `NonZeroUsize` including the first try (default 1).
 
-```rust
+```rust,ignore
 let target = set_target(&power, 10)
     .attempts(attempts)
     .await
@@ -93,7 +93,7 @@ You only get `NeverRan` if none of the attempts could have run. If one reply was
 
 Each `send` replaces any pending input and discards the unread reply.
 
-```rust
+```rust,ignore
 let (slider, mut results) = set_target(&power, 10).latest();
 slider.send(20);
 slider.send(30);
@@ -113,11 +113,11 @@ After the session ends `slider.send(..)` does nothing. Start another session on 
 
 Start the actor (`TokioThread` or `StdThread` with `std_thread`) then call `listen` in the `start` of a `TokioTask` or `TokioThread`. That way the socket closes first and the actor can finish queued calls.
 
-```rust
+```rust,ignore
 #[derive(Er)]
-struct BootErr(&'static str);
-async fn boot(app: &AktorMainStarting) -> ErResult<(), BootErr> {
-    let power = app.start(power_actor, ()).await;
+struct ServeErr(&'static str);
+async fn serve(app: &AktorApp, max_connections: NonZeroUsize) -> ErResult<(), ServeErr> {
+    let power = aktor_start(app, power_actor()).await.er("start power")?;
 
     let address = AktorListenAddress::Unix {
         path: "/run/power.sock".into(),
@@ -128,7 +128,7 @@ async fn boot(app: &AktorMainStarting) -> ErResult<(), BootErr> {
         kind: AktorKind::TokioTask {
             runtime: tokio::runtime::Handle::current(),
         },
-        start: AktorStart::Try(async move |power: Aktor<PowerManager>| {
+        start: AktorStart::Try(async move || {
             aktor_remote::listen(address, &power, AktorListenOptions {
                 max_frame: aktor_remote::MAX_FRAME,
                 max_connections,
@@ -139,20 +139,19 @@ async fn boot(app: &AktorMainStarting) -> ErResult<(), BootErr> {
         }),
         end: (),
     };
-    app.start(socket, &power).await.er("open the socket")?;
+    aktor_start(app, socket).await.er("open the socket")?;
 
-    Ok(())
+    tokio::signal::ctrl_c().await.er("wait for ctrl c")
 }
 
-let app = aktor_main(AktorMainSetup {
-    start: boot,
+let app = aktor_app(AktorAppSetup {
     on_failure: Box::new(|(_, report)| eprintln!("{report}")),
     on_close: Box::new(|closed| if let Err((_, report)) = closed { eprintln!("{report}") }),
     grace: AktorLimit::For(Duration::from_secs(5)),
     process: AktorProcess::Exit,
-}).await.er(())?;
+});
 
-app.close_with(tokio::signal::ctrl_c().await).await.er(())?;
+aktor_run(app, async |app| serve(app, max_connections).await).await.er(())?;
 ```
 
 [Server example](https://github.com/Viterkim/aktor/blob/main/integrations/remote/src/bin/server.rs)

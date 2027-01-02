@@ -151,8 +151,9 @@ impl<S: AktorWebWorkerContract, R> WriteState<S, R, OnHandle> for &AktorWebWorke
     type Lease = OwnedState<S>;
 }
 
-impl<S: AktorWebWorkerContract, R> crate::start_context::Application for AktorWebWorker<S, R> {
-    fn application(&self, _: crate::start_context::GroupCreation) -> AktorKillSwitch {
+#[cfg(aktor_works)]
+impl<S: AktorWebWorkerContract, R> crate::AktorOwner for AktorWebWorker<S, R> {
+    fn owner(&self) -> AktorKillSwitch {
         self.inner.group.clone()
     }
 }

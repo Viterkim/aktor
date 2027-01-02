@@ -2,12 +2,29 @@ use super::*;
 use super::{impls::is_stopping, shutdown::wait_until};
 use crate::AktorAtStop;
 #[cfg(aktor_browser_threads)]
-use crate::threads::{Host, SharedWorker};
+use crate::threads::{Host, Job, SharedWorker};
+#[cfg(aktor_threads)]
+use crate::work::Pool;
 use crate::work::Work;
 use alloc::vec::Vec;
 use er::*;
 
 impl AktorKillSwitch {
+    #[cfg(aktor_dedicated)]
+    pub fn set_task_runtime(&self, runtime: crate::AktorRuntime) {
+        self.control.task_runtime.get_or_init(|| runtime);
+    }
+
+    #[cfg(aktor_dedicated)]
+    pub fn task_runtime(&self) -> crate::AktorRuntime {
+        self.app()
+            .control
+            .task_runtime
+            .get()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn new_member(mut self) -> Self {
         self.member = Member::new(crate::ActorId::next());
         self
@@ -104,32 +121,18 @@ impl AktorKillSwitch {
             return;
         }
 
-        let failed = self.failed_start().is_some();
         let mut start = watch::Receiver::<StartPoll, Signals>::of(self.control.signals.clone());
-        loop {
-            let poll = *start.borrow_and_update();
-            let busy = match poll {
-                StartPoll::Running => true,
-                StartPoll::Between => failed && !self.control.start_blocked.load(Ordering::Acquire),
-                StartPoll::Gone => false,
-            };
-            if !busy || start.changed().await.is_err() {
-                return;
-            }
-        }
+        let _ = start.wait_for(|poll| *poll == StartPoll::Gone).await;
     }
 
     pub fn start_running(&self) -> bool {
-        match *self.control.signals.start_poll.borrow() {
-            StartPoll::Running => true,
-            StartPoll::Between | StartPoll::Gone => false,
-        }
+        *self.control.signals.start_poll.borrow() == StartPoll::Running
     }
 
     pub fn report_stuck_start(&self) {
         self.fail(AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::GroupDriver,
-            "its `start` was still running when the grace was over"
+            "`start` was still running at the shutdown deadline"
         )));
     }
 
@@ -179,6 +182,8 @@ impl AktorKillSwitch {
 
     pub async fn cut_work(&self) {
         self.close_work_registration();
+        #[cfg(aktor_dedicated)]
+        self.close_workers();
         let works = self.active_work();
 
         #[cfg(not(target_family = "wasm"))]
@@ -188,13 +193,117 @@ impl AktorKillSwitch {
             self.control.lock().aborting = true;
         }
 
-        // Mark all timeouts before running any `end`, one callback can unblock the other threads.
+        // Mark all timeouts before running any `end` callback because one callback can unblock the other threads.
         let cleanup: Vec<_> = works.iter().map(|work| work.end_early(false)).collect();
         for work in &works {
             work.cut();
         }
         for end in cleanup {
             end.await;
+        }
+    }
+}
+
+#[cfg(aktor_threads)]
+impl State {
+    fn workers_closed(&self) -> bool {
+        #[cfg(aktor_dedicated)]
+        return self.workers.closed;
+        #[cfg(aktor_browser_threads)]
+        self.finished
+    }
+
+    fn waiting_task(&self, pool: Pool) -> Option<Arc<Work>> {
+        #[cfg(aktor_dedicated)]
+        return self.workers.waiting_task(pool);
+        #[cfg(aktor_browser_threads)]
+        self.hosts
+            .iter()
+            .filter(|host| host.pool == pool)
+            .filter_map(|host| host.waiting_task())
+            .min_by_key(|work| work.id)
+    }
+}
+
+#[cfg(aktor_threads)]
+impl AktorKillSwitch {
+    pub(crate) fn watch_tasks(&self) {
+        let mut state = self.control.lock();
+        if state.watching_tasks || state.workers_closed() {
+            return;
+        }
+        state.watching_tasks = true;
+        drop(state);
+
+        // A worker stuck inside a poll can't notice that the queue stopped moving.
+        let app = self.downgrade();
+        #[cfg(aktor_dedicated)]
+        if let Err(error) = start_reaper(move || {
+            crate::executor::aktor_block_on(app.watch_tasks());
+        }) {
+            self.fail(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::GroupDriver,
+                error
+            )));
+        }
+        #[cfg(aktor_browser_threads)]
+        wasm_bindgen_futures::spawn_local(app.watch_tasks());
+    }
+}
+
+#[cfg(aktor_threads)]
+impl WeakKill {
+    async fn watch_tasks(self) {
+        let mut heads = [None; Pool::MANAGED.len()];
+
+        loop {
+            let Some(app) = self.upgrade() else {
+                return;
+            };
+            let waiting = {
+                let mut state = app.control.lock();
+                let waiting = Pool::MANAGED.map(|pool| state.waiting_task(pool));
+                if state.workers_closed() || waiting.iter().all(Option::is_none) {
+                    state.watching_tasks = false;
+                    return;
+                }
+
+                waiting
+            };
+
+            let now = Instant::now();
+            for (head, work) in heads.iter_mut().zip(waiting) {
+                let Some(work) = work else {
+                    *head = None;
+                    continue;
+                };
+                #[cfg(aktor_browser_threads)]
+                if app.waiting_for_host(work.pool(), now) {
+                    continue;
+                }
+                let (since, warned) = match head {
+                    Some((id, since, warned)) if *id == work.id => (since, warned),
+                    _ => {
+                        *head = Some((work.id, now, false));
+                        continue;
+                    }
+                };
+
+                app.help_queue(&work);
+                if !*warned && now.saturating_duration_since(*since) >= Duration::from_secs(1) {
+                    *warned = true;
+                    let message = format!(
+                        "Aktor task '{}' has been first in line for a second. All its workers are busy.",
+                        work.name
+                    );
+                    #[cfg(aktor_dedicated)]
+                    crate::report::LateFailure::text(move || message).queue();
+                    #[cfg(aktor_browser_threads)]
+                    crate::report::print_late("Aktor task waiting", &message);
+                }
+            }
+            drop(app);
+            crate::aktor_delay(crate::work::WATCH_INTERVAL).await;
         }
     }
 }
@@ -217,17 +326,23 @@ impl AktorKillSwitch {
 
     pub(crate) fn find_host(
         &self,
+        pool: Pool,
         workers: usize,
         open: impl FnOnce() -> Option<Arc<Host>>,
     ) -> Option<Arc<Host>> {
         let mut state = self.control.lock();
         state.hosts.retain(|host| !host.is_closed());
 
-        let full = state.hosts.len() >= workers;
-        let available = state.hosts.iter().filter(|host| host.accepts_jobs());
-        let host = match available.take(workers).min_by_key(|host| host.load()) {
-            Some(host) if full || host.load() == 0 => Some(host),
-            None if full => state.hosts.iter().max_by_key(|host| host.load()),
+        let hosts = state.hosts.iter().filter(|host| host.pool == pool);
+        let limit = pool.most(workers);
+        let full = hosts.clone().count() >= limit;
+        let available = hosts.clone().filter(|host| host.accepts_jobs());
+        let retry = pool != Pool::Shared && state.retry_worker[pool as usize].is_some();
+        let share = full || retry || available.clone().count() >= workers;
+        let host = match available.take(limit).min_by_key(|host| host.load()) {
+            Some(host) if share || host.load() == 0 => Some(host),
+            None if full && pool == Pool::Shared => hosts.max_by_key(|host| host.load()),
+            None if full => return None,
             Some(_) | None => None,
         };
         if let Some(host) = host {
@@ -237,6 +352,164 @@ impl AktorKillSwitch {
         let host = open()?;
         state.hosts.push(host.clone());
         Some(host)
+    }
+
+    pub(crate) fn pool_unavailable(
+        &self,
+        pool: Pool,
+        workers: usize,
+    ) -> Option<crate::work::Unavailable> {
+        let state = self.control.lock();
+        let hosts = state.hosts.iter().filter(|host| host.pool == pool);
+        if hosts.clone().count() < pool.most(workers) {
+            return None;
+        }
+        crate::work::Unavailable::all(hosts.map(|host| host.unavailable_since()))
+    }
+
+    pub(crate) fn fallback_host(&self, pool: Pool) -> Option<Arc<Host>> {
+        let mut state = self.control.lock();
+        let hosts = state
+            .hosts
+            .iter()
+            .filter(|host| host.pool == pool && host.accepts_jobs());
+        let opening = hosts.clone().any(|host| !host.is_ready());
+        let host = hosts
+            .min_by_key(|host| (!host.is_ready(), host.load()))?
+            .clone();
+
+        if !opening {
+            state.retry_worker[pool as usize] = Some(Instant::now() + Duration::from_secs(1));
+        }
+        Some(host)
+    }
+
+    fn waiting_for_host(&self, pool: Pool, now: Instant) -> bool {
+        let mut state = self.control.lock();
+        let mut hosts = state
+            .hosts
+            .iter()
+            .filter(|host| host.pool == pool && !host.is_closed());
+        let mut loading = hosts.clone().filter(|host| !host.is_ready());
+        let Some(latest) = loading.next_back() else {
+            return false;
+        };
+        if now.saturating_duration_since(latest.opening_since) < Duration::from_secs(1)
+            || !hosts.any(|host| host.is_ready())
+        {
+            return true;
+        }
+
+        // Give the workers that already loaded a turn before starting another download.
+        if state.retry_worker[pool as usize].is_none() {
+            state.retry_worker[pool as usize] = Some(now + Duration::from_secs(1));
+            drop(state);
+            self.wake_tasks(pool);
+            return true;
+        }
+        false
+    }
+
+    fn help_queue(&self, work: &Work) {
+        let pool = work.pool();
+        let mut state = self.control.lock();
+        state.hosts.retain(|host| !host.is_closed());
+        let hosts = state.hosts.iter().filter(|host| host.pool == pool);
+        let room = pool
+            .most(Host::limit())
+            .saturating_sub(hosts.clone().count());
+        if room == 0 || state.retry_worker[pool as usize].is_some_and(|at| Instant::now() < at) {
+            drop(state);
+            self.wake_tasks(pool);
+            return;
+        }
+
+        let mut queued = 0;
+        let mut parked = false;
+        for host in hosts {
+            queued += host.queued();
+            parked |= host.accepts_jobs() && host.parked();
+        }
+
+        let count = queued.min(if parked { room } else { 1 });
+        let extra: Vec<_> = (0..count)
+            .map(|_| Host::new(pool, self.downgrade()))
+            .collect();
+        state.retry_worker[pool as usize] = None;
+        state.hosts.extend(extra.iter().cloned());
+        drop(state);
+
+        for host in extra {
+            host.open();
+        }
+    }
+
+    pub(crate) fn next_task(&self, worker: &Host) -> Option<Arc<Job>> {
+        let pool = worker.pool;
+        let mut state = self.control.lock();
+        if worker.has_waiters()
+            && state.retry_worker[pool as usize].is_none()
+            && state
+                .hosts
+                .iter()
+                .filter(|host| host.pool == pool && host.is_ready() && !host.is_closed())
+                .count()
+                < pool.most(Host::limit())
+        {
+            return None;
+        }
+
+        loop {
+            let Some((_, host)) = state
+                .hosts
+                .iter()
+                .filter(|host| host.pool == pool)
+                .filter_map(|host| Some((host.first_task()?, host)))
+                .min_by_key(|(id, _)| *id)
+            else {
+                state.retry_worker[pool as usize] = None;
+                return None;
+            };
+
+            if let Some(job) = host.take_task() {
+                return Some(job);
+            }
+        }
+    }
+
+    pub(crate) fn remove_queued_job(&self, job: &Job) {
+        let host = self
+            .control
+            .lock()
+            .hosts
+            .iter()
+            .find(|host| host.remove_job(job))
+            .cloned();
+
+        if let Some(host) = host {
+            host.wake();
+        }
+    }
+
+    pub fn abandon_host(&self, work: crate::ActorId) {
+        let host = self
+            .control
+            .lock()
+            .hosts
+            .iter()
+            .find(|host| host.runs(work))
+            .cloned();
+
+        if let Some(host) = host {
+            host.abandon();
+        }
+    }
+
+    pub(crate) fn wake_tasks(&self, pool: Pool) {
+        let state = self.control.lock();
+        for host in state.hosts.iter().filter(|host| host.pool == pool) {
+            host.wake();
+        }
     }
 
     pub fn forget_idle(&self, id: u32) {

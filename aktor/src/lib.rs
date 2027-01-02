@@ -1,8 +1,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_debug_implementations)]
 #![cfg_attr(not(feature = "std"), no_std)]
-#![doc = include_str!("../docs/threads-and-tasks.md")]
-#![doc = include_str!("../docs/examples.md")]
+#![doc = include_str!("../docs/reference.md")]
 #![doc = include_str!("../docs/good-and-bad.md")]
 #![doc = include_str!("../docs/browser.md")]
 
@@ -121,6 +120,12 @@ pub use executor::{aktor_block_for, aktor_block_on};
 ))]
 pub use group::aktor_on_slow_stop;
 pub use latest::AktorLatestOf;
+#[cfg(all(feature = "local", not(aktor_works)))]
+pub use local::work::{
+    AktorAnswer, AktorOwner, AktorWork, AktorWorkClosed, AktorWorkEnd, AktorWorkHandle,
+};
+#[cfg(all(feature = "local", not(aktor_stopping)))]
+pub use local::work::{AktorStopGuard, AktorStopping};
 #[cfg(feature = "local")]
 pub use local::{
     AktorCustomCall, AktorInbox, AktorLocal, AktorLocalAnswer, AktorLocalLatestResults,
@@ -157,11 +162,27 @@ pub use samples::{AktorSampleRead, AktorSampleReader, AktorSampleWriter, aktor_s
 pub use setup::AktorBrowserLatestResults;
 #[cfg(aktor_browser_workers)]
 pub use setup::AktorWebWorkerNew;
+#[cfg(aktor_dedicated)]
+pub use setup::starting::{AktorRuntime, aktor_app_on};
+#[cfg(any(aktor_works, feature = "local"))]
+pub use setup::task_setup::{
+    AktorGone, AktorReport, AktorReturn, AktorStops, AktorTaskKind, AktorTaskSetup, AktorToApp,
+    AktorWent, AktorWorkerCrash, aktor_task,
+};
 #[cfg(aktor_works)]
 pub use setup::{
-    AktorAnswer, AktorGone, AktorOwner, AktorReturn, AktorStops, AktorToApp, AktorWent, AktorWork,
-    AktorWorkClosed, AktorWorkEnd, AktorWorkHandle, aktor_open,
+    AktorAnswer, AktorOwner, AktorWork, AktorWorkClosed, AktorWorkEnd, AktorWorkHandle, aktor_open,
 };
+#[cfg(any(
+    all(feature = "tokio", not(target_family = "wasm")),
+    all(feature = "std_thread", not(target_family = "wasm")),
+    feature = "local",
+    all(
+        target_family = "wasm",
+        any(feature = "web_workers", feature = "web_worker_server")
+    )
+))]
+pub use setup::{AktorApp, AktorClosing, AktorKind, AktorRole, AktorStart, AktorStartError};
 #[cfg(any(
     all(feature = "tokio", not(target_family = "wasm")),
     all(feature = "std_thread", not(target_family = "wasm")),
@@ -175,26 +196,14 @@ pub use setup::{
     )
 ))]
 pub use setup::{
-    AktorApp, AktorAppSetup, AktorAtDrop, AktorDefinition, AktorInRunner, AktorMainSetup,
-    AktorOnClose, AktorOwnRunnerSetup, AktorRunner, AktorRunnerAnswer, AktorRunnerEnded,
-    AktorRunnerSetup, AktorRunnerStarting, AktorTryDefinition, aktor_app, aktor_empty_runner,
-    aktor_own_runner, aktor_runner,
-};
-#[cfg(any(
-    all(feature = "tokio", not(target_family = "wasm")),
-    all(feature = "std_thread", not(target_family = "wasm")),
-    feature = "local",
-    all(
-        target_family = "wasm",
-        any(feature = "web_workers", feature = "web_worker_server")
-    )
-))]
-pub use setup::{
-    AktorClosing, AktorKind, AktorMain, AktorMainStarting, AktorRole, AktorStart, AktorStartError,
-    aktor_main,
+    AktorAppSetup, AktorAtDrop, AktorDefinition, AktorInRunner, AktorOnClose, AktorRunner,
+    AktorRunnerAnswer, AktorRunnerEnded, AktorRunnerSetup, AktorTryDefinition, aktor_app,
+    aktor_run, aktor_runner, aktor_start, aktor_start_all,
 };
 #[cfg(feature = "local")]
-pub use setup::{AktorLocalDefinition, AktorLocalMainSetup, AktorLocalTryDefinition};
+pub use setup::{
+    AktorLocalAppSetup, AktorLocalDefinition, AktorLocalTryDefinition, aktor_local_app,
+};
 #[cfg(any(
     all(feature = "tokio", not(target_family = "wasm")),
     all(feature = "std_thread", not(target_family = "wasm")),
@@ -203,25 +212,13 @@ pub use setup::{AktorLocalDefinition, AktorLocalMainSetup, AktorLocalTryDefiniti
 pub use setup::{
     AktorRunnerOf, AktorThreadKind, AktorThreadSetup, aktor_beside, aktor_blocking, aktor_thread,
 };
-#[cfg(all(feature = "tokio", not(target_family = "wasm")))]
-pub use setup::{
-    AktorTaskKind, AktorTaskSetup, AktorThreadAsyncKind, AktorThreadAsyncSetup, aktor_task,
-    aktor_thread_async,
-};
-#[cfg(all(feature = "browser_threads", target_family = "wasm"))]
-pub use setup::{
-    AktorTaskKind, AktorTaskSetup, AktorThreadAsyncKind, AktorThreadAsyncSetup, aktor_task,
-    aktor_thread_async,
-};
-#[cfg(all(feature = "browser_local", target_family = "wasm"))]
-pub use setup::{AktorTaskLocalKind, AktorTaskLocalSetup, aktor_task_local};
 #[cfg(any(aktor_browser, aktor_native_slots, feature = "embassy"))]
 pub use slot::AktorInstant;
 #[cfg(all(feature = "local", not(aktor_instant)))]
 type AktorInstant = ();
 pub use slot::{
-    AktorAudioSettings, AktorBell, AktorRang, AktorRinger, AktorSlotReader, AktorSlotWriter,
-    AktorWait, aktor_audio_settings, aktor_slot, aktor_slot_with,
+    AktorAudioSettings, AktorBell, AktorLatestReader, AktorLatestWriter, AktorRang, AktorRinger,
+    AktorWait, aktor_audio_settings, aktor_latest, aktor_latest_with,
 };
 #[cfg(all(
     feature = "std",
@@ -241,7 +238,7 @@ pub use threads::{
     },
 };
 #[cfg(any(aktor_shared_group, feature = "embassy"))]
-pub use timeout::{AktorWaited, aktor_wait_for};
+pub use timeout::{AktorWaited, aktor_delay, aktor_wait_for};
 #[cfg(aktor_browser)]
 pub use timeout::{aktor_browser_frames, aktor_browser_sleep, aktor_browser_yield};
 #[cfg(any(
@@ -276,6 +273,9 @@ pub use types::{
 pub use types::{AktorHooks, AktorInterval, AktorNew, AktorNext, AktorOpened};
 #[cfg(feature = "transport")]
 pub use types::{AktorWebWorkerContract, AktorWebWorkerStart};
+pub use waker::aktor_yield;
+#[cfg(aktor_dedicated)]
+pub use work::AktorTaskTiming;
 #[cfg(aktor_worker_server)]
 pub use worker::{AktorServe, AktorServeError, aktor_serve};
 #[cfg(aktor_browser_workers)]
@@ -297,6 +297,9 @@ pub use local::{AktorLocalLatestSender, AktorLocalRequest};
 #[cfg(aktor_threads)]
 #[doc(hidden)]
 pub use message::AktorLatestSender;
+#[cfg(aktor_shared_group)]
+#[doc(hidden)]
+pub use setup::AktorStartOn;
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[doc(hidden)]
 pub use setup::starting::AktorMainGiven;

@@ -34,7 +34,7 @@ fn runtime() -> ErTest {
         .enable_all()
         .build()
         .er_test()?;
-    let (group, queued_call) = runtime.block_on(async {
+    let (app, queued_call) = runtime.block_on(async {
         let actor = AktorNew {
             name: "cancelled queue".into(),
             kind: AktorKind::TokioTask {
@@ -43,25 +43,19 @@ fn runtime() -> ErTest {
             start: AktorStart::Ready(async || 0_u32),
             end: (),
         };
-        let group = aktor_main(AktorMainSetup {
-            start: async |app| app.start(actor, ()).await,
-            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-            on_close: Box::new(|_| {}),
-            grace: AktorLimit::For(Duration::from_secs(1)),
-            process: AktorProcess::KeepRunning,
-        })
-        .await
-        .er_test()?;
+        let app = support::test_app(Duration::from_secs(1));
+        let queue = aktor_start(&app, actor).await.er_test()?;
+
         let entered = Arc::new(Notify::new());
-        drop(pending(&group, entered.clone()).push());
+        drop(pending(&queue, entered.clone()).push());
         entered.notified().await;
 
-        let mut call = queued(&group, InputDrop).into_future();
+        let mut call = queued(&queue, InputDrop).into_future();
         assert!(support::poll(&mut call).is_pending());
 
-        ErTest::Ok((group, call))
+        ErTest::Ok((app, call))
     })?;
-    let complete = group.closed();
+    let complete = app.closed();
 
     if case == "unwind" {
         let outside = std::panic::AssertUnwindSafe(|| {

@@ -47,7 +47,7 @@ async fn custom_inbox() -> ErTest {
                     Hang => Duration::from_millis(100),
                     Drain | DropCall | Exit => Duration::from_secs(5),
                 };
-                let app = aktor_main(local_setup(local::clock::Tokio, grace, async |app| {
+                let app = aktor_local_app(local_setup(local::clock::Tokio, grace, async |app| {
                     app.start(actor, ()).await
                 }))
                 .await
@@ -125,7 +125,7 @@ async fn local_panic() -> ErTest {
                     end: async |_: u32| -> Result<(), ((), String)> { panic!("cleanup died") },
                 };
 
-                let app = aktor_main(local_setup(
+                let app = aktor_local_app(local_setup(
                     local::clock::Tokio,
                     Duration::from_secs(1),
                     async |app| app.start(actor, ()).await,
@@ -169,7 +169,7 @@ async fn cross_core_panic() -> ErTest {
                 end: async |_: u32| -> Result<(), ((), String)> { panic!("cleanup died") },
             };
 
-            let app = aktor_main(local_setup(
+            let app = aktor_local_app(local_setup(
                 local::clock::Embassy,
                 Duration::from_secs(1),
                 async |app| app.start(actor, ()).await,
@@ -199,15 +199,13 @@ async fn enqueue_on_idle_executor() -> ErTest {
         start: AktorStart::Ready(async || 85_u32),
         end: (),
     };
-    let app = executor
-        .run_until(aktor_main(main_setup(
-            Duration::from_secs(5),
-            async |app| app.start(actor, ()).await,
-        )))
+    let app = support::test_app(Duration::from_secs(5));
+    let actor = executor
+        .run_until(aktor_start(&app, actor))
         .await
         .er_test()?;
 
-    let reply = user_count(&app).push();
+    let reply = user_count(&actor).push();
     assert_eq!(executor.run_until(reply).await, 85);
 
     executor.run_until(app.close_now()).await.er_test()?;

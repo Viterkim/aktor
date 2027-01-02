@@ -21,7 +21,7 @@ pub fn state(ty: &Type) -> syn::Result<&syn::TypeReference> {
     {
         return Err(syn::Error::new(
             lifetime.span(),
-            "actor state is borrowed for one call, remove the 'static lifetime from the state reference",
+            "actor state is borrowed for one call. Remove 'static from the state reference",
         ));
     }
 
@@ -31,7 +31,7 @@ pub fn state(ty: &Type) -> syn::Result<&syn::TypeReference> {
     if let Some(lifetime) = types.borrow {
         return Err(syn::Error::new(
             lifetime.span(),
-            "actor state must be 'static, the actor owns it for as long as it runs",
+            "the state type must be 'static because the actor owns the state for its entire lifetime",
         ));
     }
 
@@ -52,7 +52,7 @@ pub fn validate(signature: &Signature, wire: bool) -> syn::Result<()> {
         ));
     }
 
-    let concrete = "worker and remote calls need a concrete signature, replace this generic parameter with a concrete type";
+    let concrete = "worker and remote calls need a concrete signature. Use a concrete type here";
     if wire
         && let Some(param) = signature
             .generics
@@ -73,15 +73,15 @@ pub fn validate(signature: &Signature, wire: bool) -> syn::Result<()> {
         let FnArg::Typed(argument) = argument else {
             return Err(syn::Error::new(
                 argument.span(),
-                "actor functions cannot take self",
+                "actor functions require a state reference as the first argument. Replace `self` with `state: &State` or `state: &mut State`",
             ));
         };
         if let Some(attribute) = argument.attrs.first() {
             let path = attribute.path();
             let message = if path.is_ident("cfg") || path.is_ident("cfg_attr") {
-                "an argument can't depend on a `cfg` here, write the function once for each and put the `cfg` on those"
+                "actor arguments cannot depend on `cfg`. Define the function once per configuration with `cfg` on each definition"
             } else {
-                "an argument can't have attributes here, put it on the function"
+                "actor arguments cannot have attributes. Move the attribute to the function"
             };
             return Err(syn::Error::new_spanned(attribute, message));
         }
@@ -100,7 +100,7 @@ pub fn validate(signature: &Signature, wire: bool) -> syn::Result<()> {
             return Err(syn::Error::new_spanned(
                 &argument.ty,
                 format!(
-                    "actor arguments must be owned or 'static, the actor can run the call after the caller is gone{hint}"
+                    "actor arguments must be owned or 'static because a queued call can outlive the caller{hint}"
                 ),
             ));
         }
@@ -111,14 +111,14 @@ pub fn validate(signature: &Signature, wire: bool) -> syn::Result<()> {
     if let Some(ty) = types.opaque {
         return Err(syn::Error::new_spanned(
             ty,
-            "actor outputs need a concrete type for latest, mocks and worker calls, replace `impl Trait` with the type you return",
+            "actor outputs need a concrete type for `.latest()`, mocks and worker calls. Replace `impl Trait` with the type you return",
         ));
     }
 
     if types.borrow.is_some() {
         return Err(syn::Error::new_spanned(
             &signature.output,
-            "actor outputs cannot borrow the state, return owned data or an explicit 'static reference",
+            "actor outputs cannot borrow the state. Return owned data or an explicit 'static reference",
         ));
     }
 
@@ -197,9 +197,9 @@ impl<'ast> Visit<'ast> for Types<'ast> {
         if first && self.borrow.is_some() {
             self.hint = match &*reference.elem {
                 Type::Path(path) if path.path.is_ident("str") => {
-                    Some(", take a `String` instead of `&str`")
+                    Some(". Use `String` instead of `&str`")
                 }
-                Type::Slice(_) => Some(", take a `Vec<T>` instead of a slice"),
+                Type::Slice(_) => Some(". Use `Vec<T>` instead of a slice"),
                 _ => None,
             };
         }
@@ -216,7 +216,7 @@ impl<'ast> Visit<'ast> for Types<'ast> {
             && let Some(span) = elided_cow_lifetime(path)
         {
             self.borrow = Some(syn::Lifetime::new("'_", span));
-            self.hint = Some(", take what's in the `Cow` instead, like a `String`");
+            self.hint = Some(". Replace `Cow` with an owned type such as `String`");
         }
 
         visit::visit_type_path(self, path);

@@ -78,7 +78,7 @@ impl<T: Pak> Codec<T> for DataCodec {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be sent back to the caller",
     note = "a worker or a server can only send your error and its report, return `Result<T, (MyError, String)>`",
-    note = "types of your own need `#[derive(Pak)]`"
+    note = "add `#[derive(Pak)]` to your own types"
 )]
 pub trait Answer {}
 #[diagnostic::do_not_recommend]

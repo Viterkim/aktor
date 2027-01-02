@@ -18,7 +18,7 @@ impl WeakKill {
         let Some(actors) = kill.control.actors.upgrade() else {
             return;
         };
-        if kill.is_closed() {
+        if kill.control.has_joined() || kill.is_closed() {
             return;
         }
 

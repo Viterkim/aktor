@@ -16,19 +16,19 @@ fn closed_runtime() -> ErTest {
         .enable_all()
         .build()
         .er_test()?;
-    let started = runtime
+    let (actor, app) = runtime
         .block_on(start(support::thread_definition((), 1)))
         .er_test()?;
     drop(runtime);
 
     let (sent, received) = std::sync::mpsc::channel();
-    started.spawn(
+    actor.spawn(
         async move { sent.send(()).unwrap() },
         AktorAtStop::MustFinish,
     );
     received.recv_timeout(Duration::from_secs(2)).er_test()?;
 
-    aktor_block_on(started.close_now()).er_test()?;
+    aktor_block_on(app.close_now()).er_test()?;
 
     Ok(())
 }

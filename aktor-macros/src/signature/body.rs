@@ -66,7 +66,7 @@ pub fn has_macro(attributes: &[Attribute]) -> bool {
         .any(|attribute| !BUILT_IN.iter().any(|name| attribute.path().is_ident(name)))
 }
 
-// rustc warns about `unused_braces` if these look like the user's braces.
+// rustc warns about `unused_braces` if the generated block has the user's span.
 fn body(function: &Function) -> Group {
     let mut body = function.body.clone();
     body.set_span(Span::mixed_site().located_at(body.span()));

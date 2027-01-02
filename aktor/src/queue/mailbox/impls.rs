@@ -23,7 +23,7 @@ impl Ready {
 
 impl<M> Queue<M> {
     // If the sender clears `prepared` first, the owner will check the queue again.
-    // Otherwise the sender has to wake it.
+    // Otherwise the sender must wake the owner.
     fn take_prepared(&self) -> bool {
         self.prepared.load(Ordering::Acquire) && self.prepared.swap(false, Ordering::AcqRel)
     }
@@ -607,7 +607,7 @@ mod tests {
         EMPTY.with(|empty| {
             *empty.borrow_mut() = Some(Box::new(move || {
                 let Ok(mut queued) = super::Sender::send(sender, message) else {
-                    panic!("it has a place");
+                    panic!("the empty mailbox rejected the final input");
                 };
                 queued.answered();
             }));

@@ -8,7 +8,7 @@ use std::{
 
 fn own_runner(grace: AktorLimit) -> (AktorRunner, mpsc::Receiver<AktorClosed>) {
     let (notify, closed) = mpsc::channel();
-    let runner = aktor_own_runner(AktorOwnRunnerSetup {
+    let runner = aktor_runner(AktorRunnerSetup::Alone {
         on_close: Box::new(move |closed| notify.send(closed).unwrap()),
         grace,
         at_drop: AktorAtDrop::Wait,
@@ -30,7 +30,7 @@ fn thread(at_stop: AktorAtStop) -> AktorThreadSetup {
 #[test]
 fn save_on_stop() {
     let (runner, _closed) = own_runner(AktorLimit::Wait);
-    let (mut changed, mut newest) = aktor_slot();
+    let (mut changed, mut newest) = aktor_latest();
     let (save, saved) = mpsc::channel();
     let body = move |stop: AktorStopping| {
         aktor_block_on(stop.stopped());
@@ -48,7 +48,7 @@ fn save_on_stop() {
 #[test]
 fn stopped_during_a_change() {
     let (runner, _closed) = own_runner(AktorLimit::Wait);
-    let (mut lines, mut newest) = aktor_slot();
+    let (mut lines, mut newest) = aktor_latest();
     let (save, saved) = mpsc::channel();
     let body = move |_| {
         while let AktorWait::Ready(line) = newest.wait() {
@@ -103,11 +103,11 @@ fn dropped_by_spawned_task() {
     let (runner, closed) = own_runner(AktorLimit::Wait);
     let runner = Arc::new(runner);
     let (send_runner, last_handle) = tokio::sync::oneshot::channel::<Arc<AktorRunner>>();
-    aktor_thread_async(
+    aktor_task(
         &runner,
-        AktorThreadAsyncSetup {
+        AktorTaskSetup {
             name: "keys".into(),
-            kind: AktorThreadAsyncKind::Tokio,
+            kind: AktorTaskKind::TokioThread,
             stops: AktorStops::OnlyWithOwner,
             if_it_ends: AktorIfItEnds::OwnerGoesOn,
             at_stop: AktorAtStop::MustFinish,

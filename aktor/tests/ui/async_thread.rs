@@ -1,5 +1,5 @@
 use aktor::*;
 
-fn start(app: &AktorMain, setup: AktorThreadSetup) {
+fn start(app: &AktorApp, setup: AktorThreadSetup) {
     aktor_thread(app, setup, async |_| {}, |_| {});
 }

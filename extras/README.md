@@ -1,6 +1,6 @@
 # Extras
 
-Run the benches from [performance.md](../aktor/docs/performance.md) in `extras/`.
+Run the benches from [compare.md](../aktor/docs/compare.md) in `extras/`.
 
 Direct calls, tasks and dedicated threads
 

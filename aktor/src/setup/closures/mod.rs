@@ -18,10 +18,10 @@ pub type AktorEndFuture =
     core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), AktorCleanupFailure>> + Send>>;
 
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` isn't an interval a `{Kind}` actor runs",
-    label = "expected the interval shape this kind takes",
-    note = "TokioTask and BevyTask intervals take the state lease and return a `Send` future: `move |mut state: AktorOnTaskState<S>| async move {{ .. }}`",
-    note = "every other kind borrows the state: `async |state: &mut S| {{ .. }}`"
+    message = "invalid interval callback `{Self}` for a `{Kind}` actor",
+    label = "the callback signature depends on the actor kind",
+    note = "for TokioTask and BevyTask, accept a state lease and return a `Send` future, e.g. `move |mut state: AktorOnTaskState<S>| async move {{ .. }}`",
+    note = "for all other kinds, borrow the state, e.g. `async |state: &mut S| {{ .. }}`"
 )]
 pub trait AktorIntervalShape<Kind: AktorMode, S: 'static, Shape> {
     fn boxed(self, token: super::seal::Token) -> Box<Kind::Interval<S>>;

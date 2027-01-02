@@ -6,20 +6,7 @@ pub async fn yield_owner() {
     crate::slot::yield_now().await;
 
     #[cfg(not(target_family = "wasm"))]
-    {
-        let mut yielded = false;
-
-        core::future::poll_fn(|cx| {
-            if yielded {
-                core::task::Poll::Ready(())
-            } else {
-                yielded = true;
-                crate::waker::wake_current(cx, crate::waker::report_waker_panic);
-                core::task::Poll::Pending
-            }
-        })
-        .await;
-    }
+    crate::waker::yield_once().await;
 }
 
 #[derive(Clone, Copy)]

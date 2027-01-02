@@ -17,38 +17,51 @@ pub async fn drive<Clock: AktorGroupClock>(driver: Driver<Clock>) -> CloseRecord
     .await;
 
     let mut timer = kill.control.deadline.get().map(Clock::wait);
+    let tasks = &kill.control.tasks;
     let count = owners.borrow().len();
 
-    for index in (0..count).rev() {
+    // A final save can call an actor, and an actor's end can start another save.
+    let mut remaining = (0..count).rev();
+    let mut closing = None;
+    loop {
+        if closing.is_some() || !tasks.is_empty() {
+            let done = poll_fn(|cx| {
+                changed.register(cx);
+                if kill.control.expired()
+                    || timer
+                        .as_mut()
+                        .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
+                {
+                    return Poll::Ready(false);
+                }
+
+                poll_owners(&driver, cx);
+                if tasks.is_empty()
+                    && closing.is_none_or(|index: usize| owners.borrow()[index].finished)
+                {
+                    Poll::Ready(true)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            if !done {
+                break;
+            }
+        }
+
+        let Some(index) = remaining.find(|&index| !owners.borrow()[index].finished) else {
+            break;
+        };
         if kill.control.expired() {
             break;
         }
-        if owners.borrow()[index].finished {
-            continue;
-        }
 
         close_owner(&driver, index);
-        let done = poll_fn(|cx| {
-            changed.register(cx);
-            if let Some(timer) = &mut timer
-                && timer.as_mut().poll(cx).is_ready()
-            {
-                return Poll::Ready(false);
-            }
-
-            poll_owners(&driver, cx);
-            if owners.borrow()[index].finished {
-                Poll::Ready(true)
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        if !done {
-            break;
-        }
+        closing = Some(index);
     }
 
+    tasks.cancel();
     drop(timer);
     let entries = core::mem::take(&mut *owners.borrow_mut());
     for mut entry in entries.into_iter().rev() {

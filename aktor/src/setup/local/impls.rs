@@ -64,7 +64,7 @@ impl Drop for Completion {
     }
 }
 
-// Tokio swallows panics when dropping a LocalSet, including tasks it never polled.
+// Tokio suppresses panics from task destructors when dropping a LocalSet, even for tasks Tokio never polled.
 struct Driver {
     future: LocalFuture<'static, Result<(), Payload>>,
     completion: Completion,
@@ -257,7 +257,7 @@ impl Owned for LocalShutdown {
     fn missing_cut_report(&self) -> Option<AktorFailureInput> {
         let failure = er_new!(
             self.source(AktorPhase::Runner),
-            "its thread never got back to it, so it couldn't say what it was doing"
+            "the local actor's thread didn't respond to cancellation in time to report the current operation"
         );
         Some(AktorFailureInput {
             uncounted: Some(crate::Uncounted::WhileClosing),

@@ -29,10 +29,7 @@ impl AktorKillSwitch {
     }
 
     pub(crate) fn running_now(&self) -> Vec<AktorRunning> {
-        let starting = match *self.control.signals.start_poll.borrow() {
-            StartPoll::Running | StartPoll::Between => true,
-            StartPoll::Gone => false,
-        };
+        let starting = *self.control.signals.start_poll.borrow() == StartPoll::Running;
         let in_callback = self
             .control
             .failures
@@ -45,6 +42,11 @@ impl AktorKillSwitch {
             .map(|actors| lock(&actors).clone());
 
         let state = self.control.lock();
+        if self.control.has_joined() {
+            return Vec::new();
+        }
+
+        let starting = starting && !state.joins_owner();
         let report = &state.report;
         let mut running = report.running(|id| state.ending == Some(id));
 
@@ -88,6 +90,16 @@ impl AktorKillSwitch {
                 Some((entry, actor.name.clone()))
             })
             .collect();
+
+        #[cfg(aktor_dedicated)]
+        running.extend(state.workers.joining().map(|name| AktorRunning {
+            name: name.clone(),
+            what: AktorWhat::Thread,
+            line: None,
+            at: AktorAt::Drop,
+            stopping: self.control.stopping.get().copied(),
+            at_stop: None,
+        }));
 
         let runners: Vec<_> = state.runners.values().cloned().collect();
         #[cfg(aktor_works)]

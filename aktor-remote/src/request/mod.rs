@@ -18,7 +18,9 @@ use tokio::sync::watch;
 
 type Answer = Pin<Box<dyn Future<Output = ErResult<Payload<'static>, RequestErr>> + Send>>;
 
-/// Only use `.attempts(..)` for calls you can run twice. A reply can get lost after the call succeeds.
+/// Await the request to send the call and read the reply. The actor can finish the call
+/// even if the client never receives the reply. Only use `.attempts(..)` for calls
+/// you can safely repeat.
 #[must_use = "await the request"]
 pub struct AktorRemoteRequest<I, O, C> {
     inner: Arc<Inner>,

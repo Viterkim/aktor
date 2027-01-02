@@ -8,7 +8,8 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct Shared {
-    actor: AktorMain<Aktor<Echo>>,
+    app: AktorApp,
+    actor: Aktor<Echo>,
 }
 impl RefUnwindSafe for Shared {}
 #[wasm_bindgen]
@@ -21,17 +22,17 @@ impl Shared {
             end: (),
         };
 
-        let actor = AssertUnwindSafe(aktor_main(AktorMainSetup {
-            start: async |app| app.start(echo, ()).await,
-            grace: AktorLimit::For(Duration::from_secs(5)),
+        let app = aktor_app(AktorAppSetup {
             on_failure: Box::new(|(_, report)| eprintln!("{report}")),
             on_close: Box::new(|_| {}),
+            grace: AktorLimit::For(Duration::from_secs(5)),
             process: AktorProcess::KeepRunning,
-        }))
-        .await
-        .er_report()?;
+        });
+        let actor = AssertUnwindSafe(aktor_start(&app, echo))
+            .await
+            .er_report()?;
 
-        Ok(Self { actor })
+        Ok(Self { app, actor })
     }
 
     pub async fn run(&self, input: &str, calls: u32) -> Result<f64, String> {
@@ -43,6 +44,6 @@ impl Shared {
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        AssertUnwindSafe(self.actor.close_now()).await.er_report()
+        AssertUnwindSafe(self.app.close_now()).await.er_report()
     }
 }

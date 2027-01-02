@@ -1,17 +1,19 @@
 pub mod audio;
+mod crash;
 mod hosts;
 mod impls;
 mod runtime;
 mod sleep;
 mod ticket;
 
+pub(crate) use crash::Crash;
 pub(crate) use hosts::Host;
 #[cfg(panic = "unwind")]
 pub(crate) use impls::catch_thrown;
 pub(crate) use impls::{
     any_crashed, catch_trap, launch, on_page, track_group, track_local_work, track_start, trap_in,
 };
-pub(crate) use runtime::record_panic;
+pub(crate) use runtime::{record_panic, thread as current_thread};
 pub use ticket::{AktorTicket, AktorTicketError, aktor_ticket};
 
 use crate::{group::WeakKill, js::JsData, lock, message::LocalFuture, work::Work};
@@ -36,6 +38,7 @@ pub(crate) struct Job {
 pub(crate) enum Place {
     Own,
     Shared(usize),
+    Task,
 }
 
 pub(crate) struct Parts {
@@ -59,7 +62,7 @@ pub(crate) enum WorkerStatus {
 pub(crate) enum Lost {
     Unstarted,
     NoWorker(JsData),
-    Trapped(JsData),
+    Trapped(Arc<Crash>),
 }
 
 pub(crate) struct Worker {
@@ -75,10 +78,22 @@ struct WorkerState {
     idle: bool,
     next: Option<Arc<Job>>,
     on_lost: Option<OnLost>,
+    active: Option<Active>,
     closing: bool,
 }
 
+enum Active {
+    Task(Arc<Work>),
+    Host(Arc<Host>),
+}
+
 pub(crate) struct PendingJob(u32);
+
+struct Request {
+    thread: u32,
+    job: Arc<Job>,
+    requeue: bool,
+}
 
 struct WorkStart {
     thread: u32,
@@ -97,8 +112,7 @@ type OnJob = Closure<dyn Fn(u32)>;
 type OnCrash = Closure<dyn Fn(u32, JsValue, bool)>;
 
 static WORKERS: lock::Mutex<BTreeMap<u32, SharedWorker>> = lock::Mutex::new(BTreeMap::new());
-static PENDING_JOBS: lock::Mutex<BTreeMap<u32, (u32, Arc<Job>)>> =
-    lock::Mutex::new(BTreeMap::new());
+static PENDING_JOBS: lock::Mutex<BTreeMap<u32, Request>> = lock::Mutex::new(BTreeMap::new());
 static TRACKED_GROUPS: lock::Mutex<BTreeMap<u32, (u32, WeakKill)>> =
     lock::Mutex::new(BTreeMap::new());
 static STARTED: lock::Mutex<Vec<WorkStart>> = lock::Mutex::new(Vec::new());

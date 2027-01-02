@@ -11,6 +11,11 @@ use core::{
 };
 
 impl AktorStopping {
+    #[cfg(feature = "local")]
+    pub(crate) fn local(stop: Arc<LocalStop>) -> Self {
+        Self(Stop::Local(stop))
+    }
+
     #[cfg(aktor_works)]
     pub(crate) fn of(work: std::sync::Arc<crate::work::Work>) -> Self {
         Self(Stop::Work(work))
@@ -38,13 +43,13 @@ impl AktorStopping {
         }
     }
 
-    /// Wake a blocking wait on stop. Keep the guard or you'll unregister the callback.
-    /// Once stopping starts, dropping the guard won't unregister it, and a new callback runs immediately.
+    /// Register a callback to interrupt a blocking wait. Dropping the guard before a stop unregisters the callback.
+    /// Once a stop is requested, dropping the guard has no effect and new callbacks run immediately.
     /// Normally `end` waits for the callback up to the shutdown deadline. On a `CantStop` thread
-    /// they can run at the same time.
+    /// `end` and the callback can run at the same time.
     ///
-    /// Panics in a browser `aktor_thread` because a blocked thread can't run callbacks.
-    /// Bells and slots already wake on stop. For a callback use `aktor_thread_async`.
+    /// Panics in a browser worker running `aktor_thread` or a regular function passed to
+    /// `aktor_task`. A blocked worker can't run callbacks. Bells and `aktor_latest` wake on stop.
     pub fn on_stop(&self, callback: impl FnOnce() + StopSend + 'static) -> AktorStopGuard {
         match &self.0 {
             #[cfg(any(aktor_threads, feature = "bevy"))]
@@ -88,7 +93,7 @@ fn work_stop(
     #[cfg(aktor_browser_threads)]
     if work.blocks() {
         panic!(
-            "on_stop can't run in aktor_thread in the browser, nothing else runs on that thread. A wait on a bell or a slot hears the stop by itself."
+            "A browser worker running `aktor_thread` or a regular `aktor_task` function can't run `on_stop` callbacks. Wait on a bell or `aktor_latest`, or pass an async function to `aktor_task`."
         );
     }
 

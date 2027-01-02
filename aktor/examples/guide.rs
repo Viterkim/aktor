@@ -63,8 +63,7 @@ pub fn sqlite_version(database: &Connection) -> rusqlite::Result<String> {
     database.query_row("SELECT sqlite_version()", [], |row| row.get(0))
 }
 
-#[derive(Clone)]
-struct App {
+struct Actors {
     counter: Aktor<Counter>,
     main_counter: Aktor<Counter, Main>,
     sqlite: Aktor<Connection>,
@@ -72,7 +71,7 @@ struct App {
 
 #[derive(Er)]
 struct BootErr(&'static str);
-async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
+async fn boot(app: &AktorApp) -> ErResult<Actors, BootErr> {
     let counter = AktorNew {
         name: "counter".into(),
         kind: AktorKind::TokioThread,
@@ -85,7 +84,7 @@ async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
         })),
         ..AktorHooks::NONE
     });
-    let counter = app.start(counter, ()).await;
+    let counter = aktor_start(app, counter).await.er("counter")?;
 
     let main_counter = AktorRole {
         role: Main,
@@ -96,7 +95,7 @@ async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
             end: (),
         },
     };
-    let main_counter = app.start(main_counter, ()).await;
+    let main_counter = aktor_start(app, main_counter).await.er("main counter")?;
 
     let sqlite = AktorNew {
         name: "sqlite".into(),
@@ -104,9 +103,9 @@ async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
         start: AktorStart::Try(open),
         end: close,
     };
-    let sqlite = app.start(sqlite, ()).await.er("sqlite")?;
+    let sqlite = aktor_start(app, sqlite).await.er("sqlite")?;
 
-    Ok(App {
+    Ok(Actors {
         counter,
         main_counter,
         sqlite,
@@ -115,8 +114,7 @@ async fn boot(app: &AktorMainStarting) -> ErResult<App, BootErr> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let app = aktor_main(AktorMainSetup {
-        start: boot,
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|closed| {
             if let Err((_, report)) = closed {
@@ -125,22 +123,25 @@ async fn main() -> ErMain {
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
         process: AktorProcess::Exit,
-    })
-    .await
-    .er(())?;
+    });
 
     let signal_app = app.clone();
     tokio::spawn(async move {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    counters(&app.counter).await;
-    assert_eq!(main_count(&app.main_counter).await, 6);
+    aktor_run(app, run).await.er(())?;
+    Ok(())
+}
 
-    let result = sqlite_version(&app.sqlite)
-        .await
-        .map(|version| println!("sqlite {version}"));
+#[derive(Er)]
+struct RunErr;
+async fn run(app: &AktorApp) -> ErResult<(), RunErr> {
+    let actors = boot(app).await.er(())?;
 
-    app.close_with(result).await.er(())?;
+    counters(&actors.counter).await;
+    assert_eq!(main_count(&actors.main_counter).await, 6);
+
+    println!("sqlite {}", sqlite_version(&actors.sqlite).await.er(())?);
     Ok(())
 }

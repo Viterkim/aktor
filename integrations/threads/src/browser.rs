@@ -95,7 +95,7 @@ export function restoreWorker() {
 }
 
 export function leaveUncaught() {
-    Promise.reject(new Error('nobody awaited this'));
+    Promise.reject(new Error('unhandled promise rejection'));
     setTimeout(() => { throw new Error('thrown in a callback'); });
 }
 
@@ -259,18 +259,13 @@ fn setup(
     .capacity(1)
 }
 
-#[track_caller]
-fn start_actor(
+async fn start_actor(
     actor: impl AktorTryDefinition<Aktor<State>, io::Error>,
-    on_close: impl FnOnce(AktorClosed) + 'static,
-) -> impl Future<Output = Result<AktorMain<Aktor<State>>, (AktorStartError<io::Error>, String)>> {
-    aktor_main(AktorMainSetup {
-        start: async |app| app.start(actor, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(on_close),
-        process: AktorProcess::KeepRunning,
-        grace: AktorLimit::For(Duration::from_secs(5)),
-    })
+) -> Result<(Aktor<State>, AktorApp), (AktorStartError<io::Error>, String)> {
+    let app = empty_app();
+    let actor = aktor_start(&app, actor).await?;
+
+    Ok((actor, app))
 }
 
 fn begin<F: Future>(starting: F) -> Pin<Box<F>> {
@@ -285,9 +280,10 @@ pub async fn check(program: String) -> Result<String, JsValue> {
 }
 
 async fn checks(program: String) -> Result<String, JsValue> {
-    // Run this first or another test can install the panic hook for us.
+    // Test audio startup before another test installs the panic hook.
     crate::audio::panic_report().await?;
     plain_threads(program).await.er_report()?;
+    crate::squares::start(empty_app()).await.er_report()?;
     failed_threads().await.er_report()?;
     uncaught_js().await.er_report()?;
     broken_ends().await.er_report()?;
@@ -309,16 +305,20 @@ async fn checks(program: String) -> Result<String, JsValue> {
     Ok(result)
 }
 
-pub fn empty_app() -> AktorMain {
+pub fn empty_app() -> AktorApp {
+    open_app(Duration::from_secs(5))
+}
+
+fn open_app(grace: Duration) -> AktorApp {
     aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_secs(5)),
+        grace: AktorLimit::For(grace),
         process: AktorProcess::KeepRunning,
     })
 }
 
-fn app_with_reports() -> (AktorMain, Rc<RefCell<String>>) {
+fn app_with_reports() -> (AktorApp, Rc<RefCell<String>>) {
     let reports = Rc::new(RefCell::new(String::new()));
     let failures = reports.clone();
     let app = aktor_app(AktorAppSetup {
@@ -341,10 +341,13 @@ pub fn thread(name: &str, at_stop: AktorAtStop) -> AktorThreadSetup {
     }
 }
 
-pub fn thread_async(name: &str, at_stop: AktorAtStop) -> AktorThreadAsyncSetup {
-    AktorThreadAsyncSetup {
+pub fn thread_task(
+    name: &str,
+    at_stop: AktorAtStop,
+) -> AktorTaskSetup<AktorTaskKind::BrowserThread> {
+    AktorTaskSetup {
         name: name.into(),
-        kind: AktorThreadAsyncKind::Browser,
+        kind: AktorTaskKind::BrowserThread,
         stops: AktorStops::WhenDropped,
         if_it_ends: AktorIfItEnds::OwnerGoesOn,
         at_stop,
@@ -382,9 +385,9 @@ async fn failed_threads() -> ErResult<(), FailedErr> {
         (Failure::End, None, false),
     ] {
         let (ending, ended) = oneshot::channel();
-        let work = aktor_thread_async(
+        let work = aktor_task(
             &app,
-            thread_async("failing work", AktorAtStop::CanBeCut),
+            thread_task("failing work", AktorAtStop::CanBeCut),
             async move |_| -> ErResult<(), FailedErr> {
                 match failure {
                     Failure::Returned => er_bail!("work refused"),
@@ -395,9 +398,12 @@ async fn failed_threads() -> ErResult<(), FailedErr> {
                         .for_each(&mut |_, _, _| panic!("callback panicked")),
                     Failure::Draw => aktor_browser_frames(|_| panic!("draw panicked")).await,
                     Failure::Wait => {
-                        let (_sender, mut frames) = aktor_slot::<()>();
+                        let (_sender, mut frames) = aktor_latest::<()>();
                         let woke = frames.wait();
-                        er_bail!("wait came back on an event loop", format!("{woke:?}"))
+                        er_bail!(
+                            "blocking wait returned on the event loop",
+                            format!("{woke:?}")
+                        )
                     }
                     Failure::End => {}
                 }
@@ -427,14 +433,17 @@ async fn failed_threads() -> ErResult<(), FailedErr> {
             (Some(_), None) | (None, Some(_)) => false,
         };
         if !matches || ended_on_page != ends_on_page {
-            er_bail!("lost work failure", format!("{went:?}"));
+            er_bail!(
+                "wrong failure report or thread for `end`",
+                format!("{went:?}")
+            );
         }
     }
 
     app.close_now().await.er("close app")?;
     let report = reports.take();
     if !report.contains("end panicked") {
-        er_bail!("lost the panic in end", report);
+        er_bail!("app report omitted the panic in `end`", report);
     }
     Ok(())
 }
@@ -446,9 +455,9 @@ struct UncaughtErr {
 async fn uncaught_js() -> ErResult<(), UncaughtErr> {
     let unwinds = cfg!(panic = "unwind");
     let app = empty_app();
-    let work = aktor_thread_async(
+    let work = aktor_task(
         &app,
-        thread_async("leaves a rejection", AktorAtStop::CanBeCut),
+        thread_task("leaves a rejection", AktorAtStop::CanBeCut),
         async |_| {
             leave_uncaught();
             let _ = aktor_browser_sleep(Duration::from_millis(50)).await;
@@ -459,24 +468,30 @@ async fn uncaught_js() -> ErResult<(), UncaughtErr> {
     match work.answer.await {
         Ok(85) if unwinds => {}
         Err((AktorWentError::Crashed, _)) if !unwinds => {}
-        other => er_bail!("work with a rejection", format!("{other:?}")),
+        other => er_bail!(
+            "wrong thread result after a rejected promise",
+            format!("{other:?}")
+        ),
     }
     app.close_now().await.er("close app")?;
 
     let cleaned = CLEANED.load(Ordering::SeqCst);
-    let actor = start_actor(setup("rejects", open, close), |_| {})
+    let (actor, app) = start_actor(setup("rejects", open, close))
         .await
         .er("start actor")?;
     let answer = uncaught(&actor).push();
-    match select(answer, pin!(actor.closed())).await {
+    match select(answer, pin!(app.closed())).await {
         Either::Left((85, _)) if unwinds => {}
         Either::Right(_) if !unwinds => {}
-        Either::Left(_) | Either::Right(_) => er_bail!("an actor's call with a rejection"),
+        Either::Left(_) | Either::Right(_) => er_bail!("wrong actor reply after JS rejection"),
     }
-    let closed = actor.close_now().await;
+    let closed = app.close_now().await;
     let cleanups = CLEANED.load(Ordering::SeqCst) - cleaned;
     if closed.is_ok() != unwinds || cleanups != usize::from(unwinds) {
-        er_bail!("actor with a rejection", format!("{closed:?}"));
+        er_bail!(
+            "wrong shutdown result or cleanup count after rejection",
+            format!("{closed:?}")
+        );
     }
     Ok(())
 }
@@ -494,8 +509,8 @@ async fn broken_ends() -> ErResult<(), BrokenEndsErr> {
         |_| -> () { panic!("end broke") },
     );
     panics.wait_until_closed().await;
-    if mark(&app, 6).await.er("mark after a broken end")? == 5 {
-        er_bail!("used a worker again whose `end` broke");
+    if mark(&app, 6).await.er("mark after a panic in `end`")? == 5 {
+        er_bail!("reused a worker after `end` panicked");
     }
 
     let traps = aktor_thread(
@@ -509,7 +524,7 @@ async fn broken_ends() -> ErResult<(), BrokenEndsErr> {
     app.close_now().await.er("close app")?;
     let report = reports.take();
     if !report.contains("disk full") || !report.contains("unreachable") {
-        er_bail!("lost what the body said before its `end` trapped", report);
+        er_bail!("expected both the disk error and the trap in `end`", report);
     }
     Ok(())
 }
@@ -521,11 +536,11 @@ struct DroppedInsideErr {
 async fn drop_own_handle() -> ErResult<(), DroppedInsideErr> {
     let app = empty_app();
     let (send, handle) = oneshot::channel::<AktorWorkHandle>();
-    let work = aktor_thread_async(
+    let work = aktor_task(
         &app,
-        thread_async("stops itself", AktorAtStop::CanBeCut),
+        thread_task("stops itself", AktorAtStop::CanBeCut),
         async move |_| -> ErResult<bool, DroppedInsideErr> {
-            drop(handle.await.er("never got its handle")?);
+            drop(handle.await.er("thread did not receive its handle")?);
 
             Ok(AktorBell::new().next().await)
         },
@@ -534,13 +549,16 @@ async fn drop_own_handle() -> ErResult<(), DroppedInsideErr> {
 
     if send.send(work.handle).is_err() {
         er_bail!(
-            "work ended before it got its handle",
+            "thread ended before receiving its handle",
             format!("{:?}", work.answer.await)
         );
     }
     match work.answer.await {
         Ok(false) => {}
-        other => er_bail!("bell after its own drop", format!("{other:?}")),
+        other => er_bail!(
+            "expected false after dropping the thread handle",
+            format!("{other:?}")
+        ),
     }
 
     app.close_now().await.er("close app")?;
@@ -564,14 +582,17 @@ async fn without_app() -> ErResult<(), WithoutAppErr> {
     let went = beside.answer.await;
     let printed = take_console_errors();
     if !printed.is_empty() {
-        er_bail!("the answer had it and the console too", printed.join("\n"));
+        er_bail!(
+            "unexpected console output for a returned panic",
+            printed.join("\n")
+        );
     }
     match went {
         Err((AktorWentError::Crashed, _)) => {}
-        other => er_bail!("beside didn't wait and panic", format!("{other:?}")),
+        other => er_bail!("expected Crashed after the bell wait", format!("{other:?}")),
     }
 
-    let own = aktor_own_runner(AktorOwnRunnerSetup {
+    let own = aktor_runner(AktorRunnerSetup::Alone {
         on_close: Box::new(|_| {}),
         grace: AktorLimit::For(Duration::from_secs(5)),
         at_drop: AktorAtDrop::DontWait,
@@ -590,7 +611,10 @@ async fn without_app() -> ErResult<(), WithoutAppErr> {
     drop(own);
     match save.answer.await {
         Ok(()) => Ok(()),
-        other => er_bail!("the save slept through the stop", format!("{other:?}")),
+        other => er_bail!(
+            "save thread failed when the runner stopped",
+            format!("{other:?}")
+        ),
     }
 }
 
@@ -600,9 +624,7 @@ struct HungErr {
 }
 async fn hung_work() -> ErResult<(), HungErr> {
     let before = CLEANED.load(Ordering::SeqCst);
-    let app = start_actor(setup("db", open, close), |_| {})
-        .await
-        .er("start db")?;
+    let (_db, app) = start_actor(setup("db", open, close)).await.er("start db")?;
 
     let (started, running) = oneshot::channel();
     let release = Arc::new(AtomicBool::new(false));
@@ -631,7 +653,10 @@ async fn hung_work() -> ErResult<(), HungErr> {
 
     match result {
         Err((AktorWentError::StillRunning, _)) => Ok(()),
-        other => er_bail!("hung decoder didn't fail", format!("{other:?}")),
+        other => er_bail!(
+            "expected StillRunning for the blocked decoder",
+            format!("{other:?}")
+        ),
     }
 }
 
@@ -651,9 +676,9 @@ async fn stopped_early() -> ErResult<(), StoppedEarlyErr> {
     ));
 
     let (drawn, first_frame) = oneshot::channel();
-    let painter = aktor_thread_async(
+    let painter = aktor_task(
         &app,
-        thread_async("painter", AktorAtStop::CanBeCut),
+        thread_task("painter", AktorAtStop::CanBeCut),
         async move |_| -> Infallible {
             let _ = aktor_browser_sleep(Duration::from_millis(1)).await;
             let _ = drawn.send(());
@@ -682,11 +707,11 @@ struct NestedErr {
 }
 async fn nested_app() -> ErResult<(), NestedErr> {
     let app = empty_app();
-    let owner = aktor_thread_async(
+    let owner = aktor_task(
         &app,
-        thread_async("app owner", AktorAtStop::MustFinish),
+        thread_task("app owner", AktorAtStop::MustFinish),
         async |_| -> ErResult<String, NestedErr> {
-            let nested = start_actor(setup("nested", open, bad_cleanup), |_| {})
+            let (_actor, nested) = start_actor(setup("nested", open, bad_cleanup))
                 .await
                 .er("start nested app")?;
 
@@ -696,10 +721,10 @@ async fn nested_app() -> ErResult<(), NestedErr> {
     );
 
     let Ok(report) = owner.answer.await else {
-        er_bail!("app owner");
+        er_bail!("owner thread returned no shutdown report");
     };
     if !report.contains("shared cleanup refused") {
-        er_bail!("nested app lost its report", report);
+        er_bail!("nested app report omitted the cleanup error", report);
     }
 
     app.close_now().await.er("close app")?;
@@ -712,7 +737,7 @@ struct WarmErr {
     #[er(default)]
     mark: Option<u32>,
 }
-async fn mark(app: &AktorMain, value: u32) -> ErResult<u32, WarmErr> {
+async fn mark(app: &AktorApp, value: u32) -> ErResult<u32, WarmErr> {
     let marks = aktor_thread(
         app,
         thread("mark", AktorAtStop::MustFinish),
@@ -732,7 +757,7 @@ async fn warm_workers() -> ErResult<(), WarmErr> {
     mark(&app, 1).await?;
     let found = mark(&app, 2).await?;
     if found != 1 {
-        er_bail!(("opened a new worker next to an idle one", found));
+        er_bail!(("expected reuse of the idle worker", found));
     }
 
     let fails = aktor_thread(
@@ -752,9 +777,9 @@ async fn warm_workers() -> ErResult<(), WarmErr> {
     }
 
     let (release, held) = oneshot::channel::<()>();
-    let background_task = aktor_thread_async(
+    let background_task = aktor_task(
         &app,
-        thread_async("leaves a task", AktorAtStop::MustFinish),
+        thread_task("leaves a task", AktorAtStop::MustFinish),
         async move |_| {
             MARK.set(3);
             spawn_local(async move { drop(held.await) });
@@ -768,7 +793,7 @@ async fn warm_workers() -> ErResult<(), WarmErr> {
         er_bail!("reused a worker that still had a task");
     }
     if release.send(()).is_err() {
-        er_bail!("lost the task a body left behind");
+        er_bail!("spawn_local task ended before release");
     }
 
     app.close_now().await.er("close app")?;
@@ -791,18 +816,10 @@ async fn opened_store() -> ErResult<(), OpenedErr> {
         }),
         end: (),
     };
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| app.start(store, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        process: AktorProcess::KeepRunning,
-        grace: AktorLimit::For(Duration::from_secs(5)),
-    })
-    .await
-    .er("open the store")?;
-    let (store, rows) = &*app;
-    if (set(store, 0).await, *rows) != (85, 3) {
-        er_bail!("the store or what it opened with got lost");
+    let app = empty_app();
+    let (store, rows) = aktor_start(&app, store).await.er("open the store")?;
+    if (set(&store, 0).await, rows) != (85, 3) {
+        er_bail!("wrong initial store value or row count");
     }
     app.close_now().await.er("close the store")?;
     Ok(())
@@ -819,14 +836,14 @@ async fn blocking_reader() -> ErResult<(), BlockingErr> {
     let marker = sleeping.clone();
     let mut bell = AktorBell::new();
     let wake = Waker::from(bell.ringer());
-    let (mut frames, mut newest) = aktor_slot();
-    let (mut echo, mut echoed) = aktor_slot();
+    let (mut frames, mut newest) = aktor_latest();
+    let (mut echo, mut echoed) = aktor_latest();
 
     let reader = aktor_thread(
         &app,
         thread("blocking reader", AktorAtStop::CanBeCut),
         move |_| -> ErResult<(), BlockingErr> {
-            let (mut decoded, mut decoder_frames) = aktor_slot();
+            let (mut decoded, mut decoder_frames) = aktor_latest();
             let decoder = aktor_thread(
                 &inside,
                 thread("decoder", AktorAtStop::MustFinish),
@@ -836,7 +853,7 @@ async fn blocking_reader() -> ErResult<(), BlockingErr> {
                 |_| {},
             );
             if decoder_frames.wait_for(Duration::from_secs(5)) != AktorWait::Ready(85) {
-                er_bail!("a thread couldn't start another one");
+                er_bail!("expected 85 from the decoder thread within 5 seconds");
             }
             drop(decoder);
 
@@ -872,7 +889,7 @@ async fn blocking_reader() -> ErResult<(), BlockingErr> {
             }
             other @ (AktorWait::Ready(_) | AktorWait::TimedOut | AktorWait::Stopped) => {
                 er_bail!(
-                    "wrong frame on waking a blocking reader",
+                    "blocking reader returned the wrong frame",
                     format!("{other:?}")
                 )
             }
@@ -937,9 +954,9 @@ async fn plain_threads(program: String) -> ErResult<(), PlainErr> {
     let inside = app.clone();
     let (started, running) = oneshot::channel();
     let ticket = aktor_ticket(echo_port()).er("ticket for a port")?;
-    let painter = aktor_thread_async(
+    let painter = aktor_task(
         &app,
-        thread_async("painter", AktorAtStop::MustFinish),
+        thread_task("painter", AktorAtStop::MustFinish),
         async move |stop| -> ErResult<(), PlainErr> {
             if BINDINGS_URL.with(|url| url.as_string()).as_deref() != Some(program.as_str()) {
                 er_bail!("worker imported a different bindings URL");
@@ -952,7 +969,7 @@ async fn plain_threads(program: String) -> ErResult<(), PlainErr> {
                 .await
                 .er_val(|thrown| ("port round trip", thrown))?;
             if echo.as_f64() != Some(85.0) {
-                er_bail!("port sent something else back", format!("{echo:?}"));
+                er_bail!("expected a port reply of 85", format!("{echo:?}"));
             }
 
             let decoder = aktor_thread(
@@ -963,13 +980,13 @@ async fn plain_threads(program: String) -> ErResult<(), PlainErr> {
                     let before = clock();
                     let end = bell.wait_for(Duration::from_millis(10));
                     if end != AktorRang::TimedOut || clock() - before < 9.0 {
-                        return Err(io::Error::other("blocking bell deadline"));
+                        return Err(io::Error::other("expected TimedOut after at least 9 ms"));
                     }
 
                     let _ = started.send(());
 
                     if bell.wait() {
-                        return Err(io::Error::other("bell woke before stop"));
+                        return Err(io::Error::other("bell rang before stop"));
                     }
 
                     Err(io::Error::other("decoder stopped"))
@@ -1006,7 +1023,7 @@ async fn plain_threads(program: String) -> ErResult<(), PlainErr> {
 
 async fn busy_bell() -> ErResult<(), PlainErr> {
     let mut bell = AktorBell::new();
-    let (mut slot, mut frames) = aktor_slot_with(&bell);
+    let (mut slot, mut frames) = aktor_latest_with(&bell);
     let port = echo_port();
     let message = JsFuture::from(round_trip(&port));
 
@@ -1014,7 +1031,7 @@ async fn busy_bell() -> ErResult<(), PlainErr> {
         slot.send(frame);
 
         if frame > 0 && bell.next().now_or_never().is_some() {
-            er_bail!("busy bell skipped a browser turn");
+            er_bail!("bell.next() returned without yielding to the browser");
         }
 
         if !bell.next().await {
@@ -1030,7 +1047,7 @@ async fn busy_bell() -> ErResult<(), PlainErr> {
     reply.er_val(|thrown| ("port round trip", thrown))?;
 
     if frames.next_for(Duration::from_millis(5)).await != AktorWait::TimedOut {
-        er_bail!("async slot deadline");
+        er_bail!("expected TimedOut for the empty slot");
     }
 
     let send = async {
@@ -1045,13 +1062,13 @@ async fn busy_bell() -> ErResult<(), PlainErr> {
 
     let mut next = pin!(frames.next_for(Duration::from_millis(1)));
     if next.as_mut().now_or_never().is_some() {
-        er_bail!("empty slot didn't wait");
+        er_bail!("next_for returned immediately on an empty slot");
     }
 
     TimeoutFuture::new(10).await;
     slot.send(86);
     if next.await != AktorWait::Ready(86) {
-        er_bail!("timer beat a waiting frame");
+        er_bail!("expected frame 86 despite timer expiry");
     }
 
     Ok(())
@@ -1063,29 +1080,15 @@ pub struct CheckErr {
 }
 async fn shared_check() -> ErResult<String, CheckErr> {
     let before = CLEANED.load(Ordering::SeqCst);
-    let actors = aktor_main(AktorMainSetup {
-        start: async |app| -> ErResult<_, CheckErr> {
-            let first = app
-                .start(setup("first", open, close), ())
-                .await
-                .er("start first")?;
-            let second = app
-                .start(setup("second", open, close), ())
-                .await
-                .er("start second")?;
-
-            Ok((first, second))
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        process: AktorProcess::KeepRunning,
-        grace: AktorLimit::For(Duration::from_secs(5)),
-    })
-    .await
-    .er("start shared owners")?;
-    let (first, second) = &*actors;
-    if !instance(first).await {
-        er_bail!("worker lost its WebAssembly.Instance");
+    let app = empty_app();
+    let first = aktor_start(&app, setup("first", open, close))
+        .await
+        .er("start first")?;
+    let second = aktor_start(&app, setup("second", open, close))
+        .await
+        .er("start second")?;
+    if !instance(&first).await {
+        er_bail!("worker did not restore WebAssembly.Instance");
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
@@ -1094,8 +1097,8 @@ async fn shared_check() -> ErResult<String, CheckErr> {
         drops: drops.clone(),
     };
     let pointer = value.bytes.as_ptr();
-    let value = forward(first, second.clone(), value).await;
-    let value = echo(first, value).await;
+    let value = forward(&first, second.clone(), value).await;
+    let value = echo(&first, value).await;
 
     if value.bytes.as_ptr() != pointer || value.bytes.iter().any(|byte| *byte != 19) {
         er_bail!("owned payload was copied or corrupted");
@@ -1109,25 +1112,25 @@ async fn shared_check() -> ErResult<String, CheckErr> {
 
     let entered = Arc::new(AtomicUsize::new(0));
     let (left, right) = join(
-        parallel(first, entered.clone()).into_future(),
-        parallel(second, entered).into_future(),
+        parallel(&first, entered.clone()).into_future(),
+        parallel(&second, entered).into_future(),
     )
     .await;
     er_all!("parallel owners", [left, right])?;
 
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
-    let running = hold(first, entered.clone(), release.clone()).push();
+    let running = hold(&first, entered.clone(), release.clone()).push();
 
     while !entered.load(Ordering::Acquire) {
         TimeoutFuture::new(1).await;
     }
 
-    let mut queued = instance(first).into_future();
+    let mut queued = instance(&first).into_future();
     assert!((&mut queued).now_or_never().is_none());
-    assert!(set(first, 88).into_future().now_or_never().is_none());
+    assert!(set(&first, 88).into_future().now_or_never().is_none());
 
-    let closing = actors.close_now();
+    let closing = app.close_now();
     release.store(true, Ordering::Release);
 
     let replies = pin!(async {
@@ -1186,11 +1189,7 @@ struct FailuresErr {
     mode: Option<u32>,
 }
 async fn shared_failures() -> ErResult<(), FailuresErr> {
-    let (notify, callback) = oneshot::channel();
-    let refused = setup("refused", refused, close);
-    let startup = start_actor(refused, move |_| notify.send(()).unwrap()).await;
-
-    assert!(callback.await.is_err());
+    let startup = start_actor(setup("refused", refused, close)).await;
     match startup {
         Err((AktorStartError::Failed(error), report))
             if error.to_string() == "shared startup refused"
@@ -1222,17 +1221,11 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
         (&twice, "tried to start Wasm", "in the worker"),
         (delayed, "tried to start Wasm", "in the worker"),
     ] {
-        let (notify, callback) = oneshot::channel();
         set_program(program);
-        let attempt = begin(start_actor(
-            setup("bootstrap error", open, close),
-            move |_| notify.send(()).unwrap(),
-        ));
+        let attempt = begin(start_actor(setup("bootstrap error", open, close)));
         restore_program();
-        let startup = attempt.await;
 
-        assert!(callback.await.is_err());
-        match startup {
+        match attempt.await {
             Err((AktorStartError::NeverRan, report))
                 if report.contains(reason) && report.contains(hint) => {}
             Err(error) => er_bail!("shared worker bootstrap", error),
@@ -1241,7 +1234,7 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
     }
 
     track_thread();
-    let attempt = begin(start_actor(setup("script error", open, close), |_| {}));
+    let attempt = begin(start_actor(setup("script error", open, close)));
     restore_worker();
     fail_thread("");
 
@@ -1288,24 +1281,24 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
             track_thread();
         }
 
-        let ready = start_actor(owner, |_| {}).await;
+        let ready = start_actor(owner).await;
 
         if phase.is_some() {
             restore_worker();
         }
 
-        let actors = ready.er("start failure owner")?;
+        let (actor, app) = ready.er("start failure owner")?;
         let mut abandoned = None;
         let release = Arc::new(AtomicBool::new(false));
 
         if mode == CALL_PANIC {
-            abandoned = Some(crash(&actors).push());
+            abandoned = Some(crash(&actor).push());
         } else if matches!(mode, STUCK_CALL | CALL_CRASH) {
             let entered = Arc::new(AtomicBool::new(false));
             abandoned = Some(if mode == STUCK_CALL {
-                park(&actors, entered.clone()).push()
+                park(&actor, entered.clone()).push()
             } else {
-                hold(&actors, entered.clone(), release.clone()).push()
+                hold(&actor, entered.clone(), release.clone()).push()
             });
 
             while !entered.load(Ordering::Acquire) {
@@ -1318,9 +1311,9 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
         }
 
         let stopping = if mode == CALL_PANIC || phase.is_some() {
-            actors.closed()
+            app.closed()
         } else {
-            actors.close_now()
+            app.close_now()
         };
         release.store(true, Ordering::Release);
 
@@ -1344,10 +1337,10 @@ async fn shared_failures() -> ErResult<(), FailuresErr> {
         }
 
         if mode == END_ERROR && text.matches("shared cleanup refused").count() != 1 {
-            er_bail!(("shared cleanup returned", mode), text);
+            er_bail!(("expected exactly one cleanup error", mode), text);
         }
         if mode == END_PANIC && text.contains("exceeded its shutdown grace") {
-            er_bail!(("a panic in `end` took the grace", mode), text);
+            er_bail!(("shutdown timed out after `end` panicked", mode), text);
         }
 
         let ends = CLEANED.load(Ordering::SeqCst) - cleaned;
@@ -1376,24 +1369,17 @@ async fn blocked_call() -> ErResult<(), BlockedCallErr> {
         start: AktorStart::Try(open),
         end: (),
     };
-    let actors = aktor_main(AktorMainSetup {
-        start: async |app| app.start(owner, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        process: AktorProcess::KeepRunning,
-        grace: AktorLimit::For(Duration::ZERO),
-    })
-    .await
-    .er("start stuck owner")?;
+    let app = open_app(Duration::ZERO);
+    let owner = aktor_start(&app, owner).await.er("start stuck owner")?;
 
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
-    drop(block(&actors, entered.clone(), release.clone()).push());
+    drop(block(&owner, entered.clone(), release.clone()).push());
     while !entered.load(Ordering::Acquire) {
         TimeoutFuture::new(1).await;
     }
 
-    let closed = actors.close_now().await;
+    let closed = app.close_now().await;
     release.store(true, Ordering::Release);
     if !closed.is_err_and(|(_, report)| report.contains("stuck call")) {
         er_bail!("blocked thread missing");
@@ -1419,7 +1405,7 @@ pub struct ControlsErr {
     pub msg: &'static str,
 }
 async fn shared_controls() -> ErResult<(), ControlsErr> {
-    let observer = start_actor(setup("observer", open, close), |_| {})
+    let (observer, observer_app) = start_actor(setup("observer", open, close))
         .await
         .er("start observer")?;
 
@@ -1429,23 +1415,16 @@ async fn shared_controls() -> ErResult<(), ControlsErr> {
         start: AktorStart::Try(open),
         end: async |_: State| pending::<()>().await,
     };
-    let actors = aktor_main(AktorMainSetup {
-        start: async |app| app.start(control, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        process: AktorProcess::KeepRunning,
-        grace: AktorLimit::For(Duration::from_millis(300)),
-    })
-    .await
-    .er("start control")?;
+    let app = open_app(Duration::from_millis(300));
+    let _control = aktor_start(&app, control).await.er("start control")?;
 
-    let failed = observe(&*observer, actors.closed()).push();
-    let closed = actors.close_now().await;
+    let failed = observe(&observer, app.closed()).push();
+    let closed = app.close_now().await;
     if !failed.await || closed.is_ok() {
         er_bail!("cross-worker controls", format!("{closed:?}"));
     }
 
-    observer.close_now().await.er("observer cleanup")?;
+    observer_app.close_now().await.er("observer cleanup")?;
 
     Ok(())
 }
@@ -1455,25 +1434,21 @@ pub struct DroppedStartupErr {
     pub msg: &'static str,
 }
 async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
-    let (done, closed) = oneshot::channel();
+    let app = empty_app();
     set_program(program);
-    let started = begin(start_actor(
-        setup("cancelled bootstrap", open, close),
-        move |closed| done.send(closed).unwrap(),
-    ));
+    let bootstrap = setup("cancelled bootstrap", open, close);
+    let started = begin(aktor_start(&app, bootstrap));
     restore_program();
     TimeoutFuture::new(10).await;
     drop(started);
 
-    let closed = closed.await.er("cancelled bootstrap never closed")?;
-    closed.er("cancelled bootstrap")?;
+    app.close_now().await.er("cancelled bootstrap")?;
 
     for block_start in [false, true] {
         let before = CLEANED.load(Ordering::SeqCst);
         let entered = Arc::new(AtomicBool::new(false));
         let starting = entered.clone();
         let (release, released) = oneshot::channel::<()>();
-        let (done, closed) = oneshot::channel();
         let dropped = AktorNew {
             name: "dropped startup".into(),
             kind: AktorKind::BrowserThread,
@@ -1486,9 +1461,8 @@ async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
             }),
             end: close,
         };
-        let started = begin(start_actor(dropped, move |closed| {
-            done.send(closed).unwrap()
-        }));
+        let app = empty_app();
+        let started = begin(aktor_start(&app, dropped));
 
         let deadline = clock() + 5000.0;
         while !entered.load(Ordering::Acquire) && clock() < deadline {
@@ -1498,10 +1472,10 @@ async fn dropped_startup(program: &str) -> ErResult<(), DroppedStartupErr> {
         drop(started);
 
         if !entered.load(Ordering::Acquire) {
-            er_bail!("shared initializer did not enter");
+            er_bail!("shared initializer did not start");
         }
 
-        closed.await.er("close callback")?.er("dropped startup")?;
+        app.close_now().await.er("dropped startup")?;
         assert!(release.is_closed());
         assert_eq!(
             CLEANED.load(Ordering::SeqCst),

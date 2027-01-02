@@ -16,27 +16,19 @@ mod signatures;
 
 use aktor::*;
 use std::time::Duration;
-use support::main_setup;
+use support::test_app;
 
-fn start<Start, S, Form>(start: Start) -> (S::Value, AktorMain<S::Value>)
-where
-    Start: AsyncFnOnce(&AktorMainStarting) -> S,
-    S: AktorOutput<Form, Value: Clone>,
-{
-    let started = aktor_main(main_setup(Duration::from_secs(5), start));
-    let app = aktor_block_on(started).unwrap();
-    (S::Value::clone(&app), app)
+fn start<S: 'static>(actor: impl AktorDefinition<Aktor<S>>) -> (Aktor<S>, AktorApp) {
+    aktor_block_on(support::start(actor)).unwrap()
 }
 
-fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorMain<Aktor<S>>) {
-    let actor = AktorNew {
+fn thread_actor<S: Send + 'static>(state: S) -> (Aktor<S>, AktorApp) {
+    start(AktorNew {
         name: "test".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async move || state),
         end: (),
-    };
-
-    start(async |app| app.start(actor, ()).await)
+    })
 }
 
 #[tokio::test]
@@ -47,11 +39,8 @@ async fn startup_context() {
         start: AktorStart::Try(async || Err::<(), _>(((), String::from("failed to open")))),
         end: (),
     };
-    let start = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-        app.start(actor, ()).await
-    }));
-
-    let (_, report) = start.await.err().unwrap();
+    let app = test_app(Duration::from_secs(1));
+    let (_, report) = aktor_start(&app, actor).await.err().unwrap();
     assert!(
         report.contains("broken database") && report.contains("TokioThread"),
         "{report}"

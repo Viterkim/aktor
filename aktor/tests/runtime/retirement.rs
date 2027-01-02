@@ -20,28 +20,23 @@ async fn crashed_database_waits_for_writer() -> ErTest {
         end: move |()| writer_end.send(()).unwrap(),
     };
 
-    let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        let database = app.start(database, ()).await;
-        let writer = app.start(writer, ()).await;
-
-        (database, writer)
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(5));
+    let database = aktor_start(&app, database).await.er_test()?;
+    let writer = aktor_start(&app, writer).await.er_test()?;
     let (release, held) = tokio::sync::oneshot::channel();
 
-    let running = call(&actors.1, async move |_| {
+    let running = call(&writer, async move |_| {
         aktor_stopping().stopped().await;
         writer_stop.send(()).unwrap();
         held.await.unwrap();
     })
     .push();
 
-    drop(call(&actors.0, async |_| panic!("database crashed")).push());
-    soon("the crash never told the writer to stop", stopped).await?;
+    drop(call(&database, async |_| panic!("database crashed")).push());
+    soon("writer received no stop after database crash", stopped).await?;
     release.send(()).unwrap();
     running.await;
-    actors.wait_until_closed().await;
+    app.wait_until_closed().await;
     ended.await??;
     Ok(())
 }
@@ -55,10 +50,14 @@ async fn end_saves_settings_after_log_timeout() -> ErTest {
         start: AktorStart::Ready(async || Vec::<String>::new()),
         end: (),
     };
+    let app = support::test_app(Duration::from_secs(5));
+    let database = aktor_start(&app, database).await.er_test()?;
+
+    let db = database.clone();
     let ui = AktorNew {
         name: "ui".into(),
         kind: AktorKind::TokioThread,
-        start: AktorStart::Ready(async |db: Aktor<Vec<String>>| db),
+        start: AktorStart::Ready(async || db),
         end: async move |db: Aktor<Vec<String>>| {
             let save_log = call(&db, async |rows| rows.push("last entry".into()));
             let _ = tokio::time::timeout(Duration::from_millis(10), save_log).await;
@@ -66,17 +65,9 @@ async fn end_saves_settings_after_log_timeout() -> ErTest {
             settings.send(()).unwrap();
         },
     };
+    aktor_start(&app, ui).await.er_test()?;
 
-    let app = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        let database = app.start(database, ()).await;
-        app.start(ui, &database).await;
-
-        database
-    }))
-    .await
-    .er_test()?;
-
-    drop(call(&app, async |_| panic!("database crashed")).push());
+    drop(call(&database, async |_| panic!("database crashed")).push());
     app.wait_until_closed().await;
     saved.await?;
     Ok(())

@@ -52,7 +52,7 @@ pub async fn drive<I: Send, O: Send>(
     let mut attempts = 0;
     let mut failures = FailedAttempts::default();
 
-    // Keep this outside the retry loop or an idle session won't reconnect.
+    // Wait for input only on startup so the client can reconnect even when no update is pending.
     while !shared.closing() && shared.pending_revision().is_none() {
         shared.changed.notified().await;
     }
@@ -96,7 +96,8 @@ pub async fn drive<I: Send, O: Send>(
 struct Session {
     id: Option<[u8; 16]>,
     generation: u64,
-    // Resetting on `seen` lets a busy sender retry forever without the actor finishing a single call.
+    // Reset the retry count on completion. Resetting on `seen` would let a busy sender
+    // retry forever without the actor finishing a single call.
     reset_attempts: bool,
 }
 
@@ -304,7 +305,7 @@ async fn exchange_updates<I: Send, O: Send>(
                 match reply {
                     Message::LatestClosed if shared.pending_revision().is_some() => er_bail!((
                         AktorRemoteCause::Closed,
-                        "the actor closed before it answered the update"
+                        "actor closed before answering the update"
                     )),
                     Message::LatestClosed if shared.max_attempts() > 1 => {
                         er_bail!((AktorRemoteCause::Closed, "the server closed the session"))
@@ -338,7 +339,7 @@ async fn exchange_updates<I: Send, O: Send>(
                             Err(failure) => er_bail!(
                                 (
                                     failure.cause,
-                                    "the server answered with a failure",
+                                    "server reported a failed update",
                                     Rejected::from(&failure)
                                 ),
                                 failure.received()

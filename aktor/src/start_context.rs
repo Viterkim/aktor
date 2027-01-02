@@ -11,10 +11,9 @@ pub enum Observer {
     RolledBack,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartPoll {
     Running,
-    Between,
     Gone,
 }
 
@@ -38,17 +37,6 @@ pub(crate) struct Member {
 impl Member {
     pub fn new(id: ActorId) -> Self {
         Self { id, root: None }
-    }
-}
-
-#[cfg(aktor_shared_group)]
-pub trait Application {
-    fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch;
-}
-#[cfg(aktor_shared_group)]
-impl<T: Application + ?Sized> Application for &T {
-    fn application(&self, permit: GroupCreation) -> crate::AktorKillSwitch {
-        (**self).application(permit)
     }
 }
 

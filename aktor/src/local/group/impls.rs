@@ -16,7 +16,13 @@ impl<Clock: AktorGroupClock> Control<Clock> {
     }
 
     pub fn freeze(&self) -> &CloseRecord {
-        self.frozen.get_or_init(|| self.report.borrow().snapshot())
+        self.frozen.get_or_init(|| {
+            let mut report = self.report.borrow().snapshot();
+            if let Some(task) = self.ended_task.take() {
+                report.ended = Some(task);
+            }
+            report
+        })
     }
 
     pub(super) fn publish(&self) -> &CloseRecord {
@@ -81,6 +87,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
                 stopping: Cell::new(false),
                 observer: Cell::new(Observer::Shutdown),
                 ended_early: Cell::new(None),
+                ended_task: RefCell::default(),
                 listening: Cell::new(false),
                 driver_loss: Cell::new(None),
                 final_hook: RefCell::new(None),
@@ -95,6 +102,7 @@ impl<Clock: AktorGroupClock> AktorGroup<Clock> {
                 warned: Default::default(),
                 changed: Event::default(),
                 report: RefCell::new(report),
+                tasks: Default::default(),
                 job_owners: RefCell::default(),
             }),
             owners: Rc::new(RefCell::new(Vec::new())),
@@ -414,6 +422,8 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         let turn = self.control.turn.get().filter(|turn| turn.ending);
         let mut running = report.running(|id| turn.is_some_and(|turn| turn.actor == id));
 
+        self.control.tasks.running(&mut running);
+
         for owner in self
             .control
             .job_owners
@@ -490,7 +500,34 @@ impl<Clock: AktorGroupClock> AktorKillSwitch<Clock> {
         receipt
     }
 
-    #[cfg(any(aktor_threads, feature = "bevy"))]
+    pub(in crate::local) fn wake(&self) {
+        self.control.wake();
+    }
+
+    pub(in crate::local) fn submit(&self, task: work::Task) {
+        let control = &self.control;
+        if !control.listening.get()
+            || control.driver_loss.get().is_some()
+            || control.frozen.get().is_some()
+            || control.tasks.closed.get()
+            || control.expired()
+            || (self.is_stopping() && !task.required())
+        {
+            task.cancel();
+            return;
+        }
+
+        control.tasks.push(task);
+        control.wake();
+    }
+
+    pub(in crate::local) fn task_ended(&self, name: &str) {
+        if !self.is_stopping() && self.control.ended_early.get().is_none() {
+            *self.control.ended_task.borrow_mut() = Some(name.into());
+            self.retire_self();
+        }
+    }
+
     pub(crate) fn retire_self(&self) {
         self.stop_after_start(StopCause::Retired(self.actor_id()));
     }
@@ -697,7 +734,7 @@ impl<Clock: crate::local::clock::AktorGroupClock> AktorSetupGroup
             self.rejected = Some(retained);
             let error = er_new!(AktorStartReason::SpawnFailed, report);
             let source = crate::AktorFailureSource::GroupDriver
-                .er_save("why it didn't start", error.er_snapshot());
+                .er_save("startup error", error.er_snapshot());
             self.killswitch()
                 .fail_startup(AktorFailureInput::from_tree(source));
             return Err(error);
@@ -795,8 +832,6 @@ impl<Clock: crate::local::clock::AktorGroupClock> AktorSetupGroup
     }
 
     fn set_start_poll(_: &Self::AktorKillSwitch, _: StartPoll) {}
-
-    fn mark_start_blocked(_: &Self::AktorKillSwitch) {}
 
     fn stop(kill: &Self::AktorKillSwitch) {
         kill.stop_with(crate::StopCause::Requested);

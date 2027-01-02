@@ -125,7 +125,7 @@ async fn local_app(
     executor: &tokio::task::LocalSet,
     state: std::rc::Rc<std::cell::Cell<u32>>,
     grace: Duration,
-) -> AktorMain<AktorLocal<std::rc::Rc<std::cell::Cell<u32>>>> {
+) -> (AktorLocal<std::rc::Rc<std::cell::Cell<u32>>>, AktorApp) {
     let actor = AktorNew {
         name: "local".into(),
         kind: AktorKind::TokioLocal { executor },
@@ -134,9 +134,10 @@ async fn local_app(
     }
     .capacity(1);
 
-    aktor_main(main_setup(grace, async |app| app.start(actor, ()).await))
-        .await
-        .unwrap()
+    let app = support::test_app(grace);
+    let actor = aktor_start(&app, actor).await.unwrap();
+
+    (actor, app)
 }
 
 #[cfg(all(feature = "local", feature = "macros"))]
@@ -147,9 +148,9 @@ async fn local_cut() {
     let executor = tokio::task::LocalSet::new();
     let state = Rc::new(Cell::new(0));
     let opening = local_app(&executor, state.clone(), Duration::from_millis(50));
-    let app = executor.run_until(opening).await;
+    let (actor, app) = executor.run_until(opening).await;
 
-    drop(local_values::count(&*app).push());
+    drop(local_values::count(&actor).push());
     drop(app.close_now().await);
     executor.await;
 
@@ -166,21 +167,21 @@ async fn local_waiting() {
     executor
         .run_until(async {
             let state = Rc::new(Cell::new(0));
-            let app = local_app(&executor, state.clone(), Duration::from_secs(1)).await;
+            let (actor, app) = local_app(&executor, state.clone(), Duration::from_secs(1)).await;
 
-            let mut first = add(&*app, 1).into_future();
+            let mut first = add(&actor, 1).into_future();
             assert!(poll(&mut first).is_pending());
 
-            let mut abandoned = add(&*app, 100).into_future();
+            let mut abandoned = add(&actor, 100).into_future();
             assert!(poll(&mut abandoned).is_pending());
             drop(abandoned);
 
-            let mut waiting = add(&*app, 10).into_future();
+            let mut waiting = add(&actor, 10).into_future();
             assert!(poll(&mut waiting).is_pending());
             first.await;
             assert_eq!(waiting.await, 11);
 
-            let mut admitted = add(&*app, 1000).into_future();
+            let mut admitted = add(&actor, 1000).into_future();
             assert!(poll(&mut admitted).is_pending());
             app.close_now().await.unwrap();
             assert_eq!(admitted.await, 1011);

@@ -16,9 +16,6 @@ async fn add(count: &mut u32, by: u32) -> u32 {
     *count
 }
 
-#[derive(Er)]
-struct BootErr;
-
 #[tokio::test]
 async fn out_of_files() -> ErTest {
     let directory = tempfile::tempdir()?;
@@ -28,18 +25,26 @@ async fn out_of_files() -> ErTest {
         permissions: 0o600,
     };
 
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: AktorProcess::KeepRunning,
+    });
     let counter = AktorNew {
         name: "counter".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || 0_u32),
         end: (),
     };
+    let counter = aktor_start(&app, counter).await.er_test()?;
+
     let socket = AktorNew {
         name: "socket".into(),
         kind: AktorKind::TokioTask {
             runtime: tokio::runtime::Handle::current(),
         },
-        start: AktorStart::Try(async move |counter: Aktor<u32>| {
+        start: AktorStart::Try(async move || {
             let options = AktorListenOptions {
                 max_frame: aktor_remote::MAX_FRAME,
                 compress: false,
@@ -51,20 +56,7 @@ async fn out_of_files() -> ErTest {
         }),
         end: (),
     };
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| -> ErResult<(), BootErr> {
-            let counter = app.start(counter, ()).await;
-            app.start(socket, &counter).await.er(())?;
-
-            Ok(())
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_secs(5)),
-        process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er_test()?;
+    aktor_start(&app, socket).await.er_test()?;
 
     let pending = UnixStream::connect(&path)?;
     let original = getrlimit(Resource::Nofile);

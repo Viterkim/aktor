@@ -2,6 +2,7 @@ pub mod clock;
 pub(crate) mod hooks;
 #[cfg(feature = "std")]
 pub(crate) mod panic;
+pub mod work;
 
 mod calls;
 mod dispatch;
@@ -21,7 +22,7 @@ mod signal;
 #[cfg(not(feature = "std"))]
 mod turn;
 
-pub type AktorMainStarting<Clock> = crate::setup::AktorMainStarting<AktorGroup<Clock>>;
+pub type AktorStarting<Clock> = crate::setup::AktorLocalStarting<AktorGroup<Clock>>;
 
 pub(crate) type LocalReady = LocalFuture<'static, crate::setup::StartAnswer>;
 

@@ -12,7 +12,7 @@ use crate::{
     panic::{caught, panic_report},
     report::{NotDone, Verdict, text},
     slot::{Bell, StopBells},
-    waker::{Payload, with_panic_handler},
+    waker::{Payload, wake_all, with_panic_handler},
 };
 use core::{
     future::{Future, poll_fn},
@@ -71,6 +71,10 @@ impl Work {
             body: AtomicU8::new(0),
             cut_observed: AtomicBool::new(false),
             times: lock::new(None),
+            #[cfg(aktor_dedicated)]
+            timing: Default::default(),
+            #[cfg(aktor_browser_threads)]
+            worker_crash: Default::default(),
             report: lock::new(String::new()),
             stop_bells: StopBells::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -335,6 +339,20 @@ impl Work {
         }
     }
 
+    #[cfg(aktor_threads)]
+    pub(crate) fn pool(&self) -> Pool {
+        // A read we can leave behind mustn't keep a final write from starting.
+        let plain = self.blocks();
+        #[cfg(aktor_dedicated)]
+        let plain = plain || self.slow();
+        match (plain, self.leaves_body()) {
+            (false, false) => Pool::Wait,
+            (false, true) => Pool::Leave,
+            (true, false) => Pool::PlainWait,
+            (true, true) => Pool::PlainLeave,
+        }
+    }
+
     pub fn leaves_body(&self) -> bool {
         match self.at_stop {
             AktorAtStop::CantStop => true,
@@ -461,7 +479,19 @@ impl Work {
             times.cut.is_some_and(|cut| cut <= now)
         };
 
-        if self.stop.raise(|payload| self.caught(payload)) {
+        if let Some(wakers) = self.stop.close() {
+            if self.leaves_body() {
+                self.leave_worker();
+            }
+            #[cfg(aktor_dedicated)]
+            if self.has_run()
+                && self.timing.get().is_some()
+                && let Some(app) = self.app.as_ref().and_then(WeakKill::upgrade)
+            {
+                app.wake_on_stop(self.pool());
+            }
+            wake_all(wakers, |payload| self.caught(payload));
+
             #[cfg(not(target_family = "wasm"))]
             self.start_callbacks();
             #[cfg(target_family = "wasm")]
@@ -473,6 +503,13 @@ impl Work {
 
         if cut_now {
             self.at_cut.raise(|payload| self.caught(payload));
+            #[cfg(aktor_dedicated)]
+            if self.timing.get().is_some()
+                && !self.has_run()
+                && let Some(app) = self.app.as_ref().and_then(WeakKill::upgrade)
+            {
+                app.cancel_task(self.id);
+            }
         }
         self.stop_bells.wake_all(|payload| self.caught(payload));
 
@@ -646,6 +683,10 @@ impl Work {
     }
 
     fn finish_join(&self) {
+        #[cfg(aktor_dedicated)]
+        if let Some(timing) = self.timing.get() {
+            timing.finished.get_or_init(Instant::now);
+        }
         self.finished.raise(|payload| self.caught(payload));
         if let Some(kill) = self.group() {
             kill.remove_work(self.id);
@@ -706,6 +747,20 @@ impl Work {
         let failure =
             crate::AktorFailure::new(self.name.clone(), self.what(), Some(self.caller), verdict);
         (failure, report)
+    }
+
+    #[cfg(aktor_browser_threads)]
+    pub(crate) fn report_owner(&self) -> Option<&WeakKill> {
+        self.app.as_ref()
+    }
+
+    pub fn report_unread(self: &Arc<Self>, report: FailureReport) {
+        #[cfg(aktor_browser_threads)]
+        if let Some(worker) = self.worker_crash.get() {
+            return worker.crash.unread(worker.app, self);
+        }
+
+        self.report_to_app(report);
     }
 
     pub fn report_to_app(&self, report: FailureReport) {
@@ -812,6 +867,7 @@ impl Work {
                 }
             }
 
+            self.leave_worker();
             self.finished.raise(|payload| self.caught(payload));
 
             #[cfg(aktor_dedicated)]
@@ -829,15 +885,31 @@ impl Work {
         self.ending.get().and_then(Weak::upgrade)
     }
 
+    #[cfg(not(aktor_dedicated))]
+    pub fn leave_worker(&self) {
+        #[cfg(aktor_browser_threads)]
+        if self.has_run()
+            && !self.is_settled()
+            && let Some(app) = self.app.as_ref().and_then(WeakKill::upgrade)
+        {
+            app.abandon_host(self.id);
+        }
+    }
+
     #[cfg(aktor_browser_threads)]
-    pub(crate) fn trapped(self: &Arc<Self>, error: JsData) {
-        self.mark_returned();
+    pub(crate) fn trap_failure(&self, error: JsData) -> WorkFailure {
         let phase = if self.end_started() {
             AktorAt::End
         } else {
             AktorAt::Body
         };
-        let failure = er_new!(self.source(phase), ThreadTrapped { error }).er_at(self.caller);
+        er_new!(self.source(phase), ThreadTrapped { error }).er_at(self.caller)
+    }
+
+    #[cfg(aktor_browser_threads)]
+    pub(crate) fn trapped(self: &Arc<Self>, error: JsData) {
+        self.mark_returned();
+        let failure = self.trap_failure(error);
 
         match self.ending() {
             _ if self.is_settled() => {

@@ -20,7 +20,7 @@ testing = ["aktor/testing"]
 server = ["aktor/remote_server", "dep:rustix", "dep:getrandom"]
 
 [target.'cfg(any(unix, windows))'.dependencies]
-aktor = { version = "=0.0.20", path = "../aktor", default-features = false, features = ["macros", "tokio", "remote"] }
+aktor = { version = "=0.0.21", path = "../aktor", default-features = false, features = ["macros", "tokio", "remote"] }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
 er.workspace = true
 pakke = { workspace = true, features = ["std", "macros"] }

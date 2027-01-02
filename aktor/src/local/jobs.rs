@@ -145,7 +145,7 @@ pub(super) struct Work {
     answer: Option<Answers>,
     #[cfg(feature = "std")]
     turn: Turn,
-    // Last, so a hung destructor shows up in running().
+    // Drop `active` last so `running()` lists the job if a destructor hangs.
     active: Active,
 }
 
@@ -169,7 +169,7 @@ enum JobResult<T, E> {
     Taken,
 }
 
-/// An [`AktorAnswer`](crate::AktorAnswer) from a job on this thread.
+/// The result of a job on this thread. Await the answer or call [`try_take`](Self::try_take).
 pub struct AktorLocalAnswer<T, E = Infallible>(Rc<JobState<T, E>>);
 
 struct JobState<T, E> {
@@ -259,8 +259,8 @@ impl<T, E> AktorLocalAnswer<T, E> {
         self.0.done.get()
     }
 
-    /// Ask the actor to drop the job without polling it again. Await the answer to make sure
-    /// it's dropped. You keep the result if the job already finished.
+    /// Ask the actor to drop the job without another poll. Await the answer to confirm the job was dropped
+    /// or read the result if the job already finished.
     pub fn stop(&self) {
         let state = &self.0;
         if state.aborted.get() || state.result.borrow().is_some() {
@@ -323,7 +323,7 @@ impl<T, E: 'static> Future for AktorLocalAnswer<T, E> {
             consumed();
         }
 
-        // Register before the check, cloning the waker can drive the actor and finish the job.
+        // Register before checking the result because cloning the waker can run the actor and finish the job.
         event::register(&self.0.joiner, cx.waker());
         self.try_take().map_or(Poll::Pending, Poll::Ready)
     }
@@ -560,7 +560,7 @@ impl Shared {
                     let failure = er_new!(
                         crate::AktorPhase::Background,
                         failed
-                            .er_save("what your job returned", returned.report.clone())
+                            .er_save("job error", returned.report.clone())
                             .er_add(DidntFinish::of(rules.at_stop, returned.only_stops))
                             .er_at(rules.caller)
                     );

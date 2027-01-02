@@ -22,7 +22,7 @@ pub fn wrapper(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
     })
 }
 
-// deny and warn would trip on generated code.
+// Copying `deny` and `warn` here would apply the user's lints to generated code.
 pub fn lints(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
     map(attributes, |meta| {
         if meta.path().is_ident("expect") {

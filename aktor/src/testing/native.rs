@@ -12,7 +12,7 @@ use core::future::Future;
 
 /// Fail the test with the close report if the app closes before your calls finish.
 pub async fn drive<H, F: core::future::IntoFuture>(
-    app: &crate::AktorMain<H>,
+    app: &crate::AktorApp<H>,
     calls: F,
 ) -> F::Output {
     tokio::select! {
@@ -237,9 +237,10 @@ fn request<I: Send + 'static, O: Send + 'static>(
     )
 }
 
-impl<S, Role> crate::start_context::Application for Mock<S, Role> {
-    fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
-        self.actor.application(crate::start_context::GroupCreation)
+#[cfg(aktor_works)]
+impl<S, Role> crate::AktorOwner for Mock<S, Role> {
+    fn owner(&self) -> crate::AktorKillSwitch {
+        self.actor.owner()
     }
 }
 

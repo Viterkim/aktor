@@ -51,7 +51,7 @@ sed -i -E \
     -e "s@\]\((\./)?changelog\.md\)@](${release_url}/changelog.md)@g" \
     "$release_dir/README.md"
 sed -i "s@](${repo_url}aktor/examples/@](${release_url}/aktor/examples/@g" \
-    "$release_dir/aktor/docs/examples.md"
+    "$release_dir/aktor/docs/reference.md"
 
 cd -- "$release_dir"
 bash checks/package.sh

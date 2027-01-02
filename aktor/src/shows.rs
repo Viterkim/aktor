@@ -1,4 +1,4 @@
-/// A derive would ask for `S: Debug` and print what's in the actor or the slot.
+/// Deriving `Debug` would require `S: Debug` and print the actor state or slot contents.
 macro_rules! shows {
     ($(
         [$($bounds:tt)*] $name:ident $(<$($argument:tt),+>)?

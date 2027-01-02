@@ -39,18 +39,6 @@ fn end_db(db: Connection) -> ErResult<(), EndDbErr> {
     Ok(())
 }
 
-#[derive(Er)]
-struct BootErr;
-async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
-    let db = AktorNew {
-        name: "db".into(),
-        kind: AktorKind::TokioThread,
-        start: AktorStart::Try(start_db),
-        end: end_db,
-    };
-    app.start(db, ()).await.er(())
-}
-
 fn closed(closed: AktorClosed) {
     if let Err((_, report)) = closed {
         eprintln!("{report}");
@@ -59,22 +47,19 @@ fn closed(closed: AktorClosed) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let app = aktor_main(AktorMainSetup {
-        start: boot,
+    let app = aktor_app(AktorAppSetup {
         grace: AktorLimit::For(Duration::from_secs(2)),
         process: AktorProcess::Exit,
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(closed),
-    })
-    .await
-    .er(())?;
+    });
 
     let signal_app = app.clone();
     tokio::spawn(async move {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    app.close_with(play(&app).await).await.er(())?;
+    aktor_run(app, run).await.er(())?;
     Ok(())
 }
 
@@ -88,7 +73,15 @@ fn next_frame(player: &mut Player) -> u32 {
 
 #[derive(Er)]
 struct AppErr;
-async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
+async fn run(app: &AktorApp) -> ErResult<(), AppErr> {
+    let db = AktorNew {
+        name: "db".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Try(start_db),
+        end: end_db,
+    };
+    let db = aktor_start(app, db).await.er(())?;
+
     let player = AktorNew {
         name: "player".into(),
         kind: AktorKind::TokioTask {
@@ -97,20 +90,16 @@ async fn play(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
         start: AktorStart::Ready(async || Player(0)),
         end: (),
     };
-    let player = aktor_runner(
-        db,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(player, ()).await,
-            on_close: AktorOnClose::Tell(Box::new(closed)),
-        },
-    )
-    .await
-    .er(())?;
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app,
+        on_close: AktorOnClose::Tell(Box::new(closed)),
+    });
+    let player = aktor_start(runner, player).await.er(())?;
 
     let frame = next_frame(&player).await.er(())?;
 
-    add_note(db, format!("frame {frame}")).await.er(())?;
-    println!("notes: {}", count(db).await.er(())?);
+    add_note(&db, format!("frame {frame}")).await.er(())?;
+    println!("notes: {}", count(&db).await.er(())?);
 
     Ok(())
 }

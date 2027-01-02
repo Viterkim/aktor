@@ -33,7 +33,7 @@ pub(crate) struct JobFailed {
 
 er_lib_callback! {
     #[diagnostic::on_unimplemented(
-        message = "`{Self}` can't go in an aktor report",
+        message = "aktor can't report errors of type `{Self}`",
         label = "expected an `Error`, a `Box<dyn Error>`, an `ErResult` or a `(YourError, String)`"
     )]
     pub trait AktorUserError;
@@ -41,9 +41,9 @@ er_lib_callback! {
 
 #[diagnostic::on_unimplemented(
     message = "a function you give to aktor can't return `{Self}`",
-    label = "return `()` or a `Result`, and async code goes in `aktor_thread_async` or `aktor_task`",
-    note = "when returning a start, await it first: `app.start(actor, ()).await`",
-    note = "when nothing in it can fail, return `AktorDone(value)`, a `Result` goes without it"
+    label = "return `()` or a `Result`. For async code use `aktor_task`",
+    note = "await startup before returning, e.g. `aktor_start(&app, actor).await`",
+    note = "use `AktorDone(value)` for an infallible return value. Return a `Result` directly"
 )]
 pub trait AktorOutput<Form> {
     type Value;
@@ -93,7 +93,7 @@ pub fn returned<Form, O: AktorOutput<Form>>(output: O) -> Result<O::Value, Retur
     })
 }
 
-/// Return `AktorDone(value)` from an infallible job, thread, task or the `start` of an app or runner. Return
+/// Return `AktorDone(value)` from an infallible job, thread or task. Return
 /// `()` and `Result` directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AktorDone<T>(pub T);

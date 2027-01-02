@@ -73,9 +73,9 @@ async fn unix(path: &Path, permissions: u32) -> ErResult<Bound, BindUnixErr> {
         Ok(()) => {}
         Err(owned @ TryLockError::WouldBlock) => {
             let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
-            er_bail!(e("socket is already owned"), [owned, in_use]);
+            er_bail!(e("socket lock is already held"), [owned, in_use]);
         }
-        Err(TryLockError::Error(error)) => er_bail!(e("lock the lock file"), error),
+        Err(TryLockError::Error(error)) => er_bail!(e("acquire the socket lock"), error),
     }
     lock.set_permissions(std::fs::Permissions::from_mode(permissions))
         .er(e("set lock file permissions"))?;
@@ -88,19 +88,19 @@ async fn unix(path: &Path, permissions: u32) -> ErResult<Bound, BindUnixErr> {
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
             let probe = timeout(Duration::from_millis(100), UnixStream::connect(path)).await;
             let socket = std::fs::symlink_metadata(path)
-                .er(e("check the old socket"))?
+                .er(e("check the file type at the socket path"))?
                 .file_type()
                 .is_socket();
 
             if !socket {
-                er_bail!(e("there's another file, not a socket"), error);
+                er_bail!(e("existing file at the bind path is not a socket"), error);
             }
 
             match probe {
                 Ok(Err(refused)) if refused.kind() == std::io::ErrorKind::ConnectionRefused => {}
                 Ok(Ok(_)) => er_bail!(e("socket is in use"), error),
                 Ok(Err(other)) => er_bail!(e("can't tell if the socket is in use"), other),
-                Err(slow) => er_bail!(e("socket is in use, it didn't answer"), [error, slow]),
+                Err(slow) => er_bail!(e("socket connection probe timed out"), [error, slow]),
             }
 
             std::fs::remove_file(path).er(e("remove the stale socket"))?;
@@ -109,7 +109,7 @@ async fn unix(path: &Path, permissions: u32) -> ErResult<Bound, BindUnixErr> {
         Err(error) => er_bail!(e("bind"), error),
     }
 
-    let metadata = std::fs::symlink_metadata(path).er(e("read the socket"))?;
+    let metadata = std::fs::symlink_metadata(path).er(e("read socket metadata"))?;
     let mut socket = SocketPath {
         path: Some(path.into()),
         device: metadata.dev(),
@@ -137,8 +137,8 @@ fn listen(listener: Socket, path: &Path, permissions: u32) -> ErResult<UnixListe
         .er(e("set socket permissions"))?;
     listener
         .set_nonblocking(true)
-        .er(e("make it nonblocking"))?;
+        .er(e("set the socket to nonblocking mode"))?;
     listener.listen(1024).er(e("listen"))?;
 
-    UnixListener::from_std(listener.into()).er(e("hand it to tokio"))
+    UnixListener::from_std(listener.into()).er(e("register the Unix listener with Tokio"))
 }

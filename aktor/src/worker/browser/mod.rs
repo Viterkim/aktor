@@ -127,7 +127,7 @@ enum Job {
     Latest(Option<Rc<dyn latest::Service>>),
 }
 
-// A push can overtake a call waiting for capacity. Keep these sorted by id.
+// Sort outstanding calls by id because a push can overtake a call waiting for capacity.
 #[derive(Default)]
 struct Outstanding(VecDeque<(u64, Work)>);
 

@@ -38,7 +38,8 @@ pub enum AktorListenAddress {
     /// No encryption or login. Anyone who can reach the port can call every `#[aktor(remote)]` function
     /// on the actor. For access over the internet bind to `127.0.0.1` and use SSH, or bind to your WireGuard address.
     Tcp(SocketAddr),
-    /// Reliable, ordered delivery over UDP. Same access as `Tcp`. A spoofed address can use up a connection slot.
+    /// Reliable, ordered delivery over UDP. Same access as `Tcp`.
+    /// A client can reserve a connection slot with a spoofed address.
     Utp(SocketAddr),
 }
 
@@ -171,7 +172,7 @@ pub fn is_idle(stream: &mut BufferedStream) -> ErResult<bool, IdleDataErr> {
 
     let mut byte = [0];
     let result = match stream.get_ref() {
-        // `try_read` can miss a disconnect if the runtime hasn't polled the socket.
+        // Tokio's `try_read` can miss a disconnect if the runtime hasn't polled the socket.
         #[cfg(unix)]
         Stream::Unix(stream) => (&*SockRef::from(stream)).read(&mut byte),
         Stream::Tcp(stream) => (&*SockRef::from(stream)).read(&mut byte),

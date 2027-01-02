@@ -23,14 +23,14 @@ async fn echo(_: &(), bytes: Vec<u8>) -> Vec<u8> {
 
 fn socket(
     address: AktorListenAddress,
-) -> impl AktorTryDefinition<(AktorOnTask<AktorAddress>, AktorAddress), AktorListenError, Aktor<()>>
-{
+    echo: Aktor<()>,
+) -> impl AktorTryDefinition<(AktorOnTask<AktorAddress>, AktorAddress), AktorListenError> {
     AktorNew {
         name: "socket".into(),
         kind: AktorKind::TokioTask {
             runtime: Handle::current(),
         },
-        start: AktorStart::TryOpened(async move |echo: Aktor<()>| {
+        start: AktorStart::TryOpened(async move || {
             let options = AktorListenOptions {
                 max_frame: FRAME,
                 max_connections: NonZeroUsize::MIN,
@@ -56,23 +56,29 @@ struct Addresses {
 
 #[derive(Er)]
 struct BootErr(&'static str);
-async fn boot(app: &AktorMainStarting, folder: &Path) -> ErResult<Addresses, BootErr> {
+async fn boot(app: &AktorApp, folder: &Path) -> ErResult<Addresses, BootErr> {
     let echo = AktorNew {
         name: "echo".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || ()),
         end: (),
     };
-    let echo = app.start(echo, ()).await;
+    let echo = aktor_start(app, echo).await.er("start echo")?;
 
-    let tcp = socket(AktorListenAddress::Tcp(([127, 0, 0, 1], 0).into()));
-    let (_, tcp) = app.start(tcp, &echo).await.er("listen on TCP")?;
+    let tcp = socket(
+        AktorListenAddress::Tcp(([127, 0, 0, 1], 0).into()),
+        echo.clone(),
+    );
+    let (_, tcp) = aktor_start(app, tcp).await.er("listen on TCP")?;
 
-    let unix = socket(AktorListenAddress::Unix {
-        path: folder.join("echo.sock"),
-        permissions: 0o600,
-    });
-    let (_, unix) = app.start(unix, &echo).await.er("listen on Unix")?;
+    let unix = socket(
+        AktorListenAddress::Unix {
+            path: folder.join("echo.sock"),
+            permissions: 0o600,
+        },
+        echo,
+    );
+    let (_, unix) = aktor_start(app, unix).await.er("listen on Unix")?;
 
     Ok(Addresses { tcp, unix })
 }
@@ -119,18 +125,16 @@ fn main() -> ErMain {
     let _entered = runtime.enter();
     let directory = tempfile::tempdir().er(())?;
 
-    let app = runtime
-        .block_on(aktor_main(AktorMainSetup {
-            start: async |app| boot(app, directory.path()).await,
-            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-            on_close: Box::new(|_| {}),
-            grace: AktorLimit::For(TIMEOUT),
-            process: AktorProcess::KeepRunning,
-        }))
-        .er(())?;
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(TIMEOUT),
+        process: AktorProcess::KeepRunning,
+    });
+    let addresses = runtime.block_on(boot(&app, directory.path())).er(())?;
 
-    let tcp = client(app.tcp.clone()).er(())?;
-    let unix = client(app.unix.clone()).er(())?;
+    let tcp = client(addresses.tcp).er(())?;
+    let unix = client(addresses.unix).er(())?;
     let pattern: Vec<_> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let cases = [
         ("TCP, 8 bytes", &tcp, &pattern[..8]),

@@ -47,7 +47,7 @@ async fn finish(state: &mut State) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ownership() -> ErTest {
-    let actors = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "async owner".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || {
@@ -68,18 +68,18 @@ async fn ownership() -> ErTest {
 
     let (started, running) = oneshot::channel();
     let (release, blocked) = oneshot::channel();
-    let first_handle = actors.clone();
+    let first_handle = actor.clone();
     let first = tokio::spawn(async move { wait(&first_handle, started, blocked).await });
 
     running.await.er_test()?;
 
-    let second = finish(&actors).push();
+    let second = finish(&actor).push();
     release.send(()).er_test()?;
 
     assert_eq!(first.await.er_test()?, 1);
     assert_eq!(second.await, 1);
 
-    actors.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
@@ -95,7 +95,7 @@ async fn fail(state: &mut State) {
 async fn panic_after_await() -> ErTest {
     let cleaned = Arc::new(parking_lot::Mutex::new(None));
     let observed = cleaned.clone();
-    let actors = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "async failure".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || State {
@@ -113,9 +113,9 @@ async fn panic_after_await() -> ErTest {
     .await
     .unwrap();
 
-    drop(fail(&actors).push());
+    drop(fail(&actor).push());
 
-    let report = actors.closed().await.unwrap_err().1;
+    let report = app.closed().await.unwrap_err().1;
     assert!(report.contains("after await"), "{report}");
     assert!(report.contains("cleanup failed too"), "{report}");
     assert_eq!(*cleaned.lock(), Some(vec![9]));

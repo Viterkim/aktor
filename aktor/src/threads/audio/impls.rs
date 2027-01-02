@@ -41,7 +41,7 @@ impl AktorAudioEnd for AktorReturn {
 }
 
 impl AktorAudioWorkletHandle {
-    /// Request a stop now. Await it for the processor to drop and `end` to finish.
+    /// Request a stop now. The future completes after Aktor drops the processor and runs `end`.
     /// A trap skips the processor's destructor. The wait still completes.
     pub fn close_now(&self) -> impl Future<Output = ()> + use<> {
         self.control.stop();
@@ -60,7 +60,7 @@ impl Drop for AktorAudioWorkletHandle {
 }
 
 impl AktorAudioWorkletAnswer {
-    /// Stays true after you take the answer.
+    /// Returns true once `end` finishes, even after you read the answer.
     pub fn is_finished(&self) -> bool {
         self.finished.is_stopping()
     }

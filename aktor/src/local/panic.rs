@@ -134,7 +134,7 @@ impl Shared {
     }
 }
 
-// Don't make this an async fn, then every step keeps its own copy of the future.
+// An async fn would store a copy of the future in every step.
 pub(super) fn poll_and_drop<F: Future + Unpin>(
     future: &mut Option<F>,
     cx: &mut Context<'_>,

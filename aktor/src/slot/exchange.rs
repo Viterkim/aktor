@@ -32,7 +32,7 @@ impl<T> Exchange<T> {
         };
         *outgoing = Entry::new(value);
 
-        // The reader can drop between `is_finished()` and the swap. Take our own box back then.
+        // Reclaim the box if the reader closed between `is_finished()` and the swap.
         let mut incoming = self
             .middle
             .swap(Some(outgoing))
@@ -55,7 +55,7 @@ impl<T> Exchange<T> {
         if let Some(entry) = &mut incoming {
             entry.update(current);
 
-            // Move the old settings back on the next read or the writer needs two sends to get them back.
+            // Return old settings to `middle` on the next read or freeing them needs two sends.
             if entry.value.is_some() {
                 self.fresh.swap(true, Ordering::Acquire);
             }

@@ -6,6 +6,11 @@ pub struct WeakKill {
     member: Member,
 }
 impl WeakKill {
+    #[cfg(aktor_browser_threads)]
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.control.is(&other.control)
+    }
+
     pub fn upgrade(&self) -> Option<AktorKillSwitch> {
         Some(AktorKillSwitch {
             control: self.control.upgrade()?,
@@ -27,10 +32,17 @@ impl AktorKillSwitch {
     }
 
     pub fn app(&self) -> Self {
-        let app = self.control.lock().app();
+        let mut control = self.control.clone();
+        loop {
+            let parent = control.lock().app();
+            let Some(parent) = parent else {
+                break;
+            };
+            control = parent;
+        }
 
         Self {
-            control: app.unwrap_or_else(|| self.control.clone()),
+            control,
             member: self.member,
         }
     }

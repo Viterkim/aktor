@@ -18,7 +18,7 @@ wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["AudioContext", "AudioDestinationNode", "MessageChannel", "MessagePort", "ReadableStream"] }
 gloo-timers.workspace = true
 js-sys.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["sync"] }
 
 [lints]

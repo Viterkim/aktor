@@ -8,12 +8,18 @@ static TURNS: [Turn; 8] = [const { Turn::new() }; 8];
 struct Turn {
     task: AtomicUsize,
     lost: AtomicBool,
+    stopping: AtomicBool,
+    cut: AtomicBool,
+    observed: AtomicBool,
 }
 impl Turn {
     const fn new() -> Self {
         Self {
             task: AtomicUsize::new(0),
             lost: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            observed: AtomicBool::new(false),
         }
     }
 
@@ -60,16 +66,50 @@ impl Dead {
 
 pub fn poll_turn<F: Future + ?Sized>(
     cx: &mut Context<'_>,
-    mut call: Pin<&mut F>,
+    call: Pin<&mut F>,
     stopping: impl FnOnce() -> bool,
 ) -> Poll<Option<F::Output>> {
-    if !stopping() {
+    poll_watched(cx, call, stopping(), false, false)
+}
+
+pub(crate) fn stopping(cx: &Context<'_>) -> bool {
+    Turn::of(task(cx)).is_some_and(|turn| turn.stopping.load(Ordering::Relaxed))
+}
+
+pub(crate) fn poll_cut(cx: &Context<'_>, waited: bool) -> Option<Poll<()>> {
+    let turn = Turn::of(task(cx))?;
+    turn.cut.load(Ordering::Relaxed).then(|| {
+        if turn.observed.swap(true, Ordering::Relaxed) && !waited {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+}
+
+pub fn poll_task<F: Future + ?Sized>(
+    cx: &mut Context<'_>,
+    call: Pin<&mut F>,
+    stopping: bool,
+    cut: bool,
+) -> Poll<Option<F::Output>> {
+    poll_watched(cx, call, stopping, true, cut)
+}
+
+fn poll_watched<F: Future + ?Sized>(
+    cx: &mut Context<'_>,
+    mut call: Pin<&mut F>,
+    stopping: bool,
+    standalone: bool,
+    cut: bool,
+) -> Poll<Option<F::Output>> {
+    if !stopping {
         return call.poll(cx).map(Some);
     }
 
-    // Poll twice, a timeout can drop the lost call in the very poll that saw it.
+    // Poll twice because a timeout can drop the lost call during the first poll.
     for _ in 0..2 {
-        let (polled, lost) = watched(task(cx), || call.as_mut().poll(cx));
+        let (polled, lost) = watched(task(cx), standalone, cut, || call.as_mut().poll(cx));
         if let Poll::Ready(output) = polled {
             return Poll::Ready(Some(output));
         }
@@ -77,7 +117,7 @@ pub fn poll_turn<F: Future + ?Sized>(
             Some(true) => {}
             Some(false) => return Poll::Pending,
             None => {
-                // All eight slots were busy. Retry or a lost call can leave us asleep forever.
+                // All eight slots were busy. Retry because a lost call won't wake the task.
                 crate::waker::wake_current(cx, crate::waker::report_waker_panic);
                 return Poll::Pending;
             }
@@ -86,19 +126,29 @@ pub fn poll_turn<F: Future + ?Sized>(
     Poll::Ready(None)
 }
 
-fn watched<T>(task: usize, poll: impl FnOnce() -> T) -> (T, Option<bool>) {
-    if let Some(turn) = Turn::of(task) {
-        let outer = turn.lost.swap(false, Ordering::Relaxed);
-        let polled = poll();
-        return (polled, Some(turn.lost.swap(outer, Ordering::Relaxed)));
-    }
+fn watched<T>(
+    task: usize,
+    standalone: bool,
+    cut: bool,
+    poll: impl FnOnce() -> T,
+) -> (T, Option<bool>) {
+    let outer = Turn::of(task);
+    let Some(turn) = outer.or_else(|| Turn::take(task)) else {
+        return (poll(), None);
+    };
 
-    let turn = Turn::take(task);
+    let lost = turn.lost.swap(false, Ordering::Relaxed);
+    let previous = turn.stopping.swap(standalone, Ordering::Relaxed);
+    let cutting = turn.cut.swap(cut, Ordering::Relaxed);
+    let observed = turn.observed.swap(false, Ordering::Relaxed);
     let polled = poll();
-    let lost = turn.map(|turn| {
-        let lost = turn.lost.swap(false, Ordering::Relaxed);
+
+    turn.observed.store(observed, Ordering::Relaxed);
+    turn.cut.store(cutting, Ordering::Relaxed);
+    turn.stopping.store(previous, Ordering::Relaxed);
+    let lost = turn.lost.swap(lost, Ordering::Relaxed);
+    if outer.is_none() {
         turn.task.store(0, Ordering::Release);
-        lost
-    });
-    (polled, lost)
+    }
+    (polled, Some(lost))
 }

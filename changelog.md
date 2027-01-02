@@ -1,10 +1,28 @@
 # Changelog
 
+## 0.0.21
+
+There's one app now, `aktor_app(AktorAppSetup { .. })` gives you an `AktorApp` right away without async. `aktor_main`, `AktorMain`, `AktorMainSetup` and `AktorMainStarting` are gone, start your actors with `aktor_start(&app, actor).await` instead of in a boot closure. Call functions on the handle you get back, `app` is only for closing.
+
+If an actor can't start you get the error and the app keeps running. Use `aktor_run(app, run).await` in `main`, it closes the app when `run` returns, fails or panics, and when an actor crashes while `run` waits for it.
+
+`aktor_runner(..)` replaces `aktor_empty_runner` and `aktor_own_runner` and isn't async anymore. Pass `AktorRunnerSetup::InApp { app: &app, on_close }` or `AktorRunnerSetup::Alone { on_close, grace, at_drop }`. For one actor use `aktor_start(runner, actor).await` and keep the `AktorRunnerOf` like before. For several move your old `start` closure to `aktor_start_all(runner, boot).await`, it still closes them all and waits when one fails.
+
+`start` can't take other handles as arguments in an app or runner, so move them in with `AktorStart::Ready(async move || open(db).await)` and drop the last argument on `AktorDefinition` and `AktorTryDefinition`.
+
+`aktor_thread_async` and `aktor_task_local` are `aktor_task` now. Pass a name for an ordinary task on [all five setups](integrations/squares/app.rs). You can still pick `AktorTaskKind::TokioThread`, `TokioThreadOn(handle)`, `BrowserThread` or `BrowserLocal` in setup.
+
+`aktor_blocking` reuses workers for `CanBeCut` and `CantStop`. Calls can queue and share thread locals. Give a blocking loop that runs for the life of the app its own thread with `aktor_thread`.
+
+`aktor_slot` is `aktor_latest`, with `AktorLatestWriter` and `AktorLatestReader`.
+
+For your own executor or Embassy, `aktor_main(AktorLocalMainSetup { .. })` is `aktor_local_app(AktorLocalAppSetup { .. })` and `AktorMainStarting` is `AktorStarting` in `local` and `embassy`.
+
 ## 0.0.20
 
 You need Rust 1.100 now.
 
-`AktorWorkNew`, `aktor_browser_thread` and `aktor_browser_thread_tied` are gone, so switch those to [`aktor_thread`, `aktor_thread_async` or `aktor_task`](aktor/docs/threads-and-tasks.md) (or `aktor_blocking` if you just have one slow function).
+`AktorWorkNew`, `aktor_browser_thread` and `aktor_browser_thread_tied` are gone, so switch those to [`aktor_thread`, `aktor_thread_async` or `aktor_task`](aktor/docs/reference.md) (or `aktor_blocking` if you just have one slow function).
 
 Change `work.reply.await.into_result()` to `work.answer.await`, and `abort()` to `stop()`.
 

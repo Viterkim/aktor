@@ -11,8 +11,8 @@ use std::io;
 
 /// Run a closure after `wait`, e.g. to warn about a slow lock. Drop the returned guard to cancel it.
 ///
-/// Pending timers share a thread. Once the thread picks your callback, dropping the guard
-/// won't cancel it or wait for it to finish.
+/// Pending timers share a thread. Once the thread removes your callback from the queue,
+/// dropping the guard won't cancel the callback or wait for it to finish.
 #[track_caller]
 pub fn aktor_after(wait: Duration, run: impl FnOnce() + Send + 'static) -> AktorAfter {
     let caller = Location::caller();
@@ -40,7 +40,7 @@ pub fn aktor_after(wait: Duration, run: impl FnOnce() + Send + 'static) -> Aktor
             report_failure(
                 caller,
                 AktorHow::NeverRan.into(),
-                format!("there's no thread for an `aktor_after`, so it never runs: {error}"),
+                format!("`aktor_after` cancelled. Failed to start timer thread: {error}"),
             );
         }
     }
@@ -92,7 +92,7 @@ fn run_timers() {
                 caller,
                 AktorHow::NeverRan.into(),
                 format!(
-                    "there's no second thread for `aktor_after`, the others wait for this one: {error}"
+                    "Could not start another timer thread. Pending `aktor_after` callbacks may be delayed until the current callback returns: {error}"
                 ),
             );
         }
@@ -100,7 +100,7 @@ fn run_timers() {
             report_failure(
                 caller,
                 Verdict::panicked(&panics),
-                format!("an `aktor_after` broke\n{}", lines(&panics)),
+                format!("`aktor_after` callback panicked\n{}", lines(&panics)),
             );
         }
 

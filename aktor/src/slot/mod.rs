@@ -4,7 +4,7 @@ mod impls;
 #[cfg(aktor_native_slots)]
 pub(crate) mod native;
 
-/// The clock of the platform, for `wait_until` and `next_until`.
+/// The platform clock for `wait_until` and `next_until`.
 #[cfg(aktor_browser)]
 pub use crate::group::Instant as AktorInstant;
 #[cfg(all(feature = "embassy", not(any(aktor_browser, aktor_native_slots))))]
@@ -16,7 +16,7 @@ pub use std::time::Instant as AktorInstant;
 use crate::{lock::Mutex, work::Work};
 #[cfg(aktor_browser)]
 pub(crate) use impls::browser::yield_now;
-pub use impls::{aktor_audio_settings, aktor_slot, aktor_slot_with};
+pub use impls::{aktor_audio_settings, aktor_latest, aktor_latest_with};
 #[cfg(all(
     feature = "std",
     any(not(target_family = "wasm"), aktor_browser_threads)
@@ -43,17 +43,17 @@ use portable_atomic_util::Arc;
 #[cfg(aktor_works)]
 use std::sync::Weak;
 
-pub struct AktorSlotWriter<T> {
+pub struct AktorLatestWriter<T> {
     shared: Arc<Shared<T>>,
     bell: Option<AktorRinger>,
 }
 
-pub struct AktorSlotReader<T> {
+pub struct AktorLatestReader<T> {
     shared: Arc<Shared<T>>,
 }
 
 pub struct AktorAudioSettings<T> {
-    newest: AktorSlotReader<T>,
+    newest: AktorLatestReader<T>,
     current: Option<T>,
 }
 
@@ -72,12 +72,13 @@ pub struct AktorRinger {
 pub enum AktorWait<T> {
     Ready(T),
     TimedOut,
-    /// `MustFinish` can read the last value before `Stopped`. `CanBeCut` leaves it in the slot.
+    /// With `MustFinish` you can read the last value before `Stopped`.
+    /// With `CanBeCut` the value stays unread.
     ///
     /// Don't loop on `Stopped`. Blocking waits return immediately and aktor drops
     /// a `CanBeCut` task when it yields.
     Stopped,
-    /// The writer was dropped and the slot is empty.
+    /// The writer was dropped and there's nothing left to read.
     WriterGone,
 }
 
@@ -119,7 +120,7 @@ pub struct Bell {
     rang: AtomicBool,
     #[cfg(aktor_works)]
     stops_with: AtomicU64,
-    // Odd during `change`. Don't return Stopped just because the writer borrowed the value.
+    // Odd during `change`. The reader mustn't return Stopped while the writer updates the value.
     #[cfg(aktor_works)]
     changes: AtomicUsize,
     #[cfg(not(aktor_browser_threads))]

@@ -2,7 +2,7 @@ use super::*;
 #[cfg(aktor_works)]
 use crate::work::Work;
 
-impl<T> AktorSlotReader<T> {
+impl<T> AktorLatestReader<T> {
     pub fn wait(&mut self) -> AktorWait<T> {
         self.shared
             .signal
@@ -22,8 +22,8 @@ impl<T> AktorSlotReader<T> {
     }
 }
 impl AktorBell {
-    /// `while bell.wait()` ends when your thread is stopped.
-    #[must_use = "false says that you're stopped"]
+    /// Block until the bell rings. Returns false when the thread is stopped.
+    #[must_use = "false means the thread was asked to stop"]
     pub fn wait(&mut self) -> bool {
         self.shared
             .wait(Until::Forever, || self.shared.read())
@@ -43,14 +43,14 @@ impl AktorBell {
     }
 }
 
-/// `while aktor_sleep(minute)` ends when the thread stops.
-#[must_use = "false says that you're stopped"]
+/// Sleep for `duration`. Returns false if the thread is stopped.
+#[must_use = "false means the thread was asked to stop"]
 pub fn aktor_sleep(duration: Duration) -> bool {
     AktorBell::new().wait_for(duration) == AktorRang::TimedOut
 }
 
 /// Like [`aktor_sleep`] with a deadline, so the time you spend between sleeps doesn't add up.
-#[must_use = "false says that you're stopped"]
+#[must_use = "false means the thread was asked to stop"]
 pub fn aktor_sleep_until(deadline: AktorInstant) -> bool {
     AktorBell::new().wait_until(deadline) == AktorRang::TimedOut
 }
@@ -104,7 +104,7 @@ impl Bell {
         }
 
         loop {
-            // Arm first so a send or stop between the poll and sleep wakes us.
+            // Arm first so a send or stop between the poll and sleep wakes the reader.
             let armed = self.sleeping.arm();
             #[cfg(aktor_native_slots)]
             self.armed.swap(THREAD, Ordering::SeqCst);

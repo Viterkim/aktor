@@ -44,13 +44,10 @@ async fn hook_and_value_panic() -> ErTest {
                         ..AktorHooks::NONE
                     });
 
-                    let app = aktor_main(main_setup(Duration::from_secs(2), async |app| {
-                        app.start(actor, ()).await
-                    }))
-                    .await
-                    .er_test()?;
+                    let app = support::test_app(Duration::from_secs(2));
+                    let actor = aktor_start(&app, actor).await.er_test()?;
 
-                    let call = echo_value(&app, BrokenValue);
+                    let call = echo_value(&actor, BrokenValue);
                     let _session = if latest {
                         Some(call.latest())
                     } else {
@@ -94,12 +91,9 @@ async fn local_late_cleanup() -> ErTest {
                 end: async |_| Err::<(), _>(((), String::from("late flush"))),
             };
 
-            let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
-            drop(fail_operation(&app).push());
+            let app = support::test_app(Duration::from_secs(1));
+            let actor = aktor_start(&app, actor).await.er_test()?;
+            drop(fail_operation(&actor).push());
 
             let report = app.closed().await.unwrap_err().1;
             assert!(
@@ -141,17 +135,13 @@ async fn local_job_drop() -> ErTest {
             };
 
             let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-            let setup = main_setup(Duration::from_secs(1), async |app| {
-                app.start(actor, ()).await
-            });
-            let app = aktor_main(AktorMainSetup {
+            let app = aktor_app(AktorAppSetup {
                 on_failure: Box::new(move |(_, report)| tell.send(report).unwrap()),
-                ..setup
-            })
-            .await
-            .er_test()?;
+                ..app_setup(Duration::from_secs(1))
+            });
+            let actor = aktor_start(&app, actor).await.er_test()?;
 
-            drop(app.spawn(Broken, AktorAtStop::MustFinish));
+            drop(actor.spawn(Broken, AktorAtStop::MustFinish));
             for text in ["job poll failed", "job drop failed"] {
                 let report = heard.recv().await.er_test()?;
                 assert_eq!(report.matches(text).count(), 1, "{report}");
@@ -170,9 +160,9 @@ async fn call_and_end_panic() -> ErTest {
         start: AktorStart::Ready(async || 0_u32),
         end: |_| -> () { panic!("secondary cleanup sentinel") },
     };
-    let app = support::start(actor).await.er_test()?;
+    let (actor, app) = support::start(actor).await.er_test()?;
 
-    drop(fail_operation(&app).push());
+    drop(fail_operation(&actor).push());
     let report = app.closed().await.unwrap_err().1;
     assert!(
         report.contains("primary operation sentinel")
@@ -208,26 +198,22 @@ async fn siblings() -> ErTest {
                 end: move |()| closing.notify_one(),
             };
 
-            let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-                let first = app.start(actor("first"), ()).await;
-                let later = app.start(actor("later"), ()).await;
-                app.start(close_signal, ()).await;
-
-                (first, later)
-            }));
-            let actors = actors.await.unwrap();
+            let app = support::test_app(Duration::from_secs(5));
+            let first = aktor_start(&app, actor("first")).await.unwrap();
+            let later = aktor_start(&app, actor("later")).await.unwrap();
+            aktor_start(&app, close_signal).await.unwrap();
             let entered_a = Arc::new(Notify::new());
             let entered_b = Arc::new(Notify::new());
             let release_a = Arc::new(Notify::new());
             let first = gated(
-                &actors.0,
+                &first,
                 entered_a.clone(),
                 release_a.clone(),
                 "first actor sentinel",
             )
             .push();
             let later = gated(
-                &actors.1,
+                &later,
                 entered_b.clone(),
                 release_b.clone(),
                 "later actor sentinel",
@@ -241,7 +227,7 @@ async fn siblings() -> ErTest {
             })
             .await
             .unwrap();
-            let report = tokio::time::timeout(Duration::from_secs(3), actors.closed())
+            let report = tokio::time::timeout(Duration::from_secs(3), app.closed())
                 .await
                 .unwrap()
                 .unwrap_err()
@@ -302,11 +288,8 @@ fn closures() -> ErTest {
             },
         };
 
-        let attempt = aktor_main(main_setup(std::time::Duration::from_secs(1), async |app| {
-            app.start(actor, ()).await
-        }));
-
-        let (_, report) = er_assert_err!(attempt.await);
+        let app = support::test_app(Duration::from_secs(1));
+        let (_, report) = er_assert_err!(aktor_start(&app, actor).await);
         assert!(report.contains("cleanup capture sentinel"), "{report}");
         ErTest::Ok(())
     }))
@@ -327,11 +310,8 @@ async fn cleanup_error_drop_panic_keeps_report() -> ErTest {
         start: AktorStart::Ready(async || ()),
         end: async |_| Err::<(), _>((DropPanicError, String::from("original cleanup sentinel"))),
     };
-    let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(1));
+    let _actor = aktor_start(&app, actor).await.er_test()?;
 
     let report = app.close_now().await.unwrap_err().1;
     assert!(

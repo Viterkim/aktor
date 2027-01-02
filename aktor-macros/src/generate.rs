@@ -57,7 +57,7 @@ pub fn expand(options: input::Options, mut function: input::Function) -> syn::Re
     let state = arguments.next().ok_or_else(|| {
         syn::Error::new(
             function.signature.span(),
-            "needs the state as its first argument, like `state: &mut State`",
+            "add the actor state as the first argument, for example `state: &mut State`",
         )
     })?;
     let reference = input::parse::state(&state.ty)?;
@@ -442,19 +442,19 @@ fn state_path(options: &input::Options, item: impl ToTokens) -> syn::Result<Toke
     if let Some(role) = &options.role {
         return Err(syn::Error::new_spanned(
             role,
-            "a role goes on the functions, and in an `AktorRole` around the actor",
+            "use `#[aktor(role = Type)]` on the functions and wrap the actor in `AktorRole`",
         ));
     }
     if let Some(wire_name) = &options.name {
         return Err(syn::Error::new_spanned(
             wire_name,
-            "only a function has a `name` here",
+            "only functions support the `name` option",
         ));
     }
     if !options.worker && !options.remote {
         return Err(syn::Error::new_spanned(
             item,
-            "only the struct of a browser worker or a remote server needs this, as #[aktor(worker)] or #[aktor(remote)]. Everywhere else it works as it is",
+            "remove #[aktor] from local state and impls. Use #[aktor(worker)] for a browser worker or #[aktor(remote)] for a remote server",
         ));
     }
 

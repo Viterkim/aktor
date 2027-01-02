@@ -36,7 +36,7 @@ impl Completion {
             #[cfg(not(target_has_atomic = "ptr"))]
             let tree = secondary.iter().fold(
                 crate::AktorPhase::End.er_save("the first failure", report.er_snapshot()),
-                |tree, error| tree.er_save("a later one", error.er_snapshot()),
+                |tree, error| tree.er_save("a later failure", error.er_snapshot()),
             );
             tree.er_snapshot()
         };

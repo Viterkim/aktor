@@ -25,15 +25,16 @@ impl core::error::Error for AktorRunnerEnded {
     }
 }
 
-/// The runner and the value returned by `start`. Dropping it starts shutdown. Await [`close_now`](Self::close_now)
-/// and check the result before reusing a device.
-#[must_use = "it closes when you drop it, and `let _ =` drops it right here. Keep it in a field or a `_name`"]
+/// A runner from [`aktor_runner`](crate::aktor_runner), alone or with the actor you started in it. Dropping the runner starts shutdown.
+/// Await [`close_now`](Self::close_now) and check the result before reusing a device.
+#[must_use = "`let _ =` starts runner shutdown immediately. Use a field or a `_name` binding"]
 pub struct AktorRunner<T = ()> {
     lifetime: Lifetime,
     value: T,
 }
 
-/// A runner whose `start` returned one thread actor, `AktorRunnerOf<Database>`.
+/// One thread actor in a runner of its own, `AktorRunnerOf<Database>`. Pass the runner by value to
+/// [`aktor_start`](crate::aktor_start) to get one.
 #[cfg(aktor_threads)]
 pub type AktorRunnerOf<S, Role = ()> = AktorRunner<AktorInRunner<crate::Aktor<S, Role>>>;
 
@@ -42,16 +43,10 @@ struct Lifetime {
     at_drop: AktorAtDrop,
 }
 
-/// This handle can return [`AktorRunnerEnded`]. It won't keep the [`AktorRunner`] alive.
+/// Calls through this handle can return [`AktorRunnerEnded`]. The handle won't keep the [`AktorRunner`] alive.
 pub struct AktorInRunner<H> {
     pub(in crate::setup) handle: H,
 }
-
-#[diagnostic::on_unimplemented(
-    message = "this needs the app or a main actor handle",
-    label = "pass the app or one of its main actors here"
-)]
-pub trait AktorApp: crate::start_context::Application {}
 
 #[doc(hidden)]
 #[derive(Debug)]

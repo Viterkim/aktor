@@ -188,7 +188,7 @@ impl<T, All: Has<T>> Receiver<T, All> {
                 return Poll::Pending;
             }
 
-            // Never clone or drop a waker under the lock, it runs user code.
+            // Never clone or drop a waker under the lock. Both operations can run user code.
             let Some(waker) = clone.take() else {
                 drop(state);
                 clone = Some(StoredWaker::of(cx));

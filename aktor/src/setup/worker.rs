@@ -67,7 +67,7 @@ fn launch_worker<S: AktorWebWorkerContract, R: 'static>(
 }
 
 struct OwnedWorker {
-    // Keep a second copy for `cut`, a panic in `shutdown` empties its `Kept`.
+    // Keep a second copy for `cut` because a panic in `shutdown` empties `closing`.
     closing: Kept<WorkerControl>,
     ending: Kept<WorkerControl>,
 }

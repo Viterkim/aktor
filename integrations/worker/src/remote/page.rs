@@ -1,5 +1,5 @@
 use super::*;
-use crate::{group::page, open_worker, worker_setup};
+use crate::{group::page, open_worker, page_app, worker_setup};
 use aktor::{
     dispatch::{DataCodec, Transport},
     latest::{SendLatest, WorkerSession},
@@ -7,7 +7,7 @@ use aktor::{
 };
 use futures_util::FutureExt;
 use std::{panic::Location, pin::pin};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::unbounded_channel;
 
 struct RejectedInput(bool);
 impl Encode for RejectedInput {
@@ -49,19 +49,18 @@ async fn remote_preflight(program: &str) -> ErResult<bool, RemotePreflightErr> {
     };
 
     let preflight = worker_setup::<WrongConfig>("preflight", program, config.initial);
-    match open_worker(preflight, Duration::from_secs(1), |_| {}).await {
+    match open_worker(preflight, Duration::from_secs(1)).await {
         Err((_, report)) if report.contains("WorkerCause::Build { different:") => {}
-        Err(error) => er_bail!("wrong config rejected for another reason", error),
+        Err(error) => er_bail!("expected WorkerCause::Build for the wrong config", error),
         Ok(_) => er_bail!("worker started with the wrong config"),
     }
 
-    let group = open_worker(setup(program, config), Duration::from_secs(1), |_| {})
+    let ((client, _), app) = open_worker(setup(program, config), Duration::from_secs(1))
         .await
         .er("start counter")?;
-    let (client, _) = &*group;
 
-    assert_eq!(add(client, 1).await, Ok(8));
-    group.close_now().await.er("close counter")?;
+    assert_eq!(add(&client, 1).await, Ok(8));
+    app.close_now().await.er("close counter")?;
     Ok(true)
 }
 
@@ -86,40 +85,27 @@ pub struct RemoteSetupErr {
     pub msg: &'static str,
 }
 async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
-    let group = aktor_main(AktorMainSetup {
-        start: async |app| -> ErResult<_, RemoteSetupErr> {
-            let small = Config {
-                initial: 17,
-                ..NORMAL
-            };
-            let small = app
-                .start(setup(program, small), ())
-                .await
-                .er("start small")?;
+    let app = page_app(Duration::from_secs(5));
+    let small = Config {
+        initial: 17,
+        ..NORMAL
+    };
+    let small = aktor_start(&app, setup(program, small)).await;
+    let (small, opened_small) = small.er("start small")?;
 
-            let big = Config {
-                initial: 23,
-                ..NORMAL
-            };
-            let big = app.start(setup(program, big), ()).await.er("start big")?;
+    let big = Config {
+        initial: 23,
+        ..NORMAL
+    };
+    let big = aktor_start(&app, setup(program, big)).await;
+    let (big, opened_big) = big.er("start big")?;
 
-            Ok((small, big))
-        },
-        grace: AktorLimit::For(Duration::from_secs(5)),
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er("start counters")?;
+    assert!(app.closed().now_or_never().is_none());
+    assert_eq!((opened_small, opened_big), (17, 23));
+    assert_eq!(add(&small, 3).await, Ok(20));
+    assert_eq!(add(&big, 4).await, Ok(27));
 
-    assert!(group.closed().now_or_never().is_none());
-    let ((small, opened_small), (big, opened_big)) = &*group;
-    assert_eq!((*opened_small, *opened_big), (17, 23));
-    assert_eq!(add(small, 3).await, Ok(20));
-    assert_eq!(add(big, 4).await, Ok(27));
-
-    group.close_now().await.er("close counters")?;
+    app.close_now().await.er("close counters")?;
 
     for latest in [false, true] {
         for remote in [false, true] {
@@ -128,10 +114,10 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
                 ..NORMAL
             };
             let rejected = setup(program, config);
-            let rejected = open_worker(rejected, Duration::from_secs(5), |_| {})
+            let ((counter, _), app) = open_worker(rejected, Duration::from_secs(5))
                 .await
                 .er("start rejected counter")?;
-            let (counter, _) = &*rejected;
+            let counter = &counter;
             let mut running = wait(counter, 20).push();
             let mut queued = add(counter, 3).push();
 
@@ -161,7 +147,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
             });
             let closed = tokio::select! {
                 _ = &mut request => panic!("required worker returned after rejection"),
-                closed = rejected.closed() => closed,
+                closed = app.closed() => closed,
             };
             let (_, report) = closed.unwrap_err();
             let cause = if remote {
@@ -181,13 +167,13 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
         initial: 2,
         ..NORMAL
     };
-    let actors = open_worker(setup(program, config), Duration::from_millis(300), |_| {})
+    let ((counter, _), app) = open_worker(setup(program, config), Duration::from_millis(300))
         .await
         .er("start counter")?;
 
-    let (counter, _) = &*actors;
+    let counter = &counter;
     if add(counter, 3).await != Ok(5) || add(counter, 0).await != Err(false) {
-        er_bail!("remote calls changed their domain results");
+        er_bail!("expected Ok(5) and Err(false) from remote add calls");
     }
 
     drop(wait(counter, 20).push());
@@ -198,7 +184,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
     let (value, before, after) = inspect(counter).await;
 
     if value != 6 || before != after + 1 {
-        er_bail!("remote state or hooks did not run");
+        er_bail!("wrong remote counter value or hook count");
     }
 
     for size in [
@@ -229,7 +215,7 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
 
     input.send(4);
 
-    let closed = actors.close_now().await;
+    let closed = app.close_now().await;
 
     if closed.is_err()
         || output.next().await.transpose().unwrap() != Some(10)
@@ -246,17 +232,17 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
         ..NORMAL
     };
     let failing = setup(program, fail_end.clone());
-    let actors = open_worker(failing, Duration::from_millis(300), |_| {})
+    let ((counter, _), app) = open_worker(failing, Duration::from_millis(300))
         .await
         .er("start failing cleanup counter")?;
 
-    let (counter, _) = &*actors;
-    let completion = actors.closed();
+    let counter = &counter;
+    let completion = app.closed();
     let (input, mut output) = add::latest(counter);
 
     input.send(3);
 
-    let closed = actors.close_now().await;
+    let closed = app.close_now().await;
 
     if output.next().now_or_never() != Some(Some(Ok(3))) {
         er_bail!("remote cleanup failure hid a completed latest result");
@@ -270,64 +256,52 @@ async fn remote_setup(program: &str) -> ErResult<bool, RemoteSetupErr> {
     assert_eq!(completed, report);
     assert_eq!(report.matches("CloseErr").count(), 1, "{report}");
 
-    let (closed, received) = oneshot::channel();
-    let attempt = aktor_main(AktorMainSetup {
-        start: async |app| -> Result<(), (CounterErr, String)> {
-            app.start(setup(program, fail_end), ()).await?;
-
-            let fail_start = Config {
-                fail_start: true,
-                ..NORMAL
-            };
-            app.start(setup(program, fail_start), ()).await?;
-
-            Ok(())
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(move |report| closed.send(report).unwrap()),
-        grace: AktorLimit::For(Duration::from_millis(300)),
-        process: AktorProcess::KeepRunning,
-    });
-    let failed = attempt.await.err().er("remote setup failure was lost")?;
+    let app = page_app(Duration::from_millis(300));
+    let fail_start = Config {
+        fail_start: true,
+        ..NORMAL
+    };
+    let attempt = aktor_start(&app, setup(program, fail_start)).await;
+    let failed = attempt.err().er("remote setup failure was lost")?;
 
     if !matches!(
         failed.0,
         AktorStartError::Failed(CounterErr::SetupErr { count: 0 })
     ) {
-        er_bail!("the second worker's startup error was lost");
+        er_bail!("the worker's startup error was lost");
     }
 
     assert_eq!(failed.1.matches("SetupErr").count(), 1, "{}", failed.1);
 
-    assert!(received.await.is_err());
-
-    let (closed, received) = oneshot::channel();
+    let (tell, mut heard) = unbounded_channel();
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(move |(_, report)| drop(tell.send(report))),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(Duration::from_millis(300)),
+        process: AktorProcess::KeepRunning,
+    });
     let config = Config {
         initial: 17,
         fail_start: true,
         setup_delay: 1,
         ..NORMAL
     };
-    let starting = page::begin(open_worker(
-        setup(program, config),
-        Duration::from_millis(300),
-        move |report| closed.send(report).unwrap(),
-    ));
+    let starting = page::begin(aktor_start(&app, setup(program, config)));
     page::wait_for_worker_event("failing init")
         .await
         .er("wait for failing init")?;
     drop(starting);
-    let report = received.await.er("close notification")?.unwrap_err().1;
+    let report = heard.recv().await.er("cancelled startup lost its error")?;
     assert_eq!(report.matches("SetupErr").count(), 1, "{report}");
     assert!(report.contains("count: 17"), "{report}");
 
     let legacy = program.replace("setup_worker.js", "setup_legacy_worker.js");
 
-    let attempt = open_worker(setup(&legacy, NORMAL), Duration::from_millis(300), |_| {});
+    let attempt = open_worker(setup(&legacy, NORMAL), Duration::from_millis(300));
     match attempt.await {
         Err((AktorStartError::NeverRan, report))
             if report.contains("WorkerCause::UnexpectedMessage") => {}
-        Err(error) => er_bail!("legacy worker refused for another reason", error),
+        Err(error) => er_bail!("expected UnexpectedMessage from the legacy worker", error),
         Ok(_) => er_bail!("configuration was silently ignored by a legacy worker"),
     }
 

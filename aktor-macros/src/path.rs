@@ -31,7 +31,7 @@ pub fn aktor(overridden: Option<&Path>) -> syn::Result<TokenStream> {
         }
         Err(error) => Err(syn::Error::new(
             Span::call_site(),
-            format!("could not find `aktor`: {error}; try #[aktor(crate = path)]"),
+            format!("could not find `aktor`: {error}. Try #[aktor(crate = path)]"),
         )),
     }
 }

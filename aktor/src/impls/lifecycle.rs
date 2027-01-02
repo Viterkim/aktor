@@ -49,7 +49,8 @@ impl AktorFailureSource<()> {
             Kind::TokioThread | Kind::StdThread | Kind::BrowserThread => {
                 Self::Thread { name, kind, at }
             }
-            Kind::TokioTask
+            Kind::Task
+            | Kind::TokioTask
             | Kind::TokioLocal
             | Kind::Local
             | Kind::BrowserLocal
@@ -94,7 +95,7 @@ impl RecordedFailure {
             AktorFailureSource::Actor { .. } => AktorWhat::Actor,
             #[cfg(aktor_works)]
             AktorFailureSource::Thread { .. } => AktorWhat::Thread,
-            #[cfg(aktor_works)]
+            #[cfg(any(aktor_works, feature = "local"))]
             AktorFailureSource::Task { .. } => AktorWhat::Task,
             #[cfg(aktor_dedicated)]
             AktorFailureSource::Runner => AktorWhat::Runner,
@@ -115,9 +116,9 @@ impl RecordedFailure {
         match &self.source {
             AktorFailureSource::Actor { name, .. } => Some(name),
             #[cfg(aktor_works)]
-            AktorFailureSource::Thread { name, .. } | AktorFailureSource::Task { name, .. } => {
-                Some(name)
-            }
+            AktorFailureSource::Thread { name, .. } => Some(name),
+            #[cfg(any(aktor_works, feature = "local"))]
+            AktorFailureSource::Task { name, .. } => Some(name),
             #[cfg(aktor_dedicated)]
             AktorFailureSource::Runner => None,
             AktorFailureSource::AppFailed { .. }
@@ -191,7 +192,7 @@ impl AktorFailureInput {
 
         Self {
             known: Some(alloc::boxed::Box::new(AktorHow::Failed.into())),
-            ..Self::from_tree(source.er_save("why it didn't start", cause))
+            ..Self::from_tree(source.er_save("startup error", cause))
         }
     }
 }
@@ -382,7 +383,12 @@ impl crate::Recorder {
         use crate::StopCause::*;
 
         match self.stop_cause? {
-            #[cfg(any(aktor_dedicated, feature = "bevy", aktor_browser_local))]
+            #[cfg(any(
+                aktor_dedicated,
+                feature = "bevy",
+                aktor_browser_local,
+                feature = "local"
+            ))]
             Retired(id) => self
                 .actors
                 .iter()
@@ -429,7 +435,12 @@ impl crate::Recorder {
 
         match self.stop_cause? {
             StartupFailure(id) => Some(id),
-            #[cfg(any(aktor_threads, feature = "bevy", aktor_browser_local))]
+            #[cfg(any(
+                aktor_threads,
+                feature = "bevy",
+                aktor_browser_local,
+                feature = "local"
+            ))]
             Retired(_) => None,
             Requested | Failure(_) => None,
         }
@@ -440,7 +451,12 @@ impl crate::Recorder {
 
         match self.stop_cause {
             Some(Requested) => true,
-            #[cfg(any(aktor_threads, feature = "bevy", aktor_browser_local))]
+            #[cfg(any(
+                aktor_threads,
+                feature = "bevy",
+                aktor_browser_local,
+                feature = "local"
+            ))]
             Some(Retired(_)) => true,
             Some(Failure(_) | StartupFailure(_)) | None => false,
         }
@@ -544,7 +560,7 @@ impl crate::Recorder {
             ),
             #[cfg(aktor_works)]
             Thread { name, kind, at } => (Thread { name, kind, at }, failure.tree.src_location),
-            #[cfg(aktor_works)]
+            #[cfg(any(aktor_works, feature = "local"))]
             Task { name, kind, at } => (Task { name, kind, at }, failure.tree.src_location),
             #[cfg(aktor_dedicated)]
             Runner => (Runner, None),
@@ -753,7 +769,7 @@ impl CloseRecord {
         if !skipped.is_empty() {
             let names = skipped.join(", ");
             problems.push(alloc::format!(
-                "{names} never got to `end`, the time was over first"
+                "Shutdown deadline expired before `end` started for {names}"
             ));
         }
 
@@ -793,7 +809,7 @@ impl CloseRecord {
         #[cfg(aktor_shared_group)]
         if self.forgotten != 0 {
             problems.push(alloc::format!(
-                "{} older ones that don't count are left out",
+                "Omitted {} older reports excluded from the failure count",
                 self.forgotten
             ));
         }
@@ -897,7 +913,7 @@ impl fmt::Display for crate::AktorRunning {
             AktorAt::Start => "in its start",
             AktorAt::Body => "in its body",
             AktorAt::OnStop => "in its on_stop",
-            AktorAt::Drop => "dropping what it held",
+            AktorAt::Drop => "running destructors",
             AktorAt::End => "in its end",
         };
 
@@ -1045,8 +1061,9 @@ fn how(tree: &ErTree<AktorFailureSource<()>>) -> AktorHow {
         AktorFailureSource::Thread {
             at: crate::AktorAt::Start,
             ..
-        }
-        | AktorFailureSource::Task {
+        } => AktorHow::NeverRan,
+        #[cfg(any(aktor_works, feature = "local"))]
+        AktorFailureSource::Task {
             at: crate::AktorAt::Start,
             ..
         } => AktorHow::NeverRan,

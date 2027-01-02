@@ -1,7 +1,10 @@
 use super::*;
 #[cfg(any(aktor_cross_core, not(aktor_browser_threads)))]
 use crate::lock;
-use core::task::Context;
+use core::{
+    future::poll_fn,
+    task::{Context, Poll},
+};
 
 impl StoredWaker {
     #[inline]
@@ -130,7 +133,38 @@ pub fn wake_atomic(waker: &futures_util::task::AtomicWaker, caught: impl FnOnce(
     StoredWaker(waker.take()).wake(caught);
 }
 
-#[cfg(any(aktor_stopping, feature = "local"))]
+/// Give other tasks a chance to run. In a browser this yields to the event loop.
+pub async fn aktor_yield() {
+    #[cfg(aktor_browser_threads)]
+    crate::work::Work::needs_event_loop("Use aktor_yield in a browser task.");
+
+    #[cfg(aktor_browser)]
+    crate::slot::yield_now().await;
+
+    #[cfg(aktor_tokio)]
+    if !crate::turn::Turn::is_blocked() {
+        return tokio::task::yield_now().await;
+    }
+
+    #[cfg(not(aktor_browser))]
+    yield_once().await;
+}
+
+pub async fn yield_once() {
+    let mut yielded = false;
+
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            wake_current(cx, report_waker_panic);
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 pub fn wake_current(cx: &Context<'_>, caught: impl FnOnce(Payload)) {
     if let Some(payload) = attempt(|| cx.waker().wake_by_ref()) {
         caught(payload);
@@ -196,13 +230,13 @@ pub fn report_waker_panic(payload: Payload) {
 
     #[cfg(any(aktor_threads, feature = "bevy"))]
     crate::owner_tasks::unwinding(payload, None);
-    // Dropping it can panic again.
+    // Dropping the panic payload can trigger another panic.
     #[cfg(all(feature = "std", not(any(aktor_threads, feature = "bevy"))))]
     core::mem::forget(payload);
 }
 
 // Tokio's `block_on` waker and its clone can point at two copies of the same vtable.
-// `will_wake` then says no on every poll.
+// `will_wake` then returns false on every poll.
 #[inline]
 pub fn same(old: &Waker, new: &Waker) -> bool {
     old.will_wake(new) || (old.data() == new.data() && old.vtable() == new.vtable())

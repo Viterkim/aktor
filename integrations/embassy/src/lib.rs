@@ -5,9 +5,13 @@ extern crate std;
 
 extern crate alloc;
 
-use aktor::*;
+#[path = "../../squares/board.rs"]
+pub mod squares;
+
+use aktor::{message::LocalFuture, *};
 use alloc::{rc::Rc, string::String, vec::Vec};
 use core::{cell::RefCell, convert::Infallible};
+use embassy_executor::Spawner;
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::Timer;
 use er::*;
@@ -70,8 +74,18 @@ pub async fn hold(
 
 // A late wake from another core can keep the previous driver's slot busy.
 #[embassy_executor::task(pool_size = 2)]
-pub async fn setup_driver(driver: aktor::message::LocalFuture<'static, ()>) {
+pub async fn setup_driver(driver: LocalFuture<'static, ()>) {
     driver.await;
+}
+
+#[derive(Er)]
+struct SpawnDriverErr;
+fn spawn_driver(
+    spawner: Spawner,
+    driver: LocalFuture<'static, ()>,
+) -> Result<(), (SpawnDriverErr, String)> {
+    spawner.spawn(setup_driver(driver).er(())?);
+    Ok(())
 }
 
 pub fn sensor_setup() -> impl embassy::AktorDefinition<AktorEmbassy<Sensor>> {
@@ -101,7 +115,7 @@ pub struct Sensors {
     pub shared: AktorCrossCore<Sensor>,
 }
 
-pub async fn boot(app: &embassy::AktorMainStarting) -> Result<Sensors, Infallible> {
+pub async fn boot(app: &embassy::AktorStarting) -> Result<Sensors, Infallible> {
     let sensor = app.start(sensor_setup(), ()).await;
     let shared = app.start(shared_sensor_setup(), ()).await;
 

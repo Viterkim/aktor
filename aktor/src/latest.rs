@@ -9,13 +9,13 @@ pub use open::Open;
 use crate::{dispatch::Described, message::body::Body, operation::AktorOperation};
 use core::{marker::PhantomData, ops::AsyncFnOnce};
 
-/// On a `TokioTask`, `find_users(&app, text).latest()` returns an `AktorLatestOf<find_users>` sender.
-/// If you opened it with `find_users::latest(&app)`, use `sender.stored()` for the same type.
-/// Clone the sender to share it.
+/// Sender for a function's latest input. On a `TokioTask`, `find_users(&users, text).latest()`
+/// returns an `AktorLatestOf<find_users>` sender and a results stream.
+/// For `find_users::latest(&users)`, use `sender.stored()` for the same type. Clone the sender to share it.
 ///
 /// When threads are enabled, `TokioLocal` and `BevyLocal` need the second type written out,
 /// e.g. `AktorLatestOf<find_users, AktorLocalLatestSender<(String,)>>`.
-/// A `BrowserThread` built with Web Workers needs `AktorLatestSender<(String,)>` there.
+/// With `web_workers` enabled, a `BrowserThread` needs `AktorLatestSender<(String,)>` there.
 pub struct AktorLatestOf<D: Described, Inner = DefaultSender<<D as Described>::Input>> {
     pub inner: Inner,
     function: PhantomData<fn() -> D>,

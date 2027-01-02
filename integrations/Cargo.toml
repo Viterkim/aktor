@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["renamed", "worker", "embassy", "wasm", "native", "remote", "threads"]
+members = ["renamed", "worker", "embassy", "wasm", "native", "remote", "threads", "preview"]
 
 [workspace.package]
 license = "MIT-0"

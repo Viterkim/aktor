@@ -1,6 +1,6 @@
 use super::{Duration, Instant, WeakKill, shutdown_deadline};
 use crate::{
-    AktorBell, AktorMain, AktorOwner, AktorRunning,
+    AktorApp, AktorBell, AktorOwner, AktorRunning,
     impls::spawn_thread,
     lock::lock,
     panic::{caught, lines},
@@ -8,8 +8,8 @@ use crate::{
 };
 
 /// Warn once per actor, job, thread or task that hasn't stopped within `after`, including in runners.
-pub fn aktor_on_slow_stop<T>(
-    app: &AktorMain<T>,
+pub fn aktor_on_slow_stop(
+    app: &AktorApp,
     after: Duration,
     warn: impl FnMut(AktorRunning) + Send + 'static,
 ) {
@@ -56,7 +56,10 @@ fn watch(app: WeakKill, mut bell: AktorBell, after: Duration, mut warn: impl FnM
                 return;
             }
             if let Err(panics) = caught(|| warn(work)) {
-                print_late("Aktor: your `aktor_on_slow_stop` panicked", &lines(&panics));
+                print_late(
+                    "Aktor: `aktor_on_slow_stop` callback panicked",
+                    &lines(&panics),
+                );
             }
         }
         last_scan = Some(now);

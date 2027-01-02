@@ -110,7 +110,7 @@ impl Inbox<'_> {
     async fn yield_if_busy(&self) {
         #[cfg(aktor_browser_local)]
         if self.page {
-            // Even an empty mailbox can refill from a microtask before the browser gets a turn.
+            // A microtask can refill an empty mailbox before the browser processes the next event.
             crate::slot::yield_now().await;
             return;
         }
@@ -373,7 +373,7 @@ impl Owner {
     }
 }
 
-// Drop the owner last or it can report cancellation before the state has dropped.
+// Drop the owner last so the state destructor runs before the owner reports cancellation.
 pub(crate) struct Running {
     steps: Steps,
     state: Option<State>,
@@ -705,7 +705,7 @@ impl Shared {
                 changed.register(cx);
                 self.poll_jobs(cx);
 
-                // Only for the wakeup. A later actor's `end` may call this one.
+                // Register for wakeup but keep serving calls. Another actor's `end` may still call this actor.
                 #[cfg(feature = "std")]
                 let _ = stopping.poll(cx);
 
@@ -743,13 +743,13 @@ impl Shared {
                     quit.set(true);
                     return Poll::Ready(self.stop_passed_on(
                         AktorPhase::Runner,
-                        "what your loop returned",
+                        "error from the actor loop",
                         failure,
                     ));
                 }
 
                 Poll::Ready(Err(
-                    OwnerError::Runner.returned("what your loop returned", failure)
+                    OwnerError::Runner.returned("error from the actor loop", failure)
                 ))
             };
 
@@ -924,7 +924,7 @@ impl Shared {
             let failure = er_new!(AktorPhase::End, EndTimeout { grace });
             #[cfg(feature = "std")]
             let failure = match wait.timeout() {
-                Some(message) => failure.er_save("what it waited for", message),
+                Some(message) => failure.er_save("call pending in `end`", message),
                 None => failure,
             };
             let id = self.completion.record_cause(failure).0;
@@ -935,11 +935,11 @@ impl Shared {
         match result {
             Ok(()) => Ok(()),
             Err(failure) if failure.only_stops && self.completion.asked_to_stop() => self
-                .stop_passed_on(AktorPhase::End, "what your `end` returned", failure)
+                .stop_passed_on(AktorPhase::End, "error from `end`", failure)
                 .map_err(|panic| (OwnerError::Runner, panic.into())),
             Err(failure) => {
                 let report = OwnerError::Cleanup
-                    .returned("what your `end` returned", failure)
+                    .returned("error from `end`", failure)
                     .into();
                 Err((OwnerError::Cleanup, report))
             }

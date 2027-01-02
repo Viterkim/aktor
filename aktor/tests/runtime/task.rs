@@ -1,4 +1,4 @@
-use super::{main_setup, support};
+use super::support;
 use aktor::*;
 use er::*;
 use futures_util::FutureExt;
@@ -43,10 +43,8 @@ fn cancelled_before_first_poll() -> ErTest {
         end: (),
     };
 
-    let mut started = Box::pin(aktor_main(main_setup(
-        Duration::from_millis(100),
-        async |app| app.start(actor, ()).await,
-    )));
+    let app = support::test_app(Duration::from_millis(100));
+    let mut started = Box::pin(aktor_start(&app, actor));
     {
         let _runtime = runtime.enter();
         assert!(support::poll(&mut started).is_pending());
@@ -74,11 +72,8 @@ fn end_without_tokio_time() -> ErTest {
                 end: move |_: Counter| ended.send(()).unwrap(),
             };
 
-            let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
+            let app = support::test_app(Duration::from_secs(1));
+            let _actor = aktor_start(&app, actor).await.er_test()?;
 
             app.close_now().await.er_test()?;
             cleanup.await?;
@@ -97,23 +92,20 @@ async fn newest_at_close() -> ErTest {
         end: (),
     };
 
-    let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(5));
+    let actor = aktor_start(&app, actor).await.er_test()?;
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    drop(task_wait(&actors, entered.clone(), release.clone()).push());
+    drop(task_wait(&actor, entered.clone(), release.clone()).push());
     entered.notified().await;
 
-    let (input, mut output) = task_echo::latest(&actors);
+    let (input, mut output) = task_echo::latest(&actor);
     let input: aktor::AktorLatestOf<task_echo> = input.stored();
     input.send(4);
     input.send(5);
 
-    let closing = actors.close_now();
+    let closing = app.close_now();
     release.notify_one();
     closing.await.er_test()?;
 
@@ -148,25 +140,22 @@ async fn intervals() -> ErTest {
         ..AktorHooks::NONE
     });
 
-    let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(5));
+    let actor = aktor_start(&app, actor).await.er_test()?;
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             tokio::select! {
                 biased;
                 _ = tick.notified() => break,
-                _ = task_add(&actors, 1) => {}
+                _ = task_add(&actor, 1) => {}
             }
         }
     })
     .await
     .er_test()?;
 
-    actors.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
@@ -196,13 +185,10 @@ async fn end_after_payload_drop_panic() -> ErTest {
         end: move |mut counter: Counter| saved.send(*counter.0.get_mut()).unwrap(),
     };
 
-    let app = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(5));
+    let actor = aktor_start(&app, actor).await.er_test()?;
 
-    drop(task_fail(&app).push());
+    drop(task_fail(&actor).push());
     tokio::time::timeout(Duration::from_secs(2), app.wait_until_closed()).await?;
     assert_eq!(end.await?, 7);
 
@@ -224,20 +210,17 @@ async fn close_full_queue() -> ErTest {
         }
         .capacity(1);
 
-        let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-            app.start(actor, ()).await
-        }))
-        .await
-        .er_test()?;
+        let app = support::test_app(Duration::from_secs(5));
+        let actor = aktor_start(&app, actor).await.er_test()?;
 
-        drop(task_wait(&actors, entered.clone(), release.clone()).push());
+        drop(task_wait(&actor, entered.clone(), release.clone()).push());
 
         entered.notified().await;
 
-        let mut second = task_wait(&actors, entered.clone(), release.clone()).into_future();
+        let mut second = task_wait(&actor, entered.clone(), release.clone()).into_future();
         assert!((&mut second).now_or_never().is_none());
 
-        let mut waiting = task_add(&actors, 100).into_future();
+        let mut waiting = task_add(&actor, 100).into_future();
         assert!((&mut waiting).now_or_never().is_none());
 
         if assigned {
@@ -245,7 +228,7 @@ async fn close_full_queue() -> ErTest {
             entered.notified().await;
         }
 
-        let closing = actors.close_now();
+        let closing = app.close_now();
 
         if !assigned {
             release.notify_one();
@@ -256,7 +239,7 @@ async fn close_full_queue() -> ErTest {
 
         tokio::time::timeout(Duration::from_secs(1), closing)
             .await
-            .expect("a call nobody polls kept shutdown alive")
+            .expect("an unpolled call blocked shutdown")
             .er_test()?;
 
         assert_eq!(waiting.await, 102);
@@ -276,17 +259,14 @@ async fn send_futures_for_task_calls() -> ErTest {
         end: (),
     };
 
-    let actors = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(5));
+    let actor = aktor_start(&app, actor).await.er_test()?;
 
-    let handle = actors.clone();
+    let handle = actor.clone();
     tokio::spawn(async move { task_add(&handle, 1).await }).await?;
-    tokio::spawn(task_add(&actors.clone(), 1).into_future()).await?;
+    tokio::spawn(task_add(&actor.clone(), 1).into_future()).await?;
 
-    actors.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
@@ -315,13 +295,10 @@ async fn close_waits_for_spawned_job() -> ErTest {
         end: move |()| finished.try_recv().unwrap(),
     };
 
-    let started = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        app.start(actor, ()).await
-    }))
-    .await
-    .er_test()?;
+    let app = support::test_app(Duration::from_secs(5));
+    let _actor = aktor_start(&app, actor).await.er_test()?;
 
-    let closing = started.close_now();
+    let closing = app.close_now();
     trigger.send(()).er_test()?;
     tokio::time::timeout(Duration::from_secs(2), closing)
         .await

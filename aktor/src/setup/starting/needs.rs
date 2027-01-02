@@ -8,33 +8,36 @@ use er::*;
 
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't an actor's handle",
-    label = "expected a handle you got from `start`"
+    label = "expected a handle returned by `start`"
 )]
 pub trait AktorPlainHandle: Clone {
     fn home(&self) -> (ActorId, Option<String>);
 }
 
 #[diagnostic::on_unimplemented(
-    message = "the second argument doesn't match what this actor takes",
-    label = "the actor takes `{Args}`, this is `{Self}`",
-    note = "hand over the actors it needs in the same order: `()`, `&a` or `(&a, &b)`",
-    note = "they have to be started in this same function. A main handle or any other value can be moved into the actor's closure instead"
+    message = "the second argument to `start` doesn't match the actor's dependencies",
+    label = "the actor needs `{Args}`, but you passed `{Self}`",
+    note = "pass references in dependency order, e.g. `()`, `&a` or `(&a, &b)`",
+    note = "you can also move a handle or any other value into the actor's closure"
 )]
 pub trait AktorNeeds<Place, Args> {
     fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)>;
     fn hand_over(self) -> Args;
 }
 
+#[cfg(feature = "local")]
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` isn't something an actor can need",
+    message = "invalid actor dependency list `{Self}`",
     label = "expected `()`, one handle or a tuple of two or more"
 )]
 pub trait AktorNeedList {
     type Args;
 }
+#[cfg(feature = "local")]
 impl AktorNeedList for () {
     type Args = ();
 }
+#[cfg(feature = "local")]
 impl<H: AktorPlainHandle> AktorNeedList for H {
     type Args = (H,);
 }
@@ -50,10 +53,9 @@ struct InsideErr;
 #[track_caller]
 pub fn check_inside<H: AktorPlainHandle>(
     actor: &AktorInRunner<H>,
-    group: &crate::AktorGroup,
+    runner: &crate::AktorKillSwitch,
 ) -> Result<(), AktorFailureInput> {
-    let kill = group.killswitch();
-    match foreign([actor.handle.home()], |id| kill.has_actor(id)) {
+    match foreign([actor.handle.home()], |id| runner.has_actor(id)) {
         Some(foreign) => {
             let wrong = er_new!(AktorFailureSource::GroupDriver, InsideErr.er_add(foreign));
             Err(AktorFailureInput::from_tree(wrong))
@@ -69,8 +71,36 @@ pub fn foreign(
     let (_, handle) = homes.into_iter().find(|(id, _)| !is_ours(*id))?;
     Some(ForeignHandle::new(
         handle,
-        "it was started in another app or runner",
+        "another app or runner started this actor",
     ))
+}
+
+#[cfg(aktor_shared_group)]
+#[diagnostic::on_unimplemented(
+    message = "this actor's `start` can't take arguments",
+    label = "`start` expects `{Self}`",
+    note = "move what it needs into the closure, e.g. `AktorStart::Ready(async move || open_archive(db).await)`"
+)]
+pub trait AktorNoArguments {
+    fn none() -> Self;
+}
+#[cfg(aktor_shared_group)]
+impl AktorNoArguments for () {
+    fn none() -> Self {}
+}
+
+#[cfg(aktor_shared_group)]
+#[derive(Debug)]
+pub struct NoNeeds;
+#[cfg(aktor_shared_group)]
+impl<Args: AktorNoArguments> AktorNeeds<InApp, Args> for NoNeeds {
+    fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
+        None
+    }
+
+    fn hand_over(self) -> Args {
+        Args::none()
+    }
 }
 
 impl<Place> AktorNeeds<Place, ()> for () {
@@ -81,7 +111,7 @@ impl<Place> AktorNeeds<Place, ()> for () {
     fn hand_over(self) {}
 }
 
-impl<H: AktorPlainHandle> AktorNeeds<InMain, (H,)> for &H {
+impl<H: AktorPlainHandle> AktorNeeds<InApp, (H,)> for &H {
     fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
         Some(self.home())
     }
@@ -91,45 +121,21 @@ impl<H: AktorPlainHandle> AktorNeeds<InMain, (H,)> for &H {
     }
 }
 
-#[cfg(aktor_shared_group)]
-impl<H: AktorPlainHandle> AktorNeeds<InRunner, (H,)> for &AktorInRunner<H> {
-    fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
-        Some(self.handle.home())
-    }
-
-    fn hand_over(self) -> (H,) {
-        (self.handle.clone(),)
-    }
-}
-
 macro_rules! needs {
     ($($handle:ident $index:tt),+) => {
+        #[cfg(feature = "local")]
         impl<$($handle: AktorPlainHandle),+> AktorNeedList for ($($handle,)+) {
             type Args = Self;
         }
 
         #[diagnostic::do_not_recommend]
-        impl<$($handle: AktorPlainHandle),+> AktorNeeds<InMain, ($($handle,)+)> for ($(&$handle,)+) {
+        impl<$($handle: AktorPlainHandle),+> AktorNeeds<InApp, ($($handle,)+)> for ($(&$handle,)+) {
             fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
                 [$(self.$index.home()),+]
             }
 
             fn hand_over(self) -> ($($handle,)+) {
                 ($(self.$index.clone(),)+)
-            }
-        }
-
-        #[cfg(aktor_shared_group)]
-        #[diagnostic::do_not_recommend]
-        impl<$($handle: AktorPlainHandle),+> AktorNeeds<InRunner, ($($handle,)+)>
-            for ($(&AktorInRunner<$handle>,)+)
-        {
-            fn homes(&self) -> impl IntoIterator<Item = (ActorId, Option<String>)> {
-                [$(self.$index.handle.home()),+]
-            }
-
-            fn hand_over(self) -> ($($handle,)+) {
-                ($(self.$index.handle.clone(),)+)
             }
         }
     };
@@ -219,12 +225,6 @@ runner!(crate::AktorWebWorker<S, R>, S: crate::AktorWebWorkerContract, R);
 started!(AktorInRunner<H>, H);
 #[cfg(aktor_shared_group)]
 started!((AktorInRunner<H>, Ready), H, Ready);
-#[cfg(aktor_works)]
-started!(crate::AktorWorkHandle,);
-#[cfg(aktor_works)]
-started!(crate::AktorWork<T, E>, T, E);
-#[cfg(aktor_works)]
-started!(crate::AktorAnswer<T, E>, T, E);
 
 #[cfg(aktor_shared_group)]
 impl<H: AktorRunnerGiven<Safe = AktorInRunner<H>>, Ready> AktorRunnerGiven for (H, Ready) {

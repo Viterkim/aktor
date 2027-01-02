@@ -29,6 +29,11 @@ for build in 'standard std_thread' 'bevy bevy'; do
     fi
 done
 
+for feature in std_thread tokio; do
+    cargo run --manifest-path integrations/Cargo.toml -p aktor-native-proof \
+        --no-default-features --features "$feature" --bin squares
+done
+
 for manifest in extras/checks/Cargo.toml extras/Cargo.toml; do
     cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
 done

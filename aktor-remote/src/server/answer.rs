@@ -44,7 +44,7 @@ pub fn encode(
         let owner_report = failure
             .owner_report
             .is_some()
-            .then(|| "its report is over max_frame, read it on the server".into());
+            .then(|| "Read the full error on the server (max_frame limit)".into());
         let replacement = WireFailure {
             owner_report,
             ..*failure

@@ -152,7 +152,7 @@ pub fn call_on_failure(
         let report = failure.1.clone();
         if let Err(panics) = crate::panic::caught(|| on_failure(failure)) {
             let message = alloc::format!(
-                "{}\nIt was told this:\n{report}",
+                "{}\nOriginal report passed to `on_failure`:\n{report}",
                 crate::panic::lines(&panics)
             );
             print_late("Aktor: your `on_failure` panicked", &message);
@@ -169,7 +169,7 @@ pub fn late_call(
     operation: crate::AktorOperation,
 ) {
     let report = alloc::format!(
-        "{name} is closed. {} was called at {} and cannot reply",
+        "{} called at {} cannot receive a reply because {name} is closed",
         operation.name,
         operation.caller
     );
@@ -234,7 +234,7 @@ mod calls {
                 .rsplit_once("::")
                 .map_or(operation.name, |(_, name)| name);
             let report = format!(
-                "{name} is closed. {function} was called {seconds} s after that and cannot reply ({}:{})",
+                "{function} was called {seconds} s after {name} closed. No reply is possible ({}:{})",
                 caller.file(),
                 caller.line()
             );
@@ -506,19 +506,19 @@ mod late {
     fn report_recovers() {
         let mut late = Late::new();
 
-        let writing = late.add(LateFailure::text(|| "broke late".into()), || {
+        let writing = late.add(LateFailure::text(|| "late test failure".into()), || {
             Err(io::Error::other("spawn failed"))
         });
         assert!(!writing);
-        late.add(LateFailure::text(|| "broke late".into()), || Ok(()));
-        late.add(LateFailure::text(|| "broke late".into()), || {
+        late.add(LateFailure::text(|| "late test failure".into()), || Ok(()));
+        late.add(LateFailure::text(|| "late test failure".into()), || {
             panic!("already running")
         });
 
         let mut output = Vec::new();
         late.print(&mut output);
         let text = String::from_utf8(output).unwrap();
-        assert_eq!(text.matches("broke late").count(), 3, "{text}");
+        assert_eq!(text.matches("late test failure").count(), 3, "{text}");
         assert!(text.contains("spawn failed"), "{text}");
     }
 }
@@ -563,7 +563,10 @@ pub fn report_to_open_app(
     #[cfg(not(aktor_shared_group))]
     {
         let _ = (what, line, verdict);
-        print_late(&format!("Aktor: {name} broke and no app hears it"), &report);
+        print_late(
+            &format!("Aktor: no app is available to report the failure of {name}"),
+            &report,
+        );
     }
 }
 
@@ -649,7 +652,7 @@ pub struct ShutdownCut;
 #[cfg(any(feature = "local", aktor_dedicated))]
 impl core::fmt::Display for ShutdownCut {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("this didn't finish before the close ran out of time")
+        f.write_str("the shutdown deadline expired before the operation finished")
     }
 }
 #[cfg(any(feature = "local", aktor_dedicated))]
@@ -674,7 +677,7 @@ pub const STOPPED_BEFORE_DRAINING: &str = "runner stopped before draining its ca
 
 #[cfg(any(feature = "local", aktor_dedicated))]
 #[derive(Er)]
-#[er(fmt = "not done when the grace was over")]
+#[er(fmt = "the job did not finish before the shutdown deadline")]
 pub(crate) struct JobCut;
 
 #[cfg(aktor_works)]
@@ -695,15 +698,15 @@ impl NotDone {
         Self {
             stop: work.cant_wait().then_some(AktorStop),
             msg: match work.at_stop {
-                _ if work.cant_wait() => "still running, the close doesn't wait for it",
+                _ if work.cant_wait() => "shutdown continues without waiting for the running body",
                 _ if work.is_settled() => {
-                    "its `end` is through, but its thread or something it started still ran when the grace was over"
+                    "`end` finished. The thread or work it spawned was still running at the shutdown deadline"
                 }
                 crate::AktorAtStop::CanBeCut
                 | crate::AktorAtStop::MustStart
-                | crate::AktorAtStop::CantStop => "still running when the grace was over",
+                | crate::AktorAtStop::CantStop => "still running at the shutdown deadline",
                 crate::AktorAtStop::MustFinish => {
-                    "not done when the grace was over, it may not have saved everything"
+                    "`MustFinish` work exceeded the shutdown deadline. Some changes may be unsaved"
                 }
             },
             at_stop: work.at_stop,
@@ -711,7 +714,6 @@ impl NotDone {
         }
     }
 
-    #[cfg(any(aktor_tokio, aktor_browser_local))]
     pub fn dropped(work: &crate::work::Work) -> Self {
         Self {
             dropped: true,
@@ -728,7 +730,7 @@ pub struct LastInputLost {
 impl LastInputLost {
     pub fn stopped() -> Self {
         Self {
-            msg: "the actor stopped before it got to the newest input",
+            msg: "the actor stopped before processing the latest input",
         }
     }
 }
@@ -770,12 +772,12 @@ pub struct EndTimeout {
 #[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
 #[derive(Clone, Copy, Er)]
 pub(crate) enum JobGone {
-    #[er(fmt = "its actor was closed already")]
+    #[er(fmt = "the actor closed before the job started")]
     Refused,
-    #[er(fmt = "its actor closed before it was done")]
+    #[er(fmt = "the actor closed before the job finished")]
     Lost,
     #[cfg(any(aktor_threads, feature = "bevy"))]
-    #[er(fmt = "its actor was stuck when the grace was over, so it isn't gone yet")]
+    #[er(fmt = "the actor was stuck at the shutdown deadline. The job had not finished")]
     StillRunning,
 }
 
@@ -852,7 +854,7 @@ pub fn callback_time(grace: core::time::Duration) -> core::time::Duration {
 
 #[cfg(any(aktor_shared_group, feature = "local"))]
 #[derive(Er)]
-#[er(fmt = "it was `MustFinish` and only passed on a stop, so it didn't finish")]
+#[er(fmt = "`MustFinish` work returned a stop error instead of finishing")]
 pub struct DidntFinish;
 #[cfg(any(aktor_shared_group, feature = "local"))]
 impl DidntFinish {
@@ -888,12 +890,12 @@ impl Uncounted {
 
     pub fn heading(self) -> &'static str {
         match self {
-            Self::WhileClosing => "Not counted as a failure, it came up during the close:",
+            Self::WhileClosing => "Reported during shutdown and excluded from the failure count:",
             Self::PassedOn => {
-                "Not counted as a failure, it only passes on that the close stopped something:"
+                "Stop errors propagated during shutdown, excluded from the failure count:"
             }
             #[cfg(any(aktor_threads, feature = "bevy", feature = "local"))]
-            Self::BehindAnother => "Not counted on its own, it's because of the failure above:",
+            Self::BehindAnother => "Consequences of the failure above, counted with that failure:",
             #[cfg(aktor_dedicated)]
             Self::Note => "Not counted as a failure:",
         }
@@ -901,7 +903,7 @@ impl Uncounted {
 }
 
 #[cfg(any(aktor_works, aktor_threads, feature = "bevy"))]
-pub const NOBODY_STOPPED: &str = "it was over and nobody had stopped it";
+pub const NOBODY_STOPPED: &str = "work ended without a stop request";
 
 pub const LOST_REPORT: &str = "Shutdown failed because its final report was unavailable";
 
@@ -976,7 +978,7 @@ fn included(report: &str, problem: &str) -> bool {
 }
 
 #[derive(Er)]
-#[er(fmt = "it was closed during startup")]
+#[er(fmt = "shutdown began during startup")]
 struct NotUpErr {
     #[er(source)]
     stop: AktorStop,

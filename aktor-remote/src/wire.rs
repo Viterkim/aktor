@@ -449,7 +449,8 @@ impl FrameReader {
             Cow::Borrowed(&*buffer)
         };
 
-        // An older Hello may be undecodable past the version. Send ProtocolMismatch anyway.
+        // Read the version first so the server can report ProtocolMismatch even if
+        // the decoder can't parse the rest of an older Hello.
         if let [0, version @ ..128, ..] = *bytes
             && u32::from(version) != VERSION
         {
@@ -485,7 +486,7 @@ impl FrameReader {
         } else if part.end != bytes.len() {
             er_bail!((
                 AktorRemoteCause::Protocol,
-                "bytes behind a header without a payload",
+                "unexpected bytes after a header that declares no payload",
                 length,
                 limit
             ));

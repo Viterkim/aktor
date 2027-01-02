@@ -30,6 +30,7 @@ type Gate = Rc<Signal<NoopRawMutex, ()>>;
 #[embassy_executor::task]
 async fn exercise(spawner: Spawner, finished: ExerciseResult) {
     let work = async {
+        squares::start(spawner).await?;
         cross_core::check(spawner).await?;
         latest_callbacks().await?;
         driver_cancellation().await;
@@ -53,7 +54,7 @@ async fn single_driver(driver: LocalFuture<'static, ()>) {
 
 async fn restart_after_failure(spawner: Spawner) {
     for _ in 0..2 {
-        let started = aktor_main(AktorLocalMainSetup {
+        let started = aktor_local_app(AktorLocalAppSetup {
             failure_ids: NonZeroU128::MIN,
             on_failure: |(_, report)| std::eprintln!("{report}"),
             clock: local::clock::Embassy,
@@ -73,7 +74,7 @@ async fn restart_after_failure(spawner: Spawner) {
 async fn slow_on_close(spawner: Spawner) -> ErTest {
     static DEADLINE_REPORTED: AtomicBool = AtomicBool::new(false);
 
-    let app = aktor_main(AktorLocalMainSetup {
+    let app = aktor_local_app(AktorLocalAppSetup {
         failure_ids: NonZeroU128::MIN,
         on_failure: |(_, report)| {
             DEADLINE_REPORTED.store(report.contains("deadline"), Ordering::Relaxed)
@@ -92,17 +93,17 @@ async fn slow_on_close(spawner: Spawner) -> ErTest {
     Ok(())
 }
 
-type Started<T, E> = Result<AktorMain<T, embassy::AktorGroup>, (AktorStartError<E>, String)>;
+type Started<T, E> = Result<AktorApp<T, embassy::AktorGroup>, (AktorStartError<E>, String)>;
 
 async fn start_on<Start, Output, Form>(
     spawner: Spawner,
     start: Start,
 ) -> Started<Output::Value, Output::Err>
 where
-    Start: AsyncFnOnce(&embassy::AktorMainStarting) -> Output,
+    Start: AsyncFnOnce(&embassy::AktorStarting) -> Output,
     Output: AktorOutput<Form>,
 {
-    aktor_main(AktorLocalMainSetup {
+    aktor_local_app(AktorLocalAppSetup {
         failure_ids: NonZeroU128::MIN,
         on_failure: |(_, report)| std::eprintln!("{report}"),
         clock: local::clock::Embassy,
@@ -600,16 +601,6 @@ async fn grouped_call() -> ErResult<(), GroupedCallErr> {
     closed.er_flat().er(())
 }
 
-#[derive(Er)]
-struct SpawnDriverErr;
-fn spawn_driver(
-    spawner: Spawner,
-    driver: LocalFuture<'static, ()>,
-) -> Result<(), (SpawnDriverErr, String)> {
-    spawner.spawn(setup_driver(driver).er(())?);
-    Ok(())
-}
-
 static TURNS: AtomicU32 = AtomicU32::new(0);
 
 fn next_turn<D: From<embassy_time::Duration>>() -> AktorInstant
@@ -687,7 +678,7 @@ async fn setups(spawner: Spawner) -> ErResult<(), SetupCheckErr> {
 
     let submitted = Rc::new(Cell::new(0));
     let count = submitted.clone();
-    let app = aktor_main(AktorLocalMainSetup {
+    let app = aktor_local_app(AktorLocalAppSetup {
         failure_ids: NonZeroU128::MIN,
         on_failure: |(_, report)| std::eprintln!("{report}"),
         clock: local::clock::Embassy,
@@ -720,7 +711,7 @@ async fn setups(spawner: Spawner) -> ErResult<(), SetupCheckErr> {
     app.close_now().await.er(())?;
     assert!(output.next().await.is_none());
 
-    let started = aktor_main(AktorLocalMainSetup {
+    let started = aktor_local_app(AktorLocalAppSetup {
         failure_ids: NonZeroU128::MIN,
         on_failure: |(_, report)| std::eprintln!("{report}"),
         clock: local::clock::Embassy,

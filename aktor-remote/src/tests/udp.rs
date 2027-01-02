@@ -4,7 +4,7 @@ use tokio::{io::AsyncBufReadExt, net::UdpSocket};
 
 #[tokio::test]
 async fn packets() -> ErTest {
-    let actor = actor().await?;
+    let (actor, app) = actor().await?;
     let server = Server::listen(
         AktorListenAddress::Utp(([127, 0, 0, 1], 0).into()),
         &actor,
@@ -99,14 +99,14 @@ async fn packets() -> ErTest {
 
     drop(stop);
     assert_eq!(relay.await?, [true; 4]);
-    actor.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn slow_connect() -> ErTest {
-    let actor = actor().await?;
+    let (actor, app) = actor().await?;
     let server = Server::listen(
         AktorListenAddress::Utp(([127, 0, 0, 1], 0).into()),
         &actor,
@@ -158,18 +158,18 @@ async fn slow_connect() -> ErTest {
     read(&client).await.er_test()?;
     let first = packets.recv().await.er_test()?;
     while let Ok(retry) = packets.try_recv() {
-        assert_eq!(retry, first, "the server sees another client");
+        assert_eq!(retry, first, "uTP retry must resend the original SYN");
     }
 
     relay.abort();
     server.shutdown().await?;
-    actor.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
     Ok(())
 }
 
 #[tokio::test]
 async fn quiet_latest() -> ErTest {
-    let actor = actor().await?;
+    let (actor, app) = actor().await?;
     let server = Server::listen(
         AktorListenAddress::Utp(([127, 0, 0, 1], 0).into()),
         &actor,
@@ -193,13 +193,13 @@ async fn quiet_latest() -> ErTest {
 
     drop((updates, results));
     server.shutdown().await?;
-    actor.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
     Ok(())
 }
 
 #[tokio::test]
 async fn quiet_client() -> ErTest {
-    let actor = actor().await?;
+    let (actor, app) = actor().await?;
     let mut limits = limits();
     limits.max_connections = NonZeroUsize::MIN;
     let server = Server::listen(
@@ -216,13 +216,13 @@ async fn quiet_client() -> ErTest {
     let attempts = NonZeroUsize::new(50).er_test()?;
     read(&next).attempts(attempts).await.er_test()?;
 
-    actor.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
     Ok(())
 }
 
 #[tokio::test]
 async fn slow_call() -> ErTest {
-    let actor = actor().await?;
+    let (actor, app) = actor().await?;
     let server = Server::listen(
         AktorListenAddress::Utp(([127, 0, 0, 1], 0).into()),
         &actor,
@@ -244,7 +244,7 @@ async fn slow_call() -> ErTest {
 
     assert_eq!(answer.er_test()?, 999);
     server.shutdown().await?;
-    actor.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
     Ok(())
 }
 
@@ -254,12 +254,12 @@ fn runtime_change() -> ErTest {
 
     for address in [AktorListenAddress::Tcp(any), AktorListenAddress::Utp(any)] {
         let runtime = tokio::runtime::Runtime::new()?;
-        let (actor, server, client) = runtime.block_on(async {
-            let actor = actor().await?;
+        let (app, server, client) = runtime.block_on(async {
+            let (actor, app) = actor().await?;
             let server = Server::listen(address, &actor, limits()).await.er_test()?;
             let client =
                 AktorClient::<State>::new(server.address.clone(), client_options()).er_test()?;
-            ErTest::Ok((actor, server, client))
+            ErTest::Ok((app, server, client))
         })?;
 
         let first = tokio::runtime::Runtime::new()?;
@@ -268,7 +268,7 @@ fn runtime_change() -> ErTest {
 
         runtime.block_on(read(&client)).er_test()?;
         runtime.block_on(server.shutdown())?;
-        runtime.block_on(actor.close_now()).er_test()?;
+        runtime.block_on(app.close_now()).er_test()?;
     }
     Ok(())
 }

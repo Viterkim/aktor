@@ -1,4 +1,4 @@
-// Keep this in its own module. Naming the future makes rustc rebuild the module whenever the function changes.
+// Keep `AktorCall` in its own module. Naming the future makes rustc rebuild the module whenever the function changes.
 mod awaited;
 mod impls;
 #[cfg(aktor_remote)]
@@ -32,11 +32,11 @@ pub trait PushRequest: Future {
 pub trait Request: Sized {
     type Call<T, I>: From<Built<T, I, Self>>;
     type Sent;
-    // Putting this in the call type slows builds and makes rustc print every error three times.
+    // Including `Body` in the call type slows builds and makes rustc print every error three times.
     type Body;
 }
 
-// Give every request exactly one impl of this. With two to choose from rustc can't say which bound is missing.
+// Implement `Start` exactly once per request type. With two to choose from rustc can't say which bound is missing.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "a call on the state itself can only be awaited",

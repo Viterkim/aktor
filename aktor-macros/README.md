@@ -1,8 +1,10 @@
 # aktor-macros
 
-Macros for [Aktor](https://docs.rs/aktor/latest/aktor/), you use this through the `aktor` crate.
+Import the macro from [`aktor`](https://docs.rs/aktor/latest/aktor/).
 
-```rust
+```rust,ignore
+use aktor::aktor;
+
 #[aktor]
 fn add(count: &mut u32, amount: u32) -> u32 {
     *count += amount;

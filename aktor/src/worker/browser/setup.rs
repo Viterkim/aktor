@@ -19,9 +19,11 @@ use wasm_bindgen::prelude::*;
 use web_sys::DedicatedWorkerGlobalScope;
 
 pub struct AktorServe<Init, End = ()> {
-    /// The page sends `Config`. Your return type has to match `AktorWebWorkerContract::Start`.
+    /// Initialize the actor with the page's `Config`.
+    /// The return type must match `AktorWebWorkerContract::Start`.
     pub start: Init,
-    /// Use `()` to just drop the state. The page receives the full report if cleanup fails.
+    /// Clean up the actor state or use `()` to drop it.
+    /// The page receives the full report if cleanup fails.
     pub end: End,
 }
 impl<Init, End> AktorServe<Init, End> {
@@ -51,8 +53,8 @@ async fn configuration<S: AktorWebWorkerContract, Role: 'static>()
             WorkerCause::Setup,
             NotServedErr::new(
                 core::any::type_name::<S>(),
-                "`SERVED` is false in its `impl AktorWebWorkerContract`, so this file has none of its \
-                 functions. Build the worker with the Cargo feature it asks for there",
+                "`SERVED` is false, so this build excludes the actor's \
+                 functions. Build the worker with the feature specified by `AktorWebWorkerContract::SERVED`",
             )
         );
     }
@@ -123,14 +125,14 @@ fn report_start_failure(
     match sent {
         Ok(()) => failure,
         Err(post) => WireFailure::from_tree(
-            er_new!(failure.cause, post).er_save("what it wanted to report", failure.report),
+            er_new!(failure.cause, post).er_save("unsent worker report", failure.report),
         ),
     }
 }
 
 #[diagnostic::on_unimplemented(
-    message = "`aktor_serve` can't start `{S}` with this",
-    label = "expected `AktorServe {{ start, end }}`, or that in an `AktorRole`"
+    message = "invalid setup for `aktor_serve::<{S}>`",
+    label = "expected `AktorServe {{ start, end }}`, optionally wrapped in `AktorRole`"
 )]
 pub trait WorkerInit<S: AktorWebWorkerContract, Signature> {
     type Role: 'static;
@@ -143,7 +145,7 @@ pub trait WorkerInit<S: AktorWebWorkerContract, Signature> {
 }
 
 // Rust only allows the nested `impl Sized` behind an associated type.
-// Without this you'd have to write `aktor_serve::<Store, _>`.
+// The associated type lets callers write `aktor_serve::<Store>` without a second type argument.
 pub trait Itself {
     type Itself;
     fn itself(self) -> Self::Itself;
@@ -335,13 +337,13 @@ fn warn_about_other_states<S: AktorWebWorkerContract>() {
     }
 
     let mut message = format!(
-        "This worker only runs `{}`. Its file also carries functions it never calls, with everything they use:\n\n",
+        "This worker only runs `{}`. The binary includes unused functions for other actors and their dependencies.\n\n",
         core::any::type_name::<S>()
     );
     for (state, functions) in others {
-        message += &format!("    {functions} of `{state}`\n");
+        message += &format!("    `{state}` functions: {functions}\n");
     }
-    message += "\nGive each worker a Cargo feature and put this in the `impl AktorWebWorkerContract` of the others:\n\n    \
+    message += "\nGive each worker a Cargo feature and set `SERVED` in each actor's `AktorWebWorkerContract` implementation.\n\n    \
                 const SERVED: bool = cfg!(feature = \"the-feature-of-that-worker\");";
 
     crate::report::print(&message);
@@ -386,9 +388,9 @@ async fn until_shutdown<F: Future>(
 type WorkerStart<S, K> = Result<AktorOpened<S, <K as Start>::Ready>, (<K as Start>::Error, String)>;
 
 #[diagnostic::on_unimplemented(
-    message = "this `start` doesn't take the contract's `Config`",
-    label = "the page sends it `{Config}`",
-    note = "it gets the `Config` as its only argument, or nothing with `type Config = ()`"
+    message = "the arguments to `start` don't match the worker contract",
+    label = "the page sends `{Config}`",
+    note = "declare `Config` as the only argument to `start`. You may omit the argument for `type Config = ()`"
 )]
 pub trait StartArgs<Config> {
     fn with(config: Config) -> Self;
@@ -403,9 +405,9 @@ impl StartArgs<()> for () {
 }
 
 #[diagnostic::on_unimplemented(
-    message = "this `start` doesn't fit the contract of `{S}`",
-    label = "gives back something else than its `type Start` says",
-    note = "`Ready` is the state, `Try` a `Result` with the state, `Opened` and `TryOpened` have an `AktorOpened {{ state, opened }}` there"
+    message = "the return type of `start` doesn't match the worker contract for `{S}`",
+    label = "check `AktorWebWorkerContract::Start`",
+    note = "return the state for `Ready` or `AktorOpened {{ state, opened }}` for `Opened`. Wrap the return value in a `Result` for `Try` or `TryOpened`"
 )]
 trait InitializeWorker<S, K: Start, Args, Form> {
     async fn initialize(self, args: Args) -> WorkerStart<S, K>;

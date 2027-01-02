@@ -23,7 +23,7 @@ pub enum StartExit {
     },
 }
 
-// With a plain `Result` rustc can't prove the `dyn` is `'static`, so spawning the app fails.
+// With a plain `Result` rustc can't prove the panic payload is `'static`, so spawning the app fails.
 pub enum Rollback {
     Failed(AktorStartError<()>, String),
     #[cfg(feature = "std")]
@@ -38,14 +38,15 @@ pub async fn rollback<G: AktorSetupGroup>(
     group: G,
     mut guard: StartupGuard<G>,
     exit: StartExit,
-    runner: Option<&'static Location<'static>>,
+    caller: Option<&'static Location<'static>>,
 ) -> Rollback {
     let kill = group.killswitch(GroupCreation);
 
     let failure = match &exit {
+        StartExit::Error(_, _) if caller.is_some() && G::failed_start(&kill).is_some() => None,
         StartExit::Error(error_type, text) => {
             let source = AktorFailureSource::AppFailed { error_type };
-            Some(source.er_save("what your `start` returned", text))
+            Some(source.er_save("error from `start`", text))
         }
         #[cfg(feature = "std")]
         StartExit::Panicked(payload) => {
@@ -55,7 +56,7 @@ pub async fn rollback<G: AktorSetupGroup>(
         StartExit::Interrupted { .. } => None,
     };
     let failure_id = failure.map(|mut failure| {
-        if let Some(caller) = runner {
+        if let Some(caller) = caller {
             failure = failure.er_at(caller);
         }
         G::fail(&kill, AktorFailureInput::from_tree(failure))
@@ -72,7 +73,7 @@ pub async fn rollback<G: AktorSetupGroup>(
 
     let (error, text) = match exit {
         #[cfg(feature = "std")]
-        StartExit::Panicked(payload) if let Some(caller) = runner => {
+        StartExit::Panicked(payload) if let Some(caller) = caller => {
             let panic = er_new!(StartPanicked, crate::panic::panic_report(payload)).er_at(caller);
             let mut text = report.problems();
             text.insert(0, crate::report::text(panic.er_snapshot()));
@@ -156,7 +157,7 @@ pub fn record_start_failure<G: AktorSetupGroup>(
     snapshot: ErSnapshot,
 ) -> FailureId {
     G::startup_id(kill).unwrap_or_else(|| {
-        let evidence = source.er_save("why it didn't start", snapshot);
+        let evidence = source.er_save("startup error", snapshot);
         G::fail_startup(kill, AktorFailureInput::from_tree(evidence))
     })
 }
@@ -180,7 +181,10 @@ pub fn dropped<G: AktorSetupGroup>(kill: &G::AktorKillSwitch, source: AktorFailu
         return;
     }
 
-    let failure = er_new!(source, "its start was dropped before it was done");
+    let failure = er_new!(
+        source,
+        "the actor's startup future was dropped before completion"
+    );
     G::fail_startup(kill, AktorFailureInput::from_tree(failure));
 }
 
@@ -218,7 +222,7 @@ pub fn invalid<G: AktorSetupGroup>(
     #[cfg(target_has_atomic = "ptr")]
     let evidence = source.er_add(cause.clone());
     #[cfg(not(target_has_atomic = "ptr"))]
-    let evidence = source.er_save("why it didn't start", cause.er_snapshot());
+    let evidence = source.er_save("startup error", cause.er_snapshot());
 
     let id = G::fail_startup(
         &group.killswitch(GroupCreation),

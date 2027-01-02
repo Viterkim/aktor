@@ -23,23 +23,41 @@ impl Controls {
         Self(Arc::new(control))
     }
 
+    /// The group an actor started in. Everything else goes through `Deref` to the owner it joined.
+    pub fn own(&self) -> &Control {
+        self.0.control()
+    }
+
+    pub fn has_joined(&self) -> bool {
+        self.own().joined.get().is_some()
+    }
+
+    fn resolved(&self) -> &Self {
+        self.own().joined.get().unwrap_or(self)
+    }
+
     pub fn downgrade(&self) -> WeakControls {
-        WeakControls(Arc::downgrade(&self.0))
+        WeakControls(Arc::downgrade(&self.resolved().0))
     }
 
     #[cfg(aktor_works)]
     pub fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.resolved().0, &other.resolved().0)
     }
 }
 impl Deref for Controls {
     type Target = Control;
 
     fn deref(&self) -> &Control {
-        self.0.control()
+        self.resolved().own()
     }
 }
 impl WeakControls {
+    #[cfg(aktor_browser_threads)]
+    pub fn is(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn upgrade(&self) -> Option<Controls> {
         self.0.upgrade().map(Controls)
     }

@@ -124,6 +124,11 @@ impl AktorGroup {
             kill.wait_for_work().await;
             kill.close_work_registration();
             kill.wait_for_work().await;
+            #[cfg(aktor_dedicated)]
+            {
+                kill.close_workers();
+                kill.wait_for_workers().await;
+            }
         }
 
         true
@@ -197,7 +202,7 @@ impl AktorGroup {
         if !kill.control.lock().snapshot().failed() {
             kill.fail(AktorFailureInput::from_tree(er_new!(
                 crate::AktorFailureSource::GroupDriver,
-                "time ran out before the close finished"
+                "shutdown exceeded its deadline"
             )));
         }
     }
@@ -296,26 +301,81 @@ pub async fn notify(group: &AktorGroup) {
         return;
     }
 
+    if kill.control.lock().run_polls.unwrap_or_default() > 0 {
+        let mut changed = kill.control.changes();
+        let finished = async {
+            while kill.control.lock().run_polls.unwrap_or_default() > 0 {
+                if changed.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        if wait_until(kill.deadline(), finished).await.is_none() {
+            kill.fail(AktorFailureInput::from_tree(er_new!(
+                crate::AktorFailureSource::GroupDriver,
+                "a poll of `run` exceeded the shutdown deadline"
+            )));
+        }
+    }
+
     kill.rollback_ready().await;
     let observer = kill.control.lock().shutdown_hook.take();
 
     super::observer::notify_observer(kill, observer).await;
 }
 
+#[derive(Debug)]
+pub struct RunPoll<'a>(&'a AktorKillSwitch);
+impl Drop for RunPoll<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.control.lock();
+        if let Some(polls) = &mut state.run_polls {
+            *polls -= 1;
+            if *polls == 0 && state.stopping() {
+                drop(state);
+                self.0.wake_waiting();
+            }
+        }
+    }
+}
+
 impl AktorKillSwitch {
+    pub fn polling_run(&self) -> Option<RunPoll<'_>> {
+        let mut state = self.control.lock();
+        if state.stopping() {
+            return None;
+        }
+        *state.run_polls.as_mut()? += 1;
+        Some(RunPoll(self))
+    }
+
     fn release_unclaimed_start(&self) {
         let mut state = self.control.lock();
         if state.observer == Observer::Shutdown || state.shutdown_hook.is_none() {
             return;
         }
         state.observer = Observer::Shutdown;
+        let has_caller = state.joins_owner();
         drop(state);
 
-        self.runner_dropped();
+        if !has_caller {
+            self.runner_dropped();
+        }
         self.resume_shutdown();
     }
 
     fn missing_report(&self, app: &Self) -> CloseRecord {
+        let report = self.unfinished_report();
+
+        let waiting_for = self.running_now().iter().map(ToString::to_string).collect();
+        app.fail(AktorFailureInput::from_tree(er_new!(
+            crate::AktorFailureSource::GroupDriver,
+            RunnerReportMissing { waiting_for }
+        )));
+        report
+    }
+
+    fn unfinished_report(&self) -> CloseRecord {
         let mut state = self.control.lock();
         let mut report = state.snapshot();
         let (closing, ending) = (state.closing_actor, state.ending);
@@ -332,6 +392,7 @@ impl AktorKillSwitch {
                     .push(state.report.failure_record(work.id, failure));
             }
         }
+        let starting = state.runners.clone();
         drop(state);
 
         for actor in &mut report.actors {
@@ -353,11 +414,12 @@ impl AktorKillSwitch {
             actor.timed_out(closing, ending, terminated);
         }
 
-        let waiting_for = self.running_now().iter().map(ToString::to_string).collect();
-        app.fail(AktorFailureInput::from_tree(er_new!(
-            crate::AktorFailureSource::GroupDriver,
-            RunnerReportMissing { waiting_for }
-        )));
+        for actor in starting.values() {
+            let unfinished = actor.unfinished_report();
+            report.actors.extend(unfinished.actors);
+            report.failures.extend(unfinished.failures);
+            report.hanging.extend(unfinished.hanging);
+        }
         report
     }
 
@@ -395,6 +457,8 @@ impl AktorKillSwitch {
         drop_panic(payload, self, crate::AktorFailureSource::GroupDriver);
     }
 }
+
+pub const MAX_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
 #[cfg(not(target_family = "wasm"))]
 pub fn timer(duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -637,7 +701,7 @@ mod tests {
         kill.stop_with(StopCause::Requested);
         let report = kill.wait_until_closed().await.to_string();
         assert!(
-            report.contains("earlier, later never got to `end`"),
+            report.contains("before `end` started for earlier, later"),
             "{report}"
         );
         Ok(())

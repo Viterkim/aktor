@@ -35,7 +35,7 @@ pub struct Late {
     unprinted: crate::report::Unprinted,
 }
 impl Late {
-    // Keep the group locked here or we could exit with code 1 before anyone queues the report.
+    // Hold the group lock here or the process could exit with code 1 before we queue the report.
     pub(crate) fn new(failure: crate::RecordedFailure) -> Self {
         Self {
             failure,
@@ -45,7 +45,7 @@ impl Late {
     }
 
     pub fn report(self) {
-        print_late("Aktor: this broke after the close", &self.failure.report());
+        print_late("Aktor: failure after shutdown", &self.failure.report());
     }
 }
 
@@ -153,7 +153,7 @@ impl FailureQueue {
         let callback = lock(&self.callback).take();
         if let Err(panics) = drop_error(callback) {
             print_late(
-                "Aktor: what your `on_failure` held panicked when it was dropped",
+                "Aktor: panic while dropping a value captured by `on_failure`",
                 &lines(&panics),
             );
         }
@@ -238,8 +238,7 @@ pub fn report_to_open_app(report: FailureReport, app: Option<ErSrcLocation>) {
 
 fn try_open_apps(mut item: Notification) {
     if let Some(line) = item.app.take() {
-        let from =
-            alloc::format!("\nIt comes from the app from {line}, that one is closed already.");
+        let from = alloc::format!("\nThe app started at {line} has already closed.");
         item.report.1.push_str(&from);
     }
 
@@ -252,7 +251,10 @@ fn try_open_apps(mut item: Notification) {
             None => return,
         };
     }
-    print_late("Aktor: this broke and no app is open", &item.report.1);
+    print_late(
+        "Aktor: no open app accepted the failure report",
+        &item.report.1,
+    );
 }
 
 impl AktorKillSwitch {
@@ -367,8 +369,7 @@ impl RunnerWaiter {
     }
 
     pub fn mark_received(&self) {
-        let failure = self.0.control.lock().runner_report.failure.take();
-        drop(failure);
+        self.0.take_runner_report();
     }
 }
 impl Drop for RunnerWaiter {
@@ -378,8 +379,14 @@ impl Drop for RunnerWaiter {
 }
 
 impl AktorKillSwitch {
-    pub fn reserve_runner_report(&self) {
-        self.control.lock().runner_report.reserved = true;
+    /// Returns whether somebody had already reserved it.
+    pub fn reserve_runner_report(&self) -> bool {
+        core::mem::replace(&mut self.control.lock().runner_report.reserved, true)
+    }
+
+    pub fn take_runner_report(&self) {
+        let failure = self.control.lock().runner_report.failure.take();
+        drop(failure);
     }
 
     pub fn report_runner_close(&self, report: CloseRecord) {
@@ -388,8 +395,16 @@ impl AktorKillSwitch {
             return;
         };
 
-        let line = self.control.lock().report.started_line();
-        let failure = AktorFailure::new(name, AktorWhat::Runner, line, verdict);
+        let (line, what) = {
+            let state = self.control.lock();
+            let what = if state.joins_owner() {
+                AktorWhat::Actor
+            } else {
+                AktorWhat::Runner
+            };
+            (state.report.started_line(), what)
+        };
+        let failure = AktorFailure::new(name, what, line, verdict);
         self.update_runner_report(|runner| runner.failure = Some((failure, report)));
     }
 

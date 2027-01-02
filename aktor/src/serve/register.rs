@@ -178,7 +178,10 @@ impl Owned for Closes {
         if admission.callbacks_pending() {
             let source = self.owner.source(crate::AktorPhase::Background);
             self.owner.kill.fail(AktorFailureInput {
-                tree: er_new!(source, "an on_stop callback still runs after the grace"),
+                tree: er_new!(
+                    source,
+                    "an `on_stop` callback was still running at the shutdown deadline"
+                ),
                 uncounted: Some(crate::Uncounted::WhileClosing),
                 known: None,
             });

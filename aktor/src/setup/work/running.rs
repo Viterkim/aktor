@@ -35,22 +35,26 @@ pub enum Ended {
 #[derive(Clone, Copy, Er)]
 pub enum WorkCut {
     StoppedBeforeItRan,
-    #[cfg(any(aktor_tokio, aktor_browser_local))]
     Stopped,
-    #[cfg(any(aktor_tokio, aktor_browser_local))]
     StillWorkingAtGrace,
     DependencyClosed,
     RuntimeClosed,
 }
 impl WorkCut {
+    pub(super) fn after_start(at_stop: AktorAtStop) -> Self {
+        match at_stop {
+            AktorAtStop::CanBeCut | AktorAtStop::MustStart | AktorAtStop::CantStop => Self::Stopped,
+            AktorAtStop::MustFinish => Self::StillWorkingAtGrace,
+        }
+    }
+
     fn result(self, work: &Work) -> Result<(), WorkFailure> {
         let failure = match (self, work.abort_reason()) {
             #[cfg(aktor_browser_threads)]
             (_, Some(WorkAbort::StarterCrashed(crash))) => {
-                let message = String::from("the browser thread that started it crashed");
+                let message = String::from("the browser thread that launched this work crashed");
                 er_new!(work.source(AktorAt::Body), [crash, message])
             }
-            #[cfg(any(aktor_tokio, aktor_browser_local))]
             (Self::Stopped, _) => return Ok(()),
             (Self::DependencyClosed, _) if work.at_stop != AktorAtStop::MustFinish => return Ok(()),
             (Self::StoppedBeforeItRan, _)
@@ -61,10 +65,9 @@ impl WorkCut {
             (_, Some(WorkAbort::OwnerClosed)) => {
                 er_new!(
                     work.source(AktorAt::Start),
-                    "its app or runner was closed already"
+                    "the app or runner was already closed"
                 )
             }
-            #[cfg(any(aktor_tokio, aktor_browser_local))]
             (Self::StillWorkingAtGrace, None) => {
                 er_new!(work.source(AktorAt::Body), NotDone::dropped(work))
             }
@@ -94,8 +97,8 @@ impl EndReport {
             | AktorWent::NeverRan(report)
             | AktorWent::Crashed(report)
             | AktorWent::StillRunning(report) => {
-                report.push('\n');
-                report.push_str(&drop_report);
+                report.text.push('\n');
+                report.text.push_str(&drop_report);
                 &mut self.failures
             }
         };
@@ -104,6 +107,18 @@ impl EndReport {
 }
 
 impl Outcome {
+    #[cfg(aktor_dedicated)]
+    pub fn reusable(&self) -> bool {
+        self.dropped.is_empty()
+            && matches!(
+                self.ended,
+                Ended::Returned(_)
+                    | Ended::Cut(
+                        WorkCut::StoppedBeforeItRan | WorkCut::Stopped | WorkCut::DependencyClosed
+                    )
+            )
+    }
+
     pub fn new(ended: Ended) -> Self {
         Self {
             ended,
@@ -162,7 +177,7 @@ impl Outcome {
             })) => {
                 let source = work.source(AktorAt::Body);
                 let failure = source
-                    .er_save("it returned", report.clone())
+                    .er_save("error from the thread or task", report.clone())
                     .er_add(DidntFinish::of(work.at_stop, only_stops));
 
                 failures.push(AktorFailureInput {
@@ -172,7 +187,7 @@ impl Outcome {
                     }),
                     known: Some(Box::new(AktorHow::Failed.into())),
                 });
-                AktorWent::Failed(error, report)
+                AktorWent::Failed(error, report.into())
             }
             Ended::Panicked(payload) => {
                 let source = work.source(AktorAt::Body);
@@ -181,7 +196,7 @@ impl Outcome {
             #[cfg(any(aktor_dedicated, aktor_browser_threads))]
             Ended::Failed(failure) => record_failure(failure),
             Ended::Abandoned(report) => match (work.has_run(), work.at_stop) {
-                (true, _) => AktorWent::StillRunning(report),
+                (true, _) => AktorWent::StillRunning(report.into()),
                 (false, _) if work.leaves_body() => AktorWent::Stopped,
                 (
                     false,
@@ -189,7 +204,7 @@ impl Outcome {
                     | AktorAtStop::MustStart
                     | AktorAtStop::MustFinish
                     | AktorAtStop::CantStop,
-                ) => AktorWent::NeverRan(report),
+                ) => AktorWent::NeverRan(report.into()),
             },
             Ended::Cut(cut) => match cut.result(work) {
                 Ok(()) => AktorWent::Stopped,
@@ -213,6 +228,16 @@ impl Outcome {
 }
 
 fn crash(work: &Work, report: String) -> AktorWent<Value, Value> {
+    let report: crate::AktorReport = report.into();
+    #[cfg(aktor_browser_threads)]
+    let report = match work.worker_crash.get() {
+        Some(worker) => crate::AktorReport {
+            text: worker.crash.describe(work.id, &report),
+            worker: Some(worker.clone()),
+        },
+        None => report,
+    };
+
     if work.has_run() {
         AktorWent::Crashed(report)
     } else {
@@ -365,7 +390,7 @@ impl Ending {
             }
             Route::Join(_) | Route::Report => {
                 if let Some(report) = unreported {
-                    work.report_to_app(report);
+                    work.report_unread(report);
                 }
             }
         }
@@ -448,7 +473,7 @@ impl Ending {
         }
 
         Ok(Box::new(move || {
-            // Taking `end` before this runs would lose it if the worker trapped in between.
+            // Keep `end` available for trap handling until this callback runs.
             let end = lock(&self.end).take();
             let Some(end) = end else {
                 return false;
@@ -468,6 +493,17 @@ impl Ending {
         } else {
             failure
         };
+        #[cfg(aktor_browser_threads)]
+        if let Some(worker) = work.worker_crash.get()
+            && failure.er_contains::<crate::work::ThreadTrapped>()
+            && !work
+                .group()
+                .is_some_and(|owner| work.should_stop_owner(owner.is_closing()))
+        {
+            worker.crash.unread(worker.app, work);
+            return;
+        }
+
         work.report_failure(failure);
     }
 
@@ -506,4 +542,10 @@ fn combine_reports(
     }
 
     Some((verdict, report))
+}
+
+shows! {
+    [] Running;
+    [] Outcome;
+    [] Ended;
 }

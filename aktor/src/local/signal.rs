@@ -128,6 +128,8 @@ pub(crate) trait LocalStop {
     fn cleanup_turn(&self) -> crate::message::LocalFuture<'_, bool>;
     fn record_failure(&self, failure: AktorFailureInput, startup: bool) -> crate::Delivery;
     fn job_failed(&self, failure: AktorFailureInput) -> crate::Delivery;
+    fn wake(&self);
+    fn task_ended(&self, name: &str);
     #[cfg(any(aktor_threads, feature = "bevy"))]
     fn retire(&self);
 }
@@ -186,6 +188,14 @@ impl<Clock: super::clock::AktorGroupClock> LocalStop for super::group::AktorKill
 
     fn job_failed(&self, failure: AktorFailureInput) -> crate::Delivery {
         self.job_failed(failure)
+    }
+
+    fn wake(&self) {
+        self.wake();
+    }
+
+    fn task_ended(&self, name: &str) {
+        self.task_ended(name);
     }
 
     #[cfg(any(aktor_threads, feature = "bevy"))]

@@ -1,7 +1,7 @@
 use crate::{
-    Aktor, AktorAppSetup, AktorAtStop, AktorDefinition, AktorExecution, AktorGroup, AktorKind,
-    AktorMain, AktorMainSetup, AktorNew, AktorProcess, AktorRunnerSetup, AktorSetupError,
-    AktorStart, AktorStartError, aktor_app, aktor_main, aktor_runner,
+    Aktor, AktorApp, AktorAppSetup, AktorAtStop, AktorDefinition, AktorExecution, AktorGroup,
+    AktorKind, AktorNew, AktorProcess, AktorRunner, AktorRunnerSetup, AktorSetupError, AktorStart,
+    AktorStartError, aktor_app, aktor_runner, aktor_start,
     executor::FAIL_SPAWN,
     setup::group::{AktorLaunch, Launch},
     start_context::AktorStartContext,
@@ -18,6 +18,22 @@ impl Drop for Reset {
 
 const GRACE: crate::AktorLimit = crate::AktorLimit::For(Duration::from_secs(1));
 
+fn open() -> AktorApp {
+    aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: GRACE,
+        process: AktorProcess::KeepRunning,
+    })
+}
+
+fn runner(app: &AktorApp) -> AktorRunner {
+    aktor_runner(AktorRunnerSetup::InApp {
+        app,
+        on_close: crate::AktorOnClose::ToApp,
+    })
+}
+
 fn empty(name: &str) -> impl AktorDefinition<Aktor<()>> + use<> {
     AktorNew {
         name: name.into(),
@@ -31,17 +47,9 @@ fn empty(name: &str) -> impl AktorDefinition<Aktor<()>> + use<> {
 async fn observer_failure() -> ErTest {
     let _reset = Reset;
 
-    let started = aktor_main(AktorMainSetup {
-        start: async |app| {
-            FAIL_SPAWN.with(|setting| setting.set(Some("aktor observer")));
-            app.start(empty("cannot observe"), ()).await
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: GRACE,
-        process: AktorProcess::KeepRunning,
-    });
-    let (_, report) = er_assert_err!(started.await);
+    let app = open();
+    FAIL_SPAWN.with(|setting| setting.set(Some("aktor observer")));
+    let (_, report) = er_assert_err!(aktor_start(&app, empty("cannot observe")).await);
 
     assert!(report.contains("injected scheduling failure"), "{report}");
 
@@ -50,39 +58,16 @@ async fn observer_failure() -> ErTest {
 
 #[tokio::test]
 async fn thread_failure() -> ErTest {
-    let app = aktor_main(AktorMainSetup {
-        start: async |_| {},
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: GRACE,
-        process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er_test()?;
-
-    let sibling = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(empty("already started"), ()).await,
-            on_close: crate::AktorOnClose::ToApp,
-        },
-    )
-    .await
-    .er_test()?;
+    let app = open();
+    let sibling = aktor_start(runner(&app), empty("already started"))
+        .await
+        .er_test()?;
 
     let _reset = Reset;
 
-    let attempt = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| {
-                FAIL_SPAWN.with(|setting| setting.set(Some("aktor owner")));
-                runner.start(empty("cannot create thread"), ()).await
-            },
-            on_close: crate::AktorOnClose::ToApp,
-        },
-    );
-    let (error, _) = er_assert_err!(attempt.await);
+    let room = runner(&app);
+    FAIL_SPAWN.with(|setting| setting.set(Some("aktor owner")));
+    let (error, _) = er_assert_err!(aktor_start(room, empty("cannot create thread")).await);
     assert!(matches!(error, AktorStartError::NeverRan), "{error:?}");
 
     sibling
@@ -97,7 +82,7 @@ async fn thread_failure() -> ErTest {
 
 #[tokio::test]
 async fn stop_during_registration() -> ErTest {
-    struct Stop<A>(AktorMain, A);
+    struct Stop<A>(AktorApp, A);
     impl<A: Launch<AktorGroup>> Launch<AktorGroup> for Stop<A> {
         type Inputs = A::Inputs;
         type Given = A::Given;
@@ -125,29 +110,17 @@ async fn stop_during_registration() -> ErTest {
         }
     }
 
-    let app = aktor_app(AktorAppSetup {
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: GRACE,
-        process: AktorProcess::KeepRunning,
-    });
+    let app = open();
+    let runner = runner(&app);
     let racing = AktorNew {
         name: "racing".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || ()),
         end: (),
     };
-    let start = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| {
-                let start = runner.start(Stop(app.clone(), racing), ());
-                tokio::join!(start, runner.start(empty("beside"), ())).0
-            },
-            on_close: crate::AktorOnClose::ToApp,
-        },
-    );
-    let (error, _) = er_assert_err!(start.await);
+    let start = aktor_start(&runner, Stop(app.clone(), racing));
+    let (started, _) = tokio::join!(start, aktor_start(&runner, empty("beside")));
+    let (error, _) = er_assert_err!(started);
     assert!(matches!(error, AktorStartError::Stopped));
     Ok(())
 }

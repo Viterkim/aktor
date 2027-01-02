@@ -15,6 +15,7 @@ pub mod support;
 
 use aktor::*;
 use er::*;
+use futures_util::FutureExt;
 use std::{
     boxed::Box,
     error::Error,
@@ -26,7 +27,7 @@ use std::{
     time::Duration,
     vec::Vec,
 };
-use support::{process::test_command, runner_setup, task_setup, thread_definition};
+use support::{process::test_command, test_runner, thread_definition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
@@ -47,7 +48,6 @@ const SHAPES: &[(&str, Heard)] = &[
     ("main reads latest() of a runner", Nothing),
     ("main waits in aktor_open", Nothing),
     ("main calls an actor that awaits it", Nothing),
-    ("a runner's start awaits it", Nothing),
     ("an actor's start awaits it", Nothing),
     ("your error on a stop", Nothing),
     ("your std error with the stop as source", Nothing),
@@ -136,16 +136,16 @@ fn quit_with(shape: &str, end: &str) -> (Option<Heard>, String) {
     let mut errors = String::new();
     let mut stderr = app.stderr.take().unwrap();
     stderr.read_to_string(&mut errors).unwrap();
-    let code = app.wait().unwrap().code();
+    let status = app.wait().unwrap();
 
     let (on_close, on_failure) = (errors.contains("ON_CLOSE"), errors.contains("ON_FAILURE"));
-    let heard = match (code, on_close, on_failure) {
+    let heard = match (status.code(), on_close, on_failure) {
         (Some(0), false, false) => Some(Nothing),
         (Some(0), false, true) => Some(OnFailure),
         (Some(1), true, _) | (Some(1), _, true) => Some(Fails),
         _ => None,
     };
-    (heard, std::format!("{code:?} {errors}"))
+    (heard, std::format!("{status} {errors}"))
 }
 
 #[derive(Er)]
@@ -175,7 +175,19 @@ impl Error for Caused {
     }
 }
 
-type App = AktorMain<Aktor<u32>>;
+fn app_setup(on_failure: impl FnMut((AktorFailure, String)) + Send + 'static) -> AktorAppSetup {
+    AktorAppSetup {
+        on_failure: Box::new(on_failure),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: AktorProcess::KeepRunning,
+    }
+}
+
+fn task_setup(name: &str, at_stop: AktorAtStop) -> AktorTaskSetup<AktorTaskKind::Tokio> {
+    let kind = AktorTaskKind::Tokio(tokio::runtime::Handle::current());
+    support::task_setup(name, kind, at_stop)
+}
 
 #[aktor]
 async fn next_frame(frame: &mut u32) -> u32 {
@@ -196,21 +208,21 @@ async fn wait_for(_: &mut u32, film: AktorAnswer) -> ErResult<(), WaitErr> {
     film.await.er(())
 }
 
-async fn failed_close(app: &App) -> AktorClosed {
+async fn failed_close(app: &AktorApp) -> AktorClosed {
     let video = video(app).await;
     drop(video.spawn(load(&video), AktorAtStop::MustFinish));
     drop(load(app).await);
     video.close_now().await
 }
 
-fn slow_load(app: &App, at_stop: AktorAtStop) -> AktorAnswer {
+fn slow_load(app: &AktorApp, at_stop: AktorAtStop) -> AktorAnswer {
     let slow = || std::thread::sleep(Duration::from_secs(20));
     aktor_blocking(app, "slow load", at_stop, slow)
 }
 
-async fn video(app: &App) -> AktorRunnerOf<u32> {
-    let setup = runner_setup(async |runner| runner.start(thread_definition(0, 1), ()).await);
-    aktor_runner(app, setup).await.unwrap()
+async fn video(app: &AktorApp) -> AktorRunnerOf<u32> {
+    let runner = test_runner(app);
+    aktor_start(runner, thread_definition(0, 1)).await.unwrap()
 }
 
 async fn play(video: AktorRunnerOf<u32>) -> Result<(), AktorRunnerEnded> {
@@ -226,7 +238,7 @@ async fn play_from_outside(video: AktorInRunner<Aktor<u32>>) -> Result<(), Aktor
 }
 
 fn task<E: Send + 'static>(
-    app: &App,
+    app: &AktorApp,
     at_stop: AktorAtStop,
     work: impl Future<Output = Result<(), (E, String)>> + Send + 'static,
 ) {
@@ -238,8 +250,7 @@ fn disk_full() -> Result<(), (DiskFull, String)> {
 }
 
 async fn run(shape: &str, window: bool) {
-    let setup = AktorMainSetup {
-        start: async |app: &AktorMainStarting| app.start(thread_definition(0, 1), ()).await,
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| std::eprintln!("ON_FAILURE {report}")),
         on_close: Box::new(|closed| {
             if let Err((_, report)) = closed {
@@ -248,8 +259,8 @@ async fn run(shape: &str, window: bool) {
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
         process: AktorProcess::Exit,
-    };
-    let app = aktor_main(setup).await.unwrap();
+    });
+    let actor = aktor_start(&app, thread_definition(0, 1)).await.unwrap();
 
     if window {
         let setup = AktorTaskSetup {
@@ -259,16 +270,20 @@ async fn run(shape: &str, window: bool) {
         let open = async |_| tokio::time::sleep(Duration::from_millis(150)).await;
         aktor_task(&app, setup, open, AktorToApp);
     }
+
+    // Tokio installs the signal handler on the first poll. The parent can send SIGINT after "ready".
+    let mut interrupt = Box::pin(tokio::signal::ctrl_c());
+    assert!(interrupt.as_mut().now_or_never().is_none());
+
     let quit = app.clone();
-    tokio::spawn(async move { quit.close_with(tokio::signal::ctrl_c().await).await });
-    tokio::task::yield_now().await;
+    tokio::spawn(async move { quit.close_with(interrupt.await).await });
     std::println!("ready");
 
     let app = &app;
     let closed = match shape {
         "main awaits a task" => app.close_with(load(app).await),
         "main awaits a job" => {
-            let job = app.spawn(pending::<()>(), AktorAtStop::CanBeCut);
+            let job = actor.spawn(pending::<()>(), AktorAtStop::CanBeCut);
             app.close_with(job.await)
         }
         "main awaits aktor_blocking" => app.close_with(slow_load(app, AktorAtStop::CanBeCut).await),
@@ -283,8 +298,7 @@ async fn run(shape: &str, window: bool) {
                 start: AktorStart::Ready(async || pending::<()>().await),
                 end: (),
             };
-            let setup = runner_setup(async |runner| runner.start(slow, ()).await);
-            app.close_with(aktor_runner(app, setup).await)
+            app.close_with(aktor_start(test_runner(app), slow).await)
         }
         "main awaits two" => {
             let (film, sound) = tokio::join!(load(app), load(app));
@@ -313,12 +327,7 @@ async fn run(shape: &str, window: bool) {
         }
         "main calls an actor that awaits it" => {
             let film = load(app);
-            app.close_with(wait_for(app, film).await)
-        }
-        "a runner's start awaits it" => {
-            let film = load(app);
-            let start = async move |_: &AktorRunnerStarting| film.await;
-            app.close_with(aktor_runner(app, runner_setup(start)).await)
+            app.close_with(wait_for(&actor, film).await)
         }
         "an actor's start awaits it" => {
             let film = load(app);
@@ -328,10 +337,8 @@ async fn run(shape: &str, window: bool) {
                 start: AktorStart::Try(async move || film.await),
                 end: (),
             };
-            let start = async move |runner: &AktorRunnerStarting| {
-                runner.start(needs_film, ()).await.er::<FilmErr>(())
-            };
-            app.close_with(aktor_runner(app, runner_setup(start)).await)
+            let started = aktor_start(test_runner(app), needs_film).await;
+            app.close_with(started.er::<FilmErr>(()))
         }
 
         "your error on a stop" => app.close_with(load(app).await.er::<FilmErr>(())),
@@ -396,7 +403,7 @@ async fn run(shape: &str, window: bool) {
                 aktor_stopping().stopped().await;
                 disk_full()
             };
-            let save = app.spawn(save, AktorAtStop::MustStart);
+            let save = actor.spawn(save, AktorAtStop::MustStart);
             app.close_with(save.await)
         }
         "your message says `it was stopped`" => {
@@ -415,21 +422,21 @@ async fn run(shape: &str, window: bool) {
         }
 
         background => {
-            start_in_background(app, background).await;
+            start_in_background(app, &actor, background).await;
             app.closed()
         }
     };
     drop(closed.await);
 }
 
-async fn start_in_background(app: &App, shape: &str) {
+async fn start_in_background(app: &AktorApp, actor: &Aktor<u32>, shape: &str) {
     use AktorAtStop::*;
     let film = load(app);
 
     match shape {
         "a task awaits a task" => task(app, CanBeCut, film),
         "a task awaits aktor_blocking" => task(app, CanBeCut, slow_load(app, CanBeCut)),
-        "a job awaits a task" => drop(app.spawn(film, MustStart)),
+        "a job awaits a task" => drop(actor.spawn(film, MustStart)),
         "a thread calls a runner" => {
             let video = video(app).await;
             let setup = AktorThreadSetup {
@@ -451,7 +458,7 @@ async fn start_in_background(app: &App, shape: &str) {
                 drop(film.await);
                 disk_full()
             };
-            drop(app.spawn(save, MustStart));
+            drop(actor.spawn(save, MustStart));
         }
         "a task has disk full" => {
             let save = async |stop: AktorStopping| {
@@ -467,13 +474,12 @@ async fn start_in_background(app: &App, shape: &str) {
                 start: AktorStart::Ready(async || ()),
                 end: async move |()| film.await,
             };
-            let setup = runner_setup(async |runner| runner.start(last, ()).await);
-            let setup = AktorRunnerSetup {
-                start: setup.start,
+            let runner = aktor_runner(AktorRunnerSetup::InApp {
+                app,
                 on_close: AktorOnClose::ToApp,
-            };
+            });
             // Dropping the runner here would run `end` before the app quits.
-            core::mem::forget(aktor_runner(app, setup).await.unwrap());
+            core::mem::forget(aktor_start(runner, last).await.unwrap());
         }
         "an OwnerCloses task awaits a task" => {
             let setup = AktorTaskSetup {
@@ -495,14 +501,14 @@ async fn start_in_background(app: &App, shape: &str) {
         }
         "a MustFinish job calls a runner" => {
             let video = video(app).await;
-            drop(app.spawn(play(video), MustFinish));
+            drop(actor.spawn(play(video), MustFinish));
         }
         "a MustFinish job has disk full" => {
             let save = async {
                 aktor_stopping().stopped().await;
                 disk_full()
             };
-            drop(app.spawn(save, MustFinish));
+            drop(actor.spawn(save, MustFinish));
         }
         shape => panic!("no shape called {shape}"),
     }
@@ -534,34 +540,23 @@ async fn close_a_runner(shape: &str, expected: Heard, drops: bool) -> Heard {
     use AktorAtStop::*;
 
     let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-    let setup = support::main_setup(Duration::from_secs(5), async |_| {});
-    let app = aktor_main(AktorMainSetup {
-        on_failure: Box::new(move |(_, report)| tell.send(report).unwrap()),
-        ..setup
-    })
-    .await
-    .unwrap();
+    let app = aktor_app(app_setup(move |(_, report)| tell.send(report).unwrap()));
 
     let (closing, closed) = tokio::sync::oneshot::channel();
-    let setup = AktorRunnerSetup {
-        start: async |runner: &AktorRunnerStarting| runner.start(thread_definition(0, 1), ()).await,
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
         on_close: AktorOnClose::Tell(Box::new(move |closed| drop(closing.send(closed)))),
-    };
-    let tab = aktor_runner(&app, setup).await.unwrap();
-    let setup = runner_setup(async |runner| runner.start(thread_definition(0, 1), ()).await);
-    let next_door = aktor_runner(&app, setup).await.unwrap();
+    });
+    let tab = aktor_start(runner, thread_definition(0, 1)).await.unwrap();
+    let next_door = video(&app).await;
 
     let film = load(&tab);
     let play = play_from_outside((*tab).clone());
     match shape {
         "a job in it passes on a stop" => drop(tab.spawn(film, MustStart)),
         "a thread in it calls its actor" => {
-            let setup = support::thread_setup("draw", CanBeCut);
-            let setup = AktorThreadAsyncSetup {
-                if_it_ends: AktorIfItEnds::OwnerGoesOn,
-                ..setup
-            };
-            aktor_thread_async(&tab, setup, |_| play, AktorToApp);
+            let setup = support::task_setup("draw", AktorTaskKind::TokioThread, CanBeCut);
+            aktor_task(&tab, setup, |_| play, AktorToApp);
         }
         "a job in it has disk full" => {
             let save = async {
@@ -681,7 +676,7 @@ async fn quit_local(shape: &str) -> Heard {
         start: AktorStart::Ready(async || ()),
         end: (),
     };
-    let app = aktor_main(AktorLocalMainSetup {
+    let app = aktor_local_app(AktorLocalAppSetup {
         failure_ids: aktor_failure_ids(),
         on_failure: |_| HEARD.set(true),
         clock: local::clock::Tokio,
@@ -746,7 +741,7 @@ async fn quit_local(shape: &str) -> Heard {
         (true, false) => Fails,
         (false, true) => OnFailure,
         (false, false) => Nothing,
-        (true, true) => panic!("{shape} was heard twice"),
+        (true, true) => panic!("{shape} failed shutdown and triggered on_failure"),
     }
 }
 
@@ -761,21 +756,17 @@ enum Crash {
 async fn nobody_asked_for_a_crash() {
     for (crash, why) in [
         (Crash::WindowFails, Some("DiskFull")),
-        (Crash::WindowMustNotEnd, Some("nobody had stopped it")),
+        (
+            Crash::WindowMustNotEnd,
+            Some("ended without a stop request"),
+        ),
         (Crash::MainGivesUp, None),
     ] {
         let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let setup = support::main_setup(Duration::from_secs(5), async |app| {
-            app.start(thread_definition(0, 1), ()).await
-        });
-        let app = aktor_main(AktorMainSetup {
-            on_failure: Box::new(move |(_, report)| tell.send(report).unwrap()),
-            ..setup
-        })
-        .await
-        .unwrap();
+        let app = aktor_app(app_setup(move |(_, report)| tell.send(report).unwrap()));
+        let actor = aktor_start(&app, thread_definition(0, 1)).await.unwrap();
         let video = video(&app).await;
-        drop(app.spawn(load(&app), AktorAtStop::MustStart));
+        drop(actor.spawn(load(&app), AktorAtStop::MustStart));
         drop(video.spawn(load(&video), AktorAtStop::MustStart));
 
         let window = |if_it_ends| AktorTaskSetup {
@@ -799,7 +790,7 @@ async fn nobody_asked_for_a_crash() {
         }
 
         let mut reports = std::vec![app.closed().await.unwrap_err().1];
-        drop((video, app));
+        drop((video, actor, app));
         while let Some(report) = heard.recv().await {
             reports.push(report);
         }
@@ -820,24 +811,16 @@ fn another_app_says_whose() {
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let first = aktor_main(support::main_setup(Duration::from_secs(5), async |app| {
-            app.start(thread_definition(0, 1), ()).await
-        }));
-        let (first, line) = (first.await.unwrap(), line!() - 3);
-        let setup = support::main_setup(Duration::from_secs(5), async |_| {});
-        let _second = aktor_main(AktorMainSetup {
-            on_failure: Box::new(move |(_, report)| tell.send(report).unwrap()),
-            ..setup
-        })
-        .await
-        .unwrap();
+        let (first, line) = (aktor_app(app_setup(|_| {})), line!());
+        let actor = aktor_start(&first, thread_definition(0, 1)).await.unwrap();
+        let _second = aktor_app(app_setup(move |(_, report)| tell.send(report).unwrap()));
 
-        let film = first.spawn(async { disk_full() }, AktorAtStop::CanBeCut);
+        let film = actor.spawn(async { disk_full() }, AktorAtStop::CanBeCut);
         let sound = aktor_blocking(&first, "sound", AktorAtStop::CanBeCut, disk_full);
         film.finished().await;
         sound.finished().await;
         first.close_now().await.unwrap();
-        drop(first);
+        drop((actor, first));
 
         let from = std::format!("tests/quit.rs:{line}:");
         drop(film);

@@ -50,7 +50,9 @@ fn downcast_future<T: 'static, Fut: 'static>(future: Pin<Box<T>>) -> Pin<Box<Fut
 
     any.downcast_mut::<Option<Pin<Box<Fut>>>>()
         .and_then(Option::take)
-        .unwrap_or_else(|| panic!("this call names another future than the one its function makes"))
+        .unwrap_or_else(|| {
+            panic!("the function returned a different future type than the call expected")
+        })
 }
 
 impl<E> Body<State<E::Function>, Input<E::Function>, Output<E::Function>> for Runs<E>

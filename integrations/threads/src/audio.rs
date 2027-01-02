@@ -1,4 +1,4 @@
-use crate::browser::{JsThrown, clock, empty_app, thread, thread_async};
+use crate::browser::{JsThrown, clock, empty_app, thread, thread_task};
 use aktor::*;
 use core::{
     arch::wasm32,
@@ -102,7 +102,7 @@ pub async fn panic_report() -> Result<(), JsValue> {
     let context = AudioContext::new()?;
     JsFuture::from(context.resume()?).await?;
 
-    let (mut crash, mut trap) = aktor_slot();
+    let (mut crash, mut trap) = aktor_latest();
     let player = aktor_browser_audio_worklet(
         AktorBrowserAudioWorkletSetup {
             name: "broken player".into(),
@@ -161,7 +161,7 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
     let app = empty_app();
     let room = AktorBell::new();
     let (writer, mut reader) = aktor_samples(CAPACITY, 2, &room);
-    let (mut crash, trap) = aktor_slot_with(&room);
+    let (mut crash, trap) = aktor_latest_with(&room);
     let (ready, filled) = oneshot::channel();
     let producer = aktor_thread(
         &app,
@@ -203,7 +203,7 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
 
     let meter = stats.clone();
     let (mut volume, mut newest) = aktor_audio_settings::<Vec<f32>>();
-    let (mut levels, mut level) = aktor_slot::<f32>();
+    let (mut levels, mut level) = aktor_latest::<f32>();
     volume.send(vec![0.0, 0.0, 0.5, 0.0]);
 
     let listener = aktor_browser_audio_worklet(
@@ -306,13 +306,13 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
         .er_val(|error| ("connect speakers", error))?;
 
     if recorded.next_for(Duration::from_secs(5)).await != AktorRang::Yes {
-        er_bail!("mono mic didn't ring");
+        er_bail!("mic monitor did not signal a recording within 5 seconds");
     }
 
     let mut frame = [0.0; 2];
     let read = recording.read(&mut frame);
     if !read.cut || read.frames != 1 || frame[0] != frame[1] {
-        er_bail!("mono mic didn't deliver a stereo frame after the cut");
+        er_bail!("expected a cut and one stereo frame with matching channels");
     }
 
     let result = check_page_stall(
@@ -336,11 +336,14 @@ async fn play(context: &AudioContext) -> ErResult<String, AudioErr> {
     ] {
         match went {
             Err((AktorWentError::Stopped, _)) => {}
-            other => er_bail!("a worklet didn't just stop", format!("{other:?}")),
+            other => er_bail!(
+                "expected Stopped for the audio worklet",
+                format!("{other:?}")
+            ),
         }
     }
     if !volume.is_finished() {
-        er_bail!("closing the context left the listener holding its volume slot");
+        er_bail!("listener retained its volume slot after AudioContext closed");
     }
 
     Ok(result)
@@ -360,7 +363,7 @@ async fn close(context: &AudioContext) -> ErResult<(), AudioErr> {
 fn produce(
     mut writer: AktorSampleWriter,
     mut room: AktorBell,
-    mut trap: AktorSlotReader<()>,
+    mut trap: AktorLatestReader<()>,
     ready: oneshot::Sender<()>,
 ) {
     let mut tone = [0.01; 256];
@@ -387,12 +390,12 @@ fn produce(
 }
 
 async fn check_page_stall(
-    app: &AktorMain,
+    app: &AktorApp,
     producer: AktorAnswer,
-    crash: &mut AktorSlotWriter<()>,
+    crash: &mut AktorLatestWriter<()>,
     stats: &PlaybackStats,
-    volume: &mut AktorSlotWriter<Vec<f32>>,
-    level: &mut AktorSlotReader<f32>,
+    volume: &mut AktorLatestWriter<Vec<f32>>,
+    level: &mut AktorLatestReader<f32>,
     sample_rate: f32,
 ) -> ErResult<String, AudioErr> {
     let channel = MessageChannel::new().er_val(|error| ("message channel", error))?;
@@ -400,9 +403,9 @@ async fn check_page_stall(
     let mut drawing = AktorBell::new();
     let drawn = drawing.ringer();
     let ticket = aktor_ticket(channel.port2()).er("ticket for the painter's port")?;
-    let painter = aktor_thread_async(
+    let painter = aktor_task(
         app,
-        thread_async("paint late canvas", AktorAtStop::CanBeCut),
+        thread_task("paint late canvas", AktorAtStop::CanBeCut),
         async move |stop| -> ErResult<(), AudioErr> {
             let port: MessagePort = ticket.take().await.er("take the port")?;
             let received = JsFuture::from(receive_canvas(&port));
@@ -430,12 +433,12 @@ async fn check_page_stall(
         AktorReturn,
     );
     listening.await.er("painter never started")?;
-    until("hear tone", || stats.frames.load(Acquire) >= 1024).await?;
+    until("play 1024 frames", || stats.frames.load(Acquire) >= 1024).await?;
 
     volume.send(vec![0.0, 0.0, 1.0, 0.0]);
     until("change volume", || level.take() == Some(0.01)).await?;
     if level.next_for(Duration::from_secs(5)).await != AktorWait::Ready(0.01) {
-        er_bail!("page didn't hear the audio meter");
+        er_bail!("page did not receive a level of 0.01 within 5 seconds");
     }
 
     stats.longest_pause_ms.store(0, Release);

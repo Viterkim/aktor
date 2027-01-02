@@ -15,7 +15,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-/// Use the `#[aktor]` function's name to call its helpers, e.g. `add::latest(&app)`.
+/// Use the `#[aktor]` function's name to call its helpers, e.g. `add::latest(&counter)`.
 #[derive(Debug)]
 pub struct Function<Export, Access, State, Signature, Role = (), Codec = DataCodec> {
     marker: PhantomData<Marker<Export, Access, State, Signature, Role, Codec>>,

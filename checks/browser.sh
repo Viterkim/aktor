@@ -15,6 +15,8 @@ for feature in page worker; do
         --target wasm32-unknown-unknown --no-default-features --features "$feature" -- -D warnings
 done
 
+cargo clippy --manifest-path integrations/Cargo.toml -p preview --target wasm32-unknown-unknown -- -D warnings
+
 cargo build --quiet --locked --manifest-path extras/checks/Cargo.toml \
     --target-dir "$checks_target" --bin browser --bin threads
 

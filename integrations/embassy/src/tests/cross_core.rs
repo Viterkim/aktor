@@ -181,7 +181,7 @@ async fn start_sensor(
     readings: Rc<RefCell<Vec<u32>>>,
     intervals: Vec<AktorInterval<Sensor, AktorKind::EmbassyCrossCore>>,
 ) -> (
-    AktorMain<AktorCrossCore<Sensor>, embassy::AktorGroup>,
+    AktorApp<AktorCrossCore<Sensor>, embassy::AktorGroup>,
     Driver,
 ) {
     let sensor = AktorNew {
@@ -624,7 +624,7 @@ async fn stuck_call(spawner: Spawner) {
         },
     };
 
-    let app = aktor_main(AktorLocalMainSetup {
+    let app = aktor_local_app(AktorLocalAppSetup {
         failure_ids: NonZeroU128::MIN,
         on_failure: |(_, report)| std::eprintln!("{report}"),
         clock: local::clock::Embassy,

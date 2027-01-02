@@ -7,6 +7,9 @@ mod quit;
 #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
 mod runners;
 #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+#[path = "../../squares/host.rs"]
+mod squares;
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
 mod tasks;
 
 use core::sync::atomic::{AtomicUsize, Ordering};

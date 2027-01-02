@@ -1,3 +1,26 @@
+#[cfg(all(feature = "macros", not(target_family = "wasm")))]
+macro_rules! start_on {
+    (app, $grace:expr, $($actor:ident),+) => {
+        async {
+            let app = support::test_app($grace);
+            let actors = ($(aktor_start(&app, $actor).await.er_report()?),+);
+
+            Ok::<_, String>((actors, app))
+        }
+        .await
+    };
+    (local, $grace:expr, $($actor:ident),+) => {
+        aktor_local_app(local_setup(
+            local::clock::Tokio,
+            $grace,
+            async |app| ($(app.start($actor, ()).await),+),
+        ))
+        .await
+        .er_report()
+        .map(|app| ((*app).clone(), app))
+    };
+}
+
 #[cfg(any(feature = "testing", feature = "local"))]
 mod admission;
 #[cfg(feature = "testing")]
@@ -35,24 +58,29 @@ use futures_util::FutureExt;
 #[cfg(feature = "local")]
 use local_closure::local_call;
 use std::time::Duration;
-#[cfg(any(feature = "macros", feature = "testing", feature = "local"))]
-use support::main_setup;
 #[cfg(any(feature = "testing", all(feature = "macros", feature = "local")))]
 use support::poll;
 #[cfg(any(feature = "macros", feature = "testing"))]
 use support::soon;
-use support::{runner_setup, thread_setup};
+use tokio::runtime::Handle;
 
 #[cfg(all(feature = "local", feature = "macros"))]
 type Closed = fn(AktorClosed);
 
-fn task_setup(name: &str, at_stop: AktorAtStop) -> AktorTaskSetup {
+#[cfg(feature = "macros")]
+fn app_setup(grace: Duration) -> AktorAppSetup {
+    AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(grace),
+        process: AktorProcess::KeepRunning,
+    }
+}
+
+fn task_setup<Kind>(name: &str, kind: Kind, at_stop: AktorAtStop) -> AktorTaskSetup<Kind> {
     AktorTaskSetup {
-        name: name.into(),
-        kind: AktorTaskKind::Tokio(tokio::runtime::Handle::current()),
-        stops: AktorStops::OnlyWithOwner,
         if_it_ends: AktorIfItEnds::OwnerCloses,
-        at_stop,
+        ..support::task_setup(name, kind, at_stop)
     }
 }
 
@@ -64,12 +92,12 @@ fn local_setup<C, F, S>(
     clock: C,
     grace: Duration,
     start: F,
-) -> AktorLocalMainSetup<C, Spawner, F, Closed, (), S>
+) -> AktorLocalAppSetup<C, Spawner, F, Closed, (), S>
 where
     C: local::clock::AktorGroupClock,
-    F: AsyncFnOnce(&local::AktorMainStarting<C>) -> S,
+    F: AsyncFnOnce(&local::AktorStarting<C>) -> S,
 {
-    AktorLocalMainSetup {
+    AktorLocalAppSetup {
         failure_ids: core::num::NonZeroU128::MIN,
         on_failure: |(_, report)| std::eprintln!("{report}"),
         clock,
@@ -83,15 +111,10 @@ where
 }
 
 #[cfg(any(feature = "macros", feature = "testing"))]
-async fn thread_actor<S: Send + 'static>(
-    state: S,
-    capacity: usize,
-) -> (Aktor<S>, AktorMain<Aktor<S>>) {
-    let app = support::start(support::thread_definition(state, capacity))
+async fn thread_actor<S: Send + 'static>(state: S, capacity: usize) -> (Aktor<S>, AktorApp) {
+    support::start(support::thread_definition(state, capacity))
         .await
-        .unwrap();
-
-    (Aktor::clone(&app), app)
+        .unwrap()
 }
 
 #[cfg(feature = "testing")]

@@ -8,15 +8,23 @@ mod quiet;
 
 #[cfg(any(aktor_shared_group, aktor_task))]
 pub use impls::guarded_waker;
-pub use impls::report_waker_panic;
 #[cfg(aktor_dedicated)]
 pub use impls::same;
+#[cfg(any(aktor_stopping, feature = "local"))]
+pub use impls::wake_all;
 #[cfg(any(aktor_threads, feature = "bevy"))]
 pub use impls::wake_atomic;
+#[cfg(any(
+    aktor_threads,
+    feature = "bevy",
+    all(feature = "local", not(feature = "std"))
+))]
+pub use impls::wake_current;
 #[cfg(aktor_works)]
 pub use impls::with_panic_handler;
-#[cfg(any(aktor_stopping, feature = "local"))]
-pub use impls::{wake_all, wake_current};
+#[cfg(any(aktor_dedicated, feature = "local"))]
+pub use impls::yield_once;
+pub use impls::{aktor_yield, report_waker_panic};
 #[cfg(any(
     aktor_dedicated,
     feature = "bevy",

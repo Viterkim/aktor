@@ -8,7 +8,7 @@ use core::panic::Location;
 use std::time::Instant;
 
 /// Drop to cancel a pending [`aktor_after`].
-#[must_use = "it's gone when you drop it, and `let _ =` drops it right here. Keep it in a field or a `_name`"]
+#[must_use = "`let _ =` cancels the pending timer immediately. Keep the guard in a field or bind it to `_name`"]
 pub struct AktorAfter {
     at: TimerKey,
 }

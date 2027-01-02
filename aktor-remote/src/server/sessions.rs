@@ -187,7 +187,7 @@ mod tests {
         tokio::pin!(replacement);
         tokio::select! {
             biased;
-            _ = &mut replacement => panic!("replacement took over before retirement"),
+            _ = &mut replacement => panic!("replacement finished before drop(first)"),
             cancelled = first.cancel.changed() => cancelled.unwrap(),
         }
 

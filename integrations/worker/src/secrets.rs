@@ -74,18 +74,17 @@ pub async fn secret_check(url: String) -> Result<(), JsValue> {
             fail,
         };
         let vault = crate::worker_setup::<Vault>("vault", &url, config);
-        crate::open_worker(vault, Duration::from_secs(5), |_| {})
+        crate::open_worker(vault, Duration::from_secs(5))
     };
 
-    let app = open(false).await.er_report()?;
-    let (vault, opened) = &*app;
-    assert_eq!(*opened, Key(*b"SECRET-2"));
+    let ((vault, opened), app) = open(false).await.er_report()?;
+    assert_eq!(opened, Key(*b"SECRET-2"));
 
-    assert_eq!(plain(vault, "visible-1".into()).await, "visible-1");
-    assert_eq!(swap(vault, Key(*b"SECRET-4")).await, Key(*b"RDBSDU,5"));
-    assert_eq!(reveal(vault).await, Some(Key(*b"SECRET-7")));
+    assert_eq!(plain(&vault, "visible-1".into()).await, "visible-1");
+    assert_eq!(swap(&vault, Key(*b"SECRET-4")).await, Key(*b"RDBSDU,5"));
+    assert_eq!(reveal(&vault).await, Some(Key(*b"SECRET-7")));
 
-    let (sender, mut results) = swap::latest(vault);
+    let (sender, mut results) = swap::latest(&vault);
     sender.send(Key(*b"SECRET-5"));
     assert_eq!(results.next().await, Some(Key(*b"RDBSDU,4")));
     drop(sender);

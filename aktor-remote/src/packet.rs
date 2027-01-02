@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 const MIN_SIZE: usize = 2048;
 const COMPRESSED: u8 = 255;
-// LZ4 alone can expand the frame 255 times.
+// Without this limit, LZ4 decompression can expand a frame to 255 times its compressed size.
 const MAX_RATIO: usize = 32;
 
 pub fn encode(frame: Frame<'_>) -> Frame<'_> {

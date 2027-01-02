@@ -4,7 +4,7 @@
 
 Put `#[aktor]` on the query itself. You can call the same function with `&Connection` or a handle.
 
-```rust
+```rust,ignore
 // Bad
 #[aktor]
 pub async fn load_user_on(db: &Connection, id: u64) -> rusqlite::Result<User> {
@@ -22,24 +22,24 @@ let user = load_user(&database, id).await?;
 
 ## Dropping `app` doesn't close it
 
-Drop can't await the saves in `end`. Call `close_now()` from your quit handler and wait in `main`.
+Drop can't await the saves in `end`. Call `close_now()` from your quit handler and let `aktor_run` wait in `main`.
 
-```rust
+```rust,ignore
 // Bad
 on_quit(move || drop(app));
 
 // Good
 let quitting = app.clone();
 on_quit(move || {
-    quitting.close_now();
+    drop(quitting.close_now());
 });
 
-app.closed().await.er(())?;
+aktor_run(app, run).await.er(())?;
 ```
 
 ## Don't call your own handle inside a query
 
-```rust
+```rust,ignore
 // Bad, queues behind the query that's waiting for it
 insert_user(&handle, "Katten".into()).await?;
 
@@ -51,21 +51,23 @@ In `end` use the state directly, your mailbox is already closed.
 
 ## Order matters when one actor flushes into another
 
-Actors close in reverse start order. Use `AktorLimit::Wait` if you want to give the writer as long as it needs.
+Start the database first so the writer can still call it in `end`. Actors close in reverse start order. Use `AktorLimit::Wait` if you want to give the writer as long as it needs.
 
-```rust
+```rust,ignore
 // Bad
-let writer = app.start(writer, ()).await.er("start the writer")?;
-let database = app.start(database, ()).await.er("open the database")?;
+let writer = aktor_start(&app, writer).await.er("start the writer")?;
+let database = aktor_start(&app, database).await.er("open the database")?;
 
 // Good
-let database = app.start(database, ()).await.er("open the database")?;
-let writer = app.start(writer, &database).await.er("start the writer")?;
+let database = aktor_start(&app, database).await.er("open the database")?;
+let writer = aktor_start(&app, writer(database.clone())).await.er("start the writer")?;
 ```
 
 ## Don't throw a crash away
 
-```rust
+With `OnlyWithOwner` we can drop the handle here. We still need to hear about a failed save.
+
+```rust,ignore
 // Bad, with `OwnerGoesOn` this throws away the save error
 aktor_thread(&app, setup, move |_| save(notes), |_| {});
 
@@ -75,22 +77,22 @@ aktor_thread(&app, setup, move |_| save(notes), AktorToApp);
 
 ## Don't sleep where nobody can wake you
 
-```rust
+```rust,ignore
 // Bad, stopping during the sleep still runs another sync
-aktor_thread(&app, setup, move |stop| while !stop.is_stopping() {
+let sync = aktor_thread(&app, setup, move |stop| while !stop.is_stopping() {
     thread::sleep(Duration::from_secs(60));
     sync_notes(&server);
 }, AktorToApp);
 
 // Good
-aktor_thread(&app, setup, move |_| while aktor_sleep(Duration::from_secs(60)) {
+let sync = aktor_thread(&app, setup, move |_| while aktor_sleep(Duration::from_secs(60)) {
     sync_notes(&server);
 }, AktorToApp);
 ```
 
 ## Don't block a call with an endless loop
 
-```rust
+```rust,ignore
 // Bad, every other call queues behind this one
 #[aktor]
 async fn start_refresh(db: &mut Database) {
@@ -104,32 +106,49 @@ fn start_refresh(db: &mut Database) {
 }
 ```
 
-## Connections to someone else's server belong in runners
+## Give each connection its own runner
 
-```rust
-// Bad, a failed connection closes the app
-let database = app.start(database, ()).await.er("open the database")?;
-let connection = app.start(connection, ()).await.er("connect")?;
+A disconnect you return as `Err` from a call only fails that call. A panic closes the actor's owner.
+
+```rust,ignore
+// Bad, a panic in this actor closes the whole app
+let connection = aktor_start(&app, connection).await.er("connect")?;
 
 // Good
-let app = aktor_main(database_setup).await.er(())?;
+let runner = aktor_runner(AktorRunnerSetup::InApp { app: &app, on_close: AktorOnClose::ToApp });
 
-match aktor_runner(&app, connection_setup).await {
+match aktor_start(runner, connection).await {
     Ok(connection) => serve_connection(connection).await,
     Err((_, report)) => eprintln!("Couldn't open the connection: {report}"),
 }
 ```
 
-## Don't check whether main is still alive before calling
+## Don't check whether the app is still open before calling
 
-```rust
+```rust,ignore
 // Bad, the app could start closing right after this check anyway
 if app.is_closed() {
     return Err(SaveError::DatabaseGone);
 }
 
-insert_user(&app, name).await?;
+insert_user(&users, name).await?;
 
 // Good
-insert_user(&app, name).await?;
+insert_user(&users, name).await?;
 ```
+
+## Skip old previews
+
+```rust,ignore
+// Bad, we wait for every picture even if the text has changed
+let picture = render_preview(&renderer, text).await;
+
+// Good
+typed.send(text);
+
+if let Some(picture) = newest.take() {
+    show(picture);
+}
+```
+
+For a renderer you already have on an actor, use `render_preview::latest(&renderer)`. Keep the ordinary call for Export, where you want the file for that exact text.

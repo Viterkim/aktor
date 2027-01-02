@@ -23,33 +23,27 @@ pub fn count(connection: &Connection) -> usize {
     connection.rows.len()
 }
 
-async fn boot(app: &AktorMainStarting) -> Aktor<Connection> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ErMain {
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: AktorProcess::KeepRunning,
+    });
     let database = AktorNew {
         name: "database".into(),
         kind: AktorKind::TokioThread,
         start: AktorStart::Ready(async || Connection::default()),
         end: (),
     };
-    app.start(database, ()).await
-}
+    let database = aktor_start(&app, database).await.er(())?;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ErMain {
-    let app = aktor_main(AktorMainSetup {
-        start: boot,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_secs(5)),
-        process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er(())?;
-
-    let inserted = insert(&app, "BingoManden".to_owned()).push();
-    let rows: usize = count(&app).await;
+    let inserted = insert(&database, "BingoManden".to_owned()).push();
+    let rows: usize = count(&database).await;
 
     let id: usize = inserted.await;
-    let row: Option<String> = find(&app, id).await;
+    let row: Option<String> = find(&database, id).await;
 
     assert_eq!(row.as_deref(), Some("BingoManden"));
     assert_eq!(rows, 1);

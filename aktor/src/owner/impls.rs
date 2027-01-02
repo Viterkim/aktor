@@ -42,8 +42,9 @@ impl<S, Role> Clone for Aktor<S, Role> {
     }
 }
 
-impl<S, R> crate::start_context::Application for Aktor<S, R> {
-    fn application(&self, _: crate::start_context::GroupCreation) -> crate::AktorKillSwitch {
+#[cfg(aktor_works)]
+impl<S, R> crate::AktorOwner for Aktor<S, R> {
+    fn owner(&self) -> crate::AktorKillSwitch {
         self.kill.clone()
     }
 }

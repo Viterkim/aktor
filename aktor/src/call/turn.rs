@@ -201,7 +201,7 @@ impl DeadCall {
 
         if !answering && self.runner_closed(cx, group) {
             panic!(
-                "Cannot call {name:?}. Sibling handles only live as long as their runner. Use the handle you got from start outside it."
+                "Cannot call {name:?}. Sibling handles only live as long as their runner. Outside the runner, use the handle returned by `aktor_start`."
             );
         }
     }
@@ -245,7 +245,7 @@ impl DeadCall {
 
 pub fn end_timeout(operation: AktorOperation) -> String {
     format!(
-        "end ran out of grace waiting for {} at {} because its dependency closed",
+        "`end` exceeded the shutdown deadline waiting for {} at {} after the dependency closed",
         operation.name, operation.caller
     )
 }

@@ -60,36 +60,23 @@ fn push_order() -> ErTest {
 #[tokio::test]
 async fn burst_after_idle() -> ErTest {
     let grace = Duration::from_millis(100);
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| {
-            app.start(
-                AktorNew {
-                    name: "db".into(),
-                    kind: AktorKind::TokioTask {
-                        runtime: tokio::runtime::Handle::current(),
-                    },
-                    start: AktorStart::Ready(async || Db::default()),
-                    end: (),
-                },
-                (),
-            )
-            .await
+    let app = test_app(grace);
+    let db = AktorNew {
+        name: "db".into(),
+        kind: AktorKind::TokioTask {
+            runtime: tokio::runtime::Handle::current(),
         },
-        grace: AktorLimit::For(grace),
-        process: AktorProcess::KeepRunning,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-    })
-    .await
-    .er_test()?;
+        start: AktorStart::Ready(async || Db::default()),
+        end: (),
+    };
+    let db = aktor_start(&app, db).await.er_test()?;
 
     tokio::time::sleep(grace * 2).await;
     for _ in 0..100 {
-        drop(insert(&*app, String::new()).push());
+        drop(insert(&db, String::new()).push());
     }
 
-    let position =
-        tokio::time::timeout(Duration::from_secs(2), insert(&*app, String::new())).await?;
+    let position = tokio::time::timeout(Duration::from_secs(2), insert(&db, String::new())).await?;
     assert_eq!(position, 100);
     app.close_now().await.er_test()?;
     Ok(())
@@ -104,33 +91,18 @@ async fn stuck_runner() -> ErTest {
     }
 
     let grace = Duration::from_millis(50);
-    let app = aktor_app(AktorAppSetup {
-        grace: AktorLimit::For(grace),
-        process: AktorProcess::KeepRunning,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
+    let app = test_app(grace);
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
+        on_close: AktorOnClose::ToApp,
     });
-    let runner = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| {
-                runner
-                    .start(
-                        AktorNew {
-                            name: "db".into(),
-                            kind: AktorKind::TokioThread,
-                            start: AktorStart::Ready(async || Db::default()),
-                            end: (),
-                        },
-                        (),
-                    )
-                    .await
-            },
-            on_close: AktorOnClose::ToApp,
-        },
-    )
-    .await
-    .er_test()?;
+    let db = AktorNew {
+        name: "db".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Ready(async || Db::default()),
+        end: (),
+    };
+    let runner = aktor_start(runner, db).await.er_test()?;
 
     let (entered, busy) = tokio::sync::oneshot::channel();
     let blocked = block(&runner, entered).push();

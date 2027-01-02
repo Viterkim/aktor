@@ -118,7 +118,7 @@ pub fn track_local_work(work: &Arc<Work>) {
 fn remove_finished_work(thread: u32) {
     let finished: Vec<_> = LOCAL
         .guard()
-        .extract_if(.., |(id, work)| *id == thread && work.is_finished())
+        .extract_if(.., |(id, work)| *id == thread && work.is_settled())
         .collect();
     drop(finished);
 }
@@ -158,21 +158,38 @@ impl Drop for GroupRegistration {
 
 impl PendingJob {
     pub fn new(job: Arc<Job>) -> Self {
+        Self::register(job, false)
+    }
+
+    pub fn requeue(job: Arc<Job>) {
+        let pending = Self::register(job, true);
+        runtime::request_job(pending.0);
+    }
+
+    fn register(job: Arc<Job>, requeue: bool) -> Self {
         let id = next_id();
-        PENDING_JOBS.guard().insert(id, (runtime::thread(), job));
+        let request = Request {
+            thread: runtime::thread(),
+            job,
+            requeue,
+        };
+        PENDING_JOBS.guard().insert(id, request);
         Self(id)
     }
 
     pub fn refuse(self) {
         let pending = PENDING_JOBS.guard().remove(&self.0);
-        if let Some((_, job)) = pending {
-            job.lose(Lost::Unstarted);
+        if let Some(request) = pending {
+            request.job.lose(Lost::Unstarted);
         }
     }
 
     pub fn launch(self) {
         let Self(id) = self;
-        let job = PENDING_JOBS.guard().get(&id).map(|(_, job)| job.clone());
+        let job = PENDING_JOBS
+            .guard()
+            .get(&id)
+            .map(|request| request.job.clone());
         let Some(job) = job else {
             return;
         };
@@ -183,7 +200,7 @@ impl PendingJob {
                 return;
             }
             Place::Own => {}
-            Place::Shared(workers) => hosts::try_enqueue(&job, workers),
+            Place::Shared(_) | Place::Task => hosts::try_enqueue(&job),
         }
 
         if on_page() {
@@ -198,8 +215,16 @@ impl PendingJob {
 fn assign(job: Arc<Job>) {
     match job.place {
         Place::Own => open(job),
-        Place::Shared(_) if job.assigned.load(Ordering::Acquire) => cancel_on_stop(job),
-        Place::Shared(workers) => hosts::enqueue(job, workers),
+        Place::Shared(_) | Place::Task => {
+            if !job.assigned.load(Ordering::Acquire) {
+                hosts::enqueue(job.clone());
+            } else if matches!(job.place, Place::Task)
+                && let Some(app) = job.app.as_ref().and_then(WeakKill::upgrade)
+            {
+                app.watch_tasks();
+            }
+            cancel_on_stop(job);
+        }
     }
 }
 
@@ -279,8 +304,12 @@ pub fn cancel_on_stop(job: Arc<Job>) {
 pub fn page() -> (OnJob, OnCrash) {
     let on_job = |id: u32| {
         let pending = PENDING_JOBS.guard().remove(&id);
-        if let Some((_, job)) = pending {
-            assign(job);
+        if let Some(request) = pending {
+            if request.requeue {
+                hosts::enqueue(request.job);
+            } else {
+                assign(request.job);
+            }
         }
     };
 
@@ -300,7 +329,7 @@ fn worker_crashed(id: u32, error: JsValue, ready: bool) {
     let error = JsData::from(error);
     let verdict = Verdict::from(&error);
     let report = format!(
-        "a browser thread crashed, and the page couldn't clean up everything after it\n{error}\n{}",
+        "cleanup on the page panicked after a browser thread crashed\n{error}\n{}",
         lines(&cleanup_panics)
     );
     let what = crate::AktorWhat::Thread;
@@ -308,35 +337,41 @@ fn worker_crashed(id: u32, error: JsValue, ready: bool) {
 }
 
 fn clean_up(id: u32, error: &JsValue, ready: bool, cleanup_panics: &mut Vec<Panicked>) {
-    // Reporting the crash can mark a starter as finished and we'd miss its `WhenDropped` jobs.
+    // Collect `WhenDropped` jobs first. Reporting the crash can mark their starter as finished.
     let mut active_starts: Vec<_> = STARTED
         .guard()
         .extract_if(.., |started| started.thread == id)
         .collect();
     active_starts.retain(|start| !start.starter_finished());
 
-    let local: Vec<_> = LOCAL
+    let mut local: Vec<_> = LOCAL
         .guard()
         .extract_if(.., |(thread, _)| *thread == id)
+        .map(|(_, work)| work)
         .collect();
-    for (_, work) in local.into_iter().filter(|(_, work)| !work.is_finished()) {
-        step(cleanup_panics, || work.trapped(error.clone().into()));
+    local.retain(|work| !work.is_settled());
+    let crash = Arc::new(Crash::new(id, error, &local));
+    for work in local {
+        step(cleanup_panics, || work.trapped(crash.report(&work)));
     }
 
-    let crash = JsData::from(error.clone());
     for work in active_starts
         .iter()
         .filter_map(|start| start.work.upgrade())
     {
-        step(cleanup_panics, || work.starter_crashed(&crash));
+        step(cleanup_panics, || work.starter_crashed(&crash.error));
     }
 
     let pending: Vec<_> = PENDING_JOBS
         .guard()
-        .extract_if(.., |_, (thread, _)| *thread == id)
+        .extract_if(.., |_, request| request.thread == id)
         .collect();
-    for (_, (_, job)) in pending {
+    for (_, request) in pending {
         step(cleanup_panics, || {
+            let job = request.job;
+            if request.requeue {
+                return hosts::enqueue(job);
+            }
             if job.assigned.load(Ordering::Acquire) {
                 return cancel_on_stop(job);
             }
@@ -344,7 +379,7 @@ fn clean_up(id: u32, error: &JsValue, ready: bool, cleanup_panics: &mut Vec<Pani
                 return open(job);
             }
             if let Some(work) = &job.work {
-                work.starter_crashed(&crash);
+                work.starter_crashed(&crash.error);
             }
             job.lose(Lost::Unstarted);
         });
@@ -355,7 +390,7 @@ fn clean_up(id: u32, error: &JsValue, ready: bool, cleanup_panics: &mut Vec<Pani
         .extract_if(.., |_, (thread, _)| *thread == id)
         .collect();
     for (_, (_, group)) in groups {
-        step(cleanup_panics, || group.take_over(error.clone().into()));
+        step(cleanup_panics, || group.take_over(crash.error.clone()));
     }
     if ready {
         runtime::sweep_tickets(next_id());
@@ -363,6 +398,7 @@ fn clean_up(id: u32, error: &JsValue, ready: bool, cleanup_panics: &mut Vec<Pani
 
     let worker = WORKERS.guard().remove(&id);
     let Some(worker) = worker else {
+        crash.finish();
         return;
     };
     let (on_lost, next) = {
@@ -374,24 +410,25 @@ fn clean_up(id: u32, error: &JsValue, ready: bool, cleanup_panics: &mut Vec<Pani
         step(cleanup_panics, || app.forget_idle(id));
     }
 
-    let idle = on_lost.is_none();
+    let idle = crash.idle;
     if let Some(on_lost) = on_lost {
         step(cleanup_panics, || {
-            on_lost(Lost::Trapped(error.clone().into()), None)
+            on_lost(Lost::Trapped(crash.clone()), None)
         });
     }
+    step(cleanup_panics, || crash.finish());
 
     match next {
         Some(job) if ready => {
             launch(job);
             if idle {
-                report_idle_crash(error.clone().into());
+                report_idle_crash(&worker, &crash.error);
             }
         }
         Some(job) => step(cleanup_panics, || {
             job.lose(Lost::NoWorker(error.clone().into()))
         }),
-        None if idle => report_idle_crash(error.clone().into()),
+        None if idle => report_idle_crash(&worker, &crash.error),
         None => {}
     }
 }
@@ -403,18 +440,22 @@ fn step(cleanup_panics: &mut Vec<Panicked>, cleanup: impl FnOnce()) {
 }
 
 #[derive(Er)]
-struct LeftBehind {
+struct IdleWorkerCrashed {
     error: JsData,
 }
-fn report_idle_crash(error: JsData) {
-    let verdict = Verdict::from(&error);
-    let report = er_new!(LeftBehind { error }).er_report();
-    report_to_open_app(
-        String::new(),
-        crate::AktorWhat::Task,
-        None,
-        (verdict, report),
-    );
+fn report_idle_crash(worker: &Worker, error: &JsData) {
+    let verdict = Verdict::from(error);
+    let report = er_new!(IdleWorkerCrashed {
+        error: error.clone()
+    })
+    .er_report();
+    let name = format!("browser worker {}", worker.id);
+    let what = crate::AktorWhat::Thread;
+    if let Some(app) = worker.app() {
+        app.report_failure((crate::AktorFailure::new(name, what, None, verdict), report));
+    } else {
+        report_to_open_app(name, what, None, (verdict, report));
+    }
 }
 
 impl WorkStart {
@@ -432,6 +473,12 @@ impl Job {
     pub fn lose(&self, lost: Lost) {
         let parts = self.parts.guard().take();
         if let Some(parts) = parts {
+            if self.assigned.load(Ordering::Acquire)
+                && let Some(app) = self.app.as_ref().and_then(WeakKill::upgrade)
+            {
+                app.remove_queued_job(self);
+            }
+
             (parts.lost)(lost, Some(parts.run));
         }
     }
@@ -469,13 +516,21 @@ impl Worker {
 
     pub async fn run(self: Arc<Self>) {
         let next = self.state.guard().next.take();
-        let parts = next.and_then(|job| job.parts.guard().take());
+        let parts = next.as_ref().and_then(|job| job.parts.guard().take());
         let Some(Parts { run, lost }) = parts else {
             self.mark_idle();
             return;
         };
 
-        self.state.guard().on_lost = Some(lost);
+        {
+            let mut state = self.state.guard();
+            state.on_lost = Some(lost);
+            state.active = next
+                .as_ref()
+                .and_then(|job| job.work.clone())
+                .map(Active::Task);
+        }
+        drop(next);
         let finish = run().await;
 
         let worker = self.clone();
@@ -484,8 +539,10 @@ impl Worker {
             WorkerStatus::Failed | WorkerStatus::Broken => worker.dismiss(),
         }));
 
-        let on_lost = self.state.guard().on_lost.take();
-        drop(on_lost);
+        let mut state = self.state.guard();
+        let done = (state.on_lost.take(), state.active.take());
+        drop(state);
+        drop(done);
     }
 
     pub fn mark_idle(self: Arc<Self>) {

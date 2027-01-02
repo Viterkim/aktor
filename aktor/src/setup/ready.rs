@@ -50,10 +50,7 @@ pub(crate) fn started(
     publish(Err(failure));
 
     let error = OwnerError::SetupDiagnostic { id };
-    Err((
-        error,
-        error.er_save("what your `start` returned", report).into(),
-    ))
+    Err((error, error.er_save("error from `start`", report).into()))
 }
 
 pub(crate) async fn lost(owner: &Completion) -> StartFailure<Box<dyn Any>> {

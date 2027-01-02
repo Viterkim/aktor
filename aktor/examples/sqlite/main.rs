@@ -48,22 +48,9 @@ fn close_database(db: Connection) -> std::result::Result<(), (CloseErr, String)>
     }
 }
 
-#[derive(Er)]
-struct BootErr;
-async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
-    let database = AktorNew {
-        name: "sqlite".into(),
-        kind: AktorKind::TokioThread,
-        start: AktorStart::Try(open_database),
-        end: close_database,
-    };
-    app.start(database, ()).await.er(())
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ErMain {
-    let app = aktor_main(AktorMainSetup {
-        start: boot,
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|closed| {
             if let Err((_, report)) = closed {
@@ -72,22 +59,28 @@ async fn main() -> ErMain {
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
         process: AktorProcess::Exit,
-    })
-    .await
-    .er(())?;
+    });
 
     let signal_app = app.clone();
     tokio::spawn(async move {
         signal_app.close_with(tokio::signal::ctrl_c().await);
     });
 
-    app.close_with(run(&app).await).await.er(())?;
+    aktor_run(app, run).await.er(())?;
     Ok(())
 }
 
 #[derive(Er)]
 struct RunErr;
-async fn run(database: &Aktor<Connection>) -> ErResult<(), RunErr> {
+async fn run(app: &AktorApp) -> ErResult<(), RunErr> {
+    let database = AktorNew {
+        name: "sqlite".into(),
+        kind: AktorKind::TokioThread,
+        start: AktorStart::Try(open_database),
+        end: close_database,
+    };
+    let database = &aktor_start(app, database).await.er(())?;
+
     schema::create(database).await.er(())?;
 
     let bingo = post::cats::create(database, "Bingo").await.er(())?;

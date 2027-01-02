@@ -79,7 +79,7 @@ impl<T> Mutex<T> {
             if self.lost.load(Ordering::Relaxed) || wait.timed_out() {
                 self.lost.store(true, Ordering::Relaxed);
                 refuse(
-                    "A browser thread crashed while it had one of aktor's locks, and nobody gets that one back. The page has to be reloaded.",
+                    "An Aktor lock is unavailable after a browser thread crashed. Reload the page to recover.",
                 );
             }
         }
@@ -109,8 +109,8 @@ impl LockWait {
         if !self.warned && self.elapsed >= Duration::from_secs(5) {
             self.warned = true;
             print_late(
-                "Aktor: this thread waits for one of aktor's locks for 5 seconds now",
-                "No thread of aktor's crashed. A thread you opened yourself can have it, or one that's paused in the debugger.",
+                "Aktor: this thread has waited 5 seconds for a lock",
+                "No Aktor thread has crashed. A thread you started or paused in the debugger may hold the lock.",
             );
         }
         false

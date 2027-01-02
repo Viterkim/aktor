@@ -9,12 +9,12 @@ impl WireFailure {
     #[cfg(aktor_worker_server)]
     #[track_caller]
     pub fn setup(source: impl Into<String>) -> Self {
-        Self::from_tree(WorkerCause::Setup.er_save("what your `start` returned", source.into()))
+        Self::from_tree(WorkerCause::Setup.er_save("error from `start`", source.into()))
     }
 
     #[track_caller]
     pub fn cleanup(source: impl Into<String>) -> Self {
-        Self::from_tree(WorkerCause::Cleanup.er_save("what your `end` returned", source.into()))
+        Self::from_tree(WorkerCause::Cleanup.er_save("error from `end`", source.into()))
     }
 
     pub(crate) fn failure(
@@ -52,7 +52,7 @@ impl Crash {
     pub fn below(self, error: impl Into<ErTree<WorkerCause>>) -> ErTree<WorkerCause> {
         match self {
             Self::Panicked(panics) => error.into().er_add(panics),
-            Self::Threw(report) => error.into().er_save("what JS threw in the worker", report),
+            Self::Threw(report) => error.into().er_save("worker JS exception", report),
         }
     }
 }

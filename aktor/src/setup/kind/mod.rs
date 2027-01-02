@@ -85,8 +85,8 @@ pub trait AktorMode {
     const EXECUTION: AktorExecution;
 }
 
-/// A Web Worker that can share an `Arc` with the page. Use `try_lock()` or a slot on the page.
-/// The page can't block, so `lock()` crashes it if somebody else has the lock.
+/// A Web Worker that can share an `Arc` with the page. Use `try_lock()` or `aktor_latest` on the page.
+/// The page can't block, so `lock()` crashes the page if another thread holds the lock.
 #[cfg(all(feature = "browser_threads", target_family = "wasm"))]
 #[derive(Clone, Copy, Debug)]
 pub struct BrowserThread;

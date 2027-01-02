@@ -6,7 +6,7 @@ macro_rules! dispatch {
         #[doc(hidden)]
         #[diagnostic::on_unimplemented(
             message = "`{Self}` can't run this function",
-            note = "Check the actor's state type. An actor on another thread needs Send + 'static arguments and results. A remote client only takes #[aktor(remote)] functions. Derive Pak for the arguments and result of a worker call."
+            note = "Check the actor's state type. An actor on another thread needs Send + 'static arguments and results. Remote clients can only call #[aktor(remote)] functions. Derive Pak for the arguments and result of a worker call."
         )]
         pub trait $name<Mode, D: Described> {
             type Lease: $lease<Target = D::State>;

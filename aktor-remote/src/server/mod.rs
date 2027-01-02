@@ -51,8 +51,8 @@ pub struct AktorListenOptions<OnClientError: Fn((AktorClientFailure, String))> {
     /// Idle connections stay open except for ordinary uTP calls. The server closes those after 30 seconds.
     pub io_timeout: Duration,
     /// Reports client errors like a malformed request or a version mismatch.
-    /// Listener errors go in the app's report. When `accept` runs out of file descriptors
-    /// or memory the server reports it in both places and keeps trying.
+    /// The app reports listener errors. When `accept` runs out of file descriptors or memory,
+    /// the server calls `on_client_error`, records the failure in the app's report and retries.
     pub on_client_error: OnClientError,
 }
 impl<OnClientError: Fn((AktorClientFailure, String))> fmt::Debug

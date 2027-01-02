@@ -3,13 +3,13 @@ use crate::setup::{AktorLocalDefinition, AktorLocalTryDefinition, starting::Akto
 
 pub type AktorGroup = local::AktorGroup<local::clock::Embassy>;
 
-pub type AktorMainStarting = local::AktorMainStarting<local::clock::Embassy>;
+pub type AktorStarting = local::AktorStarting<local::clock::Embassy>;
 
-/// Return a sensor or other Embassy actor setup from a helper.
+/// An Embassy actor setup with an infallible start. Use as the return type of a setup helper.
 #[diagnostic::on_unimplemented(
-    message = "this isn't a start of `{Given}` that can't fail",
+    message = "expected an infallible start returning `{Given}`",
     note = "for `Try`, return `impl embassy::AktorTryDefinition<{Given}, StartError, {Needs}>` instead",
-    note = "`Opened` and `TryOpened` give `(handle, ready)`, put that tuple where `{Given}` is"
+    note = "for `Opened` and `TryOpened`, use the tuple `(handle, ready)` in place of `{Given}`"
 )]
 pub trait AktorDefinition<Given, Needs: AktorNeedList = ()>:
     AktorLocalDefinition<Given, AktorGroup, Needs>

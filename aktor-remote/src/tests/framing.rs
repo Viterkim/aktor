@@ -96,7 +96,7 @@ async fn reuse_received_frame() -> ErTest {
         let wire::Message::Latest { operation, .. } =
             frames.read(&mut reader, wire::MAX_FRAME).await?
         else {
-            panic!("wrong message");
+            panic!("expected a Latest frame");
         };
         assert_eq!(operation, expected);
     }
@@ -138,7 +138,7 @@ async fn compressed() -> ErTest {
     er_assert_err!(handshake, error if error.cause == AktorRemoteCause::Protocol);
 
     let Message::Call { input, .. } = wire::read(&mut framed.as_slice(), raw.len()).await? else {
-        panic!("wrong message");
+        panic!("expected a Call frame");
     };
     assert_eq!(&*input, value);
     er_assert_err!(

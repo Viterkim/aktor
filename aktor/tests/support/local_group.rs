@@ -1,7 +1,7 @@
 extern crate alloc;
 use aktor::{
-    AktorClosed, AktorLimit, AktorLocalMainSetup, AktorMain, AktorOutput, AktorStartError,
-    local::{AktorGroup, AktorMainStarting, clock::AktorGroupClock},
+    AktorApp, AktorClosed, AktorLimit, AktorLocalAppSetup, AktorOutput, AktorStartError,
+    local::{AktorGroup, AktorStarting, clock::AktorGroupClock},
     message::LocalFuture,
 };
 use alloc::{boxed::Box, rc::Rc, string::String};
@@ -12,7 +12,7 @@ use core::{
 };
 
 type Opened<C, Started, Form> = Result<
-    AktorMain<<Started as AktorOutput<Form>>::Value, AktorGroup<C>>,
+    AktorApp<<Started as AktorOutput<Form>>::Value, AktorGroup<C>>,
     (AktorStartError<<Started as AktorOutput<Form>>::Err>, String),
 >;
 type Driver = LocalFuture<'static, Option<AktorClosed>>;
@@ -29,7 +29,7 @@ pub fn launch<C, S, Started, Form, F, O, M>(
 )
 where
     C: AktorGroupClock,
-    S: AsyncFnOnce(&AktorMainStarting<C>) -> Started,
+    S: AsyncFnOnce(&AktorStarting<C>) -> Started,
     Started: AktorOutput<Form>,
     F: FnOnce(AktorClosed) -> O + 'static,
     O: aktor::AktorCloseOutput<M>,
@@ -40,7 +40,7 @@ where
     let snapshot = Rc::new(core::cell::OnceCell::new());
     let observed = snapshot.clone();
 
-    let mut opening = Box::pin(aktor::aktor_main(AktorLocalMainSetup {
+    let mut opening = Box::pin(aktor::aktor_local_app(AktorLocalAppSetup {
         on_failure: |(_, report)| std::eprintln!("{report}"),
         failure_ids,
         clock,

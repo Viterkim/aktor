@@ -177,7 +177,7 @@ where
 
                 let mut init = Some(data);
                 let reason = crate::AktorStartReason::Init
-                    .er_save("what your `start` returned", text)
+                    .er_save("error from `start`", text)
                     .er_share();
                 report.fail_startup(AktorPhase::Start, reason, &mut |id, reason| {
                     publish(id, init.take(), reason);
@@ -363,7 +363,7 @@ async fn receive<M: Mail, W: Work>(
             if !has_turn {
                 return Poll::Pending;
             }
-            // Pending can mean Tokio ran out of budget. A turn here would jump the queue.
+            // Tokio can return Pending when the task runs out of budget. Running a turn now would bypass queued calls.
             #[cfg(aktor_tokio)]
             if !tokio::task::coop::has_budget_remaining() {
                 return Poll::Pending;
@@ -576,7 +576,7 @@ fn record_end(report: &mut Report, ended: Ending) {
 
             let returned = report
                 .source(AktorPhase::End)
-                .er_save("what your `end` returned", failure.report);
+                .er_save("error from `end`", failure.report);
             let kill = &report.owner.kill;
             if failure.only_stops && kill.asked_to_stop() {
                 let quiet = AktorFailureInput {
@@ -606,7 +606,7 @@ fn record_end(report: &mut Report, ended: Ending) {
             let mut failure = er_new!(report.source(AktorPhase::End), EndTimeout { grace });
             if let Some(operation) = waiting {
                 failure =
-                    failure.er_save("what it waited for", crate::turn::end_timeout(operation));
+                    failure.er_save("call pending in `end`", crate::turn::end_timeout(operation));
             }
             report.failed(failure);
         }

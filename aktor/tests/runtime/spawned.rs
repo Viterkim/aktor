@@ -13,12 +13,15 @@ use tokio::sync::Notify;
 #[tokio::test]
 async fn shutdown_cancels_interruptible_job() -> ErTest {
     for _ in 0..50 {
-        let app = start(support::thread_definition((), 1)).await.er_test()?;
-        let job = app.spawn(
+        let (actor, app) = start(support::thread_definition((), 1)).await.er_test()?;
+        let job = actor.spawn(
             async { aktor_stopping().stopped().await },
             AktorAtStop::CanBeCut,
         );
-        app.spawn(async {}, AktorAtStop::CanBeCut).await.er_test()?;
+        actor
+            .spawn(async {}, AktorAtStop::CanBeCut)
+            .await
+            .er_test()?;
 
         app.close_now().await.er_test()?;
         assert!(job.await.is_err());
@@ -46,10 +49,10 @@ async fn save_spawned_in_end() -> ErTest {
         start: AktorStart::Ready(async || state),
         end: async |mut state| save_later(&mut state).await,
     };
-    let app = start(actor).await.er_test()?;
+    let (actor, app) = start(actor).await.er_test()?;
 
     for _ in 0..3 {
-        drop(save_later(&app).push());
+        drop(save_later(&actor).push());
     }
     app.close_now().await.er_test()?;
 
@@ -98,7 +101,7 @@ async fn serve(wake: &mut Arc<Wake>) {
 async fn woken_from_outside() -> ErTest {
     let wake = Arc::new(Wake::default());
     let state = wake.clone();
-    let started = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "speaker".into(),
         kind: AktorKind::TokioThread,
         start: aktor::AktorStart::Ready(async move || state),
@@ -107,7 +110,7 @@ async fn woken_from_outside() -> ErTest {
     .await
     .er_test()?;
 
-    serve(&started).await;
+    serve(&actor).await;
     tokio::time::timeout(Duration::from_secs(5), wake.registered.notified()).await?;
 
     let outside = wake.clone();
@@ -122,7 +125,7 @@ async fn woken_from_outside() -> ErTest {
     tokio::time::timeout(Duration::from_secs(5), wake.ran.notified()).await?;
     assert!(wake.inline.load(Ordering::SeqCst));
 
-    started.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
@@ -133,7 +136,7 @@ async fn close_waits_for_spawned() -> ErTest {
     let (external, mut external_done) = tokio::sync::oneshot::channel();
     let (ended, results_at_end) = tokio::sync::oneshot::channel();
 
-    let started = start(AktorNew {
+    let (actor, app) = start(AktorNew {
         name: "video".into(),
         kind: AktorKind::TokioThread,
         start: aktor::AktorStart::Ready(async move || {
@@ -155,7 +158,7 @@ async fn close_waits_for_spawned() -> ErTest {
     .await
     .er_test()?;
 
-    started.spawn(
+    actor.spawn(
         async move {
             aktor_stopping().stopped().await;
             external.send(()).unwrap();
@@ -163,7 +166,7 @@ async fn close_waits_for_spawned() -> ErTest {
         AktorAtStop::MustFinish,
     );
 
-    started.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
     assert_eq!(results_at_end.await?, (Ok(()), Ok(())));
 
     Ok(())
@@ -194,19 +197,15 @@ async fn save_in_end() -> ErTest {
             checkpoint.send(value).unwrap()
         },
     };
+    let app = support::test_app(Duration::from_secs(5));
+    let database = aktor_start(&app, database).await.er_test()?;
     let writer = AktorNew {
         name: "writer".into(),
         kind: AktorKind::TokioThread,
-        start: AktorStart::Ready(async |db: Aktor<rusqlite::Connection>| db),
+        start: AktorStart::Ready(async || database),
         end: async |db: Aktor<rusqlite::Connection>| save_draft(&db).await,
     };
-
-    let app = aktor_main(main_setup(Duration::from_secs(5), async |app| {
-        let database = app.start(database, ()).await;
-        app.start(writer, &database).await;
-    }))
-    .await
-    .er_test()?;
+    aktor_start(&app, writer).await.er_test()?;
 
     app.close_now().await.er_test()?;
     assert_eq!(saved.await.er_test()?, "last edit");
@@ -233,21 +232,21 @@ impl Drop for BrokenJob {
 
 type Heard = tokio::sync::mpsc::UnboundedReceiver<String>;
 
-async fn telling_app() -> (AktorMain<Aktor<()>>, Heard) {
+async fn telling_app() -> (Aktor<()>, AktorApp, Heard) {
     let (tell, heard) = tokio::sync::mpsc::unbounded_channel();
-    let setup = main_setup(Duration::from_secs(5), async |app| {
-        app.start(support::thread_definition((), 1), ()).await
-    });
-    let app = aktor_main(AktorMainSetup {
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(move |(_, report)| tell.send(report).unwrap()),
-        ..setup
+        ..app_setup(Duration::from_secs(5))
     });
+    let actor = aktor_start(&app, support::thread_definition((), 1))
+        .await
+        .unwrap();
 
-    (app.await.unwrap(), heard)
+    (actor, app, heard)
 }
 
-async fn answers(app: &AktorMain<Aktor<()>>) -> bool {
-    app.spawn(async {}, AktorAtStop::CanBeCut).await.is_ok()
+async fn answers(actor: &Aktor<()>) -> bool {
+    actor.spawn(async {}, AktorAtStop::CanBeCut).await.is_ok()
 }
 
 #[tokio::test]
@@ -258,37 +257,111 @@ async fn independent_job_panics() -> ErTest {
         return Ok(());
     }
 
-    let (app, mut heard) = telling_app().await;
-    drop(app.spawn(BrokenJob(true), AktorAtStop::MustFinish));
+    let (actor, _app, mut heard) = telling_app().await;
+    drop(actor.spawn(BrokenJob(true), AktorAtStop::MustFinish));
 
     for _ in 0..2 {
-        let report = soon("nobody told the app", heard.recv()).await.er_test()?;
+        let report = soon("on_failure received no job report", heard.recv())
+            .await
+            .er_test()?;
         assert!(report.contains("job failed"), "{report}");
     }
-    assert!(answers(&app).await);
+    assert!(answers(&actor).await);
+
+    Ok(())
+}
+
+#[cfg(feature = "std_thread")]
+async fn std_thread_runner(
+    app: &AktorApp,
+) -> Result<AktorRunnerOf<()>, (AktorStartError<core::convert::Infallible>, String)> {
+    let sorter = AktorNew {
+        name: "sorter".into(),
+        kind: AktorKind::StdThread,
+        start: AktorStart::Ready(async || ()),
+        end: (),
+    };
+
+    aktor_start(support::test_runner(app), sorter).await
+}
+
+#[cfg(feature = "std_thread")]
+#[tokio::test]
+async fn jobs_share_a_thread_after_a_panic() -> ErTest {
+    let app = support::test_app(Duration::from_secs(5));
+    let sorter = std_thread_runner(&app).await.er_test()?;
+    let thread_id = || {
+        sorter.spawn(
+            async { AktorDone(std::thread::current().id()) },
+            AktorAtStop::CanBeCut,
+        )
+    };
+
+    let before = thread_id().await.er_test()?;
+    let panicked = sorter.spawn(async { panic!("no rows") }, AktorAtStop::CanBeCut);
+    er_assert_err!(panicked.await, AktorWentError::Crashed);
+
+    assert_eq!(thread_id().await.er_test()?, before);
+    app.close_now().await.er_test()?;
+
+    Ok(())
+}
+
+#[cfg(feature = "std_thread")]
+#[tokio::test]
+async fn thread_locals_end_with_the_owner() -> ErTest {
+    use tokio::sync::oneshot;
+
+    std::thread_local! {
+        static HELD: std::cell::Cell<Option<oneshot::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    for close_app in [false, true] {
+        let app = support::test_app(Duration::from_secs(5));
+        let sorter = std_thread_runner(&app).await.er_test()?;
+        let (held, dropped) = oneshot::channel();
+        sorter
+            .spawn(async move { HELD.set(Some(held)) }, AktorAtStop::CanBeCut)
+            .await
+            .er_test()?;
+
+        if close_app {
+            app.close_now().await.er_test()?;
+        } else {
+            drop(sorter);
+        }
+
+        assert!(
+            soon("the thread kept its thread locals", dropped)
+                .await
+                .is_err()
+        );
+    }
 
     Ok(())
 }
 
 #[tokio::test]
 async fn unread_job_failure() -> ErTest {
-    let (app, mut heard) = telling_app().await;
-    drop(app.spawn(
+    let (actor, _app, mut heard) = telling_app().await;
+    drop(actor.spawn(
         async { Err::<(), _>(((), String::from("write failed"))) },
         AktorAtStop::MustFinish,
     ));
 
-    let report = soon("nobody told the app", heard.recv()).await.er_test()?;
+    let report = soon("on_failure received no job report", heard.recv())
+        .await
+        .er_test()?;
     assert!(report.contains("write failed"), "{report}");
-    assert!(answers(&app).await);
+    assert!(answers(&actor).await);
 
     Ok(())
 }
 
 #[tokio::test]
 async fn read_job_failure() -> ErTest {
-    let (app, mut heard) = telling_app().await;
-    let full = app.spawn(
+    let (actor, app, mut heard) = telling_app().await;
+    let full = actor.spawn(
         async { Err::<(), _>((85, String::from("disk full"))) },
         AktorAtStop::MustFinish,
     );
@@ -303,12 +376,12 @@ async fn read_job_failure() -> ErTest {
 
 #[tokio::test]
 async fn unsaved_job_is_in_the_report() -> ErTest {
-    let (app, _heard) = telling_app().await;
+    let (actor, app, _heard) = telling_app().await;
     let save = async {
         aktor_stopping().stopped().await;
         Err::<(), _>(((), String::from("disk full")))
     };
-    drop(app.spawn(save, AktorAtStop::MustFinish));
+    drop(actor.spawn(save, AktorAtStop::MustFinish));
 
     let report = app.close_now().await.unwrap_err().1;
     assert!(report.contains("disk full"), "{report}");
@@ -322,7 +395,7 @@ async fn stopped_job() -> ErTest {
     let job = actor.spawn(core::future::pending::<()>(), AktorAtStop::MustFinish);
 
     job.stop();
-    let result = soon("the job outlived its stop", job).await;
+    let result = soon("job did not finish after stop()", job).await;
     er_assert_err!(result, AktorWentError::Stopped);
 
     Ok(())
@@ -332,11 +405,11 @@ async fn stopped_job() -> ErTest {
 async fn blocking_loop_wake() -> ErTest {
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (done, late_ran) = tokio::sync::oneshot::channel();
-    let parent = support::runner_app().await;
-    let group = aktor_empty_runner(&parent, AktorOnClose::Return);
-    let device = aktor_thread_async(
+    let parent = support::test_app(Duration::from_secs(1));
+    let group = support::test_runner(&parent);
+    let device = aktor_task(
         &group,
-        thread_setup("device", AktorAtStop::CanBeCut),
+        task_setup("device", AktorTaskKind::TokioThread, AktorAtStop::CanBeCut),
         async move |stopping| {
             let (wake, wait) = std::sync::mpsc::channel();
             let _guard = stopping.on_stop(move || {
@@ -367,12 +440,11 @@ async fn blocking_loop_wake() -> ErTest {
 async fn blocked_job_cut() -> ErTest {
     let (release, waiting) = std::sync::mpsc::channel::<()>();
     let (entered, running) = tokio::sync::oneshot::channel();
-    let started = aktor_main(main_setup(Duration::ZERO, async |app| {
-        app.start(support::thread_definition((), 1), ()).await
-    }))
-    .await
-    .er_test()?;
-    let receipt = (*started).spawn(
+    let app = support::test_app(Duration::ZERO);
+    let actor = aktor_start(&app, support::thread_definition((), 1))
+        .await
+        .er_test()?;
+    let receipt = actor.spawn(
         async move {
             entered.send(()).unwrap();
             waiting.recv().unwrap();
@@ -381,11 +453,11 @@ async fn blocked_job_cut() -> ErTest {
     );
     running.await.er_test()?;
 
-    let stopping = started.close_now();
+    let stopping = app.close_now();
 
-    let cut = soon("the receipt never heard of the cut", receipt).await;
+    let cut = soon("job handle still pending after the deadline", receipt).await;
     let Err((AktorWentError::StillRunning, report)) = cut else {
-        panic!("blocked job missed its cut")
+        panic!("expected StillRunning for the blocked job")
     };
     release.send(()).er_test()?;
     assert!(report.contains("spawned.rs"), "{report}");
@@ -417,7 +489,7 @@ async fn drop_job_during_call() -> ErTest {
     let reply = wait_for_refresh(&actor, ready).push();
     running.await.er_test()?;
     let stop = group.close_now();
-    soon("the stop never dropped the job", reply).await;
+    soon("refresh job still pending during shutdown", reply).await;
     stop.await.er_test()?;
 
     Ok(())
@@ -443,20 +515,20 @@ macro_rules! on_every_kind {
     ($check:ident) => {{
         let executor = tokio::task::LocalSet::new();
         let checks = executor.run_until(async {
-            $check!(main_setup(), AktorKind::TokioThread);
+            $check!(app, AktorKind::TokioThread);
             $check!(
-                main_setup(),
+                app,
                 AktorKind::TokioTask {
                     runtime: tokio::runtime::Handle::current()
                 }
             );
             $check!(
-                main_setup(),
+                app,
                 AktorKind::TokioLocal {
                     executor: &executor
                 }
             );
-            $check!(local_setup(local::clock::Tokio), AktorKind::Local);
+            $check!(local, AktorKind::Local);
 
             ErTest::Ok(())
         });
@@ -468,21 +540,17 @@ macro_rules! on_every_kind {
 #[tokio::test]
 async fn job_panic_leaves_the_actor() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {{
+        ($on:tt, $kind:expr) => {{
             let actor = AktorNew {
                 name: "storage".into(),
                 kind: $kind,
                 start: AktorStart::Ready(async || 0_u32),
                 end: (),
             };
-            let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
+            let (actor, app) = start_on!($on, Duration::from_secs(5), actor)?;
 
-            assert_eq!(upload(&app).await, 2);
-            assert_eq!(upload(&app).await, 4);
+            assert_eq!(upload(&actor).await, 2);
+            assert_eq!(upload(&actor).await, 4);
             app.close_now().await.er_test()?;
         }};
     }
@@ -520,7 +588,7 @@ fn sync(_: &mut (), ends: Sync, if_it_ends: AktorIfItEnds) {
 #[tokio::test]
 async fn job_closes_the_owner() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {
+        ($on:tt, $kind:expr) => {
             for (if_it_ends, ends, failed) in [
                 (AktorIfItEnds::OwnerCloses, Sync::Returns, false),
                 (AktorIfItEnds::OwnerCloses, Sync::Fails, true),
@@ -535,17 +603,15 @@ async fn job_closes_the_owner() -> ErTest {
                     start: AktorStart::Ready(async || ()),
                     end: (),
                 };
-                let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                    let calendar = app.start(actor, ()).await;
-                    sync(&calendar, ends, if_it_ends).await;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    calendar
-                }))
-                .await
-                .er_test()?;
+                let (calendar, app) = start_on!($on, Duration::from_secs(5), actor)?;
+                sync(&calendar, ends, if_it_ends).await;
 
                 let closed = app.closed().await;
-                assert_eq!(closed.is_err(), failed, "{if_it_ends:?} {ends:?} {closed:?}");
+                assert_eq!(
+                    closed.is_err(),
+                    failed,
+                    "{if_it_ends:?} {ends:?} {closed:?}"
+                );
             }
         };
     }
@@ -557,7 +623,7 @@ async fn job_closes_the_owner() -> ErTest {
 #[tokio::test]
 async fn job_aborts_the_start() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {
+        ($on:tt, $kind:expr) => {
             for ends in [Sync::Returns, Sync::Fails, Sync::Panics] {
                 let actor = AktorNew {
                     name: "calendar".into(),
@@ -568,12 +634,7 @@ async fn job_aborts_the_start() -> ErTest {
                     }),
                     end: (),
                 };
-                let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                    app.start(actor, ()).await
-                }))
-                .await;
-
-                assert!(app.is_err());
+                assert!(start_on!($on, Duration::from_secs(5), actor).is_err());
             }
         };
     }
@@ -585,7 +646,7 @@ async fn job_aborts_the_start() -> ErTest {
 #[tokio::test]
 async fn job_ends_while_closing() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {
+        ($on:tt, $kind:expr) => {
             for (ends, failed) in [
                 (Sync::Returns, false),
                 (Sync::Fails, true),
@@ -603,11 +664,7 @@ async fn job_ends_while_closing() -> ErTest {
                     }),
                     end: (),
                 };
-                let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                    app.start(actor, ()).await
-                }))
-                .await
-                .er_test()?;
+                let (_actor, app) = start_on!($on, Duration::from_secs(5), actor)?;
 
                 let closed = app.close_now().await;
                 assert_eq!(closed.is_err(), failed, "{ends:?} {closed:?}");
@@ -624,11 +681,10 @@ async fn answer_during_a_cut() {
     use std::time::Instant;
 
     for round in 0..20 {
-        let app = aktor_main(main_setup(Duration::from_millis(2), async |app| {
-            app.start(support::thread_definition((), 1), ()).await
-        }))
-        .await
-        .unwrap();
+        let app = support::test_app(Duration::from_millis(2));
+        let actor = aktor_start(&app, support::thread_definition((), 1))
+            .await
+            .unwrap();
         let mut answers: Vec<_> = (0..24)
             .map(|job| {
                 let alive = Arc::new(());
@@ -642,7 +698,7 @@ async fn answer_during_a_cut() {
                         tokio::task::yield_now().await;
                     }
                 };
-                (app.spawn(save, AktorAtStop::MustFinish), held)
+                (actor.spawn(save, AktorAtStop::MustFinish), held)
             })
             .collect();
 
@@ -654,7 +710,10 @@ async fn answer_during_a_cut() {
                     return true;
                 };
                 let running = matches!(went, Err((AktorWentError::StillRunning, _)));
-                assert!(running || held.upgrade().is_none(), "{went:?} but not gone");
+                assert!(
+                    running || held.upgrade().is_none(),
+                    "job returned {went:?} before its future was dropped"
+                );
                 false
             });
         }
@@ -666,20 +725,16 @@ async fn answer_during_a_cut() {
 #[tokio::test]
 async fn stopped_job_is_gone() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {{
+        ($on:tt, $kind:expr) => {{
             let actor = AktorNew {
                 name: "calendar".into(),
                 kind: $kind,
                 start: AktorStart::Ready(async || ()),
                 end: (),
             };
-            let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
+            let (actor, _app) = start_on!($on, Duration::from_secs(5), actor)?;
             let (hold, mut held) = tokio::sync::oneshot::channel::<()>();
-            let job = app.spawn(
+            let job = actor.spawn(
                 async move {
                     let _hold = hold;
                     core::future::pending::<()>().await
@@ -689,7 +744,10 @@ async fn stopped_job_is_gone() -> ErTest {
 
             job.stop();
             er_assert_err!(job.await, AktorWentError::Stopped);
-            assert_eq!(held.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+            assert_eq!(
+                held.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
         }};
     }
 
@@ -700,7 +758,7 @@ async fn stopped_job_is_gone() -> ErTest {
 #[tokio::test]
 async fn quit_stops_jobs_first() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {{
+        ($on:tt, $kind:expr) => {{
             let (hold, held) = tokio::sync::oneshot::channel::<()>();
             let first = AktorNew {
                 name: "refresh".into(),
@@ -720,12 +778,7 @@ async fn quit_stops_jobs_first() -> ErTest {
                 start: AktorStart::Ready(async || ()),
                 end: async move |()| drop(held.await),
             };
-            let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                drop(app.start(first, ()).await);
-                drop(app.start(last, ()).await);
-            }))
-            .await
-            .er_test()?;
+            let (_actors, app) = start_on!($on, Duration::from_secs(5), first, last)?;
 
             app.close_now().await.er_test()?;
         }};
@@ -754,20 +807,16 @@ fn fail_loudly(_: &mut ()) {
 #[tokio::test]
 async fn failure_before_its_drop() -> ErTest {
     macro_rules! check {
-        ($setup:ident($($clock:expr)?), $kind:expr) => {{
+        ($on:tt, $kind:expr) => {{
             let actor = AktorNew {
                 name: "calendar".into(),
                 kind: $kind,
                 start: AktorStart::Ready(async || ()),
                 end: (),
             };
-            let app = aktor_main($setup($($clock,)? Duration::from_secs(5), async |app| {
-                app.start(actor, ()).await
-            }))
-            .await
-            .er_test()?;
+            let (actor, app) = start_on!($on, Duration::from_secs(5), actor)?;
 
-            drop(fail_loudly(&app).push());
+            drop(fail_loudly(&actor).push());
             let report = app.closed().await.unwrap_err().1;
             assert!(report.contains("disk full"), "{report}");
         }};
@@ -778,10 +827,10 @@ async fn failure_before_its_drop() -> ErTest {
 
 #[tokio::test]
 async fn unread_never_ran() -> ErTest {
-    let (app, mut heard) = telling_app().await;
-    let runner = aktor_runner(
-        &app,
-        runner_setup(async |runner| runner.start(support::thread_definition((), 1), ()).await),
+    let (_actor, app, mut heard) = telling_app().await;
+    let runner = aktor_start(
+        support::test_runner(&app),
+        support::thread_definition((), 1),
     )
     .await
     .er_test()?;
@@ -789,7 +838,12 @@ async fn unread_never_ran() -> ErTest {
     runner.close_now().await.er_test()?;
 
     drop(closed.spawn(async {}, AktorAtStop::MustFinish));
-    let report = soon("nobody told the app", heard.recv()).await.er_test()?;
-    assert!(report.contains("closed already"), "{report}");
+    let report = soon("on_failure received no job report", heard.recv())
+        .await
+        .er_test()?;
+    assert!(
+        report.contains("actor closed before the job started"),
+        "{report}"
+    );
     Ok(())
 }

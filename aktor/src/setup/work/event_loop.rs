@@ -40,6 +40,10 @@ impl<F> EventLoop<F> {
         F: Future<Output = Returned> + Unpin,
     {
         let ended = (&mut self).await;
+        self.finish(ended).await
+    }
+
+    pub(super) async fn finish(mut self, ended: Ended) -> Outcome {
         self.work.mark_returned();
         self.work.finish_callbacks().await;
 
@@ -80,12 +84,7 @@ impl<F: Future<Output = Returned> + Unpin> Future for EventLoop<F> {
                 Ended::Cut(WorkCut::DependencyClosed)
             }
             Err(payload) => Ended::Panicked(payload),
-            Ok(Poll::Pending) if cut => Ended::Cut(match this.work.at_stop {
-                AktorAtStop::CanBeCut | AktorAtStop::MustStart | AktorAtStop::CantStop => {
-                    WorkCut::Stopped
-                }
-                AktorAtStop::MustFinish => WorkCut::StillWorkingAtGrace,
-            }),
+            Ok(Poll::Pending) if cut => Ended::Cut(WorkCut::after_start(this.work.at_stop)),
             Ok(Poll::Pending) => return Poll::Pending,
         })
     }

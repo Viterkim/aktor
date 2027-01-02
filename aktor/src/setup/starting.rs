@@ -1,15 +1,29 @@
 pub mod failed;
+#[cfg(aktor_shared_group)]
+mod hand_over;
 mod impls;
 pub mod needs;
 
 #[cfg(aktor_shared_group)]
-pub use impls::{CloseHandler, aktor_app, aktor_empty_runner, aktor_own_runner, aktor_runner};
-pub use impls::{StartupGuard, aktor_main};
-pub use needs::{AktorNeedList, AktorNeeds};
+pub use hand_over::{aktor_run, aktor_start_all};
+pub use impls::StartupGuard;
+#[cfg(aktor_dedicated)]
+pub use impls::aktor_app_on;
+#[cfg(feature = "local")]
+pub use impls::aktor_local_app;
+#[cfg(aktor_shared_group)]
+pub use impls::{CloseHandler, aktor_app, aktor_runner, aktor_start};
+#[cfg(feature = "local")]
+pub use needs::AktorNeedList;
+pub use needs::AktorNeeds;
+#[cfg(aktor_shared_group)]
+pub use needs::{AktorNoArguments, NoNeeds};
 
+#[cfg(feature = "local")]
+use super::EndCallback;
 use super::{
-    AktorMain, AktorStartError, AktorStartShape, CanFail, CannotFail, EndCallback, StartAnswer,
-    StartFailure, StartedActor,
+    AktorApp, AktorStartError, AktorStartShape, CanFail, CannotFail, StartAnswer, StartFailure,
+    StartedActor,
     group::{AktorSetupGroup, Launch},
 };
 use crate::{AktorClosed, AktorFailure, AktorLimit};
@@ -22,43 +36,23 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use core::{convert::Infallible, future::Future, marker::PhantomData};
 
-pub struct AktorMainStarting<
-    #[cfg(aktor_shared_group)] G = AktorGroup,
-    #[cfg(not(aktor_shared_group))] G,
-> {
+#[cfg(feature = "local")]
+pub struct AktorLocalStarting<G> {
     group: G,
 }
 
-#[cfg(aktor_shared_group)]
-pub struct AktorRunnerStarting {
-    group: AktorGroup,
+/// The runtime available to tasks in this app and its runners.
+#[cfg(aktor_dedicated)]
+#[derive(Clone, Debug, Default)]
+pub enum AktorRuntime {
+    #[default]
+    Std,
+    /// Aktor runs the tasks on its workers and enters this runtime for timers and I/O.
+    #[cfg(aktor_tokio)]
+    Tokio(tokio::runtime::Handle),
 }
 
-/// Start an app with main actors using [`aktor_main`].
-#[cfg(aktor_shared_group)]
-pub struct AktorMainSetup<Start, Started>
-where
-    Start: AktorStartFn<AktorMainStarting, Started>,
-{
-    pub start: <() as EndCallback<Start, Started>>::Function,
-    /// Runs on an aktor thread, one unreported failure at a time. Shutdown waits for the callback
-    /// and drops it. On timeout `on_close` can run before the callback returns.
-    #[cfg(not(target_family = "wasm"))]
-    pub on_failure: Box<dyn FnMut((AktorFailure, String)) + Send>,
-    /// Runs on the thread that started the app, one unreported failure at a time.
-    /// You can keep JS objects here. Shutdown waits for the callback and drops it.
-    #[cfg(target_family = "wasm")]
-    pub on_failure: Box<dyn FnMut((AktorFailure, String))>,
-    #[cfg(not(target_family = "wasm"))]
-    pub on_close: Box<dyn FnOnce(AktorClosed) + Send>,
-    /// The callback can hold JS objects.
-    #[cfg(target_family = "wasm")]
-    pub on_close: Box<dyn FnOnce(AktorClosed)>,
-    pub grace: AktorLimit,
-    pub process: crate::AktorProcess,
-}
-
-/// For [`aktor_app`], an app that starts empty.
+/// For [`aktor_app`].
 #[cfg(aktor_shared_group)]
 pub struct AktorAppSetup {
     /// Runs on an aktor thread, one unreported failure at a time. Shutdown waits for the callback
@@ -78,36 +72,38 @@ pub struct AktorAppSetup {
     pub process: crate::AktorProcess,
 }
 
-/// Actors in an [`aktor_runner`] close together and share the app's time limit.
+/// Who a runner from [`aktor_runner`] belongs to.
 #[cfg(aktor_shared_group)]
-pub struct AktorRunnerSetup<Start, Started>
-where
-    Start: AktorStartFn<AktorRunnerStarting, Started>,
-{
-    pub start: <() as EndCallback<Start, Started>>::Function,
-    pub on_close: AktorOnClose,
+pub enum AktorRunnerSetup<'a> {
+    /// Closes with the app, before the app's own actors, and shares its time limit.
+    /// Dropping the runner requests a stop and returns immediately.
+    InApp {
+        app: &'a AktorApp,
+        on_close: AktorOnClose,
+    },
+    /// No app. For a library or a driver thread that has to outlive the window.
+    Alone {
+        /// Runs after every thread, task and actor in the runner is gone or the time limit ran out.
+        #[cfg(not(target_family = "wasm"))]
+        on_close: Box<dyn FnOnce(AktorClosed) + Send>,
+        /// The callback can hold JS objects.
+        #[cfg(target_family = "wasm")]
+        on_close: Box<dyn FnOnce(AktorClosed)>,
+        grace: AktorLimit,
+        at_drop: AktorAtDrop,
+    },
 }
 
-/// For [`aktor_own_runner`], threads and tasks without an app.
-#[cfg(aktor_shared_group)]
-pub struct AktorOwnRunnerSetup {
-    #[cfg(not(target_family = "wasm"))]
-    pub on_close: Box<dyn FnOnce(AktorClosed) + Send>,
-    /// The callback can hold JS objects.
-    #[cfg(target_family = "wasm")]
-    pub on_close: Box<dyn FnOnce(AktorClosed)>,
-    pub grace: AktorLimit,
-    pub at_drop: AktorAtDrop,
-}
-
-/// Whether dropping a runner from [`aktor_own_runner`] blocks. In the browser use `close_now().await` to wait.
+/// Whether dropping an [`AktorRunnerSetup::Alone`] runner blocks. In the browser use `close_now().await` to wait.
 #[cfg(aktor_shared_group)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AktorAtDrop {
     /// Block for the runner and `on_close`, each with its own time limit. Skips `CantStop` bodies.
     /// Dropping the runner from one of its own threads or tasks only waits for the others.
+    /// On the runner's shared workers it requests a stop and returns immediately.
+    /// Blocking there could keep other tasks on that worker from ever finishing.
     ///
-    /// Drop the runner yourself before `process::exit`, it skips Drop.
+    /// Drop the runner before calling `process::exit` because `exit` skips destructors.
     #[cfg(not(target_family = "wasm"))]
     Wait,
     /// Request a stop and return immediately. The grace period still applies unless the process exits first.
@@ -131,11 +127,11 @@ pub enum AktorOnClose {
 
 /// For `Local`, `Custom` and Embassy. Supply a clock and a spawner for the future that drives the app.
 #[cfg(feature = "local")]
-pub struct AktorLocalMainSetup<Clock, Spawn, Start, Close, Spawned, Started, Closed = ()>
+pub struct AktorLocalAppSetup<Clock, Spawn, Start, Close, Spawned, Started, Closed = ()>
 where
     Clock: local::clock::AktorGroupClock,
     Spawn: Fn(LocalFuture<'static, ()>) -> Spawned,
-    Start: AktorStartFn<local::AktorMainStarting<Clock>, Started>,
+    Start: AktorStartFn<local::AktorStarting<Clock>, Started>,
     Close: FnOnce(AktorClosed) -> Closed,
 {
     pub failure_ids: core::num::NonZeroU128,
@@ -148,9 +144,9 @@ where
     pub grace: AktorLimit,
 }
 
-/// Dropping this before `start` finishes closes the whole app or runner.
+/// Dropping a pending start inside `aktor_local_app` closes the local app.
 // Keep the actor type out of this future. A `&'static str` in the actor would prevent spawning the app.
-#[must_use = "await it, if you drop it everything closes"]
+#[must_use = "await the actor's startup future. Dropping it closes the local app"]
 pub struct AktorOneStart<'a, G: AktorSetupGroup, Ready, Given, E, Shape, T = Given> {
     ready: Option<Ready>,
     unfinished: impls::Unfinished<G>,
@@ -159,77 +155,76 @@ pub struct AktorOneStart<'a, G: AktorSetupGroup, Ready, Given, E, Shape, T = Giv
     shape: PhantomData<fn() -> (Shape, E)>,
 }
 
+#[cfg(feature = "local")]
 #[diagnostic::on_unimplemented(
-    message = "`start` takes a function",
-    label = "expected a function that gets `&{App}` and starts your actors",
-    note = "write `async fn boot(app: &{App}) -> ..` with `app.start(your_actor, ()).await` in it, and `start: boot`"
+    message = "`start` must be a function",
+    label = "expected an async function that starts actors using `&{App}`",
+    note = "set `start: boot` and define `async fn boot(app: &{App}) -> .. {{ app.start(your_actor, ()).await }}`"
 )]
 pub trait AktorStartFn<App, Started>: AsyncFnOnce(&App) -> Started {}
+#[cfg(feature = "local")]
 #[diagnostic::do_not_recommend]
 impl<F: AsyncFnOnce(&App) -> Started, App, Started> AktorStartFn<App, Started> for F {}
 
 type StartResult<T, E> = Result<T, (AktorStartError<E>, String)>;
 
-pub trait IntoMain<SpawnForm> {
-    type Group: AktorSetupGroup;
-    type Start: AktorStartFn<AktorMainStarting<Self::Group>, Self::Started>;
+/// Pass `&app` or `&runner` to [`aktor_start`] to get a handle.
+/// Pass `runner` by value to get the runner back with the actor inside.
+#[cfg(aktor_shared_group)]
+#[diagnostic::on_unimplemented(
+    message = "can't start this actor on `{Self}`",
+    label = "expected `&app`, `&runner` or a new empty `runner`"
+)]
+pub trait AktorStartOn<Given> {
     type Started;
-    type Close;
-    type Closed;
 
-    #[track_caller]
-    fn split(self) -> (Self::Group, Self::Start, Self::Close);
+    #[doc(hidden)]
+    fn owner(&self) -> crate::AktorKillSwitch;
+    #[doc(hidden)]
+    fn started(self, given: Given) -> Self::Started;
 }
 
-/// Return `impl AktorDefinition<Handle>` from a helper that defines an actor. The second type argument is the
-/// handle or tuple of handles it needs, like `Aktor<Db>` or `(Aktor<Db>, Aktor<Files>)`.
+/// Return `impl AktorDefinition<Handle>` from a helper that defines an actor.
 /// For a fallible start use `AktorTryDefinition<Handle, OpenErr>`.
 #[cfg(aktor_shared_group)]
 #[diagnostic::on_unimplemented(
-    message = "this isn't a start of `{Given}` that can't fail",
-    note = "for `Try`, return `impl AktorTryDefinition<{Given}, StartError, {Needs}>` instead",
-    note = "`Opened` and `TryOpened` give `(handle, ready)`, put that tuple where `{Given}` is"
+    message = "expected an infallible start returning `{Given}`",
+    note = "for `Try`, return `impl AktorTryDefinition<{Given}, StartError>` instead",
+    note = "for `Opened` and `TryOpened` use `(handle, ready)` in place of `{Given}`"
 )]
-pub trait AktorDefinition<Given, Needs: AktorNeedList = ()>:
+pub trait AktorDefinition<Given>:
     Launch<
         AktorGroup,
         Given = Given,
         Err = Infallible,
         Shape = CannotFail,
-        Inputs = Needs::Args,
+        Inputs = (),
         Ready: SharedSend,
     >
 {
 }
 #[cfg(aktor_shared_group)]
 #[diagnostic::do_not_recommend]
-impl<T, Given, Needs: AktorNeedList> AktorDefinition<Given, Needs> for T where
+impl<T, Given> AktorDefinition<Given> for T where
     T: Launch<
             AktorGroup,
             Given = Given,
             Err = Infallible,
             Shape = CannotFail,
-            Inputs = Needs::Args,
+            Inputs = (),
             Ready: SharedSend,
         >
 {
 }
 
 #[cfg(aktor_shared_group)]
-pub trait AktorTryDefinition<Given, E, Needs: AktorNeedList = ()>:
-    Launch<AktorGroup, Given = Given, Err = E, Shape = CanFail, Inputs = Needs::Args, Ready: SharedSend>
+pub trait AktorTryDefinition<Given, E>:
+    Launch<AktorGroup, Given = Given, Err = E, Shape = CanFail, Inputs = (), Ready: SharedSend>
 {
 }
 #[cfg(aktor_shared_group)]
-impl<T, Given, E, Needs: AktorNeedList> AktorTryDefinition<Given, E, Needs> for T where
-    T: Launch<
-            AktorGroup,
-            Given = Given,
-            Err = E,
-            Shape = CanFail,
-            Inputs = Needs::Args,
-            Ready: SharedSend,
-        >
+impl<T, Given, E> AktorTryDefinition<Given, E> for T where
+    T: Launch<AktorGroup, Given = Given, Err = E, Shape = CanFail, Inputs = (), Ready: SharedSend>
 {
 }
 
@@ -237,9 +232,9 @@ impl<T, Given, E, Needs: AktorNeedList> AktorTryDefinition<Given, E, Needs> for 
 /// `local::AktorGroup<YourClock>` for `Group`.
 #[cfg(feature = "local")]
 #[diagnostic::on_unimplemented(
-    message = "this isn't a start of `{Given}` that can't fail",
+    message = "expected an infallible start returning `{Given}`",
     note = "for `Try`, return `impl AktorLocalTryDefinition<{Given}, StartError, {Group}, {Needs}>` instead",
-    note = "`Opened` and `TryOpened` give `(handle, ready)`, put that tuple where `{Given}` is"
+    note = "for `Opened` and `TryOpened` use `(handle, ready)` in place of `{Given}`"
 )]
 pub trait AktorLocalDefinition<
     Given,
@@ -280,7 +275,7 @@ where
 }
 
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't start on main",
+    message = "`{Self}` can't start in an app",
     label = "this kind only runs in a runner"
 )]
 pub trait AktorMainGiven: StartedActor {}
@@ -288,7 +283,7 @@ pub trait AktorMainGiven: StartedActor {}
 #[cfg(aktor_shared_group)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't start in a runner",
-    label = "this kind only runs on main"
+    label = "this kind only runs in an app"
 )]
 pub trait AktorRunnerGiven {
     type Safe: StartedActor;
@@ -297,7 +292,4 @@ pub trait AktorRunnerGiven {
 }
 
 #[derive(Debug)]
-pub struct InMain;
-#[cfg(aktor_shared_group)]
-#[derive(Debug)]
-pub struct InRunner;
+pub struct InApp;

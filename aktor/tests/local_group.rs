@@ -1,14 +1,21 @@
 #![cfg(all(feature = "tokio", feature = "local"))]
 
-use aktor::{
-    AktorAtStop, AktorIfItEnds, AktorKind, AktorLimit, AktorLocalMainSetup, AktorMainSetup,
-    AktorNew, AktorWentError, aktor_main, local,
-};
+pub mod support;
+
+use aktor::*;
 use er::*;
 use std::{cell::Cell, rc::Rc, time::Duration};
+use support::test_app;
 
 #[tokio::test]
 async fn local_job_receipts() -> ErTest {
+    // The rejected MustFinish job reports to another open app, even one in a parallel test.
+    if std::env::var_os("AKTOR_TEST_CASE").is_none() {
+        support::run_test("local_job_receipts", "own process");
+
+        return Ok(());
+    }
+
     let executor = tokio::task::LocalSet::new();
     executor
         .run_until(async {
@@ -18,8 +25,8 @@ async fn local_job_receipts() -> ErTest {
                 kind: AktorKind::TokioLocal {
                     executor: &executor,
                 },
-                start: aktor::AktorStart::Ready(async move || {
-                    aktor::aktor_spawn(
+                start: AktorStart::Ready(async move || {
+                    aktor_spawn(
                         async move { sent.send(()).expect("job receiver is alive") },
                         AktorAtStop::MustFinish,
                         AktorIfItEnds::OwnerGoesOn,
@@ -27,20 +34,13 @@ async fn local_job_receipts() -> ErTest {
                 }),
                 end: (),
             };
-            let app = aktor_main(AktorMainSetup {
-                start: async |app| app.start(actor, ()).await,
-                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                on_close: Box::new(|_| {}),
-                grace: AktorLimit::For(Duration::from_secs(5)),
-                process: aktor::AktorProcess::KeepRunning,
-            })
-            .await
-            .er_test()?;
+            let app = test_app(Duration::from_secs(5));
+            let jobs = aktor_start(&app, actor).await.er_test()?;
 
-            let first = app.spawn(async {}, AktorAtStop::MustFinish);
+            let first = jobs.spawn(async {}, AktorAtStop::MustFinish);
 
             app.close_now().await.er_test()?;
-            let failure = er_assert_err!(app.spawn(async {}, AktorAtStop::MustFinish).await);
+            let failure = er_assert_err!(jobs.spawn(async {}, AktorAtStop::MustFinish).await);
             assert_eq!(failure.0, AktorWentError::NeverRan);
 
             first.await.er_test()?;
@@ -61,25 +61,24 @@ async fn unread_local_failures() -> ErTest {
                 kind: AktorKind::TokioLocal {
                     executor: &executor,
                 },
-                start: aktor::AktorStart::Ready(async || {}),
+                start: AktorStart::Ready(async || {}),
                 end: (),
             };
-            let app = aktor_main(AktorMainSetup {
-                start: async |app| app.start(actor, ()).await,
+            let app = aktor_app(AktorAppSetup {
                 on_failure: Box::new(move |(_, report)| tell.send(report).unwrap()),
                 on_close: Box::new(|_| {}),
                 grace: AktorLimit::For(Duration::from_secs(5)),
-                process: aktor::AktorProcess::KeepRunning,
-            })
-            .await
-            .er_test()?;
+                process: AktorProcess::KeepRunning,
+            });
+            let jobs = aktor_start(&app, actor).await.er_test()?;
+
             let full = || async { Err::<(), _>((85, String::from("disk full"))) };
 
-            let read = app.spawn(full(), AktorAtStop::MustFinish).await;
+            let read = jobs.spawn(full(), AktorAtStop::MustFinish).await;
             assert!(matches!(read, Err((AktorWentError::Failed(85), _))));
 
-            drop(app.spawn(full(), AktorAtStop::MustFinish));
-            drop(app.spawn(async { panic!("no ink") }, AktorAtStop::CanBeCut));
+            drop(jobs.spawn(full(), AktorAtStop::MustFinish));
+            drop(jobs.spawn(async { panic!("no ink") }, AktorAtStop::CanBeCut));
             for text in ["disk full", "no ink"] {
                 let report = heard.recv().await.er_test()?;
                 assert!(report.contains(text), "{report}");
@@ -108,10 +107,10 @@ async fn cancelled_job_drops_before_end() -> ErTest {
             let actor = AktorNew {
                 name: "local".into(),
                 kind: AktorKind::Local,
-                start: aktor::AktorStart::Ready(async || ()),
+                start: AktorStart::Ready(async || ()),
                 end: move |()| send.send(seen.get()).unwrap(),
             };
-            let app = aktor_main(AktorLocalMainSetup {
+            let app = aktor_local_app(AktorLocalAppSetup {
                 failure_ids: core::num::NonZeroU128::MIN,
                 on_failure: |(_, report)| std::eprintln!("{report}"),
                 clock: local::clock::Tokio,
@@ -153,24 +152,17 @@ async fn dropped_local_set_reports_drop_panic() -> ErTest {
     }
 
     let executor = tokio::task::LocalSet::new();
-    let app = executor
-        .run_until(aktor_main(AktorMainSetup {
-            start: async |app| {
-                let database = AktorNew {
-                    name: "database".into(),
-                    kind: AktorKind::TokioLocal {
-                        executor: &executor,
-                    },
-                    start: aktor::AktorStart::Ready(async || Broken),
-                    end: (),
-                };
-                app.start(database, ()).await
-            },
-            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-            on_close: Box::new(|_| {}),
-            grace: AktorLimit::For(Duration::from_secs(5)),
-            process: aktor::AktorProcess::KeepRunning,
-        }))
+    let database = AktorNew {
+        name: "database".into(),
+        kind: AktorKind::TokioLocal {
+            executor: &executor,
+        },
+        start: AktorStart::Ready(async || Broken),
+        end: (),
+    };
+    let app = test_app(Duration::from_secs(5));
+    let _database = executor
+        .run_until(aktor_start(&app, database))
         .await
         .er_test()?;
 

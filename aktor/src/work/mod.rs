@@ -1,4 +1,12 @@
 mod impls;
+#[cfg(aktor_dedicated)]
+mod timing;
+
+#[cfg(aktor_dedicated)]
+pub use timing::AktorTaskTiming;
+
+#[cfg(aktor_threads)]
+use core::time::Duration;
 
 use crate::{
     ActorId, AktorAtStop, AktorExecution, AktorFailureInput, AktorFailureSource, AktorIfItEnds,
@@ -30,6 +38,62 @@ use crate::group::CloseFuture;
 use crate::group::Instant;
 #[cfg(not(target_family = "wasm"))]
 use std::{thread::JoinHandle, time::Instant};
+
+#[cfg(aktor_threads)]
+pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(32);
+
+#[cfg(aktor_threads)]
+pub(crate) struct Unavailable {
+    since: Instant,
+    now: Instant,
+}
+
+#[cfg(aktor_threads)]
+impl Unavailable {
+    pub fn all(workers: impl Iterator<Item = Option<Instant>>) -> Option<Self> {
+        let mut since = None;
+        for worker in workers {
+            since = since.max(Some(worker?));
+        }
+        Some(Self {
+            since: since?,
+            now: Instant::now(),
+        })
+    }
+
+    pub fn expired(&self, queued: Option<Instant>) -> bool {
+        // Neither the queue nor the last worker alone tells us how long this call had no worker.
+        let since = queued.map_or(self.since, |at| at.max(self.since));
+        self.now.saturating_duration_since(since) >= WATCH_INTERVAL
+    }
+}
+
+#[cfg(aktor_threads)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pool {
+    Wait,
+    Leave,
+    PlainWait,
+    PlainLeave,
+    #[cfg(aktor_browser_threads)]
+    Shared,
+}
+
+#[cfg(aktor_threads)]
+impl Pool {
+    pub(crate) const MANAGED: [Self; 4] =
+        [Self::Wait, Self::Leave, Self::PlainWait, Self::PlainLeave];
+
+    #[cfg(aktor_browser_threads)]
+    pub(crate) fn most(self, workers: usize) -> usize {
+        match self {
+            Self::Wait | Self::PlainWait => workers * 2,
+            // A dead network drive hangs just as many reads on two cores.
+            Self::Leave | Self::PlainLeave => 16,
+            Self::Shared => workers,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorkRules {
@@ -66,6 +130,10 @@ pub struct Work {
     ending: SetOnce<Weak<Ending>>,
     joined: AtomicBool,
     times: Mutex<Option<StopTimes>>,
+    #[cfg(aktor_dedicated)]
+    timing: std::sync::OnceLock<Box<timing::Timing>>,
+    #[cfg(aktor_browser_threads)]
+    pub(crate) worker_crash: SetOnce<crate::AktorWorkerCrash>,
     report: Mutex<String>,
     pub stop_bells: StopBells,
     #[cfg(not(target_family = "wasm"))]
@@ -136,6 +204,15 @@ struct CallbackGuard(Option<Arc<Work>>);
 pub struct ThreadGuard(Option<Arc<Work>>);
 
 type WorkKey = LocalKey<Cell<Option<ManuallyDrop<Arc<Work>>>>>;
+
+#[cfg(aktor_dedicated)]
+pub(crate) fn current_thread_id() -> std::thread::ThreadId {
+    std::thread_local! {
+        static ID: std::thread::ThreadId = std::thread::current().id();
+    }
+
+    ID.with(|id| *id)
+}
 
 std::thread_local! {
     static CURRENT: Cell<Option<ManuallyDrop<Arc<Work>>>> = const { Cell::new(None) };

@@ -94,7 +94,7 @@ crossbeam-utils = { workspace = true, optional = true }
 aktor-alarm = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["time"] }
 
 [target.'cfg(not(any(target_os = "none", all(target_family = "wasm", target_os = "unknown"))))'.dependencies]
 getrandom = { workspace = true, optional = true }
@@ -149,6 +149,10 @@ required-features = ["macros", "tokio"]
 
 [[test]]
 name = "starts"
+required-features = ["macros", "tokio"]
+
+[[test]]
+name = "run"
 required-features = ["macros", "tokio"]
 
 [[test]]

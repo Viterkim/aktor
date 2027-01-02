@@ -11,6 +11,7 @@ aktor = { workspace = true, features = ["macros", "embassy", "embassy_cross_core
 er = { workspace = true, features = ["macros", "src_locations"] }
 embassy-time.workspace = true
 embassy-sync.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 er = { workspace = true, features = ["std"] }

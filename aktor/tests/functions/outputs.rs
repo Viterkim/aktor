@@ -13,31 +13,20 @@ async fn local_results() -> ErTest {
     let executor = tokio::task::LocalSet::new();
     executor
         .run_until(async {
-            let app = aktor_main(AktorMainSetup {
-                start: async |app| {
-                    app.start(
-                        AktorNew {
-                            name: "local results".into(),
-                            kind: AktorKind::TokioLocal {
-                                executor: &executor,
-                            },
-                            start: AktorStart::Ready(async move || value),
-                            end: (),
-                        },
-                        (),
-                    )
-                    .await
+            let app = test_app(Duration::from_secs(1));
+            let actor = AktorNew {
+                name: "local results".into(),
+                kind: AktorKind::TokioLocal {
+                    executor: &executor,
                 },
-                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                on_close: Box::new(|_| {}),
-                grace: AktorLimit::For(std::time::Duration::from_secs(1)),
-                process: aktor::AktorProcess::KeepRunning,
-            })
-            .await
-            .er_test()?;
-            assert_eq!(*local_value(&*app, Rc::new(5)).await, 90);
+                start: AktorStart::Ready(async move || value),
+                end: (),
+            };
+            let actor = aktor_start(&app, actor).await.er_test()?;
 
-            let (sender, mut results) = local_value::latest(&*app);
+            assert_eq!(*local_value(&actor, Rc::new(5)).await, 90);
+
+            let (sender, mut results) = local_value::latest(&actor);
 
             sender.send(Rc::new(10));
             assert_eq!(*results.next().await.unwrap(), 95);

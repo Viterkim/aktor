@@ -33,6 +33,9 @@ async fn wait(counter: &mut Counter, millis: u32) -> u32 {
 
 #[wasm_bindgen]
 pub async fn local_setup_check() -> Result<bool, JsValue> {
+    crate::squares::start(crate::page_app(Duration::from_secs(5)))
+        .await
+        .er_report()?;
     Ok(local_setup().await.er_report()?)
 }
 
@@ -54,6 +57,12 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
     let runner_ended = Rc::new(Cell::new(false));
     let runner_done = runner_ended.clone();
     let (closed, closing) = oneshot::channel();
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(move |result| closed.send((result, in_order.get())).unwrap()),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: AktorProcess::KeepRunning,
+    });
     let counter = AktorNew {
         name: "browser counter".into(),
         kind: AktorKind::BrowserLocal,
@@ -75,30 +84,24 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
         ..AktorHooks::NONE
     });
 
-    let actors = aktor_main(AktorMainSetup {
-        start: async |app| app.start(counter, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(move |result| closed.send((result, in_order.get())).unwrap()),
-        grace: AktorLimit::For(Duration::from_secs(5)),
-        process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er("start browser counter")?;
+    let counter = aktor_start(&app, counter)
+        .await
+        .er("start browser counter")?;
 
     let local = Rc::new(Cell::new(false));
     let done = local.clone();
-    (*actors)
+    counter
         .spawn(async move { done.set(true) }, AktorAtStop::MustFinish)
         .await
         .er("spawn local job")?;
     assert!(local.get());
 
-    let result = add(&actors, 2).await;
+    let result = add(&counter, 2).await;
     if !Rc::ptr_eq(&result, &value) || result.get() != 2 {
         er_bail!("local state or output changed");
     }
 
-    let (sender, mut results) = add::latest(&actors);
+    let (sender, mut results) = add::latest(&counter);
     sender.send(3);
     sender.send(5);
 
@@ -107,10 +110,10 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
         er_bail!("latest did not coalesce");
     }
 
-    drop(wait(&actors, 20).push());
+    drop(wait(&counter, 20).push());
 
     interval.notified().await;
-    if add(&actors, 0).await.get() != 8 || calls.get() < 4 {
+    if add(&counter, 0).await.get() != 8 || calls.get() < 4 {
         er_bail!("pushed call or owner hooks did not run");
     }
 
@@ -120,25 +123,21 @@ async fn local_setup() -> ErResult<bool, LocalSetupErr> {
         start: AktorStart::Ready(async || ()),
         end: async move |()| runner_done.set(true),
     };
-    let runner = aktor_runner(
-        &actors,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(live, ()).await,
-            on_close: AktorOnClose::ToApp,
-        },
-    )
-    .await
-    .er("start live runner")?;
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
+        on_close: AktorOnClose::ToApp,
+    });
+    let live = aktor_start(runner, live).await.er("start live runner")?;
 
-    let closed = actors.close_now().await;
-    drop(runner);
+    let closed = app.close_now().await;
+    drop(live);
     let (notified, ordered) = closing.await.er("close notification")?;
 
     closed.er("browser runner and main cleanup")?;
     notified.er("browser cleanup notification")?;
 
     if !ordered {
-        er_bail!("browser cleanup order");
+        er_bail!("incorrect cleanup order in the browser");
     }
 
     Ok(true)
@@ -154,95 +153,79 @@ pub async fn page_runner_check() -> Result<bool, JsValue> {
     Ok(page_runner().await.er_report()?)
 }
 
+fn page_task(name: &str) -> AktorTaskSetup<AktorTaskKind::BrowserLocal> {
+    AktorTaskSetup {
+        name: name.into(),
+        kind: AktorTaskKind::BrowserLocal,
+        stops: AktorStops::OnlyWithOwner,
+        if_it_ends: AktorIfItEnds::OwnerCloses,
+        at_stop: AktorAtStop::MustFinish,
+    }
+}
+
 #[derive(Er)]
 pub struct PageRunnerErr {
     pub msg: &'static str,
 }
 async fn page_runner() -> ErResult<bool, PageRunnerErr> {
-    struct Capture {
-        echo: AktorInRunner<AktorLocal<()>>,
-        camera: AktorWork<u32>,
-    }
+    let app = crate::page_app(Duration::from_secs(5));
 
-    let app = aktor_app(AktorAppSetup {
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_secs(5)),
-        process: AktorProcess::KeepRunning,
+    let capture = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
+        on_close: AktorOnClose::Return,
     });
-
-    let mut capture = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| {
-                let echo = AktorNew {
-                    name: "echo".into(),
-                    kind: AktorKind::BrowserLocal,
-                    start: AktorStart::Ready(async || ()),
-                    end: (),
-                };
-                let echo = runner.start(echo, ()).await;
-
-                let camera = aktor_task_local(
-                    &runner,
-                    AktorTaskLocalSetup {
-                        name: "camera".into(),
-                        kind: AktorTaskLocalKind::Browser,
-                        stops: AktorStops::OnlyWithOwner,
-                        if_it_ends: AktorIfItEnds::OwnerCloses,
-                        at_stop: AktorAtStop::MustFinish,
-                    },
-                    async move |stop| {
-                        stop.stopped().await;
-                        AktorDone(7_u32)
-                    },
-                    AktorReturn,
-                );
-
-                AktorDone(Capture { echo, camera })
-            },
-            on_close: AktorOnClose::Return,
+    let page = AktorNew {
+        name: "echo".into(),
+        kind: AktorKind::BrowserLocal,
+        start: AktorStart::Ready(async || ()),
+        end: (),
+    };
+    let page = aktor_start(&capture, page).await.er("start echo")?;
+    let camera = aktor_task(
+        &capture,
+        page_task("camera"),
+        async move |stop| {
+            stop.stopped().await;
+            AktorDone(7_u32)
         },
-    )
-    .await
-    .er("run capture")?;
+        AktorReturn,
+    );
 
-    if echo(&capture.echo, 7).await.er("page runner call")? != 7 {
-        er_bail!("page runner call");
+    if echo(&page, 7).await.er("page runner call")? != 7 {
+        er_bail!("expected 7 from echo");
     }
 
-    let (input, mut results) = echo(&capture.echo, 7).latest();
+    let (input, mut results) = echo(&page, 7).latest();
     if results.next().await.er_flat().er("page runner latest")? != 7 {
-        er_bail!("page runner latest");
+        er_bail!("expected 7 from echo().latest()");
     }
 
-    let (last, mut drained) = echo(&capture.echo, 8).latest();
+    let (last, mut drained) = echo(&page, 8).latest();
     drop(last);
     if drained.next().await.er_flat().er("page runner drain")? != 8 {
-        er_bail!("page runner lost its last input");
+        er_bail!("expected 8 after dropping the latest sender");
     }
 
     let ran = Rc::new(Cell::new(false));
     let job = ran.clone();
-    capture
-        .echo
-        .spawn(async move { job.set(true) }, AktorAtStop::MustFinish)
+    page.spawn(async move { job.set(true) }, AktorAtStop::MustFinish)
         .await
         .er("spawn page runner job")?;
 
     if !ran.get() {
-        er_bail!("page runner job");
+        er_bail!("page runner job did not run");
     }
 
     let closing = capture.close_now();
-    let save = capture.echo.spawn(async {}, AktorAtStop::MustFinish);
-    let refresh = capture.echo.spawn(async {}, AktorAtStop::CanBeCut).await;
+    let save = page.spawn(async {}, AktorAtStop::MustFinish);
+    let refresh = page.spawn(async {}, AktorAtStop::CanBeCut).await;
 
     match refresh {
         Err((AktorWentError::Stopped, _)) => {}
-        other => er_bail!("page runner took a job while closing", other),
+        other => er_bail!("expected Stopped for a CanBeCut job during shutdown", other),
     }
-    save.await.er("page runner lost a save while closing")?;
+    save.await
+        .er("MustFinish save failed during runner shutdown")?;
 
     closing.await.er("page runner cleanup")?;
 
@@ -251,50 +234,38 @@ async fn page_runner() -> ErResult<bool, PageRunnerErr> {
     }
 
     if results.next().await != Some(Err(AktorRunnerEnded)) || results.next().await.is_some() {
-        er_bail!("live page session missed the runner ending");
+        er_bail!("expected one AktorRunnerEnded error on the live stream");
     }
     drop(input);
 
-    match (&mut capture.camera.answer).await {
+    match camera.answer.await {
         Ok(7) => {}
-        other => er_bail!("page runner product", format!("{other:?}")),
+        other => er_bail!("expected 7 from the camera task", format!("{other:?}")),
     }
 
-    if echo(&capture.echo, 7).await != Err(AktorRunnerEnded) {
-        er_bail!("page runner call after it ended");
+    if echo(&page, 7).await != Err(AktorRunnerEnded) {
+        er_bail!("expected AktorRunnerEnded from echo after shutdown");
     }
 
-    let (late, mut refused) = echo::latest(&capture.echo);
+    let (late, mut refused) = echo::latest(&page);
     late.send(7);
     drop(late);
     if refused.next().await != Some(Err(AktorRunnerEnded)) {
-        er_bail!("page runner lost a refused input");
+        er_bail!("expected AktorRunnerEnded on a stream opened after shutdown");
     }
 
-    let mut failing = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| {
-                aktor_task_local(
-                    &runner,
-                    AktorTaskLocalSetup {
-                        name: "failing".into(),
-                        kind: AktorTaskLocalKind::Browser,
-                        stops: AktorStops::OnlyWithOwner,
-                        if_it_ends: AktorIfItEnds::OwnerCloses,
-                        at_stop: AktorAtStop::MustFinish,
-                    },
-                    async move |_| Err::<u32, _>((7_u32, String::from("page work failed"))),
-                    AktorReturn,
-                )
-            },
-            on_close: AktorOnClose::ToApp,
-        },
-    )
-    .await
-    .er("run failing")?;
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
+        on_close: AktorOnClose::ToApp,
+    });
+    let failing = aktor_task(
+        &runner,
+        page_task("failing"),
+        async move |_| Err::<u32, _>((7_u32, String::from("page work failed"))),
+        AktorReturn,
+    );
 
-    match (&mut failing.answer).await {
+    match failing.answer.await {
         Err((AktorWentError::Failed(7), report)) if report.contains("page work failed") => {}
         other => er_bail!("failed work report", format!("{other:?}")),
     }
@@ -336,7 +307,7 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
             let before = move |_: &mut Cell<u32>, _: AktorOperation| {
                 counted.fetch_add(1, Ordering::Relaxed);
 
-                // Otherwise the calls finish before the first timer fires.
+                // Slow down each call so the first timer can fire before all calls finish.
                 for step in 0..10_000 {
                     std::hint::black_box(step);
                 }
@@ -351,13 +322,13 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
                 if state.get() == BUDGET_CALLS {
                     Ok(())
                 } else {
-                    Err(((), String::from("busy owner lost admitted work")))
+                    Err(((), String::from("actor did not finish all admitted calls")))
                 }
             };
 
-            macro_rules! check {
-                ($setup:ident { kind: $kind:expr $(, $field:ident: $value:expr)* }) => {{
-                    let busy = AktorNew {
+            macro_rules! busy {
+                ($kind:expr) => {
+                    AktorNew {
                         name: "browser budget".into(),
                         kind: $kind,
                         start: AktorStart::Ready(async || Cell::new(0)),
@@ -367,45 +338,47 @@ async fn browser_budget() -> ErResult<(), BrowserBudgetErr> {
                     .hooks(AktorHooks {
                         before_each: Some(Box::new(before)),
                         ..AktorHooks::NONE
-                    });
-                    let actors = aktor_main($setup {
-                        $($field: $value,)*
-                        start: async |app| app.start(busy, ()).await,
-                        grace: AktorLimit::For(Duration::from_secs(5)),
                     })
-                    .await
-                    .er(run)?;
-
+                };
+            }
+            macro_rules! observe {
+                ($busy:expr, $app:expr) => {{
                     for _ in 0..BUDGET_CALLS {
-                        drop(increment(&actors, 1).push());
+                        drop(increment($busy, 1).push());
                     }
 
-                    observe_budget(|| actors.close_now(), entered, count, cleaned, stop)
+                    observe_budget(|| $app.close_now(), entered, count, cleaned, stop)
                         .await
                         .er(run)?
                 }};
-                ($kind:expr) => {
-                    check!(AktorMainSetup {
-                        kind: $kind,
-                        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                        on_close: Box::new(|_| {}),
-                        process: AktorProcess::KeepRunning
-                    })
-                };
+            }
+            macro_rules! check {
+                ($kind:expr) => {{
+                    let app = crate::page_app(Duration::from_secs(5));
+                    let busy = aktor_start(&app, busy!($kind)).await.er(run)?;
+                    observe!(&busy, app)
+                }};
             }
 
             let observed = match mode {
                 0 => check!(AktorKind::BrowserLocal),
                 1 => check!(AktorKind::BevyLocal { executor: &pool }),
                 2 => check!(AktorKind::BevyTask { executor: &pool }),
-                _ => check!(AktorLocalMainSetup {
-                    kind: AktorKind::Local,
-                    failure_ids: core::num::NonZeroU128::MIN,
-                    on_failure: |(_, report)| crate::panic::log_error(&report),
-                    clock: local::clock::Browser,
-                    spawn: spawn_local,
-                    on_close: |_| {}
-                }),
+                _ => {
+                    let busy = busy!(AktorKind::Local);
+                    let app = aktor_local_app(AktorLocalAppSetup {
+                        failure_ids: core::num::NonZeroU128::MIN,
+                        on_failure: |(_, report)| crate::panic::log_error(&report),
+                        clock: local::clock::Browser,
+                        spawn: spawn_local,
+                        start: async |app| app.start(busy, ()).await,
+                        on_close: |_| {},
+                        grace: AktorLimit::For(Duration::from_secs(5)),
+                    })
+                    .await
+                    .er(run)?;
+                    observe!(&app, app)
+                }
             };
 
             if observed == BUDGET_CALLS {
@@ -497,28 +470,18 @@ async fn bevy_setup() -> ErResult<bool, BevySetupErr> {
         },
     };
 
-    let actors = aktor_main(AktorMainSetup {
-        start: async |app| {
-            let counter = app.start(local_setup, ()).await;
-            let task = app.start(task_setup, ()).await;
+    let app = crate::page_app(Duration::from_secs(5));
+    let counter = aktor_start(&app, local_setup)
+        .await
+        .er("start Bevy local")?;
+    let task = aktor_start(&app, task_setup).await.er("start Bevy task")?;
 
-            (counter, task)
-        },
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_secs(5)),
-        process: AktorProcess::KeepRunning,
-    })
-    .await
-    .er("start Bevy owners")?;
-    let (counter, task) = &*actors;
-
-    if add(counter, 2).await.get() != 2 || increment(task, 2).await != 2 {
-        er_bail!("Bevy ordinary calls");
+    if add(&counter, 2).await.get() != 2 || increment(&task, 2).await != 2 {
+        er_bail!("expected both Bevy calls to return 2");
     }
 
     let (release, gate) = oneshot::channel();
-    let reply = gated(task, gate).push();
+    let reply = gated(&task, gate).push();
 
     if release.send(()).is_err() {
         er_bail!("Bevy operation was cancelled");
@@ -526,13 +489,13 @@ async fn bevy_setup() -> ErResult<bool, BevySetupErr> {
 
     reply.await.er("Bevy task gate")?;
 
-    let (input, mut output) = increment::latest(task);
+    let (input, mut output) = increment::latest(&task);
     input.send(4);
 
-    actors.close_now().await.er("Bevy browser cleanup")?;
+    app.close_now().await.er("Bevy browser cleanup")?;
 
     if output.next().await != Some(7) || output.next().await.is_some() {
-        er_bail!("Bevy browser latest");
+        er_bail!("expected one result of 7 from the Bevy latest stream");
     }
 
     Ok(true)

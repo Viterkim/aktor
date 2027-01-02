@@ -31,8 +31,8 @@ use core::task::Waker;
 use core::time::Duration;
 use portable_atomic::Ordering;
 
-/// Keep only the newest value, like a frame you haven't drawn yet.
-pub fn aktor_slot<T>() -> (AktorSlotWriter<T>, AktorSlotReader<T>) {
+/// Pass on only the newest value, like a frame you haven't drawn yet. An unread value gets replaced.
+pub fn aktor_latest<T>() -> (AktorLatestWriter<T>, AktorLatestReader<T>) {
     let shared = Arc::new(Shared {
         #[cfg(not(aktor_atomic_slots))]
         value: lock::new(Entry::new(None)),
@@ -42,21 +42,21 @@ pub fn aktor_slot<T>() -> (AktorSlotWriter<T>, AktorSlotReader<T>) {
         writer_gone: AtomicBool::new(false),
         signal: Arc::default(),
     });
-    let newest = AktorSlotReader {
+    let newest = AktorLatestReader {
         shared: shared.clone(),
     };
 
-    (AktorSlotWriter { shared, bell: None }, newest)
+    (AktorLatestWriter { shared, bell: None }, newest)
 }
 
-pub fn aktor_slot_with<T>(bell: &AktorBell) -> (AktorSlotWriter<T>, AktorSlotReader<T>) {
-    let (mut slot, newest) = aktor_slot();
+pub fn aktor_latest_with<T>(bell: &AktorBell) -> (AktorLatestWriter<T>, AktorLatestReader<T>) {
+    let (mut slot, newest) = aktor_latest();
     slot.bell = Some(bell.ringer());
     (slot, newest)
 }
 
-pub fn aktor_audio_settings<T>() -> (AktorSlotWriter<T>, AktorAudioSettings<T>) {
-    let (writer, newest) = aktor_slot();
+pub fn aktor_audio_settings<T>() -> (AktorLatestWriter<T>, AktorAudioSettings<T>) {
+    let (writer, newest) = aktor_latest();
     let settings = AktorAudioSettings {
         newest,
         current: None,
@@ -71,7 +71,7 @@ impl<T> AktorAudioSettings<T> {
     }
 }
 
-impl<T> AktorSlotWriter<T> {
+impl<T> AktorLatestWriter<T> {
     pub fn is_finished(&self) -> bool {
         self.shared.reader_gone.load(Ordering::Acquire)
     }
@@ -91,7 +91,7 @@ impl<T> AktorSlotWriter<T> {
         previous
     }
 
-    /// Update the unread value. The slot looks empty to the reader while the closure runs.
+    /// Update the unread value. The reader sees nothing while the closure runs.
     pub fn change<R>(&mut self, change: impl FnOnce(&mut Option<T>) -> R) -> R {
         #[cfg(aktor_works)]
         let _changing = Changing::new(&self.shared.signal);
@@ -114,13 +114,13 @@ impl<T> AktorSlotWriter<T> {
         self.shared.signal.wake_reader(report_waker_panic);
     }
 }
-impl<T> Drop for AktorSlotWriter<T> {
+impl<T> Drop for AktorLatestWriter<T> {
     fn drop(&mut self) {
         self.shared.writer_gone.store(true, Ordering::Release);
         self.wake();
     }
 }
-impl<T> AktorSlotReader<T> {
+impl<T> AktorLatestReader<T> {
     pub fn take(&mut self) -> Option<T> {
         self.shared.take()
     }
@@ -140,13 +140,14 @@ impl<T> AktorSlotReader<T> {
         }
     }
 
+    /// Wait for the next unread value. The loop
     /// `while let AktorWait::Ready(value) = newest.next().await` ends on stop or when
-    /// the writer is gone and the slot is empty.
+    /// the writer is gone and there's nothing left to read.
     pub async fn next(&mut self) -> AktorWait<T> {
         Bell::next(&self.shared.signal, || self.shared.read()).await
     }
 }
-impl<T> Drop for AktorSlotReader<T> {
+impl<T> Drop for AktorLatestReader<T> {
     fn drop(&mut self) {
         self.shared.reader_gone.store(true, Ordering::Release);
         #[cfg(aktor_atomic_slots)]
@@ -168,8 +169,8 @@ impl<T> Entry<T> {
             return;
         }
 
-        // Send the old settings back to the writer. Dropping them here
-        // could take the allocator lock in an audio callback.
+        // Let the writer drop the old settings. Dropping them here
+        // could lock the allocator in an audio callback.
         core::mem::swap(&mut self.value, current);
         self.unread = false;
     }
@@ -213,7 +214,7 @@ impl<T> Shared<T> {
     }
 
     pub fn read(&self) -> Poll<AktorWait<T>> {
-        // Check for close first or we can miss the final send.
+        // Check for close before reading so the reader can't miss the final send.
         let closed = self.writer_gone.load(Ordering::Acquire);
         match self.take() {
             Some(value) => Poll::Ready(AktorWait::Ready(value)),
@@ -233,8 +234,8 @@ impl AktorBell {
         }
     }
 
-    /// `while bell.next().await` ends when your thread or task is stopped.
-    #[must_use = "false says that you're stopped"]
+    /// Wait for the bell. Returns false when your thread or task is stopped.
+    #[must_use = "false means the thread or task was asked to stop"]
     pub async fn next(&mut self) -> bool {
         Bell::next(&self.shared, || self.shared.read()).await.rang()
     }
@@ -299,7 +300,7 @@ impl Wake for Bell {
 }
 impl Bell {
     fn ring(&self) {
-        // SeqCst on both sides or we can miss `armed` and the reader can miss `rang`.
+        // Without SeqCst the sender can miss `armed` while the reader misses `rang`.
         self.rang.swap(true, Ordering::SeqCst);
         #[cfg(not(aktor_browser))]
         if self.armed.load(Ordering::SeqCst) == DISARMED {
@@ -396,13 +397,45 @@ impl Bell {
         result
     }
 
-    async fn receive<T>(&self, mut read: impl FnMut() -> Poll<AktorWait<T>>) -> AktorWait<T> {
+    async fn receive<T>(&self, read: impl FnMut() -> Poll<AktorWait<T>>) -> AktorWait<T> {
+        #[cfg(not(feature = "local"))]
+        return self.wait_for_value(read).await;
+
+        #[cfg(feature = "local")]
+        {
+            use crate::local::work;
+
+            let mut next = core::pin::pin!(self.wait_for_value(read));
+            let mut waited = false;
+
+            core::future::poll_fn(|cx| {
+                if !work::stopping(cx) {
+                    waited = true;
+                    return next.as_mut().poll(cx);
+                }
+                if let Some(cut) = work::poll_cut(cx, waited) {
+                    return cut.map(|()| AktorWait::Stopped);
+                }
+
+                match next.as_mut().poll(cx) {
+                    Poll::Ready(value) => Poll::Ready(value),
+                    Poll::Pending => Poll::Ready(AktorWait::Stopped),
+                }
+            })
+            .await
+        }
+    }
+
+    async fn wait_for_value<T>(
+        &self,
+        mut read: impl FnMut() -> Poll<AktorWait<T>>,
+    ) -> AktorWait<T> {
         #[cfg(aktor_browser)]
         {
             let reads = self.reads.load(Ordering::Relaxed);
             if reads >= 32 || (reads > 0 && self.pending.load(Ordering::Acquire)) {
-                // Leave the frame in the slot while the browser paints. A cancelled
-                // next() may never finish yielding, so reset the count afterwards.
+                // Yield before reading so the browser can paint while the frame is in the slot.
+                // Reset the count afterwards in case the caller cancels next() during the yield.
                 browser::yield_now().await;
                 self.reads.store(0, Ordering::Relaxed);
             }
@@ -421,9 +454,7 @@ impl Bell {
                 return value;
             }
 
-            Work::needs_event_loop(
-                "aktor_thread can't wait with `next()`, nothing else runs on that thread. Use `wait()`.",
-            );
+            Work::needs_event_loop("A blocked worker can't wait with `next()`. Use `wait()`.");
             armed.next().await;
         }
 
@@ -440,7 +471,7 @@ impl Bell {
                     _ => drop(self.waiter.replace(StoredWaker::of(cx))),
                 }
 
-                // Either the sender sees the task or the final check sees the send.
+                // Register first so the sender sees the task or the reader sees the send.
                 self.armed.swap(TASK, Ordering::SeqCst);
                 check()
             })
@@ -462,7 +493,7 @@ impl StopBells {
         }
     }
 
-    // Check for a stop after registering. We may have missed `wake_all`.
+    // Check for a stop after registering because `wake_all` may have run before registration.
     pub fn register(&self, bell: &Arc<Bell>) {
         let previous = bell.stops_with.load(Ordering::Relaxed);
         if previous == self.id {
@@ -523,8 +554,8 @@ impl Drop for Waiting<'_> {
 }
 
 shows! {
-    [T] AktorSlotWriter<T>;
-    [T] AktorSlotReader<T>;
+    [T] AktorLatestWriter<T>;
+    [T] AktorLatestReader<T>;
     [T] AktorAudioSettings<T>;
     [] AktorBell;
     [] AktorRinger;

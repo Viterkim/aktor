@@ -345,7 +345,7 @@ async fn inputs() -> ErTest {
         start: aktor::AktorStart::Ready(async || std::rc::Rc::new(0)),
         end: (),
     };
-    let (handle, app) = start(async |app| app.start(actor, ()).await);
+    let (handle, app) = start(actor);
 
     let (sender, mut results) = by_name(&handle, String::from("search")).latest();
 
@@ -380,7 +380,7 @@ async fn state() -> ErTest {
         start: aktor::AktorStart::Ready(async || std::rc::Rc::<str>::from("BingoManden")),
         end: (),
     };
-    let (handle, app) = start(async |app| app.start(actor, ()).await);
+    let (handle, app) = start(actor);
 
     assert_eq!(state_length::<std::rc::Rc<str>>::call(&handle).await, 11);
 

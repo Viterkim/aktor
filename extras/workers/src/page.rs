@@ -33,7 +33,8 @@ pub async fn transfer(value: Transfer) -> Transfer {
 
 #[wasm_bindgen]
 pub struct Workers {
-    aktor: AktorMain<AktorWebWorker<Echo>>,
+    app: AktorApp,
+    aktor: AktorWebWorker<Echo>,
     gloo: gloo_worker::oneshot::OneshotBridge<Gloo>,
     yew: yew_agent::oneshot::OneshotBridge<Yew>,
     leptos: PoolExecutor<Leptos>,
@@ -51,17 +52,16 @@ impl Workers {
             config: (),
         };
 
-        let aktor = aktor_main(AktorMainSetup {
-            start: async |app| app.start(echo, ()).await,
-            grace: AktorLimit::For(Duration::from_secs(5)),
+        let app = aktor_app(AktorAppSetup {
             on_failure: Box::new(|(_, report)| eprintln!("{report}")),
             on_close: Box::new(|_| {}),
+            grace: AktorLimit::For(Duration::from_secs(5)),
             process: AktorProcess::KeepRunning,
-        })
-        .await
-        .er_report()?;
+        });
+        let aktor = aktor_start(&app, echo).await.er_report()?;
 
         Ok(Self {
+            app,
             aktor,
             gloo: Gloo::spawner().with_loader(true).spawn("/worker.js?gloo"),
             yew: Yew::spawner()
@@ -99,6 +99,6 @@ impl Workers {
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        self.aktor.close_now().await.er_report()
+        self.app.close_now().await.er_report()
     }
 }

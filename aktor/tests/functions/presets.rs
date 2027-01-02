@@ -1,5 +1,10 @@
-use aktor::{aktor, testing::Preset};
+use super::test_app;
+use aktor::{
+    AktorApp, AktorOnClose, AktorRunnerSetup, aktor, aktor_block_on, aktor_runner, aktor_start,
+    testing::{Mock, Preset},
+};
 use er::*;
+use std::time::Duration;
 
 struct Database {
     connection: rusqlite::Connection,
@@ -19,15 +24,18 @@ fn successful() -> Preset<Database> {
     Preset::new([load::handler(async |id| Ok(Row(id)))])
 }
 
+fn start(preset: Preset<Database>) -> (Mock<Database>, AktorApp) {
+    let app = test_app(Duration::from_secs(5));
+    let mock = aktor_block_on(aktor_start(&app, preset)).unwrap();
+    (mock, app)
+}
+
 #[tokio::test]
 async fn independent() -> ErTest {
     let failing = Preset::new([load::handler(async |_| Err(rusqlite::Error::InvalidQuery))]);
-    let ((first, second), actors) = super::start(async |app| {
-        let first = app.start(successful(), ()).await;
-        let second = app.start(failing, ()).await;
-
-        (first, second)
-    });
+    let app = test_app(Duration::from_secs(5));
+    let first = aktor_start(&app, successful()).await.er_test()?;
+    let second = aktor_start(&app, failing).await.er_test()?;
 
     let (updates, mut results) = load(&first, 7).latest();
     drop(updates);
@@ -36,7 +44,7 @@ async fn independent() -> ErTest {
     drop(second);
     er_assert_err!(reply.await, rusqlite::Error::InvalidQuery);
 
-    actors.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
 
     Ok(())
 }
@@ -48,7 +56,7 @@ async fn assertion() -> ErTest {
             assert_eq!(1, 2, "preset assertion");
             Ok(Row(0))
         })]);
-        let (mock, actors) = super::start(async |app| app.start(preset, ()).await);
+        let (mock, app) = start(preset);
 
         let reply = async {
             if latest {
@@ -61,7 +69,7 @@ async fn assertion() -> ErTest {
         tokio::pin!(reply);
         let report = tokio::select! {
             _ = &mut reply => panic!("lost preset call answered"),
-            closed = actors.closed() => closed.unwrap_err().1,
+            closed = app.closed() => closed.unwrap_err().1,
         };
         assert!(futures_util::FutureExt::now_or_never(&mut reply).is_none());
         assert!(report.contains("preset assertion"), "{report}");
@@ -83,7 +91,7 @@ async fn shared_wire_name() -> ErTest {
     }
 
     let preset = Preset::new([first::handler(async || 11), second::handler(async || 22)]);
-    let (mock, app) = super::start(async |app| app.start(preset, ()).await);
+    let (mock, app) = start(preset);
 
     assert_eq!(first(&mock).await, 11);
     let (sender, mut results) = second::latest(&mock);
@@ -97,18 +105,12 @@ async fn shared_wire_name() -> ErTest {
 
 #[tokio::test]
 async fn runner_preset() -> ErTest {
-    use aktor::{AktorRunnerSetup, aktor_runner};
-
-    let (_, app) = super::start(async |_| {});
-    let runner = aktor_runner(
-        &app,
-        AktorRunnerSetup {
-            start: async |runner| runner.start(successful(), ()).await,
-            on_close: aktor::AktorOnClose::ToApp,
-        },
-    )
-    .await
-    .er_test()?;
+    let app = test_app(Duration::from_secs(5));
+    let runner = aktor_runner(AktorRunnerSetup::InApp {
+        app: &app,
+        on_close: AktorOnClose::ToApp,
+    });
+    let runner = aktor_start(runner, successful()).await.er_test()?;
 
     assert_eq!(load(&runner, 9).await.er_test()?, Ok(Row(9)));
     app.close_now().await.er_test()?;
@@ -118,6 +120,6 @@ async fn runner_preset() -> ErTest {
 #[tokio::test]
 #[should_panic(expected = "HandlerErr::Missing")]
 async fn missing_handler() {
-    let (mock, app) = super::start(async |app| app.start(Preset::<Database>::new([]), ()).await);
+    let (mock, app) = start(Preset::new([]));
     let _ = aktor::testing::drive(&app, load(&mock, 7)).await;
 }

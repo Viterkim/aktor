@@ -175,7 +175,7 @@ impl Control {
                 continue;
             }
 
-            // `get()` could miss a worker that's about to create its first list.
+            // `get()` could miss a worker that marked the shard as used but hasn't initialized the wait list yet.
             let Some(shard) = entry.get_or_init(|| None) else {
                 continue;
             };

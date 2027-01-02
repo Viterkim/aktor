@@ -41,11 +41,15 @@ impl State {
 
     fn hanging_work(&self) -> impl Iterator<Item = &String> {
         #[cfg(aktor_works)]
-        return self
+        let works = self
             .works
             .values()
             .filter(|work| work.hangs())
             .map(|work| &work.name);
+        #[cfg(aktor_dedicated)]
+        let works = works.chain(self.workers.hanging());
+        #[cfg(aktor_works)]
+        return works;
         #[cfg(not(aktor_works))]
         core::iter::empty()
     }
@@ -158,14 +162,7 @@ impl State {
 impl crate::start_context::GroupCreation {
     pub fn attach_runner(group: &AktorGroup, parent: &AktorKillSwitch) {
         let runner = group.killswitch();
-        let app = match &parent.control.lock().parent {
-            Some(parent) => parent.group.upgrade(),
-            None => Some(parent.control.clone()),
-        };
-        let Some(app) = app else {
-            runner.stop_refused();
-            return;
-        };
+        let app = &parent.control;
 
         let mut state = app.lock();
         if state.stopping() || state.finished {
@@ -182,6 +179,7 @@ impl crate::start_context::GroupCreation {
         runner.control.lock().parent = Some(Parent {
             group: app.downgrade(),
             registration,
+            joins: false,
         });
         #[cfg(aktor_dedicated)]
         if let Some(wake) = app.slow.get() {
@@ -228,7 +226,7 @@ impl AktorGroup {
             Box::pin(async move {
                 let Some(cleanup) = cleanup.take() else {
                     crate::report::print_late(
-                        "Aktor: the browser thread with this `on_close` trapped, so it can't run",
+                        "Aktor: the browser thread with this `on_close` trapped, so aktor skipped the callback",
                         &report.to_string(),
                     );
                     return;
@@ -334,18 +332,26 @@ impl AktorGroup {
     #[track_caller]
     pub(crate) fn new_group(grace: crate::AktorLimit, process: AktorProcess) -> Self {
         let state = State {
+            run_polls: Some(0),
             ended_early: None,
             #[cfg(aktor_works)]
             works: Default::default(),
             #[cfg(aktor_works)]
             work_registration_closed: false,
+            #[cfg(aktor_threads)]
+            watching_tasks: false,
+            #[cfg(aktor_dedicated)]
+            workers: Default::default(),
             #[cfg(aktor_works)]
             refused_by: Default::default(),
             #[cfg(aktor_browser_threads)]
             idle: Vec::new(),
             #[cfg(aktor_browser_threads)]
             hosts: Vec::new(),
+            #[cfg(aktor_browser_threads)]
+            retry_worker: Default::default(),
             runners: Runners::new(),
+            joined: Vec::new(),
             parent: None,
             closed_first: false,
             runner_report: Default::default(),
@@ -377,9 +383,12 @@ impl AktorGroup {
         let actors = Arc::new(Mutex::new(Vec::new()));
 
         let control = Controls::new(Control {
+            joined: Default::default(),
             stopping: Default::default(),
             #[cfg(aktor_dedicated)]
             slow: Default::default(),
+            #[cfg(aktor_dedicated)]
+            task_runtime: Default::default(),
             state: Mutex::new(state),
             actors: Arc::downgrade(&actors),
             signals: Arc::new(Signals {
@@ -388,12 +397,13 @@ impl AktorGroup {
                 completed: watch::Signal::new(None),
                 changed: watch::Signal::new(()),
             }),
-            start_blocked: Default::default(),
             late_calls: Default::default(),
             failures: Default::default(),
             #[cfg(aktor_dedicated)]
             callers: Default::default(),
             grace,
+            #[cfg(aktor_browser_threads)]
+            thread: crate::threads::current_thread(),
             process: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             main_waits: false.into(),
@@ -512,6 +522,11 @@ async fn drive(driver: Arc<Driver>) {
     let kill = group.killswitch();
     let closing = async {
         kill.wait_stopping().await;
+        // The owner closes an actor that joined it. Finishing here would close the owner twice.
+        if group.control.has_joined() {
+            return;
+        }
+
         shutdown::finish(group).await;
     };
 
@@ -536,9 +551,10 @@ impl Closing {
         )));
         let driver = lock(&parked).take()?;
         Some(Box::pin(async move {
-            // Waiting for `start` to release the callback would deadlock if we're inside its poll.
+            // This fallback can be running inside the very poll shutdown would wait for.
             {
                 let mut state = driver.0.control.lock();
+                state.run_polls = None;
                 if state.observer == Observer::Startup && state.shutdown_hook.is_some() {
                     state.listening = false;
                 }
@@ -598,6 +614,10 @@ impl crate::start_context::StartScope for AktorGroup {
     }
 
     fn commit_start(&mut self) -> bool {
+        if self.control.lock().joins_owner() {
+            return self.join_owner();
+        }
+
         let app;
         let mut state = self.control.lock();
         app = state.app();
@@ -674,7 +694,9 @@ impl AktorGroup {
                 state.finished = true;
                 state.callback_running = false;
             }
-            let runner = state.observer != Observer::Shutdown && state.report.is_runner;
+            let runner = state.observer != Observer::Shutdown
+                && state.report.is_runner
+                && !state.joins_owner();
             state.observer = Observer::Shutdown;
             runner
         };
@@ -705,10 +727,6 @@ impl AktorKillSwitch {
 
     pub fn grace(&self) -> Option<Duration> {
         self.limit().duration()
-    }
-
-    pub fn mark_start_blocked(&self) {
-        self.control.start_blocked.store(true, Ordering::Release);
     }
 
     pub fn set_start_poll(&self, poll: StartPoll) {
@@ -812,19 +830,25 @@ impl AktorKillSwitch {
     }
 
     pub fn is_runner(&self) -> bool {
-        self.control.lock().parent.is_some()
+        self.control.lock().report.is_runner
     }
 
     pub fn asked_to_stop(&self) -> bool {
-        let app = self.control.lock().app();
         let stopped_at = self.control.stopping.get();
+        let mut closer = self.control.clone();
 
-        match app.and_then(|app| Some((*app.stopping.get()?, app))) {
-            Some((closed_at, app)) if stopped_at.is_none_or(|at| *at >= closed_at) => {
-                app.lock().report.was_stopped()
+        // A starting actor can be two levels below the app.
+        let mut parent = self.control.lock().app();
+        while let Some(owner) = parent {
+            if let Some(closed_at) = owner.stopping.get()
+                && stopped_at.is_none_or(|at| at >= closed_at)
+            {
+                closer = owner.clone();
             }
-            Some(_) | None => self.control.lock().report.was_stopped(),
+            parent = owner.lock().app();
         }
+
+        closer.lock().report.was_stopped()
     }
 
     pub fn late_call(&self, name: &str, operation: crate::AktorOperation) -> bool {
@@ -917,7 +941,7 @@ impl AktorKillSwitch {
         }
     }
 
-    fn stop_refused(&self) {
+    pub fn stop_refused(&self) {
         #[cfg(aktor_works)]
         self.close_work_registration();
         self.stop_with(StopCause::Requested);
@@ -957,6 +981,11 @@ impl AktorKillSwitch {
     }
 
     fn finish_stop(&self, action: StopAction, closer: Option<&Self>) {
+        #[cfg(aktor_dedicated)]
+        if !matches!(action, StopAction::WaitForListener) {
+            self.close_workers();
+        }
+
         if let Some(closer) = closer {
             #[cfg(not(target_family = "wasm"))]
             match action {
@@ -977,6 +1006,14 @@ impl AktorKillSwitch {
                 .stopping
                 .send_catching(true, |payload| closer.driver_panicked(payload));
 
+            // An actor can still be listening to the group it started in.
+            let joined = core::mem::take(&mut self.control.lock().joined);
+            for signals in joined {
+                signals
+                    .stopping
+                    .send_catching(true, |payload| closer.driver_panicked(payload));
+            }
+
             #[cfg(aktor_dedicated)]
             if let Some(closing) = fallback.and_then(|closing| self.defer_shutdown(closing)) {
                 crate::executor::aktor_block_on(closing);
@@ -996,6 +1033,24 @@ impl AktorKillSwitch {
 
     #[cfg(aktor_dedicated)]
     fn defer_shutdown(&self, closing: CloseFuture<()>) -> Option<CloseFuture<()>> {
+        if self
+            .app()
+            .control
+            .lock()
+            .workers
+            .contains(std::thread::current().id())
+        {
+            if let Err(error) = super::start_reaper(move || {
+                crate::executor::aktor_block_on(closing);
+            }) {
+                self.observe_failure(AktorFailureInput::from_tree(er_new!(
+                    crate::AktorFailureSource::GroupDriver,
+                    error
+                )));
+            }
+            return None;
+        }
+
         let Some(work) = crate::work::Work::blocking_shutdown(self) else {
             return Some(closing);
         };
@@ -1185,6 +1240,9 @@ impl AktorKillSwitch {
 impl Drop for Driver {
     fn drop(&mut self) {
         let group = &self.0;
+        if group.control.has_joined() {
+            return;
+        }
         if !group.control.lock().listening || group.control.signals.completed.borrow().is_some() {
             return;
         }
@@ -1224,7 +1282,9 @@ impl Drop for Driver {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        self.publish(true);
+        if self.joined.get().is_none() {
+            self.publish(true);
+        }
 
         let Signals {
             stopping,
@@ -1346,7 +1406,16 @@ impl Control {
     }
 
     pub fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
-        lock(&self.state)
+        let state = lock(&self.state);
+
+        // The actor can join its owner while we wait for the lock.
+        match self.joined.get() {
+            Some(owner) => {
+                drop(state);
+                owner.lock()
+            }
+            None => state,
+        }
     }
 }
 
@@ -1356,9 +1425,7 @@ pub fn is_stopping(app: &Option<Controls>) -> bool {
 
 // Tokio's timers can panic near the maximum `Instant`.
 pub fn shutdown_deadline(now: Instant, grace: Duration) -> Instant {
-    const MAX_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
-
-    now + grace.min(MAX_DELAY)
+    now + grace.min(shutdown::MAX_DELAY)
 }
 
 shows! {
@@ -1509,14 +1576,11 @@ mod tests {
                 start: AktorStart::Ready(async || ()),
                 end: (),
             };
-            let room = crate::aktor_runner(
-                &app,
-                AktorRunnerSetup {
-                    start: async |room| room.start(chat, ()).await,
-                    on_close: AktorOnClose::ToApp,
-                },
-            );
-            let room = room.await.unwrap();
+            let room = crate::aktor_runner(AktorRunnerSetup::InApp {
+                app: &app,
+                on_close: AktorOnClose::ToApp,
+            });
+            let room = crate::aktor_start(room, chat).await.unwrap();
 
             let download = AktorTaskSetup {
                 name: "download".into(),

@@ -1,204 +1,271 @@
-# Aktor, not an actor framework
+# Aktor
 
-Lifetime helper for sharing code between platforms, actor style (tokio, std threads, the browser and embassy).
+Pass a regular or async function to `aktor_task` and Aktor decides where to run it. The [same code](integrations/squares/app.rs) runs on desktop, in the browser and on an Embassy board.
 
-If the program can't do anything useful without it, it's main, like your database or the worker holding your storage. When something in main dies, the app closes, no restart. That's why a query just returns what you wrote without a "database gone" error on every call.
+```rust
+let task = aktor_task(&app, "square", move |_| AktorDone(square(value)), AktorReturn);
+let squared = task.answer.await?;
+```
 
-If something starts later and can finish or go down while the app keeps running (like a video player or a connection to someone else's server), you can start it as a runner with `aktor_runner`. Then you get `Err(AktorRunnerEnded)` if it closes before answering.
+Use `aktor_thread` for a blocking loop like a video decoder. When one actor owns a database, put `#[aktor]` on the functions you call on it.
 
-To run a decoder without an actor see [threads and tasks](aktor/docs/threads-and-tasks.md).
+Who owns the actor decides what happens if it crashes.
+
+- Put the database in an `AktorApp` if you can't run without it. A crash closes the app, so you don't have to handle "database gone" on every query.
+- Give each open tab its own `AktorRunner` if you can lose one and keep going. Calls through the runner return `Err(AktorRunnerEnded)` when it stops before you get a reply.
 
 ```toml
-[dependencies]
-aktor = { version = "0.0.20", features = ["tokio"] }
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aktor = { version = "0.0.21", features = ["std_thread"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+aktor = { version = "0.0.21", features = ["browser_threads"] }
 ```
 
-## Normal functions
+The preview uses [shared memory](integrations/threads/README.md#build) for browser threads. For tasks on the page alone, use `browser_local`.
 
-Write normal functions and organize them however you want, without java style giant impls. Go to definition takes you to the SQL or whatever you wrote, not 4 layers of Request/Response enums where each call only ever gets one variant back anyway.
+## A preview that keeps up with your typing
 
-```rust
-#[derive(Er)]
-struct AddNoteErr;
-#[aktor]
-fn add_note(db: &Connection, body: String) -> ErResult<(), AddNoteErr> {
-    db.execute("INSERT INTO notes(body) VALUES (?1)", [body]).er(())?;
+We have a text box and a picture of the text next to it. The preview blocks waiting for text and again while it draws, so we give it a thread of its own. When you type faster than we can draw, we only care about the newest text.
 
-    Ok(())
-}
+### setup.rs
 
-#[derive(Er)]
-struct CountNotesErr;
-#[aktor]
-fn count_notes(db: &Connection) -> ErResult<i64, CountNotesErr> {
-    db.query_row("SELECT count(*) FROM notes", [], |row| row.get(0)).er(())
-}
-```
-
-Pass the handle and `.await` (also for a plain `fn`).
-
-```rust
-add_note(&app, "ring til BingoManden".into()).await.er(())?;
-
-let notes = count_notes(&app).await.er(())?;
-```
-
-Inside a query just pass the connection or transaction you already have. Don't call your own handle, you'd deadlock (the actor runs one call at a time).
-
-```rust
-#[derive(Er)]
-struct ImportErr;
-#[aktor]
-async fn import(db: &mut Connection, notes: Vec<String>) -> ErResult<(), ImportErr> {
-    let tx = db.transaction().er(())?;
-
-    for note in notes {
-        add_note(&tx, note).await.er(())?;
-    }
-
-    tx.commit().er(())
-}
-```
-
-For error handling i use [er](https://github.com/Viterkim/er) but you can use whatever you want.
-
-## The same code everywhere
-
-Use `#[aktor(worker)]` to share the query between desktop and [SQLite in a Web Worker](integrations/worker/README.md). Return the error and report as a pair so the worker can send both back.
-
-On a board without `std` you can call a sensor the same way with [embassy](integrations/embassy/README.md).
-
-## Things that come and go
-
-If `next_frame` returns a `Frame` you get `Result<Frame, AktorRunnerEnded>` through the runner.
-
-```rust
-async fn draw(video: &AktorRunnerOf<Video>) {
-    let Ok(frame) = next_frame(video).await else {
-        return;
-    };
-
-    show(frame);
-}
-```
-
-Drop the runner to stop the video, or use `video.close_now().await` if you need to wait for cleanup.
-
-## When it closes
-
-`add_note` returns its own errors. A panic closes the app and the call never returns.
-
-```text
-Shutdown failed
-AktorFailureSource::Actor { name: "db", kind: TokioThread, phase: AktorPhase::Call { name: "notes::search" } } @ src/main.rs:74:28
-`- panicked at src/notes.rs:52:9: query is missing a WHERE
-```
-
-A crash and your own quit take the same path. Live runners stop first, then main actors run `end` in reverse start order, and `on_close` gets one report.
-
-Start the database first so other actors can still save to it in `end`. You hook up [Ctrl+C](aktor/docs/examples.md#closing-the-app) yourself.
-
-## All together
-
-Use `add_note`, `count_notes` and `import` from above.
-
-```sh
-cargo add aktor er rusqlite tokio --features aktor/tokio,rusqlite/bundled,tokio/full
-```
+The [setup](integrations/preview/src/setup.rs) picks the thread and runs `start()` on each platform.
 
 ```rust
 use aktor::*;
-use er::*;
-use rusqlite::Connection;
+
+#[cfg(not(target_family = "wasm"))]
+pub const THREAD: AktorThreadKind = AktorThreadKind::Std;
+#[cfg(target_family = "wasm")]
+pub const THREAD: AktorThreadKind = AktorThreadKind::Browser;
+
+// A page has no process to exit
+#[cfg(not(target_family = "wasm"))]
+pub const PROCESS: AktorProcess = AktorProcess::Exit;
+#[cfg(target_family = "wasm")]
+pub const PROCESS: AktorProcess = AktorProcess::KeepRunning;
+```
+
+### preview.rs
+
+```rust
+use aktor::*;
+
+pub struct Picture {
+    pub text: String,
+    pub pixels: Vec<u8>,
+}
+
+pub fn preview(mut text: AktorLatestReader<String>, mut pictures: AktorLatestWriter<Picture>) {
+    while let AktorWait::Ready(text) = text.wait() {
+        let pixels = render(&text, 64);
+        pictures.send(Picture { text, pixels });
+    }
+}
+```
+
+`aktor_latest` holds one value. Type "kat" and then "katten" while the worker is drawing and the next `wait()` gives it just "katten". When there's no new text, `wait()` sleeps.
+
+The picture carries its text so the window can tell what it's a picture of.
+
+### main.rs
+
+In `run` we start the preview thread and give the window the other end of each channel.
+
+```rust
+use aktor::*;
+use preview::preview;
 use std::time::Duration;
+use window::Window;
 
-async fn open_db() -> rusqlite::Result<Connection> {
-    let db = Connection::open("notes.db")?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS notes(body TEXT)")?;
-
-    Ok(db)
+fn main() {
+    setup::run(start());
 }
 
-fn close_db(db: Connection) -> rusqlite::Result<()> {
-    db.execute_batch("PRAGMA optimize")
+async fn start() {
+    let app = aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| setup::show_error(&report)),
+        on_close: Box::new(|closed| {
+            if let Err((_, report)) = closed {
+                setup::show_error(&report)
+            }
+        }),
+        grace: AktorLimit::For(Duration::from_secs(5)),
+        process: setup::PROCESS,
+    });
+
+    drop(aktor_run(app, run).await); // on_close has already shown the report
 }
+
+async fn run(app: &AktorApp) {
+    let (typed, text) = aktor_latest();
+    let (pictures, newest) = aktor_latest();
+
+    let worker = aktor_thread(
+        app,
+        AktorThreadSetup {
+            name: "preview".into(),
+            kind: setup::THREAD,
+            stops: AktorStops::WhenDropped, // Dropping `worker` stops the thread
+            if_it_ends: AktorIfItEnds::OwnerGoesOn, // The app stays open if the thread ends or crashes
+            at_stop: AktorAtStop::CanBeCut, // Nothing to save, so a stop skips whatever is waiting
+        },
+        move |_| preview(text, pictures),
+        AktorToApp, // Send a crash to on_failure
+    );
+
+    let window = Window { typed, newest, shown: None, worker };
+    event_loop(window).await;
+}
+```
+
+When `run` returns, `aktor_run` closes the app and waits for the threads up to the five second limit.
+
+### window.rs
+
+Nothing in here blocks, so you can call it straight from your event loop.
+
+```rust
+use crate::preview::Picture;
+use aktor::*;
+
+pub struct Window {
+    pub typed: AktorLatestWriter<String>,
+    pub newest: AktorLatestReader<Picture>,
+    pub shown: Option<Picture>,
+    pub worker: AktorWorkHandle,
+}
+impl Window {
+    pub fn on_text(&mut self, text: &str) {
+        self.typed.send(text.into());
+    }
+
+    pub fn on_frame(&mut self) {
+        if let Some(picture) = self.newest.take() {
+            self.shown = Some(picture);
+        }
+    }
+}
+```
+
+Dropping the window wakes the worker if it's waiting for text. If it's drawing, it finishes that picture before it stops.
+
+## Now add an Export button
+
+The preview can skip a few edits. When you press Export you want a file with the exact text you had when you clicked. That's a call.
+
+```rust
+use crate::{preview::render, setup};
+use aktor::*;
+
+pub struct Exporter {
+    pub made: u32,
+}
+
+pub struct Export {
+    pub name: String,
+    pub pixels: Vec<u8>,
+}
+
+#[aktor]
+pub fn export(exporter: &mut Exporter, text: String) -> Export {
+    exporter.made += 1;
+
+    Export {
+        name: format!("{text}-{}.raw", exporter.made),
+        pixels: render(&text, 1024),
+    }
+}
+```
+
+`Exporter` lives on its own thread and runs one call at a time, so there's no lock around `made`. `setup.rs` gets one more line per platform.
+
+```rust
+#[cfg(not(target_family = "wasm"))]
+pub const ACTOR: AktorKind::StdThread = AktorKind::StdThread;
+#[cfg(target_family = "wasm")]
+pub const ACTOR: AktorKind::BrowserThread = AktorKind::BrowserThread;
+```
+
+```rust
+pub fn exporter() -> impl AktorDefinition<Aktor<Exporter>> {
+    AktorNew {
+        name: "exporter".into(),
+        kind: setup::ACTOR,
+        start: AktorStart::Ready(async || Exporter { made: 0 }),
+        end: (), // Or a function for cleanup
+    }
+}
+```
+
+Start it in the app, then call `export` like any other async function. Pass `&mut Exporter` to run it directly. You use `.await` either way.
+
+`run` can fail now, so it returns a `Result`. A `?` in there still closes the app and `on_close` gets your error. Here i use [er](https://github.com/Viterkim/er) (`er = "0.14"` with the `macros` feature) to keep the report with the error.
+
+```rust
+use er::*;
+use exports::{export, exporter};
 
 #[derive(Er)]
-struct BootErr;
-async fn boot(app: &AktorMainStarting) -> ErResult<Aktor<Connection>, BootErr> {
-    let db = AktorNew {
-        name: "db".into(),
-        kind: AktorKind::TokioThread,
-        start: AktorStart::Try(open_db),
-        end: close_db,
-    };
-    app.start(db, ()).await.er(())
-}
+struct RunErr;
+async fn run(app: &AktorApp) -> ErResult<(), RunErr> {
+    let exporting = aktor_start(app, exporter()).await.er(())?;
 
-#[tokio::main]
-async fn main() -> ErMain {
-    let app = aktor_main(AktorMainSetup {
-        start: boot,
-        grace: AktorLimit::For(Duration::from_secs(2)),
-        process: AktorProcess::Exit,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|closed| if let Err((_, report)) = closed { eprintln!("{report}") }),
-    }).await.er(())?;
-
-    app.close_with(run(&app).await).await.er(())?;
-    Ok(())
-}
-
-#[derive(Er)]
-struct AppErr;
-async fn run(db: &Aktor<Connection>) -> ErResult<(), AppErr> {
-    import(db, vec!["køb kattemad".into(), "kæl med katten".into()]).await.er(())?;
-    println!("{} notes", count_notes(db).await.er(())?);
-
+    let file = export(&exporting, "katten".into()).await;
+    println!("{} ({} pixels)", file.name, file.pixels.len());
     Ok(())
 }
 ```
 
-Use `end: ()` if there's nothing to clean up. `on_failure` reports errors that leave the app running, like a runner crash with `AktorOnClose::ToApp`.
+## The same thing in a tab
 
-A `?` on `run(&app).await` would skip the close on error. Use `close_with` so the database can run `end`. `AktorProcess::Exit` exits after `on_close` (0 on success, 1 on failure). In tests use `AktorProcess::KeepRunning` for the report.
+Say every open document gets its own exporter and you can close the document halfway through an export. Now it can be gone while the app is fine, so it goes in a runner.
+
+```rust
+let runner = aktor_runner(AktorRunnerSetup::InApp { app, on_close: AktorOnClose::ToApp });
+let tab = aktor_start(runner, exporter()).await.er(())?;
+
+match export(&tab, "katten".into()).await {
+    Ok(file) => println!("{} ({} pixels)", file.name, file.pixels.len()),
+    Err(AktorRunnerEnded) => {} // The runner stopped before the reply
+}
+```
+
+Pass the runner by value and `aktor_start` gives it back with the exporter inside. Keep that `AktorRunnerOf<Exporter>` in the tab. Dropping the tab stops the exporter. If the exporter crashes, `ToApp` sends the report to `on_failure` and the other tabs keep working.
+
+The [example](integrations/preview/src/main.rs) simulates typing and exporting without opening a window. Run it with `cargo run --manifest-path integrations/Cargo.toml -p preview`.
+
+## When something breaks
+
+If the app's exporter panics, `aktor_run` drops `run` so it won't wait forever for the file. As on a normal quit, the runners stop first, then the app's actors run `end` in reverse start order. `on_close` gets one report.
+
+```text
+Shutdown failed
+AktorFailureSource::Actor { name: "exporter", kind: StdThread, phase: AktorPhase::Call { name: "preview::exports::export" } } @ src/main.rs:60:21
+`- panicked at src/exports.rs:15:5: nothing to export
+```
+
+A startup error comes back from `aktor_start`. You can retry it. Here we pass it on with `?`, so `run` returns and the app closes.
 
 ## Docs
 
-[Threads and tasks](aktor/docs/threads-and-tasks.md)
+[Reference](aktor/docs/reference.md)
 
-[Examples / Patterns](aktor/docs/examples.md)
+[In the browser, canvas, drawing and sound](aktor/docs/browser.md)
 
 [Good and bad](aktor/docs/good-and-bad.md)
 
-[In the browser, drawing and sound](aktor/docs/browser.md)
+[SQLite with tokio-rusqlite and Aktor, plus benchmarks](aktor/docs/compare.md)
 
 [Changelog](changelog.md)
-
-[The same SQLite query with tokio-rusqlite and Aktor](aktor/docs/compare-libs.md)
-
-[Performance](aktor/docs/performance.md)
-
-[Browser SQLite](integrations/worker/README.md)
-
-[Shared memory browser threads](integrations/threads/README.md)
-
-[pakke, the binary format for workers and remote calls](https://github.com/Viterkim/pakke)
-
-[Remote services](aktor-remote/README.md)
-
-[Embassy](integrations/embassy/README.md)
 
 ## Links
 
 [Docs.rs](https://docs.rs/aktor/latest/aktor/)
 
-[Crates.io for the lib](https://crates.io/crates/aktor)
+[Crates.io](https://crates.io/crates/aktor)
 
-[Crates.io for the macros](https://crates.io/crates/aktor-macros/)
-
-[Crates.io for aktor-remote](https://crates.io/crates/aktor-remote)
-
-[Libs.rs](https://lib.rs/crates/aktor)
+[Lib.rs](https://lib.rs/crates/aktor)
 
 [GitHub Repo](https://github.com/Viterkim/aktor)

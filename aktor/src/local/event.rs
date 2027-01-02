@@ -1,28 +1,13 @@
-use crate::waker::{Payload, StoredWaker, report_waker_panic, wake_all, wake_current};
+pub use crate::waker::yield_once as yield_now;
+use crate::waker::{Payload, StoredWaker, wake_all};
 use alloc::{
     rc::{Rc, Weak},
     vec::Vec,
 };
 use core::{
     cell::{Cell, RefCell},
-    future::poll_fn,
-    task::{Context, Poll, Waker},
+    task::{Context, Waker},
 };
-
-pub async fn yield_now() {
-    let mut yielded = false;
-
-    poll_fn(|cx| {
-        if yielded {
-            Poll::Ready(())
-        } else {
-            yielded = true;
-            wake_current(cx, report_waker_panic);
-            Poll::Pending
-        }
-    })
-    .await;
-}
 
 struct Waiter {
     waker: RefCell<StoredWaker>,

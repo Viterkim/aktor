@@ -14,7 +14,7 @@ use tracing::debug;
 #[diagnostic::on_unimplemented(
     message = "aktor-remote can't serve `{Self}`",
     label = "this actor doesn't have its own thread",
-    note = "start the actor you serve with `AktorKind::TokioThread` or `AktorKind::StdThread`, only the socket can be a `TokioTask`. `StdThread` needs the `std_thread` feature"
+    note = "start the actor you serve with `AktorKind::TokioThread` or `AktorKind::StdThread`. Only the listener can run as a `TokioTask`. `StdThread` requires the `std_thread` feature"
 )]
 pub trait Endpoint {
     type State: 'static;
@@ -24,19 +24,6 @@ pub trait Endpoint {
 
     fn queue(&self) -> Handle<Self::Queue, Self::QueueRole>;
     const RUN: service::Run<Self::Queue>;
-}
-
-impl<H: Endpoint> Endpoint for aktor::AktorMain<H> {
-    type State = H::State;
-    type Role = H::Role;
-    type Queue = H::Queue;
-    type QueueRole = H::QueueRole;
-
-    fn queue(&self) -> Handle<Self::Queue, Self::QueueRole> {
-        H::queue(self)
-    }
-
-    const RUN: service::Run<Self::Queue> = H::RUN;
 }
 
 impl<S: 'static, Role: 'static> Endpoint for Aktor<S, Role> {
@@ -79,10 +66,10 @@ pub enum AktorListenError {
     },
 }
 
-/// Serve an actor's `#[aktor(remote)]` functions or a testing `Mock`. Returns the bound address.
+/// Serves an actor's `#[aktor(remote)]` functions or a testing `Mock` and returns the bound address.
 ///
-/// Call this in the `start` of a `TokioTask` or `TokioThread` after starting the actor.
-/// The listener then closes first so the actor can finish queued calls.
+/// Start the actor first, then call `listen` in the `start` function of a `TokioTask` or
+/// `TokioThread`. This way the listener closes first so the actor can finish queued calls.
 #[track_caller]
 pub fn listen<A: Endpoint>(
     address: AktorListenAddress,
@@ -104,7 +91,7 @@ async fn serve<A: Endpoint>(
     ) else {
         er_bail!(
             AktorListenError::Setup,
-            "aktor_remote::listen needs a `TokioTask` or `TokioThread` actor, call it in its `start`"
+            "call `aktor_remote::listen` in the `start` function of a `TokioTask` or `TokioThread` actor"
         );
     };
 
@@ -587,7 +574,11 @@ async fn serve_session<S: 'static, Role: 'static>(
     let hello = hello.er((AktorRemoteCause::Timeout, "remote handshake timed out"))?;
     let hello = match hello {
         Err(error) if stream.get_ref().is_half_open() => {
-            debug!("{:?} never answered: {}", errors.client, error.er_report());
+            debug!(
+                "failed to read uTP handshake from {:?}: {}",
+                errors.client,
+                error.er_report()
+            );
             return Ok(());
         }
         hello => hello.er_with(|err| (err.cause, "read handshake"))?,
@@ -887,7 +878,7 @@ async fn next_frame(
     } else {
         timeout(options.io_timeout, frame).await.er((
             AktorRemoteCause::Timeout,
-            "server is full, wait for the first call",
+            "timed out waiting for the first call while the server was full",
         ))?
     };
 

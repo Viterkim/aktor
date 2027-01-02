@@ -1,7 +1,7 @@
 use super::*;
 use core::{future::poll_fn, pin::pin};
 
-impl<T> AktorSlotReader<T> {
+impl<T> AktorLatestReader<T> {
     pub async fn next_for(&mut self, duration: Duration) -> AktorWait<T> {
         timed(
             &self.shared.signal,
@@ -136,7 +136,7 @@ async fn timed<T>(
         return result;
     }
 
-    // The timer can beat the queued wakeup or the turn we gave the browser to paint.
+    // The timer can expire before a queued wakeup or while the browser paints.
     match bell.check(&mut read) {
         Poll::Ready(result) => result,
         Poll::Pending => AktorWait::TimedOut,

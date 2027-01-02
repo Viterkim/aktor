@@ -1,0 +1,4 @@
+future cannot be sent between threads safely
+has type `Rc<i32>` which is not `Send`
+!can't run a task
+aborting due to 1 previous error

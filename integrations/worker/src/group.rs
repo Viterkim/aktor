@@ -98,15 +98,15 @@ async fn operation(_: &GroupWorker, mode: u32) -> Result<u32, InvalidMode> {
 
 #[aktor::aktor(worker)]
 async fn stranded(_: &GroupWorker, url: String, break_post: bool) -> u32 {
-    let role_app = open_role("role-app", &url, Duration::from_secs(1))
+    let (role, app) = open_role("role-app", &url, Duration::from_secs(1))
         .await
         .unwrap();
-    role_app.close_now().await.unwrap();
+    app.close_now().await.unwrap();
 
     if break_post {
         server::break_worker_posts(1);
     }
-    other_operation(&*role_app).await
+    other_operation(&role).await
 }
 
 #[derive(Debug, Clone, PartialEq, Pak)]
@@ -236,16 +236,16 @@ async fn open_role(
     url: &str,
     grace: Duration,
 ) -> Result<
-    aktor::AktorMain<aktor::AktorWebWorker<RoleWorker, Other>>,
+    (aktor::AktorWebWorker<RoleWorker, Other>, aktor::AktorApp),
     (aktor::AktorStartError<Infallible>, String),
 > {
-    let role = role_setup(name, url);
-    aktor::aktor_main(aktor::AktorMainSetup {
-        start: async |app| app.start(role, ()).await,
+    let app = aktor::aktor_app(aktor::AktorAppSetup {
         grace: aktor::AktorLimit::For(grace),
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|_| {}),
         process: aktor::AktorProcess::KeepRunning,
-    })
-    .await
+    });
+    let role = aktor::aktor_start(&app, role_setup(name, url)).await?;
+
+    Ok((role, app))
 }

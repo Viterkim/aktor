@@ -18,7 +18,7 @@ pub(crate) fn runtime() -> ErResult<tokio::runtime::Handle, RuntimeError> {
         return Ok(handle.clone());
     }
 
-    // Don't use `aktor_slot` here. A thread being cut returns `Stopped` from `wait()`.
+    // Don't use `aktor_latest` here. A thread being cut returns `Stopped` from `wait()`.
     let (started, ready) = mpsc::channel();
 
     crate::impls::spawn_thread(

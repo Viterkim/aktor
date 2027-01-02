@@ -26,9 +26,13 @@ async fn add(counter: &mut Counter, by: u32) -> Rc<Cell<u32>> {
     counter.0.clone()
 }
 
-struct App {
-    counter: AktorLocal<Counter>,
-    movable: AktorOnTask<Movable>,
+fn open_app(grace: Duration) -> AktorApp {
+    aktor_app(AktorAppSetup {
+        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
+        on_close: Box::new(|_| {}),
+        grace: AktorLimit::For(grace),
+        process: AktorProcess::KeepRunning,
+    })
 }
 
 static LOCAL_TURNS: AtomicUsize = AtomicUsize::new(0);
@@ -42,50 +46,40 @@ fn next_turn(turns: &AtomicUsize) -> AktorNext {
     }
 }
 
-async fn boot(app: &AktorMainStarting, pool: &TaskPool, ended: Rc<Cell<bool>>) -> AktorDone<App> {
-    let counter = AktorNew {
-        name: "Bevy counter".into(),
-        kind: AktorKind::BevyLocal { executor: pool },
-        start: AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
-        end: async move |counter: Counter| {
-            assert_eq!(counter.0.get(), 7);
-            ended.set(true);
-        },
-    }
-    .hooks(AktorHooks {
-        turn: Some(|_| next_turn(&LOCAL_TURNS)),
-        ..AktorHooks::NONE
-    });
-    let counter = app.start(counter, ()).await;
-
-    let movable = AktorNew {
-        name: "Bevy task alongside local".into(),
-        kind: AktorKind::BevyTask { executor: pool },
-        start: AktorStart::Ready(async || Movable(Cell::new(0))),
-        end: (),
-    }
-    .hooks(AktorHooks {
-        turn: Some(|_| next_turn(&TASK_TURNS)),
-        ..AktorHooks::NONE
-    });
-    let movable = app.start(movable, ()).await;
-
-    AktorDone(App { counter, movable })
-}
-
 fn check() -> Result<(), Report> {
     let pool = TaskPool::new();
     let local: Result<(), Report> = pool.with_local_executor(|executor| {
         aktor_block_on(executor.run(async {
             let ended = Rc::new(Cell::new(false));
-            let app = aktor_main(AktorMainSetup {
-                start: async |app| boot(app, &pool, ended.clone()).await,
-                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                on_close: Box::new(|_| {}),
-                grace: AktorLimit::For(Duration::from_secs(5)),
-                process: AktorProcess::KeepRunning,
-            })
-            .await?;
+            let cleanup = ended.clone();
+            let app = open_app(Duration::from_secs(5));
+
+            let counter = AktorNew {
+                name: "Bevy counter".into(),
+                kind: AktorKind::BevyLocal { executor: &pool },
+                start: AktorStart::Ready(async || Counter(Rc::new(Cell::new(0)))),
+                end: async move |counter: Counter| {
+                    assert_eq!(counter.0.get(), 7);
+                    cleanup.set(true);
+                },
+            }
+            .hooks(AktorHooks {
+                turn: Some(|_| next_turn(&LOCAL_TURNS)),
+                ..AktorHooks::NONE
+            });
+            let counter = aktor_start(&app, counter).await?;
+
+            let movable = AktorNew {
+                name: "Bevy task alongside local".into(),
+                kind: AktorKind::BevyTask { executor: &pool },
+                start: AktorStart::Ready(async || Movable(Cell::new(0))),
+                end: (),
+            }
+            .hooks(AktorHooks {
+                turn: Some(|_| next_turn(&TASK_TURNS)),
+                ..AktorHooks::NONE
+            });
+            let movable = aktor_start(&app, movable).await?;
 
             let mut bell = AktorBell::new();
             while LOCAL_TURNS.load(Ordering::SeqCst) < 3 || TASK_TURNS.load(Ordering::SeqCst) < 3 {
@@ -93,11 +87,11 @@ fn check() -> Result<(), Report> {
                 assert_eq!(rang, AktorRang::TimedOut);
             }
 
-            assert_eq!(add(&app.counter, 3).await.get(), 3);
+            assert_eq!(add(&counter, 3).await.get(), 3);
 
-            let (input, mut output) = add::latest(&app.counter);
+            let (input, mut output) = add::latest(&counter);
             input.send(4);
-            assert_eq!(increment(&app.movable, 5).await, 5);
+            assert_eq!(increment(&movable, 5).await, 5);
 
             app.close_now().await?;
 
@@ -124,14 +118,8 @@ fn check() -> Result<(), Report> {
                 )],
                 ..AktorHooks::NONE
             });
-            let app = aktor_main(AktorMainSetup {
-                start: async |app| app.start(interval, ()).await,
-                on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-                on_close: Box::new(|_| {}),
-                grace: AktorLimit::For(Duration::from_millis(200)),
-                process: AktorProcess::KeepRunning,
-            })
-            .await?;
+            let app = open_app(Duration::from_millis(200));
+            let _interval = aktor_start(&app, interval).await?;
 
             signal.notified().await;
 
@@ -188,17 +176,11 @@ fn cooperative() -> Result<(), Report> {
             end: (),
         }
         .capacity(CALLS);
-        let app = aktor_main(AktorMainSetup {
-            start: async |app| app.start(busy, ()).await,
-            on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-            on_close: Box::new(|_| {}),
-            grace: AktorLimit::For(Duration::from_secs(5)),
-            process: AktorProcess::KeepRunning,
-        })
-        .await?;
+        let app = open_app(Duration::from_secs(5));
+        let busy = aktor_start(&app, busy).await?;
 
         for _ in 0..CALLS {
-            drop(tick(&app).push());
+            drop(tick(&busy).push());
         }
         release.send(()).unwrap();
 
@@ -244,27 +226,21 @@ async fn task(pool: &TaskPool) -> Result<(), Report> {
             end.send(counter.0.get()).unwrap();
         },
     };
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| app.start(counter, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_millis(300)),
-        process: AktorProcess::KeepRunning,
-    })
-    .await?;
+    let app = open_app(Duration::from_millis(300));
+    let counter = aktor_start(&app, counter).await?;
 
-    assert_eq!(increment(&app, 2).await, 2);
+    assert_eq!(increment(&counter, 2).await, 2);
 
     let (notify, started) = mpsc::channel();
     let (release, gate) = oneshot::channel();
-    let reply = delayed(&app, notify, gate).push();
+    let reply = delayed(&counter, notify, gate).push();
 
     started.recv_timeout(Duration::from_secs(1)).unwrap();
 
     drop(reply);
     release.send(()).unwrap();
 
-    let (input, mut output) = increment::latest(&app);
+    let (input, mut output) = increment::latest(&counter);
     input.send(4);
 
     app.close_now().await?;
@@ -291,14 +267,8 @@ async fn task(pool: &TaskPool) -> Result<(), Report> {
         )],
         ..AktorHooks::NONE
     });
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| app.start(interval, ()).await,
-        on_failure: Box::new(|(_, report)| eprintln!("{report}")),
-        on_close: Box::new(|_| {}),
-        grace: AktorLimit::For(Duration::from_millis(200)),
-        process: AktorProcess::KeepRunning,
-    })
-    .await?;
+    let app = open_app(Duration::from_millis(200));
+    let _interval = aktor_start(&app, interval).await?;
 
     started.recv_timeout(Duration::from_secs(1)).unwrap();
 

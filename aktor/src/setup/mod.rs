@@ -68,7 +68,9 @@ pub use runner::AktorBrowserLatestResults;
 #[cfg(aktor_threads)]
 pub use runner::AktorRunnerOf;
 #[cfg(aktor_shared_group)]
-pub use runner::{AktorApp, AktorInRunner, AktorRunner, AktorRunnerAnswer, AktorRunnerEnded};
+pub use runner::{AktorInRunner, AktorRunner, AktorRunnerAnswer, AktorRunnerEnded};
+#[cfg(any(aktor_works, feature = "local"))]
+pub mod task_setup;
 #[cfg(aktor_works)]
 pub mod work;
 #[cfg(aktor_works)]
@@ -97,13 +99,14 @@ pub use kind as AktorKind;
 pub use kind::{AktorExecution, AktorMode};
 #[cfg(aktor_shared_group)]
 pub use starting::{
-    AktorAppSetup, AktorAtDrop, AktorDefinition, AktorMainSetup, AktorOnClose, AktorOwnRunnerSetup,
-    AktorRunnerSetup, AktorRunnerStarting, AktorTryDefinition, aktor_app, aktor_empty_runner,
-    aktor_own_runner, aktor_runner,
+    AktorAppSetup, AktorAtDrop, AktorDefinition, AktorOnClose, AktorRunnerSetup, AktorStartOn,
+    AktorTryDefinition, aktor_app, aktor_run, aktor_runner, aktor_start, aktor_start_all,
 };
 #[cfg(feature = "local")]
-pub use starting::{AktorLocalDefinition, AktorLocalMainSetup, AktorLocalTryDefinition};
-pub use starting::{AktorMainStarting, aktor_main};
+pub use starting::{
+    AktorLocalAppSetup, AktorLocalDefinition, AktorLocalStarting, AktorLocalTryDefinition,
+    aktor_local_app,
+};
 
 #[cfg(not(feature = "std"))]
 pub(crate) fn run_cleanup<F: Future>(future: F) -> F {
@@ -133,10 +136,9 @@ use group::{AktorLaunch, AktorSetupGroup, Launch};
 pub enum AktorStartError<E> {
     /// Your `start` returned this error. The `String` next to it has the full report.
     Failed(#[er(fmt_skip)] E),
-    /// Your `start` or an actor's `start` never ran. Check the report for setup errors or a missing thread or worker.
+    /// The actor's `start` never ran. Check the report for setup errors or a missing thread or worker.
     NeverRan,
-    /// An actor crashed during startup or you ignored its startup error. A panic in the runner's
-    /// `start` counts as a crash. A panic in the app's `start` resumes after cleanup.
+    /// The actor crashed during startup. With `aktor_local_app` also when you ignore an actor's startup error.
     Crashed,
     /// The app or runner closed during startup.
     Stopped,
@@ -152,16 +154,18 @@ impl<E> core::error::Error for AktorStartError<E> {
 
 pub(crate) use initial::{LaunchError, StartAnswer, StartFailure};
 
-/// The app and the value returned by `start`. Any clone can close the app. Dropping the handle leaves it running.
+/// The app from [`aktor_app`](crate::aktor_app). Any clone can close it. Dropping the handle doesn't close the app.
+///
+/// With `aktor_local_app` you also get the value your `start` returned.
 #[must_use]
-pub struct AktorMain<
+pub struct AktorApp<
     #[cfg(aktor_shared_group)] T = (),
     #[cfg(not(aktor_shared_group))] T,
     #[cfg(aktor_shared_group)] G: AktorSetupGroup = crate::AktorGroup,
     #[cfg(not(aktor_shared_group))] G: AktorSetupGroup,
 > {
     value: T,
-    app: G::App,
+    pub(crate) app: G::App,
 }
 
 pub struct AktorClosing<

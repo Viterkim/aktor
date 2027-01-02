@@ -1,4 +1,4 @@
-use crate::browser::{empty_app, on_page, thread, thread_async};
+use crate::browser::{empty_app, on_page, thread, thread_task};
 use aktor::*;
 use core::{
     cell::Cell,
@@ -48,7 +48,7 @@ thread_local! {
     static TASKS: Cell<u32> = const { Cell::new(0) };
 }
 
-fn task(name: &str, workers: usize) -> AktorTaskSetup {
+fn task(name: &str, workers: usize) -> AktorTaskSetup<AktorTaskKind::BrowserShared> {
     AktorTaskSetup {
         name: name.into(),
         kind: AktorTaskKind::BrowserShared { workers },
@@ -102,7 +102,7 @@ async fn share_workers() -> ErResult<(), TasksErr> {
         match task.answer.await {
             Ok(3) => {}
             other => er_bail!(
-                "six tasks aren't three on each worker",
+                "expected three of the six tasks on each worker",
                 format!("{other:?}")
             ),
         }
@@ -118,7 +118,7 @@ async fn share_workers() -> ErResult<(), TasksErr> {
         let fails = async |_| Err::<(), _>(std::io::Error::other("no such film"));
         let fails = aktor_task(&app, task("fails", 2), fails, AktorReturn);
         let Err((AktorWentError::Failed(_), _)) = fails.answer.await else {
-            er_bail!("a task lost its own error");
+            er_bail!("expected Failed for the task's I/O error");
         };
     }
     drop(busy);
@@ -131,7 +131,7 @@ async fn share_workers() -> ErResult<(), TasksErr> {
     let no_workers = aktor_task(&app, task("nobody", 0), async |_| {}, AktorReturn);
     match no_workers.answer.await {
         Err((AktorWentError::NeverRan, report)) if report.contains("workers") => {}
-        other => er_bail!("ran without a worker", format!("{other:?}")),
+        other => er_bail!("expected NeverRan with zero workers", format!("{other:?}")),
     }
 
     let stopped = aktor_task(
@@ -143,7 +143,10 @@ async fn share_workers() -> ErResult<(), TasksErr> {
     drop(stopped.handle.close_now());
     match stopped.answer.await {
         Err((AktorWentError::Stopped, _)) => {}
-        other => er_bail!("a task ignored its stop", format!("{other:?}")),
+        other => er_bail!(
+            "expected Stopped after closing the task",
+            format!("{other:?}")
+        ),
     }
 
     app.close_now().await.er("close app")?;
@@ -155,7 +158,7 @@ async fn reuse_workers_after_panic() -> ErResult<(), TasksErr> {
     let (started, mut running) = unbounded_channel();
     count_workers();
 
-    let long = |app: &AktorMain| {
+    let long = |app: &AktorApp| {
         let started = started.clone();
         let body = async move |_| {
             let _ = started.send(());
@@ -172,7 +175,7 @@ async fn reuse_workers_after_panic() -> ErResult<(), TasksErr> {
             let broken = async |_| -> Infallible { panic!("bad download") };
             let broken = aktor_task(&app, task("broken", 2), broken, AktorReturn);
             let Err((AktorWentError::Crashed, _)) = broken.answer.await else {
-                er_bail!("a panic isn't a crash");
+                er_bail!("expected Crashed after a task panic");
             };
         }
     }
@@ -180,7 +183,10 @@ async fn reuse_workers_after_panic() -> ErResult<(), TasksErr> {
     let opened = opened_workers();
     app.close_now().await.er("close app")?;
     if opened != 2 {
-        er_bail!("panics opened more workers", opened.to_string());
+        er_bail!(
+            "expected two workers after the task panics",
+            opened.to_string()
+        );
     }
     Ok(())
 }
@@ -196,31 +202,32 @@ async fn synchronous_end_on_closed_app() -> ErResult<(), TasksErr> {
             ended.fetch_add(1, SeqCst);
         }
     };
-    let local = AktorTaskLocalSetup {
+    let local = AktorTaskSetup {
         name: "late".into(),
-        kind: AktorTaskLocalKind::Browser,
+        kind: AktorTaskKind::BrowserLocal,
         stops: AktorStops::OnlyWithOwner,
         if_it_ends: AktorIfItEnds::OwnerGoesOn,
         at_stop: AktorAtStop::CanBeCut,
     };
 
     let _thread = aktor_thread(&app, thread("late", AktorAtStop::CanBeCut), |_| {}, end());
-    let async_setup = thread_async("late", AktorAtStop::CanBeCut);
-    let _thread_async = aktor_thread_async(&app, async_setup, async |_| {}, end());
+    let async_setup = thread_task("late", AktorAtStop::CanBeCut);
+    let _thread_task = aktor_task(&app, async_setup, async |_| {}, end());
     let _task = aktor_task(&app, task("late", 2), async |_| {}, end());
-    let _local = aktor_task_local(&app, local, async |_| {}, end());
+    let _local = aktor_task(&app, local, async |_| {}, end());
+    let _managed = aktor_task(&app, "late", |_| {}, end());
 
     match ended.load(SeqCst) {
-        4 => Ok(()),
-        ended => er_bail!("`end` came after the call", ended.to_string()),
+        5 => Ok(()),
+        ended => er_bail!("expected five synchronous `end` calls", ended.to_string()),
     }
 }
 
 async fn worker_self_close() -> ErResult<(), TasksErr> {
     let app = empty_app();
-    let closes = aktor_thread_async(
+    let closes = aktor_task(
         &app,
-        thread_async("closes itself", AktorAtStop::CanBeCut),
+        thread_task("closes itself", AktorAtStop::CanBeCut),
         async |_| {
             close_itself();
             pending::<()>().await
@@ -230,7 +237,10 @@ async fn worker_self_close() -> ErResult<(), TasksErr> {
 
     match closes.answer.await {
         Err((AktorWentError::Crashed, report)) if report.contains("self.close()") => {}
-        other => er_bail!("nobody heard of it", format!("{other:?}")),
+        other => er_bail!(
+            "expected a crash report for self.close()",
+            format!("{other:?}")
+        ),
     }
     app.close_now().await.er("close app")?;
     Ok(())
@@ -251,24 +261,24 @@ async fn stop_queued_tasks() -> ErResult<(), TasksErr> {
     drop(aktor_task(&app, task("hog", 1), hog, |_| {}));
     running.recv().await.er("the hog never ran")?;
 
-    let queued = |app: &AktorMain| aktor_task(app, task("queued", 1), async |_| {}, AktorReturn);
+    let queued = |app: &AktorApp| aktor_task(app, task("queued", 1), async |_| {}, AktorReturn);
     let from_page = queued(&app);
     let inside = app.clone();
-    let starter = aktor_thread_async(
+    let starter = aktor_task(
         &app,
-        thread_async("starter", AktorAtStop::MustFinish),
+        thread_task("starter", AktorAtStop::MustFinish),
         async move |_| AktorDone(queued(&inside)),
         AktorReturn,
     );
     let Ok(from_worker) = starter.answer.await else {
-        er_bail!("the starter broke");
+        er_bail!("starter thread failed to queue the task");
     };
 
     for queued in [from_page, from_worker] {
         drop(queued.handle.close_now());
         match queued.answer.await {
             Err((AktorWentError::Stopped, _)) => {}
-            other => er_bail!("a queued task ignored its stop", format!("{other:?}")),
+            other => er_bail!("expected Stopped for the queued task", format!("{other:?}")),
         }
     }
     release.store(true, SeqCst);
@@ -301,32 +311,48 @@ async fn shared_worker_crash() -> ErResult<(), TasksErr> {
         running.recv().await.er("a task never ran")?;
     }
 
-    let traps = aktor_task(
+    let mut traps = aktor_task(
         &app,
         task("traps", 1),
         async |_| -> Infallible { core::arch::wasm32::unreachable() },
         AktorReturn,
     );
-    match traps.answer.await {
+    match (&mut traps.answer).await {
         Err((AktorWentError::Crashed, _)) => {}
-        other => er_bail!("a trap isn't a crash", format!("{other:?}")),
+        other => er_bail!("expected Crashed after the Wasm trap", format!("{other:?}")),
     }
+    let shared = traps.answer.worker_crash().er("missing worker crash")?;
+    let report = shared.take_report().er("missing shared report")?;
+    if shared.panicked_task().is_some() || !report.contains("three") {
+        er_bail!(
+            "expected the lost tasks without guessing which one trapped",
+            report
+        );
+    }
+
     for _ in 0..3 {
         match ended.recv().await {
-            Some((true, AktorWent::Crashed(report))) if report.contains("unreachable") => {}
-            other => er_bail!("a neighbour lost its `end`", format!("{other:?}")),
+            Some((true, AktorWent::Crashed(report)))
+                if report.contains("unreachable") && report.worker_crash() == Some(shared) => {}
+            other => er_bail!(
+                "expected `end` on page with trap report",
+                format!("{other:?}")
+            ),
         }
     }
 
     let after = aktor_task(&app, task("after", 1), async |_| {}, AktorReturn);
     if after.answer.await != Ok(()) {
-        er_bail!("no worker for the task after a crash");
+        er_bail!("task failed after the shared worker crashed");
     }
 
     app.close_now().await.er("close app")?;
     let count = ends.load(SeqCst);
     if count != 3 {
-        er_bail!("an `end` ran twice", count.to_string());
+        er_bail!(
+            "expected three `end` calls after the worker crashed",
+            count.to_string()
+        );
     }
     Ok(())
 }
@@ -338,16 +364,16 @@ async fn local_task_on_worker_crash() -> ErResult<(), TasksErr> {
 
     let worker = aktor_task(
         &app,
-        task("worker", 1),
-        async move |_| {
-            let local = AktorTaskLocalSetup {
+        "worker",
+        async move |_| -> () {
+            let local = AktorTaskSetup {
                 name: "local".into(),
-                kind: AktorTaskLocalKind::Browser,
+                kind: AktorTaskKind::BrowserLocal,
                 stops: AktorStops::OnlyWithOwner,
                 if_it_ends: AktorIfItEnds::OwnerGoesOn,
                 at_stop: AktorAtStop::CanBeCut,
             };
-            drop(aktor_task_local(
+            drop(aktor_task(
                 &inside,
                 local,
                 async |_| pending::<()>().await,
@@ -363,7 +389,10 @@ async fn local_task_on_worker_crash() -> ErResult<(), TasksErr> {
 
     match ended.recv().await {
         Some((true, AktorWent::Crashed(_))) => {}
-        other => er_bail!("a local task lost its `end`", format!("{other:?}")),
+        other => er_bail!(
+            "expected local `end` on page with Crashed",
+            format!("{other:?}")
+        ),
     }
     app.close_now().await.er("close app")?;
     Ok(())

@@ -10,9 +10,9 @@ mod panics;
 mod startup;
 mod turns;
 
+use super::{app_setup, support};
 #[cfg(feature = "local")]
 use super::{local_call, local_setup};
-use super::{main_setup, runner_setup, support};
 #[cfg(feature = "local")]
 use aktor::call::PushRequest;
 use aktor::*;
@@ -47,10 +47,8 @@ fn dropped_runtime() -> ErTest {
         },
     };
 
-    let app = aktor_main(main_setup(Duration::from_secs(1), async |app| {
-        app.start(actor, ()).await
-    }));
-    let app = runtime.block_on(app).er_test()?;
+    let app = support::test_app(Duration::from_secs(1));
+    let _actor = runtime.block_on(aktor_start(&app, actor)).er_test()?;
     let closed = app.close_now();
     runtime.block_on(running).er_test()?;
 
@@ -85,21 +83,20 @@ async fn late_calls() {
     }
 
     let (report, failures) = std::sync::mpsc::channel();
-    let other = aktor_main(AktorMainSetup {
+    let other = aktor_app(AktorAppSetup {
         on_failure: Box::new(move |(failure, _)| report.send(failure.what).unwrap()),
-        ..main_setup(Duration::from_secs(5), async |_| {})
+        ..app_setup(Duration::from_secs(5))
     });
-    let other = other.await.unwrap();
 
-    let app = support::start(support::thread_definition(0u32, 1))
+    let (actor, app) = support::start(support::thread_definition(0u32, 1))
         .await
         .unwrap();
     app.close_now().await.unwrap();
 
     for _ in 0..2 {
-        assert!(user_count(&app).into_future().now_or_never().is_none());
+        assert!(user_count(&actor).into_future().now_or_never().is_none());
     }
-    assert!(user_count(&app).into_future().now_or_never().is_none());
+    assert!(user_count(&actor).into_future().now_or_never().is_none());
 
     other.close_now().await.unwrap();
     assert_eq!(
@@ -137,16 +134,16 @@ async fn counter() -> ErTest {
         })
     };
 
-    let actors = support::start(setup).await.er_test()?;
+    let (actor, app) = support::start(setup).await.er_test()?;
 
-    add(&actors, 5).await.unwrap();
-    add(&actors, 0).await.unwrap_err();
+    add(&actor, 5).await.unwrap();
+    add(&actor, 0).await.unwrap_err();
 
-    let (input, mut output) = add::latest(&actors);
+    let (input, mut output) = add::latest(&actor);
     input.send(3);
     output.next().await.unwrap().unwrap();
 
-    actors.close_now().await.er_test()?;
+    app.close_now().await.er_test()?;
     assert_eq!(
         *log.lock().unwrap(),
         [

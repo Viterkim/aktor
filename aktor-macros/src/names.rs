@@ -46,7 +46,7 @@ pub fn reject_primitive_name(name: &Ident) -> syn::Result<()> {
         return Err(syn::Error::new_spanned(
             name,
             format!(
-                "`{name}` is a type, and this function would replace it in the whole module. Give it another name"
+                "rename this function. The generated type alias would shadow the primitive type `{name}` throughout the module"
             ),
         ));
     }

@@ -61,12 +61,12 @@ impl Packets {
         match address {
             SocketAddr::V4(_) => {
                 if let Err(error) = socket.socket().set_dontfrag_v4(true) {
-                    warn!("{address} may send fragmented packets: {error}");
+                    warn!("could not disable IP fragmentation on {address}: {error}");
                 }
             }
             SocketAddr::V6(_) => {
                 if let Err(error) = socket.socket().set_dontfrag_v6(true) {
-                    debug!("{address} may send fragmented packets: {error}");
+                    debug!("could not disable IP fragmentation on {address}: {error}");
                 }
             }
         }
@@ -79,10 +79,10 @@ impl Packets {
             Ok(size) if size >= receive_buffer => {}
             Ok(size) => {
                 SMALL_BUFFER.call_once(|| {
-                    warn!("{address} got {size} of {receive_buffer} receive buffer bytes");
+                    warn!("{address} receive buffer is {size} bytes, requested {receive_buffer}");
                 });
             }
-            Err(error) => warn!("{address} kept its old receive buffer: {error}"),
+            Err(error) => warn!("cannot set or check receive buffer size on {address}: {error}"),
         }
 
         Ok(Self {
@@ -113,7 +113,7 @@ impl Packets {
         };
 
         if let Err(error) = self.socket.send_to(&packet, server).await {
-            warn!("{server} didn't answer yet and we couldn't ask again: {error}");
+            warn!("failed to resend unacknowledged uTP SYN to {server}: {error}");
         }
     }
 
@@ -143,7 +143,8 @@ impl Transport for Packets {
 
             let code = received.as_ref().err().and_then(io::Error::raw_os_error);
 
-            // Windows reports oversized packets and resets on read. An error closes ALL uTP streams.
+            // Windows reports oversized packets and resets on read.
+            // Returning the error closes ALL uTP streams.
             if !matches!(code, Some(WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET)) {
                 return received;
             }

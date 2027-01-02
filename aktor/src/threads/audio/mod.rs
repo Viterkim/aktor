@@ -33,14 +33,14 @@ pub struct AktorBrowserAudioWorkletSetup<'a> {
 }
 
 /// Dropping the handle stops the audio worklet.
-#[must_use = "dropping it stops the audio worklet"]
+#[must_use = "dropping the handle stops the audio worklet"]
 pub struct AktorAudioWorkletHandle {
     pub node: AudioWorkletNode,
     control: runtime::AudioControl,
     finished: Rc<StopFlag<SendCallback>>,
 }
 
-#[must_use = "dropping it stops the audio worklet"]
+#[must_use = "dropping the handle stops the audio worklet"]
 #[derive(Debug)]
 pub struct AktorAudioWorklet {
     pub handle: AktorAudioWorkletHandle,
@@ -62,7 +62,7 @@ struct Answer {
 }
 
 #[diagnostic::on_unimplemented(
-    message = "an audio worklet ends with AktorReturn, AktorToApp or a function that takes AktorWent and returns ()"
+    message = "the audio worklet's `end` callback must accept AktorWent and return AktorReturn, AktorToApp or ()"
 )]
 pub trait AktorAudioEnd: Sized {
     type Started;
@@ -117,11 +117,12 @@ pub struct AktorAudioWorkletError {
     pub name: String,
     pub program: String,
 }
-/// `start` runs on the audio thread with the sample rate. Return a callback for each block
-/// of interleaved samples (input, output and the first frame's number in the audio context).
+/// Start an audio worklet. On the audio thread, `start` receives the sample rate
+/// and returns a callback for each block of interleaved samples. The callback receives
+/// the input, the output and the first frame's number in the audio context.
 ///
-/// `end` runs once on the page with `Stopped` or `Crashed` after the callback drops.
-/// If the worklet traps, the callback never drops and the page runs `end` with `Crashed`.
+/// `end` runs once on the page with `Stopped` or `Crashed` after Aktor drops the callback.
+/// If the worklet traps, Aktor can't drop the callback. The page runs `end` with `Crashed`.
 /// Don't keep the handle alive in `end` or playback may never stop.
 ///
 /// Pass [`AktorReturn`] for a [`handle` and an `answer`](AktorAudioWorklet), [`AktorToApp`] to report failures to
@@ -192,7 +193,7 @@ where
     let retired = AssertUnwindSafe(retired);
     control.set_release(Closure::once_into_js(move || drop(retired)));
 
-    // Make the handle before the await so cancelling startup stops the processor.
+    // Create the handle before the await so cancellation drops it and stops the processor.
     let finished = Rc::new(StopFlag::default());
     let handle = AktorAudioWorkletHandle {
         node: control.node(),
@@ -212,7 +213,7 @@ where
     let (notify_ready, opened) = oneshot::channel();
     let start_error = error.clone();
 
-    // Run `end` in its own task or cancelling startup can skip it.
+    // Run `end` in a separate task so cancelling startup can't cancel `end`.
     spawn_local(async move {
         let ready = ready.await;
         let playing = ready.is_ok();
@@ -229,7 +230,7 @@ where
                 if let Some(first) = errors.first() {
                     verdict = (&first.exception).into();
                 }
-                AktorWent::Crashed(error.clone().er_add(errors).er_report())
+                AktorWent::Crashed(error.clone().er_add(errors).er_report().into())
             }
         };
 
@@ -247,7 +248,9 @@ where
                     None => (end_verdict, end_report),
                 };
 
-                answer.went.set(Some(AktorWent::Crashed(report.clone())));
+                answer
+                    .went
+                    .set(Some(AktorWent::Crashed(report.clone().into())));
                 report_to_open_app(name, crate::AktorWhat::Thread, None, (how, report));
             }
         }

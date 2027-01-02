@@ -48,7 +48,10 @@ extern "C" {
 
 pub(super) fn keep_open() {
     let callback = Closure::<dyn Fn()>::new(|| {
-        let failure = er_new!(WorkerCause::Crashed, "somebody called `self.close()` in it");
+        let failure = er_new!(
+            WorkerCause::Crashed,
+            "`self.close()` was called in the worker"
+        );
         let failure = Outgoing::OperationFailed(WireFailure::from_tree(failure));
         if let Err(error) = report_to_page(failure) {
             log_error(&error.er_report());
@@ -141,7 +144,7 @@ fn answer(
             Outgoing::Answer {
                 output: Err(failure),
                 ..
-            } => post.er_save("what it wanted to report", failure.report),
+            } => post.er_save("unsent worker report", failure.report),
             _ => post,
         };
         return Err(WireFailure::from_tree(post));
@@ -242,9 +245,7 @@ impl Failure {
         match respond(scope, Outgoing::OperationFailed(error.clone())) {
             Ok(()) => Self { error, sent: true },
             Err(post) => Self {
-                error: WireFailure::from_tree(
-                    post.er_save("what it wanted to report", error.report),
-                ),
+                error: WireFailure::from_tree(post.er_save("unsent worker report", error.report)),
                 sent: false,
             },
         }
@@ -255,7 +256,7 @@ impl Failure {
             Ok(()) => true,
             Err(post) => {
                 error.report = AktorPhase::Worker(AktorWorkerPhase::Cleanup)
-                    .er_save("what it wanted to report", &error.report)
+                    .er_save("unsent worker report", &error.report)
                     .er_add(post)
                     .er_report();
                 false
@@ -459,7 +460,7 @@ impl Handler {
             Ok(()) => failure.is_some(),
             Err(post) => {
                 let post = match failure {
-                    Some(error) => post.er_save("what it wanted to report", error.report),
+                    Some(error) => post.er_save("unsent worker report", error.report),
                     None => post,
                 };
                 failure = Some(WireFailure::from_tree(post));
@@ -513,7 +514,7 @@ impl Handler {
                 Work::Call(call) => call,
                 Work::Done => break,
                 Work::Turn => {
-                    // Only a new browser task can deliver calls from the page.
+                    // The browser delivers calls from the page in a new task.
                     crate::slot::yield_now().await;
                     continue;
                 }
@@ -664,8 +665,8 @@ impl Handler {
             (Some(failure), Ok(())) => Err(failure),
             (Some(failure), Err(mut cleanup)) => {
                 cleanup.report = AktorPhase::Worker(AktorWorkerPhase::Cleanup)
-                    .er_save("what broke before its `end`", failure.report)
-                    .er_save("what your `end` returned", &cleanup.report)
+                    .er_save("worker failure before `end`", failure.report)
+                    .er_save("error from `end`", &cleanup.report)
                     .er_report();
                 Err(cleanup)
             }
@@ -685,7 +686,7 @@ impl Handler {
         if let Err(post) = respond(&self.listener.scope, retired) {
             let post = match result {
                 Ok(()) => post,
-                Err(failure) => post.er_save("what it wanted to report", failure.report),
+                Err(failure) => post.er_save("unsent worker report", failure.report),
             };
             return Err(WireFailure::from_tree(post));
         }
@@ -701,7 +702,7 @@ pub fn start_error<E: Pak>(mut error: WireFailure, data: &E) -> WireFailure {
         Err(codec) => {
             error.cause = WorkerCause::Codec;
             error.report = er_new!(WorkerCause::Codec, codec)
-                .er_save("what it wanted to report", error.report)
+                .er_save("unsent worker report", error.report)
                 .er_report();
         }
     }

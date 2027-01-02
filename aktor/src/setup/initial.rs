@@ -170,7 +170,7 @@ impl<E> LaunchError<E> {
             init: Some(data),
         };
 
-        error.er_save("what your `start` returned", report)
+        error.er_save("error from `start`", report)
     }
 }
 
@@ -195,6 +195,7 @@ impl crate::AktorGroupError {
             Self::Stopping | Self::Stopped => AktorStartReason::Stopping,
             Self::NotStarted => AktorStartReason::NotStarted,
             Self::ShutdownTaken | Self::ListenerTaken => AktorStartReason::DriverFailed,
+            #[cfg(aktor_tokio)]
             Self::NoDefaultRuntime => AktorStartReason::NoRuntime,
         }
     }

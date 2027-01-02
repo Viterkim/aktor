@@ -1,4 +1,4 @@
-// wasm-bindgen needs these at import time.
+// wasm-bindgen uses TextDecoder and TextEncoder at import time.
 const codecs = `
 globalThis.TextDecoder ??= class {
     decode(bytes = []) {
@@ -72,7 +72,7 @@ function boot({ module, memory, gate, unwinds: canUnwind }) {
 
     // The audio thread can't wait for wasm-bindgen's temporary stack.
     const state = Atomics.compareExchange(gate, 0, 0, 1);
-    if (state === 2) throw new Error('An earlier browser thread broke while it started, so nothing new can start until you reload the page.');
+    if (state === 2) throw new Error('A browser thread failed during startup. Reload the page before starting another thread or audio worklet.');
     if (state) {
         control.postMessage({ type: 'busy' });
         return;
@@ -410,7 +410,7 @@ export class AudioControl {
     constructor(engine, id, inputs, outputs) {
         if (engine.closing) throw new Error('AudioContext is closing');
         if (engine.failure) {
-            throw new Error('Something broke the audio thread of this AudioContext, so the next player needs a new one. '
+            throw new Error('The audio thread crashed. Create a new AudioContext before starting another player. '
                 + engine.failure.message);
         }
 

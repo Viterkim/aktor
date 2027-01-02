@@ -1,5 +1,5 @@
 use super::*;
-use crate::preferences::{Database, OpenConfig, OpenError, StorageError, read::read, write::write};
+use crate::preferences::{Database, OpenConfig, StorageError, read::read, write::write};
 use aktor::dispatch::Transport;
 use futures_util::FutureExt;
 use std::{
@@ -79,7 +79,8 @@ impl Drop for LatestWake {
 pub struct Client {
     #[wasm_bindgen(readonly, getter_with_clone)]
     pub volume_at_open: Option<String>,
-    worker: AktorMain<Database>,
+    worker: Database,
+    app: AktorApp,
 }
 #[wasm_bindgen]
 impl Client {
@@ -92,15 +93,7 @@ impl Client {
             file: "preferences.sqlite".into(),
         };
         let database = crate::worker_setup::<Store>("preferences", url, config).capacity(capacity);
-        let mut volume_at_open = None;
-
-        let starting = aktor_main(AktorMainSetup {
-            start: async |app| -> Result<_, (OpenError, String)> {
-                let (worker, opened) = app.start(database, ()).await?;
-                volume_at_open = opened.volume;
-
-                Ok(worker)
-            },
+        let app = aktor_app(AktorAppSetup {
             grace: AktorLimit::For(Duration::from_secs(5)),
             on_failure: Box::new(|(_, report)| eprintln!("{report}")),
             on_close: Box::new(|closed| {
@@ -111,10 +104,11 @@ impl Client {
             process: AktorProcess::KeepRunning,
         });
 
-        match starting.await {
-            Ok(worker) => Ok(Self {
-                volume_at_open,
+        match aktor_start(&app, database).await {
+            Ok((worker, opened)) => Ok(Self {
+                volume_at_open: opened.volume,
                 worker,
+                app,
             }),
             Err(error) => Err(startup_json(Err(error)).er_report()?.into()),
         }
@@ -154,12 +148,13 @@ impl Client {
     pub fn clone_client(&self) -> Client {
         Self {
             worker: self.worker.clone(),
+            app: self.app.clone(),
             volume_at_open: self.volume_at_open.clone(),
         }
     }
 
     pub async fn close_now(&self) -> Result<String, JsValue> {
-        let closed = self.worker.close_now().await;
+        let closed = self.app.close_now().await;
         Ok(json(&closed.er_report()).er_report()?)
     }
 
@@ -172,7 +167,7 @@ impl Client {
     }
 
     pub async fn submitted(&self) -> Result<String, JsValue> {
-        Ok(submitted(&self.worker).await.er_report()?)
+        Ok(submitted(&self.worker, &self.app).await.er_report()?)
     }
 
     pub async fn write(&self, key: String, value: String) -> Result<String, JsValue> {
@@ -188,7 +183,7 @@ impl Client {
 pub struct LatestSequenceErr {
     pub msg: &'static str,
 }
-async fn latest_sequence(worker: &AktorMain<Database>) -> ErResult<String, LatestSequenceErr> {
+async fn latest_sequence(worker: &Database) -> ErResult<String, LatestSequenceErr> {
     write(worker, "volume".into(), "0".into())
         .await
         .er("reset volume")?;
@@ -246,7 +241,7 @@ async fn latest_sequence(worker: &AktorMain<Database>) -> ErResult<String, Lates
 pub struct WaitingErr {
     pub msg: &'static str,
 }
-async fn waiting(worker: &AktorMain<Database>) -> ErResult<String, WaitingErr> {
+async fn waiting(worker: &Database) -> ErResult<String, WaitingErr> {
     let mut admitted = Vec::new();
     for _ in 0..4 {
         let mut call = pause(worker, 0).into_future();
@@ -257,7 +252,7 @@ async fn waiting(worker: &AktorMain<Database>) -> ErResult<String, WaitingErr> {
     let encoded = Rc::new(Cell::new(0));
     let dropped = Rc::new(Cell::new(0));
     let mut waiting = Transport::<Store, CountInput, u32>::request(
-        &**worker,
+        worker,
         AktorOperation {
             name: pause::NAME,
             caller: std::panic::Location::caller(),
@@ -288,7 +283,7 @@ async fn waiting(worker: &AktorMain<Database>) -> ErResult<String, WaitingErr> {
 pub struct SubmittedErr {
     pub msg: &'static str,
 }
-async fn submitted(worker: &AktorMain<Database>) -> ErResult<String, SubmittedErr> {
+async fn submitted(worker: &Database, app: &AktorApp) -> ErResult<String, SubmittedErr> {
     let (_idle, mut results) = read(worker, "absent".into()).latest();
 
     assert!(
@@ -300,7 +295,7 @@ async fn submitted(worker: &AktorMain<Database>) -> ErResult<String, SubmittedEr
 
     let (ended, (output, stopped)) =
         futures_util::future::join(async { results.next().await.is_none() }, async {
-            let stopping = worker.close_now();
+            let stopping = app.close_now();
             let output = request.await;
 
             (output, stopping.await)

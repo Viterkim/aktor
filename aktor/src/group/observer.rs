@@ -13,7 +13,7 @@ async fn notify(kill: AktorKillSwitch, observer: Option<OnClose>) {
     if !kill.flush_failures().await {
         kill.fail(AktorFailureInput::from_tree(er_new!(
             crate::AktorFailureSource::GroupDriver,
-            "`on_failure` still ran when the grace was over"
+            "timed out waiting for pending or running `on_failure` callbacks"
         )));
     }
 

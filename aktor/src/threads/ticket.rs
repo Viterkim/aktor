@@ -6,8 +6,9 @@ use js_sys::Array;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-/// Send a canvas, port or stream to another thread with [`aktor_ticket`]. Call [`take()`](Self::take) in
-/// [`aktor_thread_async`](crate::aktor_thread_async), a browser task, an actor's `start` or a call.
+/// A ticket for a canvas, port or stream you transferred with [`aktor_ticket`].
+/// Call [`take()`](Self::take) in [`aktor_task`](crate::aktor_task),
+/// an actor's `start` or a call.
 ///
 /// Don't send a ticket per frame. Each `take()` waits for the page.
 ///
@@ -30,14 +31,14 @@ pub enum AktorTicketError {
     /// The thread or task stopped while waiting. The ticket is consumed.
     Stopped,
     WrongType,
-    /// A blocking `aktor_thread` can't process the page's reply, so the object is lost.
-    /// Use an actor or `aktor_thread_async`.
+    /// A blocked worker can't process the page's reply, so the object is lost.
+    /// Use an actor or pass an async function to `aktor_task`.
     Blocking,
 }
 
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't have a ticket",
-    label = "expected a JS object, or a tuple of up to 8 of them"
+    message = "`aktor_ticket` does not support `{Self}`",
+    label = "expected a JS object or a tuple of 2 to 8 JS objects"
 )]
 pub trait AktorTicketObjects<Form>: Sized {
     #[doc(hidden)]
@@ -95,14 +96,16 @@ struct Refused {
     objects: Vec<String>,
     exception: JsData,
 }
-/// Transfer a canvas, stream or port to the page and send the [ticket](AktorTicket) to another thread.
-/// You can't use the original object anymore. Keep tickets out of an `AudioWorklet`,
-/// `take` and drop don't work there.
+/// Transfer a canvas, stream or port to the page.
+/// Send the returned [ticket](AktorTicket) to another thread.
+/// You can't use the original object anymore. Keep tickets out of an `AudioWorklet`
+/// because neither `take` nor drop works there.
 ///
 /// In `aktor_ticket((canvas, stream, port))` put the object most likely to fail first.
 /// The browser can detach earlier objects before it refuses one.
 ///
-/// Create stream tickets on the page. Data passes through the original thread and stalls if it sleeps.
+/// Create stream tickets on the page. The original thread forwards the data,
+/// so the stream stalls while that thread sleeps.
 pub fn aktor_ticket<T: AktorTicketObjects<Form>, Form>(
     object: T,
 ) -> Result<AktorTicket<T>, (AktorTicketError, String)> {
@@ -128,7 +131,7 @@ struct WrongObject {
     got: String,
 }
 #[derive(Er)]
-struct LostOnTheWay {
+struct TicketTransferFailed {
     exception: JsData,
 }
 impl<T> AktorTicket<T> {
@@ -140,7 +143,7 @@ impl<T> AktorTicket<T> {
         if Work::current().is_some_and(|work| work.blocks()) {
             er_bail!(
                 AktorTicketError::Blocking,
-                "an aktor_thread can't wait for the page"
+                "a blocked worker cannot process the page's reply. Use an actor or pass an async function to aktor_task"
             );
         }
 
@@ -154,11 +157,14 @@ impl<T> AktorTicket<T> {
 
         let objects: Array = match Work::unless_cut(arriving).await {
             Some(Ok(objects)) if objects.is_undefined() => {
-                er_bail!(AktorTicketError::Gone, "the page let go of it");
+                er_bail!(
+                    AktorTicketError::Gone,
+                    "the page could not deliver the ticket's objects"
+                );
             }
             Some(Ok(objects)) => objects.unchecked_into(),
             Some(Err(thrown)) => {
-                let lost = LostOnTheWay::new(JsData::from(thrown));
+                let lost = TicketTransferFailed::new(JsData::from(thrown));
                 er_bail!(AktorTicketError::Gone, lost);
             }
             None => er_bail!(AktorTicketError::Stopped),

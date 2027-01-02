@@ -23,7 +23,7 @@ pub use tries::FailedAttempts;
 
 #[derive(Clone, Debug)]
 pub struct AktorClientOptions {
-    /// Per attempt, including the connection, queue and reply.
+    /// Time limit per attempt, including connection setup, queueing and the reply.
     pub timeout: Duration,
     pub retry_delay: Duration,
     /// Maximum frame size in bytes before compression, including the header.
@@ -33,7 +33,8 @@ pub struct AktorClientOptions {
     pub max_idle: usize,
 }
 
-/// Pass this to `#[aktor(remote)]` functions in place of the local handle.
+/// A handle to a remote actor. Pass `&client` in place of the local handle
+/// when calling a `#[aktor(remote)]` function.
 pub struct AktorClient<S, Role = ()> {
     pub(crate) inner: Arc<Inner>,
     state: PhantomData<fn() -> (S, Role)>,

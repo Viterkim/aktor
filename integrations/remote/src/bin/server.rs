@@ -2,8 +2,8 @@
 mod cli;
 
 use aktor::{
-    Aktor, AktorKind, AktorLimit, AktorMainSetup, AktorMainStarting, AktorNew, AktorProcess,
-    AktorRole, AktorStart, aktor_main,
+    AktorApp, AktorAppSetup, AktorKind, AktorLimit, AktorNew, AktorProcess, AktorRole, AktorStart,
+    aktor_app, aktor_start,
 };
 use aktor_remote::{AktorListenAddress, AktorListenOptions, listen};
 use cli::Report;
@@ -21,8 +21,10 @@ async fn main() -> ExitCode {
 }
 
 #[derive(Er)]
-struct BootErr(&'static str);
-async fn boot(app: &AktorMainStarting, path: &str) -> ErResult<(), BootErr> {
+struct ServeErr(&'static str);
+async fn serve(app: &AktorApp, path: &str) -> ErResult<(), ServeErr> {
+    let mut terminate = signal(SignalKind::terminate()).er("listen for SIGTERM")?;
+
     let power = AktorRole {
         role: PowerRemote,
         actor: AktorNew {
@@ -32,7 +34,7 @@ async fn boot(app: &AktorMainStarting, path: &str) -> ErResult<(), BootErr> {
             end: PowerManager::close,
         },
     };
-    let power = app.start(power, ()).await;
+    let power = aktor_start(app, power).await.er("start power")?;
 
     let address = AktorListenAddress::Unix {
         path: path.into(),
@@ -43,7 +45,7 @@ async fn boot(app: &AktorMainStarting, path: &str) -> ErResult<(), BootErr> {
         kind: AktorKind::TokioTask {
             runtime: Handle::current(),
         },
-        start: AktorStart::Try(async move |power: Aktor<PowerManager, PowerRemote>| {
+        start: AktorStart::Try(async move || {
             let options = AktorListenOptions {
                 max_frame: aktor_remote::MAX_FRAME,
                 max_connections: NonZeroUsize::new(32).unwrap(),
@@ -56,19 +58,21 @@ async fn boot(app: &AktorMainStarting, path: &str) -> ErResult<(), BootErr> {
         }),
         end: (),
     };
-    app.start(socket, &power).await.er("open the socket")?;
+    aktor_start(app, socket).await.er("open the socket")?;
+    println!("power service listening on {path}");
 
-    Ok(())
+    tokio::select! {
+        stopped = tokio::signal::ctrl_c() => stopped.er("wait for ctrl c"),
+        _ = terminate.recv() => Ok(()),
+    }
 }
 
 async fn run() -> Result<(), Report> {
-    let mut terminate = signal(SignalKind::terminate())?;
     let path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "/tmp/aktor-power.sock".into());
 
-    let app = aktor_main(AktorMainSetup {
-        start: async |app| boot(app, &path).await,
+    let app = aktor_app(AktorAppSetup {
         on_failure: Box::new(|(_, report)| eprintln!("{report}")),
         on_close: Box::new(|closed| {
             if let Err((_, report)) = closed {
@@ -77,15 +81,9 @@ async fn run() -> Result<(), Report> {
         }),
         grace: AktorLimit::For(Duration::from_secs(5)),
         process: AktorProcess::Exit,
-    })
-    .await?;
-    println!("power service listening on {path}");
+    });
 
-    let stopped = tokio::select! {
-        stopped = tokio::signal::ctrl_c() => stopped,
-        _ = terminate.recv() => Ok(()),
-    };
-
-    app.close_with(stopped).await?;
+    let served = serve(&app, &path).await;
+    app.close_with(served).await?;
     Ok(())
 }

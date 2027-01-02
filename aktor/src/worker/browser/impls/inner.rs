@@ -178,7 +178,7 @@ impl Inner {
         self.ready.send_replace(Some(Err(failure)));
     }
 
-    // Startup errors can contain secrets and `ready` lives as long as the last handle.
+    // Every handle retains `ready`, so clear any secrets in the startup error.
     pub fn forget_start_error(&self) {
         self.ready.send_if_modified(|ready| {
             if let Some(Err(failure)) = ready {

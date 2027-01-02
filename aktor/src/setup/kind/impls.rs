@@ -73,7 +73,7 @@ pub(crate) fn spawner<Form, O: crate::AktorOutput<Form, Value = ()>>(
         let Err((data, report)) = spawn(future).into_answer() else {
             return Ok(());
         };
-        let tree = SpawnErr.er_save("what your `spawn` returned", report);
+        let tree = SpawnErr.er_save("error from `spawn`", report);
 
         #[cfg(feature = "std")]
         if let Err(panic) = crate::panic::drop_error(data) {

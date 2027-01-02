@@ -13,8 +13,9 @@ use {
     std::sync::Arc,
 };
 
-/// Use [`aktor_stopping`] in an actor. Threads and tasks receive this as an argument.
-/// A stop gives `MustFinish` work the rest of the grace period to finish.
+/// Stop signal for an actor, thread or task. Use [`aktor_stopping`] in an actor.
+/// Threads and tasks receive the signal as an argument. After a stop request,
+/// `MustFinish` work can use the rest of the grace period to finish.
 #[derive(Clone)]
 pub struct AktorStopping(Stop);
 
@@ -28,7 +29,7 @@ enum Stop {
     Work(std::sync::Arc<crate::work::Work>),
 }
 
-/// Keep this guard until the blocking wait finishes.
+/// Keeps the `on_stop` callback registered. Hold the guard until the blocking wait finishes.
 #[must_use]
 pub struct AktorStopGuard {
     _registered: Guard,
@@ -112,7 +113,7 @@ type Owner = Rc<crate::local::Shared>;
 
 #[cfg(feature = "local")]
 std::thread_local! {
-    // Bevy drops local tasks on thread exit. Without ManuallyDrop, LOCAL could be gone by then.
+    // Bevy drops local tasks on thread exit. Without ManuallyDrop, Rust could destroy LOCAL first.
     static LOCAL: RefCell<Option<ManuallyDrop<Owner>>> = const { RefCell::new(None) };
 }
 
@@ -157,7 +158,7 @@ pub fn stop_budget() -> Option<crate::AktorLimit> {
 pub fn aktor_stopping() -> AktorStopping {
     #[cfg(aktor_works)]
     if crate::work::Work::current().is_some() {
-        panic!("aktor_stopping is for actors, in here it's the `stop` your body gets");
+        panic!("aktor_stopping requires an actor. Use the `stop` argument in a thread or task");
     }
 
     #[cfg(feature = "local")]
